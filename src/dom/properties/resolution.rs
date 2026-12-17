@@ -8,6 +8,7 @@ const MAX_RESOLUTION_DEPTH: usize = 256;
 
 #[derive(Default)]
 pub(in crate::dom) struct State {
+    pub icons: crate::dom::icons::State,
     pub javascript: FxHashMap<NodeId, Registry>,
     pub document_names: RefCell<FxHashMap<NodeId, crate::dom::document_names::Names>>,
     pub document_bases: FxHashMap<NodeId, url::Url>,
@@ -93,6 +94,7 @@ impl State {
             )+};
         }
         self.document_names.get_mut().remove(&id);
+        self.icons.links.remove(&id);
         remove!(
             javascript,
             document_bases,
@@ -125,6 +127,7 @@ impl State {
             )+};
         }
         self.document_names.get_mut().retain(|&doc, _| live(doc));
+        self.icons.links.retain(|&node, _| live(node));
         retain!(
             javascript,
             document_bases,
@@ -222,7 +225,8 @@ impl State {
     }
 
     pub fn retained_bytes(&self) -> usize {
-        let mut bytes = self.javascript.capacity() * std::mem::size_of::<(NodeId, Registry)>()
+        let mut bytes = self.icons.retained_bytes()
+            + self.javascript.capacity() * std::mem::size_of::<(NodeId, Registry)>()
             + self.document_cookie_restrictions.capacity() * std::mem::size_of::<(NodeId, bool)>()
             + self.microdata_urls.capacity() * size_of::<(NodeId, String)>()
             + self

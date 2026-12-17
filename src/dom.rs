@@ -113,6 +113,7 @@ pub(crate) fn css_transform_list_matrix(text: &str) -> Option<([f64; 16], bool)>
 }
 mod animations;
 pub(crate) use animations::CompositorStack;
+pub(crate) mod icons;
 mod move_node;
 mod rule_index;
 pub(crate) mod shadow;
@@ -4996,6 +4997,9 @@ impl Dom {
             self.form_reference_inputs.insert(id);
         }
         self.details_created(id);
+        if self.tag_name(id) == Some("link") {
+            self.update_icon_link(id);
+        }
         self.radio_created(id);
         if self.gc_allocation_leases {
             self.pending_allocations.insert(id);
@@ -6698,6 +6702,9 @@ impl Dom {
                 self.check_style_attribute(id);
             }
             if sheet_el {
+                if self.tag_name(id) == Some("link") {
+                    self.update_icon_link(id);
+                }
                 self.note_cssom_sheet_attribute(id, invalidated_attribute);
                 self.touch_style_at(id);
             } else if scheme_meta || self.color_scheme_meta_attribute(id, invalidated_attribute) {
@@ -6807,6 +6814,9 @@ impl Dom {
                 self.refresh_input_form_reference(id);
             }
             if sheet_el {
+                if self.tag_name(id) == Some("link") {
+                    self.update_icon_link(id);
+                }
                 self.note_cssom_sheet_attribute(id, name);
                 self.touch_style_at(id);
             } else if scheme_meta {

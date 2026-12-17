@@ -135,6 +135,11 @@ impl DesktopWindow {
                     .flatten()
             }),
         };
+        for tab in &tabs {
+            if let Some(icon) = &tab.icon {
+                icon.install(&scene.image_store);
+            }
+        }
         paint_tab_strip(&mut scene.primitives, &geometry, &tabs, &state);
         self.strip_range = start..scene.primitives.len();
     }

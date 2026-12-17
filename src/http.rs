@@ -989,6 +989,8 @@ impl ParserRefresh {
 
 #[derive(Debug)]
 pub struct RenderedPage {
+    pub icon: Option<crate::render::TabIcon>,
+    pub(crate) icon_plan: Option<std::sync::Arc<crate::dom::icons::Plan>>,
     /// Keep the document's external SVG tables across static relayouts.
     svg_resources: crate::dom::SvgResources,
     /// Already resolved faces, scoped to this Document. Shared across
@@ -1014,7 +1016,7 @@ pub struct RenderedPage {
     pub(crate) image_sources: std::sync::Arc<[crate::page_images::RenderImageSource]>,
     /// Preserve the loaded document's policy across another layout of
     /// its presentation snapshot, including after the page actor retires.
-    image_policy: Option<std::sync::Arc<[embedding::ContentPolicy]>>,
+    pub(crate) image_policy: Option<std::sync::Arc<[embedding::ContentPolicy]>>,
     /// Composed-tree ancestry and named-fragment geometry needed for native
     /// interaction. These are resolved facts, not a second mutable DOM.
     pub parents: std::collections::HashMap<crate::dom::NodeId, crate::dom::NodeId>,
@@ -1033,6 +1035,8 @@ pub struct RenderedPage {
 impl Clone for RenderedPage {
     fn clone(&self) -> Self {
         Self {
+            icon: self.icon.clone(),
+            icon_plan: self.icon_plan.clone(),
             svg_resources: self.svg_resources.clone(),
             document_fonts: self.document_fonts.clone(),
             layout: self.layout.clone(),
@@ -1243,6 +1247,8 @@ pub(crate) fn render_arena_with_layout(
     let focus_order = dom
         .sequential_focus_order_with_subwidgets(&layout.boxes, &layout.paint.browser_media_nodes());
     RenderedPage {
+        icon: dom.current_icon(),
+        icon_plan: None,
         svg_resources: dom.svg_resources(),
         document_fonts: dom.scope_font_set(dom.document()),
         find_content: if dom.render_live() {
@@ -1333,14 +1339,12 @@ pub fn render_html_for_environment(
             .as_ref()
             .and_then(|r| r.document_fonts.clone()),
     );
-    Some(render_arena(
-        &dom,
-        &base,
-        viewport,
-        device_pixel_ratio,
-        seed,
-        images,
-    ))
+    let mut rendered = render_arena(&dom, &base, viewport, device_pixel_ratio, seed, images);
+    rendered.icon = response
+        .rendered
+        .as_ref()
+        .and_then(|page| page.icon.clone());
+    Some(rendered)
 }
 
 /// HTML #read-media. Keep navigation bytes native. Serializing them
@@ -11031,7 +11035,7 @@ fn css_only_render(
     )
     .css_viewport();
     dom.discover_external_svg_uses(page_url);
-    let rendered = render_arena(
+    let mut rendered = render_arena(
         &dom,
         base,
         css_viewport,
@@ -11039,6 +11043,7 @@ fn css_only_render(
         None,
         &crate::layout2::ImageSizes::new(),
     );
+    rendered.icon_plan = dom.icon_plan(page_url).map(std::sync::Arc::new);
     let body = dom.serialize(dom.document()).into_bytes();
     let fonts = dom
         .take_font_requests()

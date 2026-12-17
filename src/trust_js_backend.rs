@@ -549,6 +549,12 @@ enum TrustJsHostTask {
     },
     /// An external SVG resource document a CSS reference named settled
     /// (`dom::svg_external`); its outcome is in the store.
+    PageIcon {
+        traversable: TraversableId,
+        context: u64,
+        plan: Arc<crate::dom::icons::Plan>,
+        outcome: crate::dom::icons::Outcome,
+    },
     SvgResourceDone {
         traversable: TraversableId,
     },
@@ -8994,6 +9000,56 @@ mod desktop {
         let _ = call_trust(page, "syncTopLayerRemovals", &[], "top layer removals");
     }
 
+    /// HTML #rel-icon. Collect links after synchronous mutations have
+    /// settled. Each navigable's current top document owns the selection,
+    /// network client and delay of its own load event.
+    fn update_page_icon(page: &mut TrustJsPage) {
+        let Some(state) = page.engine.host_mut::<HostState>() else {
+            return;
+        };
+        if state.network.is_none() || state.task_events.is_none() {
+            return;
+        }
+        let context = state.top_context;
+        let url = state
+            .window_request_urls
+            .get(&context)
+            .unwrap_or(&state.base);
+        let Some((plan, cancel)) = state.dom.borrow_mut().next_icon_plan(url) else {
+            return;
+        };
+        let url = url.clone();
+        let origin = realm_origin(state, context);
+        let client = crate::dom::icons::Client {
+            url,
+            origin: policy_self_origin(state, context),
+            referrer: environment_referrer_source(state, context),
+            policy: environment_referrer_policy(state, context),
+            policies: {
+                let dom = state.dom.borrow();
+                dom.content_policies(dom.document()).to_vec()
+            },
+            reporter: resource_reporter(state, context),
+            service_worker: service_worker_host::fetch::for_context(state, context),
+            blobs: Some((state.blobs.clone(), blob_storage_key(&origin))),
+        };
+        let events = state.task_events.clone().expect("checked");
+        let network = state.network.as_ref().expect("checked");
+        let traversable = state.traversables.selected;
+        state.pending_resources += 1;
+        network.cache.spawn(&network.handle, async move {
+            let outcome = futures::future::Abortable::new(client.load(&plan), cancel)
+                .await
+                .unwrap_or_default();
+            let _ = events.send(TrustJsHostTask::PageIcon {
+                traversable,
+                context,
+                plan,
+                outcome,
+            });
+        });
+    }
+
     fn checkpoint(page: &mut TrustJsPage, label: &str) {
         let started = Instant::now();
         sync_top_layer_removals(page);
@@ -9026,6 +9082,9 @@ mod desktop {
         if completed && page.dom.borrow().has_top_layer_removals() {
             sync_top_layer_removals(page);
             let _ = page.engine.run_microtasks_interruptible();
+        }
+        if completed {
+            update_page_icon(page);
         }
         drain_diagnostics(page);
         // HTML #perform-a-microtask-checkpoint completes jobs and ClearKeptObjects
@@ -9223,6 +9282,7 @@ mod desktop {
         // HTML #offscreencanvas-placeholder: this Window agent's rendering
         // update pushes its OffscreenCanvases' bitmaps and presents frames.
         page.engine.scope(canvas_host::push_placeholders);
+        update_page_icon(page);
         page.dom.borrow().discover_external_svg_uses(&page.base);
         start_svg_resource_fetches(page);
         let clickable_listeners = listener_ids(page, "clickables");
@@ -33923,6 +33983,7 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
         // has moved to another traversable since.
         TrustJsHostTask::NavigationTransferDone { .. } => return Some(TraversableId::default()),
         TrustJsHostTask::FontUse { traversable }
+        | TrustJsHostTask::PageIcon { traversable, .. }
         | TrustJsHostTask::SvgResourceDone { traversable }
         | TrustJsHostTask::DownloadDone { traversable, .. }
         | TrustJsHostTask::FontFaceDone { traversable, .. }
@@ -34053,6 +34114,22 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                 .dom
                 .clone();
             canvas_host::present_frames(&mut dom.borrow_mut(), Some(node));
+        }
+        TrustJsHostTask::PageIcon {
+            context,
+            plan,
+            outcome,
+            ..
+        } => {
+            if let Some(state) = engine.host_mut::<HostState>() {
+                state.pending_resources = state.pending_resources.saturating_sub(1);
+                if context == state.top_context {
+                    state.dom.borrow_mut().finish_icon(&plan, outcome.icon);
+                }
+            }
+            for timing in outcome.timing {
+                record_resource_timing_in(engine, context, Some(timing))?;
+            }
         }
         TrustJsHostTask::SvgResourceDone { .. } => {
             // A resource belongs to just the traversable that requested

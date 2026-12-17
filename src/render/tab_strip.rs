@@ -49,6 +49,7 @@ const CLOSE_ALWAYS_WIDTH: f32 = 140.0;
 /// A tab as the strip presents it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TabStripTab {
+    pub icon: Option<TabIcon>,
     /// The page title, or its address when it has none.
     pub title: String,
     /// A Telnet session: a prompt glyph instead of the page jewel.
@@ -688,6 +689,17 @@ fn paint_tab_contents(
             unreachable!()
         };
         fill(primitives, jewel, PaintColor::Rgba(r, g, b, alpha));
+    } else if let Some(icon) = &tab.icon {
+        primitives.push(Primitive::Image {
+            rect: CssRect::new(rect.x + 6., (center_y - 8.).round(), 16., 16.),
+            handle: icon.handle,
+            source_rect: None,
+            fit: ImageFit::Contain,
+            sampling: ImageSampling::Smooth,
+            clip: Some(rect),
+            node: usize::MAX,
+            link: None,
+        });
     } else {
         fill(
             primitives,
@@ -763,7 +775,8 @@ fn paint_tab_contents(
         }
         title_right = title_right.min(button.x - 2.0);
     }
-    let title_left = rect.x + 23.0;
+    let has_icon = tab.icon.is_some() && !tab.terminal && !tab.loading && !tab.asleep;
+    let title_left = rect.x + if has_icon { 27. } else { 23. };
     let color = match (tab.asleep, active, focused) {
         (true, ..) => DISABLED,
         (false, true, true) => TEXT,
@@ -1196,6 +1209,43 @@ mod tests {
     }
 
     #[test]
+    fn page_icon_uses_a_small_chrome_image_without_displacing_tab_controls() {
+        let icon=crate::img::decode_tab_icon("image/svg+xml",br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 2"><rect width="2" height="2" fill="red"/></svg>"#,32).unwrap();
+        assert_eq!((icon.pixels.width, icon.pixels.height), (32, 32));
+        let geometry = TabStripGeometry::new(1024., 1, 0.);
+        let mut list = tabs(1);
+        list[0].icon = Some(icon.clone());
+        let store = ImageStore::default();
+        icon.install(&store);
+        assert!(store.contains(icon.handle));
+        let mut prim = Vec::new();
+        paint_tab_strip(&mut prim, &geometry, &list, &Default::default());
+        let rect = prim
+            .iter()
+            .find_map(|p| match p {
+                Primitive::Image { handle, rect, .. } if *handle == icon.handle => Some(rect),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!((rect.width, rect.height), (16., 16.));
+        assert!(rect.x + rect.width < geometry.close_button(0).unwrap().x);
+        assert!(
+            icon.pixels
+                .rgba
+                .chunks_exact(4)
+                .all(|p| p == [255, 0, 0, 255])
+        );
+        list[0].loading = true;
+        prim.clear();
+        paint_tab_strip(&mut prim, &geometry, &list, &Default::default());
+        assert!(
+            !prim
+                .iter()
+                .any(|p| matches!(p,Primitive::Image{handle,..}if *handle==icon.handle))
+        );
+    }
+
+    #[test]
     fn painting_stays_inside_the_strip() {
         let geometry = TabStripGeometry::new(1024.0, 12, 30.0);
         let list = tabs(12);
@@ -1342,6 +1392,7 @@ mod tests {
                     let (title, terminal, loading, audible, asleep) = titles[index % titles.len()];
                     TabStripTab {
                         title: title.to_string(),
+                        icon: None,
                         terminal,
                         loading,
                         audible,

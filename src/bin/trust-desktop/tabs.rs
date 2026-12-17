@@ -1148,6 +1148,11 @@ impl DesktopWindow {
 fn strip_entry(tab: &Tab) -> TabStripTab {
     TabStripTab {
         title: tab_title(tab),
+        icon: tab
+            .browser
+            .current_page()
+            .and_then(|page| page.rendered_page())
+            .and_then(|page| page.icon.clone()),
         terminal: tab.terminal.is_some(),
         loading: tab.browser.is_loading(),
         audible: tab.browser.is_audible(),

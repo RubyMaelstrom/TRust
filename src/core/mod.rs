@@ -727,6 +727,15 @@ struct PendingNavigation {
     intent: NavigationIntent,
 }
 
+/// A script-free document still supplies browser chrome metadata.
+/// Cancel outstanding work when the controller or the page goes away.
+struct IconTask(JoinHandle<()>);
+impl Drop for IconTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Debug)]
 enum CoreEvent {
     ServiceWindow(Arc<crate::service_worker::WindowAction>),
@@ -764,6 +773,10 @@ enum CoreEvent {
     LiveCommandReady {
         epoch: u64,
         permit: Option<tokio::sync::mpsc::OwnedPermit<crate::js::PageCmd>>,
+    },
+    Icon {
+        generation: u64,
+        icon: Option<crate::render::TabIcon>,
     },
     FetchFinished {
         generation: u64,
@@ -919,6 +932,7 @@ pub struct BrowserController {
     history_updates_applied: u64,
     pending: Option<PendingNavigation>,
     task: Option<JoinHandle<()>>,
+    icon_task: Option<IconTask>,
     declarative_refresh_task: Option<JoinHandle<()>>,
     declarative_refresh_canceled: bool,
     live_task: Option<PageEventForwarder>,
@@ -1120,6 +1134,7 @@ impl BrowserController {
             history_updates_applied: 0,
             pending: None,
             task: None,
+            icon_task: None,
             declarative_refresh_task: None,
             declarative_refresh_canceled: false,
             live_task: None,
@@ -3013,6 +3028,21 @@ impl BrowserController {
                 CoreEvent::Finger { generation, reply } => {
                     changed |= self.update_finger(generation, reply);
                 }
+                CoreEvent::Icon { generation, icon } => {
+                    // Superseded navigations cannot install their icons
+                    // into the new tab or advance its layout revision.
+                    if self.document_generation == generation
+                        && self.icon_task.take().is_some()
+                        && let Some(page) = &mut self.current
+                        && let FetchedDocument::Http(response) = &mut page.document
+                        && let Some(rendered) = &mut response.rendered
+                        && rendered.icon != icon
+                    {
+                        rendered.icon = icon;
+                        page.revision = page.revision.wrapping_add(1);
+                        changed = true;
+                    }
+                }
                 CoreEvent::FetchFinished { generation, result } => {
                     changed |= self.finish_fetch(generation, result);
                 }
@@ -4396,6 +4426,9 @@ impl BrowserController {
                         });
                     }
                 }
+                if self.live_page.is_none() {
+                    self.load_static_icon(generation);
+                }
                 if let Some(refresh) = declarative_refresh {
                     self.schedule_declarative_refresh(generation, refresh);
                 }
@@ -4411,6 +4444,49 @@ impl BrowserController {
         true
     }
 
+    /// HTML #rel-icon: the script-free loader provides a sorted plan
+    /// with its first layout. Icon I/O must never block page presentation.
+    fn load_static_icon(&mut self, generation: u64) {
+        let Some(page) = &mut self.current else {
+            return;
+        };
+        let FetchedDocument::Http(response) = &mut page.document else {
+            return;
+        };
+        let Some(rendered) = response.rendered.as_mut() else {
+            return;
+        };
+        let Some(plan) = rendered.icon_plan.take() else {
+            return;
+        };
+        let origin = response.url.origin();
+        let client = crate::dom::icons::Client {
+            url: response.url.clone(),
+            origin: origin.clone(),
+            referrer: Some(response.url.clone()),
+            policy: response.referrer_policy.unwrap_or_default(),
+            policies: rendered
+                .image_policy
+                .as_deref()
+                .unwrap_or_default()
+                .to_vec(),
+            reporter: None,
+            service_worker: response
+                .service_client
+                .as_ref()
+                .and_then(crate::trust_js_backend::service_worker_fetch::for_document),
+            blobs: response
+                .blobs
+                .clone()
+                .map(|blobs| (blobs, origin.ascii_serialization())),
+        };
+        let tx = self.tx.clone();
+        self.icon_task = Some(IconTask(self.runtime.spawn(async move {
+            let icon = client.load(&plan).await.icon;
+            let _ = tx.send(CoreEvent::Icon { generation, icon }).await;
+        })));
+    }
+
     fn stop(&mut self) -> bool {
         if self.prompt.take().is_some() {
             self.status = "Gemini input cancelled".into();
@@ -4419,7 +4495,7 @@ impl BrowserController {
         let pending = self.pending.take();
         let had_live_page = self.live_page.is_some() || self.live_task.is_some();
         let had_refresh = self.declarative_refresh_task.is_some();
-        if pending.is_none() && !had_live_page && !had_refresh {
+        if pending.is_none() && !had_live_page && !had_refresh && self.icon_task.is_none() {
             return false;
         }
         if let Some(task) = self.task.take() {
@@ -4456,7 +4532,8 @@ impl BrowserController {
             .live_page
             .as_ref()
             .is_some_and(crate::js::PageHandle::stop_loading);
-        if pending.is_none() && !had_refresh && !page_fetches {
+        let icon = self.icon_task.take().is_some();
+        if pending.is_none() && !had_refresh && !page_fetches && !icon {
             return false;
         }
         if let Some(task) = self.task.take() {
@@ -4724,6 +4801,7 @@ impl BrowserController {
     }
 
     fn end_live_page(&mut self, end: PageEnd) {
+        self.icon_task = None;
         self.awaiting_dom_content_loaded = false;
         // A traversable that shares its browsing context group keeps its
         // place in it for the Document that replaces this one.
@@ -7009,6 +7087,166 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("expected {expected}, got {}", browser.status))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn page_icon_static_navigation_stop_and_discard_cancel_pending_chrome_work() {
+        let (release, ready) = tokio::sync::watch::channel(false);
+        let server = crate::http::referer_server::Server::start_async(move |path| {
+            let mut ready = ready.clone();
+            async move {
+                if path == "/start" {
+                    return (
+                        "text/html".into(),
+                        String::new(),
+                        br#"<!doctype html><link rel="icon" href="/wait.png"><p>ready</p>"#
+                            .to_vec(),
+                    );
+                }
+                if path == "/wait.png" {
+                    let _ = ready.wait_for(|v| *v).await;
+                    return ("image/png".into(), String::new(), crate::img::red_png());
+                }
+                (
+                    "text/html".into(),
+                    String::new(),
+                    b"<!doctype html><p>next page</p>".to_vec(),
+                )
+            }
+        })
+        .await;
+        for action in ["stop", "discard", "navigate", "close"] {
+            let mut browser =
+                BrowserController::new(Handle::current(), || {}, CssSize::new(800., 600.));
+            browser.handle_action(UserAction::Navigate(format!("{}/start", server.base)));
+            let pending = observe_browser(&mut browser, "first layout before the icon", |b| {
+                b.current_page()?.rendered_page()?;
+                b.icon_task.as_ref().map(|task| task.0.abort_handle())
+            })
+            .await;
+            assert!(!pending.is_finished());
+            let generation = browser.document_generation;
+            match action {
+                "stop" => assert!(browser.stop_loading()),
+                "discard" => browser.discard(),
+                "navigate" => {
+                    browser.handle_action(UserAction::Navigate(format!("{}/next", server.base)));
+                    observe_browser(&mut browser, "next navigation", |b| {
+                        (b.document_generation != generation).then_some(())
+                    })
+                    .await;
+                }
+                _ => {}
+            }
+            if action != "close" {
+                assert!(browser.icon_task.is_none());
+                // The previous response may already have crossed the
+                // channel when cancellation was requested.
+                browser
+                    .tx
+                    .send(CoreEvent::Icon {
+                        generation,
+                        icon: crate::img::decode_tab_icon("image/png", &crate::img::red_png(), 16),
+                    })
+                    .await
+                    .unwrap();
+                browser.process_async_events();
+                assert!(
+                    browser
+                        .current_page()
+                        .and_then(BrowserPage::rendered_page)
+                        .is_none_or(|p| p.icon.is_none())
+                );
+            }
+            drop(browser);
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while !pending.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("icon task did not stop");
+        }
+        let _ = release.send(true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn page_icon_loading_retries_bad_bytes_and_tracks_the_top_document() {
+        let server = crate::http::referer_server::Server::start(|path| match path {
+            "/live" | "/static" => {
+                let source = if path == "/live" {
+                    r#"<script>document.addEventListener('DOMContentLoaded',()=>{
+                            const l=document.createElement('link');
+                            l.rel='icon';l.sizes='16x16';l.href='/bad';document.head.append(l);
+                        });</script>"#
+                } else {
+                    r#"<link rel=icon sizes="16x16" href="/bad">"#
+                };
+                (
+                    "text/html".into(),
+                    String::new(),
+                    format!(
+                        r#"<!doctype html>
+                    <link rel="shortcut icon" sizes="16x16" href="/good">{source}<p>with icon</p>"#
+                    )
+                    .into_bytes(),
+                )
+            }
+            "/good" => ("image/png".into(), String::new(), crate::img::red_png()),
+            "/bad" => ("image/png".into(), String::new(), b"not an image".to_vec()),
+            _ => (
+                "text/html".into(),
+                String::new(),
+                b"<!doctype html><title>without icon</title>".to_vec(),
+            ),
+        })
+        .await;
+        for path in ["/static", "/live"] {
+            let mut browser =
+                BrowserController::new(Handle::current(), || {}, CssSize::new(800., 600.));
+            let start = server.log.lock().unwrap().len();
+            browser.handle_action(UserAction::Navigate(format!("{}{path}", server.base)));
+            observe_browser(&mut browser, "an icon from the next candidate", |b| {
+                b.current_page()?.rendered_page()?.icon.clone()
+            })
+            .await;
+            observe_browser(&mut browser, "failed preferred icon attempted", |_| {
+                server.log.lock().unwrap()[start..]
+                    .iter()
+                    .any(|(url, _)| url == "/bad")
+                    .then_some(())
+            })
+            .await;
+            let log = server.log.lock().unwrap().clone();
+            assert!(
+                log[start..].iter().any(|(url, _)| url == "/good"),
+                "{path} {log:?}"
+            );
+            if path == "/static" {
+                assert_eq!(
+                    log[start..]
+                        .iter()
+                        .map(|(path, _)| path.as_str())
+                        .collect::<Vec<_>>(),
+                    ["/static", "/bad", "/good"]
+                );
+            }
+            browser.handle_action(UserAction::Navigate(format!("{}/blank", server.base)));
+            observe_browser(&mut browser, "a fresh page", |b| {
+                b.current_page()?
+                    .address()
+                    .ends_with("/blank")
+                    .then_some(())
+            })
+            .await;
+            assert!(
+                browser
+                    .current_page()
+                    .unwrap()
+                    .rendered_page()
+                    .is_none_or(|p| p.icon.is_none())
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

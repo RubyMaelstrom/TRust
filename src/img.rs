@@ -584,6 +584,49 @@ pub fn decode(bytes: &[u8]) -> Result<(DynamicImage, &'static str), String> {
     Ok((image, SVG_MIME))
 }
 
+pub(crate) const MAX_ICON_BYTES: usize = 4 * 1024 * 1024;
+
+/// HTML #rel-icon, MIME Sniffing #sniffing-in-an-image-context.
+/// Use raw device pixels and never retain the original network response.
+/// Rasterize vector artwork directly at the requested dimensions.
+pub(crate) fn decode_tab_icon(
+    mime: &str,
+    bytes: &[u8],
+    size: u32,
+) -> Option<crate::render::TabIcon> {
+    if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES || !(1..=128).contains(&size) {
+        return None;
+    }
+    let essence = mime.split(';').next()?.trim_ascii();
+    let image = if essence.eq_ignore_ascii_case("image/svg+xml") {
+        let svg = parse_svg_at_size(bytes, Some((size as f32, size as f32))).ok()?;
+        rasterize_svg(&svg.tree, size, size, false).ok()?
+    } else {
+        if essence.eq_ignore_ascii_case("text/xml")
+            || essence.eq_ignore_ascii_case("application/xml")
+            || essence
+                .get(essence.len().saturating_sub(4)..)
+                .is_some_and(|s| s.eq_ignore_ascii_case("+xml"))
+            || raster_format(bytes).is_none() && cur_hotspot(bytes).is_none()
+        {
+            return None;
+        }
+        let image = decode(bytes).ok()?.0;
+        if image.width() == size && image.height() == size {
+            image
+        } else {
+            image.resize(size, size, image::imageops::FilterType::Triangle)
+        }
+    };
+    Some(crate::render::TabIcon::new(crate::render::ImageResource {
+        svg_source: None,
+        width: image.width(),
+        height: image.height(),
+        has_alpha: image_has_alpha(&image),
+        rgba: Arc::from(image.into_rgba8().into_raw()),
+    }))
+}
+
 /// Decode an HTML/CSS image into the renderer-neutral resource format. Raster
 /// formats keep their decoded alpha; SVG remains on the existing secure resvg
 /// static-image path, retaining its source for rasterization at paint size. No terminal

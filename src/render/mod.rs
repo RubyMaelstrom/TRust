@@ -1041,6 +1041,33 @@ pub struct ImageResource {
     pub has_alpha: bool,
 }
 
+/// HTML #rel-icon. Keep a tiny decoded surface with the page. Its
+/// internal handle is disjoint from URL-derived author image handles,
+/// even when different documents request the same URL.
+#[derive(Clone, Debug)]
+pub struct TabIcon {
+    handle: ImageHandle,
+    pixels: ImageResource,
+}
+impl PartialEq for TabIcon {
+    fn eq(&self, other: &Self) -> bool {
+        self.handle == other.handle
+    }
+}
+impl TabIcon {
+    pub(crate) fn new(pixels: ImageResource) -> Self {
+        Self {
+            handle: ImageHandle::for_canvas(),
+            pixels,
+        }
+    }
+    pub fn install(&self, store: &ImageStore) {
+        if !store.contains(self.handle) {
+            store.insert(self.handle, self.pixels.clone());
+        }
+    }
+}
+
 /// An immutable canvas presentation, delivered with its paint commands rather
 /// than through the asynchronous image loader. HTML's canvas paint source is
 /// the element's bitmap (local HTML snapshot e5071a20c856, canvas section).
