@@ -549,7 +549,9 @@ enum TrustJsHostTask {
     },
     /// An external SVG resource document a CSS reference named settled
     /// (`dom::svg_external`); its outcome is in the store.
-    SvgResourceDone,
+    SvgResourceDone {
+        traversable: TraversableId,
+    },
     /// Style sheets fetched for `@import` rules a sheet gained after the
     /// document was fetched, with the sheets their own imports reached
     /// (CSS Cascade 4 #fetch-an-import). `url` is the import whose fetch
@@ -9834,38 +9836,47 @@ mod desktop {
         if requests.is_empty() {
             return;
         }
-        let Some((handle, cache, events)) = page.engine.host_mut::<HostState>().and_then(|state| {
-            let network = state.network.as_ref()?;
-            Some((
-                network.handle.clone(),
-                network.cache.clone(),
-                state.task_events.clone()?,
-            ))
-        }) else {
-            return;
-        };
         for request in requests {
-            let context = {
-                let dom = page.dom.clone();
-                let dom = dom.borrow();
-                let Some(state) = page.engine.host_mut::<HostState>() else {
-                    return;
-                };
-                if dom.is_valid(request.node) {
-                    node_window_context(state, &dom, request.node).unwrap_or(0)
-                } else {
-                    0
-                }
+            let Some(context) = page.engine.host_mut::<HostState>().and_then(|state| {
+                let dom = page.dom.borrow();
+                dom.is_valid(request.node)
+                    .then(|| node_window_context(state, &dom, request.node))
+                    .flatten()
+            }) else {
+                continue;
             };
-            let client = page.engine.scope(|cx| request_context_url(cx, context));
-            // Layout keyed the document by the origin it saw; only a request
-            // from a client of that origin may settle it.
-            if client.origin().ascii_serialization() != request.key.partition
-                || !crate::http::subresource_allowed(&client, &request.url)
-                || crate::dom::external_svg_document_known(&request.key)
+            let guard = page
+                .engine
+                .scope(|cx| resource_policy(cx, context, "image", request.url.as_str(), ""));
+            if let Some(policy) = &guard
+                && (!policy.permits(&request.url, false)
+                    || !policy.permits_url_list(&request.redirects))
             {
                 continue;
             }
+            if request.check_only || request.known() {
+                continue;
+            }
+            let client = page.engine.scope(|cx| request_context_url(cx, context));
+            if client.origin().ascii_serialization() != request.key.partition
+                || !crate::http::subresource_allowed(&client, &request.url)
+            {
+                continue;
+            }
+            let Some(state) = page.engine.host_mut::<HostState>() else {
+                return;
+            };
+            let document_policy = environment_referrer_policy(state, context);
+            let (source, referrer_policy) = match &request.sheet {
+                Some((location, policy)) => {
+                    (Some(location.clone()), policy.unwrap_or(document_policy))
+                }
+                None => (environment_referrer_source(state, context), document_policy),
+            };
+            let service_worker = service_worker_host::fetch::for_context(state, context);
+            let (Some(network), Some(events)) = (&state.network, &state.task_events) else {
+                continue;
+            };
             let mut cookies = crate::http::CookieContext::subresource(&client);
             cookies.cross_site_ancestor |= request.key.restricted;
             let credentials = Some(crate::http::CredentialsMode::SameOrigin);
@@ -9876,30 +9887,37 @@ mod desktop {
                 credentials,
             );
             fetch.cookie_context = Some(cookies);
-            // Fetch #determine-requests-referrer: the referencing element's
-            // Document under its policy container's referrer policy.
-            if let Some(state) = page.engine.host_mut::<HostState>() {
-                let source = environment_referrer_source(state, context);
-                let policy = environment_referrer_policy(state, context);
-                crate::http::set_request_referrer(&mut fetch, source.as_ref(), policy);
-            }
-            let fetched =
-                cache.fetch_prepared_resource(&handle, fetch, &client, "image", credentials);
+            fetch.web.request_policy = guard.clone();
+            fetch.service_worker = service_worker;
+            crate::http::set_request_referrer(&mut fetch, source.as_ref(), referrer_policy);
+            let fetched = network.cache.fetch_prepared_resource(
+                &network.handle,
+                fetch,
+                &client,
+                "image",
+                credentials,
+            );
             let events = events.clone();
-            cache.spawn(&handle, async move {
-                let response = fetched
-                    .await
-                    .ok()
-                    .filter(|response| (200..300).contains(&response.status));
-                crate::dom::record_external_svg_document(
-                    &request.key,
+            let traversable = state.traversables.selected;
+            state.pending_document_images += 1;
+            network.cache.spawn(&network.handle, async move {
+                let response = fetched.await.ok().filter(|response| {
+                    (200..300).contains(&response.status)
+                        && guard
+                            .as_ref()
+                            .is_none_or(|policy| policy.permits_url_list(&response.url_list))
+                });
+                request.complete(
                     crate::dom::ExternalSvgOutcome::of_response(
                         response
                             .as_ref()
                             .map(|response| (response.content_type.as_str(), &response.body[..])),
                     ),
+                    response
+                        .as_ref()
+                        .map_or(&[][..], |response| response.url_list.as_slice()),
                 );
-                let _ = events.send(TrustJsHostTask::SvgResourceDone);
+                let _ = events.send(TrustJsHostTask::SvgResourceDone { traversable });
             });
         }
     }
@@ -33972,6 +33990,7 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
         // has moved to another traversable since.
         TrustJsHostTask::NavigationTransferDone { .. } => return Some(TraversableId::default()),
         TrustJsHostTask::FontUse { traversable }
+        | TrustJsHostTask::SvgResourceDone { traversable }
         | TrustJsHostTask::DownloadDone { traversable, .. }
         | TrustJsHostTask::FontFaceDone { traversable, .. }
         | TrustJsHostTask::FontDone { traversable, .. }
@@ -34007,9 +34026,7 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
         TrustJsHostTask::WebSocket { id, .. } => {
             state.websockets.as_ref()?.sockets.get(id)?.context
         }
-        TrustJsHostTask::PortReady
-        | TrustJsHostTask::WebAudio(_)
-        | TrustJsHostTask::SvgResourceDone => {
+        TrustJsHostTask::PortReady | TrustJsHostTask::WebAudio(_) => {
             return None;
         }
     };
@@ -34104,13 +34121,12 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                 .clone();
             canvas_host::present_frames(&mut dom.borrow_mut(), Some(node));
         }
-        TrustJsHostTask::SvgResourceDone => {
-            // The next rendering opportunity resolves the references again,
-            // in whichever traversable's Documents make them.
+        TrustJsHostTask::SvgResourceDone { .. } => {
+            // A resource belongs to just the traversable that requested
+            // it. Updating another tab's layout would be unnecessary.
             if let Some(state) = engine.host_mut::<HostState>() {
-                for dom in state.arenas() {
-                    dom.borrow_mut().resource_changed();
-                }
+                state.pending_document_images = state.pending_document_images.saturating_sub(1);
+                state.dom.borrow_mut().resource_changed();
             }
         }
         TrustJsHostTask::FontUse { .. } => {
@@ -61692,14 +61708,14 @@ mod tests {
             requests[0].url.as_str(),
             "https://cdn.test/canvas-external-filter.svg"
         );
-        crate::dom::record_external_svg_document(
-            &requests[0].key,
+        requests[0].complete(
             crate::dom::ExternalSvgOutcome::of_response(Some((
                 "image/svg+xml",
                 br#"<svg xmlns="http://www.w3.org/2000/svg"><filter id="blue" x="0" y="0" width="1" height="1">
                     <feFlood flood-color="blue"/><feComposite in2="SourceGraphic" operator="in"/>
                 </filter></svg>"#,
             ))),
+            &[],
         );
         let after = eval_test_value(&mut engine, draw, "loaded external filter").unwrap();
         assert_eq!(test_value_string(&mut engine, &after), "0,0,255,255");

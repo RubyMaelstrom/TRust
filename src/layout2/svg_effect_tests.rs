@@ -19,7 +19,9 @@ const SIZE: (f32, f32) = (200., 100.);
 /// Lay out and paint `html`, decoding the `data:` images it requests (the
 /// generated mask documents) before painting it again.
 fn render(html: &str) -> (Scene, OwnedRgbaFrame) {
-    let dom = Dom::parse_document(html);
+    render_page(Dom::parse_document(html))
+}
+fn render_page(dom: Dom) -> (Scene, OwnedRgbaFrame) {
     let base = Url::parse("https://example.test/page.html").unwrap();
     let store = ImageStore::default();
     let mut sizes = HashMap::new();
@@ -361,12 +363,14 @@ fn external_resource_documents_apply_once_loaded() {
     assert_eq!(pixel(&frame, 85, 35), RED);
     assert_eq!(pixel(&frame, 110, 20), WHITE);
     assert_eq!(pixel(&frame, 170, 20), RED);
+    let dom = Dom::parse_document(&html);
     let key = |url: &str| crate::dom::ExternalSvgKey {
+        document: crate::dom::DOCUMENT,
         partition: String::from("https://example.test"),
         url: url.to_string(),
         restricted: false,
     };
-    crate::dom::record_external_svg_document(
+    dom.svg_resources().record(
         &key(defs),
         crate::dom::ExternalSvgOutcome::of_response(Some((
             "image/svg+xml",
@@ -380,12 +384,14 @@ fn external_resource_documents_apply_once_loaded() {
               </mask>
             </svg>"##,
         ))),
+        Default::default(),
     );
-    crate::dom::record_external_svg_document(
+    dom.svg_resources().record(
         &key(failed),
         crate::dom::ExternalSvgOutcome::of_response(None),
+        Default::default(),
     );
-    let (_, frame) = render(&html);
+    let (_, frame) = render_page(dom);
     assert_eq!(pixel(&frame, 20, 20), BLUE);
     assert_eq!(pixel(&frame, 55, 5), RED);
     assert_eq!(pixel(&frame, 85, 35), WHITE);

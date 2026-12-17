@@ -122,10 +122,7 @@ mod svg_dependencies;
 mod svg_external;
 #[cfg(test)]
 pub(crate) use svg_external::ExternalSvgKey;
-pub(crate) use svg_external::{
-    ExternalSvg, ExternalSvgOutcome, ExternalSvgRequest, external_svg_document_known,
-    record_external_svg_document,
-};
+pub(crate) use svg_external::{ExternalSvg, ExternalSvgOutcome, ExternalSvgRequest, SvgResources};
 pub(crate) mod svg_geometry;
 mod svg_references;
 mod svg_resources;
@@ -12802,6 +12799,20 @@ impl Dom {
         base: &url::Url,
         document_policy: crate::referrer_policy::ReferrerPolicy,
     ) -> Option<crate::http::SheetReferrer> {
+        let (location, policy) = self.stylesheet_referrer(document, base)?;
+        Some(crate::http::SheetReferrer {
+            source: Some(location),
+            policy: policy.unwrap_or(document_policy),
+            document_policy,
+            service_worker: None,
+        })
+    }
+
+    fn stylesheet_referrer(
+        &self,
+        document: NodeId,
+        base: &url::Url,
+    ) -> Option<(url::Url, Option<crate::referrer_policy::ReferrerPolicy>)> {
         let (location, policy) = self
             .external_sheets
             .iter()
@@ -12820,12 +12831,7 @@ impl Dom {
                             .then_some((location.as_str(), sheet.referrer_policy))
                     })
             })?;
-        Some(crate::http::SheetReferrer {
-            source: Some(url::Url::parse(location).ok()?),
-            policy: policy.unwrap_or(document_policy),
-            document_policy,
-            service_worker: None,
-        })
+        Some((url::Url::parse(location).ok()?, policy))
     }
 
     pub(crate) fn use_font_demands(

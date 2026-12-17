@@ -4259,8 +4259,13 @@ fn push_layer(
         .value(builder.dom, "isolation")
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("isolate"));
     let border_box = CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h);
-    let filters =
-        resolve_filter_references(&fragment.paint.filters, style.node(), border_box, builder);
+    let filters = resolve_filter_references(
+        &fragment.paint.filters,
+        style.node(),
+        "filter",
+        border_box,
+        builder,
+    );
     let backdrop = fragment
         .paint
         .backdrop
@@ -4339,6 +4344,7 @@ fn push_layer(
 fn resolve_filter_references(
     filters: &std::sync::Arc<[crate::render::CssFilter]>,
     node: NodeId,
+    property: &str,
     border_box: CssRect,
     builder: &mut Builder<'_>,
 ) -> std::sync::Arc<[crate::render::CssFilter]> {
@@ -4351,7 +4357,8 @@ fn resolve_filter_references(
     }
     let dom = builder.dom;
     let document_url = dom.style_resource_base(node, builder.base).into_owned();
-    let origin = document_url.origin();
+    let sheet = dom.svg_sheet_base(node, property);
+    let origin = dom.resource_document_url(node, &document_url).origin();
     let (fill_paint, stroke_paint) = dom.svg_filter_paints(node);
     let is_filter = |dom: &Dom, target: NodeId| {
         dom.tag_name(target) == Some("filter")
@@ -4384,7 +4391,9 @@ fn resolve_filter_references(
                 },
             )
         } else {
-            let Some(absolute) = document_url
+            let Some(absolute) = sheet
+                .as_deref()
+                .unwrap_or(&document_url)
                 .join(url.trim())
                 .ok()
                 .filter(|absolute| absolute.fragment().is_some_and(|f| !f.is_empty()))
@@ -4392,7 +4401,7 @@ fn resolve_filter_references(
                 return std::sync::Arc::from([]);
             };
             let crate::dom::ExternalSvg::Loaded(document) =
-                dom.external_svg_document(node, &absolute, &document_url)
+                dom.external_svg_with_sheet(node, &absolute, &document_url, sheet.as_deref())
             else {
                 return std::sync::Arc::from([]);
             };
@@ -4438,7 +4447,13 @@ fn backdrop_filter(
     let length = |text: &str| Len::parse(text, units, viewport)?.resolve(None);
     let filters = super::filter::filters(&value, &length, text_color_for_style(dom, style))?;
     let border_box = CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h);
-    let filters = resolve_filter_references(&filters.into(), style.node(), border_box, builder);
+    let filters = resolve_filter_references(
+        &filters.into(),
+        style.node(),
+        "backdrop-filter",
+        border_box,
+        builder,
+    );
     if filters.is_empty() {
         return None;
     }
@@ -4597,11 +4612,21 @@ fn mask_paint(fragment: &Frag, builder: &mut Builder<'_>) -> Option<MaskPaint> {
             // fragment names no `mask` element, or a response that is no
             // document, makes the URL a CSS image.
             let document_url = dom.style_resource_base(style.node(), builder.base);
-            let absolute = document_url.join(url.trim()).ok()?;
+            let sheet = dom.svg_sheet_base(style.node(), "mask-image");
+            let absolute = sheet
+                .as_deref()
+                .unwrap_or(&document_url)
+                .join(url.trim())
+                .ok()?;
             absolute
                 .fragment()
                 .filter(|fragment| !fragment.is_empty())?;
-            match dom.external_svg_document(style.node(), &absolute, &document_url) {
+            match dom.external_svg_with_sheet(
+                style.node(),
+                &absolute,
+                &document_url,
+                sheet.as_deref(),
+            ) {
                 crate::dom::ExternalSvg::Loaded(document) => {
                     let mask = absolute
                         .fragment()

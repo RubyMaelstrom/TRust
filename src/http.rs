@@ -989,6 +989,8 @@ impl ParserRefresh {
 
 #[derive(Debug)]
 pub struct RenderedPage {
+    /// Keep the document's external SVG tables across static relayouts.
+    svg_resources: crate::dom::SvgResources,
     /// Already resolved faces, scoped to this Document. Shared across
     /// static viewport and image-size updates with no duplicate fetch.
     document_fonts: Option<std::sync::Arc<crate::text::FontSet>>,
@@ -1031,6 +1033,7 @@ pub struct RenderedPage {
 impl Clone for RenderedPage {
     fn clone(&self) -> Self {
         Self {
+            svg_resources: self.svg_resources.clone(),
             document_fonts: self.document_fonts.clone(),
             layout: self.layout.clone(),
             viewport: self.viewport,
@@ -1240,6 +1243,7 @@ pub(crate) fn render_arena_with_layout(
     let focus_order = dom
         .sequential_focus_order_with_subwidgets(&layout.boxes, &layout.paint.browser_media_nodes());
     RenderedPage {
+        svg_resources: dom.svg_resources(),
         document_fonts: dom.scope_font_set(dom.document()),
         find_content: if dom.render_live() {
             crate::layout2::FindContent::capture(dom, &layout)
@@ -1297,6 +1301,9 @@ pub fn render_html_for_environment(
     let html = decode_document_body(&response.url, &response.content_type, &response.body).text;
     let base = base_with_doc_base(&html, &response.url);
     let mut dom = crate::dom::Dom::parse_document(&html);
+    if let Some(page) = &response.rendered {
+        dom.use_svg_resources(page.svg_resources.clone());
+    }
     if let Some(policies) = response
         .rendered
         .as_ref()
@@ -1316,7 +1323,7 @@ pub fn render_html_for_environment(
     // Rendering #embedded-content-rendering-rules), even where no page
     // actor plays them; their context menu offers the external player.
     dom.set_inline_media(true);
-    dom.set_doc_url(Some(base.clone()));
+    dom.set_buffered_document_base(response.url.clone(), base.clone());
     dom.set_fragment_target(response.url.fragment());
     dom.set_viewport_px(viewport.width, viewport.height);
     dom.set_device_pixel_ratio(device_pixel_ratio);
@@ -5254,6 +5261,7 @@ mod cookie_policy_tests {
             &StaticFontData::new(),
             std::sync::Arc::default(),
             None,
+            Default::default(),
             None,
             false,
         );
@@ -10894,6 +10902,7 @@ async fn css_only_with_sheets(
         .as_ref()
         .and_then(|store| store.standalone.as_deref());
     let font_demands = std::sync::Arc::new(crate::font_system::FontDemands::default());
+    let svg_resources = crate::dom::SvgResources::default();
     let render = |fonts: &StaticFontData| {
         css_only_render(
             &html,
@@ -10906,6 +10915,7 @@ async fn css_only_with_sheets(
             fonts,
             font_demands.clone(),
             response.service_client.as_ref(),
+            svg_resources.clone(),
             policy.as_deref(),
             standalone.is_some(),
         )
@@ -10913,9 +10923,20 @@ async fn css_only_with_sheets(
     // CSS Fonts 4 #font-style-matching: only actual text usage starts a
     // download. Re-layout can discover another face (unicode-range or
     // fallback after a missing glyph). Each document/URL is attempted once.
+    // Bounded stores can evict a resource before the next static
+    // layout (especially on a page with >16 distinct documents).
+    // Attempt each key once for this navigation, including blocked
+    // references. An eviction must not start an endless fetch loop.
+    let mut attempted_svg = std::collections::HashSet::new();
     let (rendered, body) = loop {
         let (rendered, body, svg, fonts) = render(&font_data);
-        let svg_changed = fetch_svg_resource_documents(svg, &response.url, policy.as_deref()).await;
+        let svg = svg
+            .into_iter()
+            .filter(|request| attempted_svg.insert(request.key.clone()))
+            .collect();
+        let svg_changed =
+            fetch_svg_resource_documents(svg, &response.url, policy.as_deref(), referrer_policy)
+                .await;
         let requested = fonts
             .iter()
             .any(|(font, _, _)| !font_data.contains_key(&(font.document, font.url.to_string())));
@@ -11028,6 +11049,7 @@ fn css_only_render(
     fonts: &StaticFontData,
     font_demands: std::sync::Arc<crate::font_system::FontDemands>,
     service_client: Option<&crate::js::DocumentClient>,
+    svg_resources: crate::dom::SvgResources,
     policy: Option<&ResourcePolicies>,
     standalone_image: bool,
 ) -> (
@@ -11041,6 +11063,8 @@ fn css_only_render(
     let _cells = terminal_presentation
         .then(|| crate::text::cell_metrics_scope(terminal_cell_metrics(cell_px)));
     let mut dom = crate::js::css_prepare(html, viewport, cell_px);
+    dom.use_svg_resources(svg_resources);
+    dom.set_buffered_document_base(page_url.clone(), base.clone());
     dom.use_font_demands(font_demands);
     let document = dom.document();
     dom.set_document_encoding(document, document_encoding);
@@ -11062,7 +11086,6 @@ fn css_only_render(
     if !frame_sheets.is_empty() {
         dom.attach_external_sheets(frame_sheets);
     }
-    dom.set_doc_url(Some(base.clone()));
     dom.set_device_pixel_ratio(device_pixel_ratio);
     for ((document, url), bytes) in fonts {
         dom.install_document_font(*document, url, bytes.clone());
@@ -11102,20 +11125,31 @@ async fn fetch_svg_resource_documents(
     requests: Vec<crate::dom::ExternalSvgRequest>,
     page_url: &Url,
     policy: Option<&ResourcePolicies>,
+    document_policy: crate::referrer_policy::ReferrerPolicy,
 ) -> bool {
     let partition = page_url.origin().ascii_serialization();
     let requests: Vec<_> = requests
         .into_iter()
-        .filter(|request| {
-            request.key.partition == partition
+        .filter_map(|request| {
+            let guard =
+                policy.and_then(|p| p.guard(&request.url, script_policy::Directive::Image, ""));
+            if let Some(policy) = &guard
+                && (!policy.permits(&request.url, false)
+                    || !policy.permits_url_list(&request.redirects))
+            {
+                return None;
+            }
+            (!request.check_only
+                && request.key.partition == partition
                 && subresource_allowed(page_url, &request.url)
-                && !crate::dom::external_svg_document_known(&request.key)
+                && !request.known())
+            .then_some((request, guard))
         })
         .collect();
     if requests.is_empty() {
         return false;
     }
-    futures::stream::iter(requests.into_iter().map(|request| {
+    futures::stream::iter(requests.into_iter().map(|(request, guard)| {
         let page_url = page_url.clone();
         async move {
             let mut fetch_request = Request::subresource(
@@ -11124,22 +11158,29 @@ async fn fetch_svg_resource_documents(
                 "image",
                 Some(CredentialsMode::SameOrigin),
             );
-            fetch_request.web.request_policy =
-                policy.and_then(|p| p.guard(&request.url, script_policy::Directive::Image, ""));
+            fetch_request.web.request_policy = guard;
+            let (source, policy) = match &request.sheet {
+                Some((location, policy)) => (location, policy.unwrap_or(document_policy)),
+                None => (&page_url, document_policy),
+            };
+            set_request_referrer(&mut fetch_request, Some(source), policy);
             if let Some(cookies) = fetch_request.cookie_context.as_mut() {
                 cookies.cross_site_ancestor |= request.key.restricted;
             }
-            let response = fetch(&fetch_request)
+            let response = fetch_with_timing(&fetch_request, policy)
                 .await
                 .ok()
-                .filter(|response| (200..300).contains(&response.status));
-            crate::dom::record_external_svg_document(
-                &request.key,
-                crate::dom::ExternalSvgOutcome::of_response(
-                    response
-                        .as_ref()
-                        .map(|response| (response.content_type.as_str(), &response.body[..])),
-                ),
+                .filter(|details| (200..300).contains(&details.response.status));
+            request.complete(
+                crate::dom::ExternalSvgOutcome::of_response(response.as_ref().map(|details| {
+                    (
+                        details.response.content_type.as_str(),
+                        &details.response.body[..],
+                    )
+                })),
+                response
+                    .as_ref()
+                    .map_or(&[][..], |details| details.url_list.as_slice()),
             );
         }
     }))
@@ -13925,6 +13966,43 @@ mod tests {
             referrer: String::new(),
             referrer_policy: None,
         }
+    }
+
+    #[tokio::test]
+    async fn external_svg_filters_evicted_in_static_layout_do_not_restart_fetches() {
+        let server=referer_server::Server::start(|_|("image/svg+xml".into(),String::new(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><filter id="f"><feFlood flood-color="green"/></filter></svg>"#.to_vec())).await;
+        let page = Url::parse(&format!("{}/page", server.base)).unwrap();
+        let mut html = String::from("<!doctype html><body style='margin:0'>");
+        for n in 0..20 {
+            html.push_str(&format!(
+                "<div style='background:red;width:8px;height:8px;filter:url(f{n}.svg#f)'></div>"
+            ));
+        }
+        let render = |headers| {
+            css_only_for_device(
+                html_response(&page, headers, &html),
+                (80, 24),
+                (10, 20),
+                1.,
+                false,
+            )
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), render(Vec::new()))
+            .await
+            .expect("eviction must not restart static layout forever");
+        assert!(result.rendered.is_some());
+        let logs = server.log.lock().unwrap().clone();
+        assert_eq!(logs.len(), 20, "{logs:?}");
+        let unique: std::collections::HashSet<_> = logs.iter().map(|(path, _)| path).collect();
+        assert_eq!(unique.len(), 20);
+        let blocked = render(vec![(
+            "Content-Security-Policy".into(),
+            "img-src 'none'".into(),
+        )])
+        .await;
+        assert!(blocked.rendered.is_some());
+        assert_eq!(server.log.lock().unwrap().len(), 20);
     }
 
     #[tokio::test]

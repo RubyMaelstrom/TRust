@@ -112,6 +112,34 @@ impl Dom {
         })
     }
 
+    // CSP3 #img-src-pre-request and #img-src-post-request on a
+    // response already held for the current document.
+    pub(super) fn image_path_permitted(&self, node: NodeId, urls: &[Url]) -> bool {
+        if urls.is_empty() || self.properties.content_policies.is_empty() {
+            return true;
+        }
+        let document = self.owner_document(node).unwrap_or_else(|| self.document());
+        let origin = self
+            .properties
+            .document_bases
+            .get(&document)
+            .or(self.doc_url.as_ref())
+            .map_or_else(url::Origin::new_opaque, Url::origin);
+        self.content_policies(node)
+            .iter()
+            .filter(|p| !p.report_only && p.controls_images())
+            .all(|p| {
+                urls.iter().enumerate().all(|(i, url)| {
+                    p.permits_resource(
+                        crate::http::script_policy::Directive::Image,
+                        url,
+                        &origin,
+                        i != 0,
+                    )
+                })
+            })
+    }
+
     /// The serialized presentation already contains approved declarations.
     /// Preserve image checks through frontend-only relayout without treating
     /// those declarations as new author style attribute writes.

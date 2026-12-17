@@ -326,7 +326,8 @@ impl ClipPath {
             // error (#priv-sec: as if `none`), no clipping is applied.
             let document_url = document_url?;
             let base = dom.style_resource_base(node, document_url);
-            let absolute = base.join(url.trim()).ok()?;
+            let sheet = dom.svg_sheet_base(node, "clip-path");
+            let absolute = sheet.as_deref().unwrap_or(&base).join(url.trim()).ok()?;
             let fragment = absolute
                 .fragment()
                 .filter(|fragment| !fragment.is_empty())?;
@@ -339,7 +340,7 @@ impl ClipPath {
                 return None;
             }
             let crate::dom::ExternalSvg::Loaded(external) =
-                dom.external_svg_document(node, &absolute, &base)
+                dom.external_svg_with_sheet(node, &absolute, &base, sheet.as_deref())
             else {
                 return None;
             };
