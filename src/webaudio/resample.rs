@@ -118,15 +118,17 @@ impl Stream {
         }
     }
 
-    /// Produce `frames` frames per channel into `out[channel]`.
-    pub fn produce(&mut self, frames: usize, out: &mut [&mut [f32]]) {
+    /// Produce the next quantum directly into the graph's planar bus.
+    pub fn produce(&mut self, out: &mut super::bus::Bus) {
+        let frames = out.frames();
+        debug_assert_eq!(out.channels(), self.channels);
         let table = kernel();
         let scale = self.cutoff * STEPS as f64;
         for index in 0..frames {
             let position = self.time + index as f64 * self.ratio;
             let center = position.floor() as isize;
-            for (channel, target) in out.iter_mut().enumerate().take(self.channels) {
-                let input = &self.input[channel];
+            for (channel, input) in self.input.iter().enumerate() {
+                let target = out.channel_mut(channel);
                 let first = (center - self.reach as isize + 1).max(0);
                 let last = (center + self.reach as isize).min(input.len() as isize - 1);
                 let (mut sum, mut weights) = (0.0f64, 0.0f64);
@@ -194,9 +196,9 @@ mod tests {
             let need = stream.needed(128);
             stream.push(&input[fed..fed + need]);
             fed += need;
-            let mut block = vec![0.0; 128];
-            stream.produce(128, &mut [&mut block[..]]);
-            output.extend_from_slice(&block);
+            let mut block = crate::webaudio::bus::Bus::new(1, 128);
+            stream.produce(&mut block);
+            output.extend_from_slice(block.channel(0));
         }
         // Output frame n is at input time n·44100/48000 (after the
         // history's latency of `reach` frames, which `time` starts at).

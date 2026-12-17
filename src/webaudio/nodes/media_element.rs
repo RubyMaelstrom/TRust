@@ -5,12 +5,12 @@
 //! resource is heard as silence.
 
 use super::{Bus, Params, Processor, Scope};
-use crate::media::audio::{Format, Tap};
+use crate::media::audio::Tap;
 use crate::webaudio::resample::Stream;
 
 pub struct MediaElementSource {
     tap: Tap,
-    stream: Option<(Format, Stream)>,
+    stream: Option<(u64, Stream)>,
     pulled: Vec<f32>,
 }
 
@@ -38,50 +38,124 @@ impl Processor for MediaElementSource {
     ) -> bool {
         let frames = scope.frames;
         let output = &mut outputs[0];
-        let Some(format) = self.tap.format() else {
+        let rate = scope.rate;
+        self.pulled.clear();
+        let Some((format, opaque)) = self.tap.pull_for(
+            |format, serial| {
+                if format.rate as f32 == rate {
+                    self.stream = None;
+                    return frames;
+                }
+                // Each player output has its own resampling history. Never
+                // carry the tail of the previous resource into the new one.
+                if self.stream.as_ref().is_none_or(|(id, _)| *id != serial) {
+                    self.stream = Some((
+                        serial,
+                        Stream::new(
+                            f64::from(format.rate),
+                            f64::from(rate),
+                            usize::from(format.channels.max(1)),
+                        ),
+                    ));
+                }
+                self.stream.as_ref().unwrap().1.needed(frames)
+            },
+            &mut self.pulled,
+        ) else {
             output.reset(1, frames);
             return false;
         };
         let channels = usize::from(format.channels.max(1));
-        let rate = scope.rate;
-        if self
-            .stream
-            .as_ref()
-            .is_none_or(|(current, _)| *current != format)
-        {
-            self.stream = Some((
-                format,
-                Stream::new(f64::from(format.rate), f64::from(rate), channels),
-            ));
-        }
-        let (_, stream) = self.stream.as_mut().expect("stream chosen above");
-        let needed = if format.rate as f32 == rate {
-            frames
-        } else {
-            stream.needed(frames)
-        };
-        self.pulled.clear();
-        if needed > 0 && self.tap.pull(needed, &mut self.pulled).is_none() {
-            output.reset(1, frames);
-            return false;
-        }
         output.reset(channels, frames);
-        if format.rate as f32 == rate {
+        if let Some((_, stream)) = self.stream.as_mut() {
+            stream.push(&self.pulled);
+            stream.produce(output);
+            // #MediaElementAudioSourceOptions-security applies to the
+            // entire quantum, including the resampler's filter history.
+            if opaque {
+                output.reset(channels, frames);
+            }
+        } else {
             for (index, sample) in self.pulled.iter().enumerate() {
                 output.channel_mut(index % channels)[index / channels] = *sample;
             }
-        } else {
-            stream.push(&self.pulled);
-            let mut planes: Vec<Vec<f32>> = vec![vec![0.0; frames]; channels];
-            {
-                let mut targets: Vec<&mut [f32]> =
-                    planes.iter_mut().map(Vec::as_mut_slice).collect();
-                stream.produce(frames, &mut targets);
-            }
-            for (channel, plane) in planes.iter().enumerate() {
-                output.channel_mut(channel).copy_from_slice(plane);
-            }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::audio::{Format, Output, Render};
+    use std::sync::Arc;
+
+    struct Constant(f32);
+
+    impl Render for Constant {
+        fn render(&self, out: &mut [f32]) -> usize {
+            out.fill(self.0);
+            out.len()
+        }
+    }
+
+    #[test]
+    fn replacement_and_cors_changes_do_not_publish_old_resampler_samples() {
+        let tap = Tap::new();
+        let mut node = MediaElementSource::new(tap.clone());
+        let mut notices = Vec::new();
+        let mut scope = Scope {
+            worklet: None,
+            inputs_active_each: &[],
+            frame: 0,
+            rate: 48_000.0,
+            frames: 128,
+            node: 1,
+            inputs_active: false,
+            connected: true,
+            notices: &mut notices,
+        };
+        let mut out = [Bus::default()];
+        let params = Params {
+            slab: &[],
+            ids: &[],
+        };
+        let attach = |rate, channels, sample| {
+            let output = Output::tap(
+                Format { rate, channels },
+                Arc::new(Constant(sample)),
+                &tap,
+                0,
+            );
+            output.set_paused(false);
+            output
+        };
+        tap.set_opaque(false);
+        let first = attach(44_100, 1, 0.5);
+        assert!(node.process(&mut scope, &[], &mut out, &params));
+        assert_eq!(out[0].channels(), 1);
+        assert!(out[0].channel(0)[127] > 0.4);
+        tap.set_opaque(true);
+        assert!(node.process(&mut scope, &[], &mut out, &params));
+        assert!(out[0].is_silent());
+        tap.set_opaque(false);
+        assert!(node.process(&mut scope, &[], &mut out, &params));
+        assert!(!out[0].is_silent());
+
+        // A second resource can have the same format and a fresh
+        // renderer, then switch to a different native channel count.
+        let second = attach(44_100, 1, 0.);
+        drop(first);
+        assert!(node.process(&mut scope, &[], &mut out, &params));
+        assert!(out[0].is_silent());
+        let stereo = attach(48_000, 2, 0.25);
+        drop(second);
+        assert!(node.process(&mut scope, &[], &mut out, &params));
+        assert_eq!(out[0].channels(), 2);
+        assert_eq!(out[0].channel(1), &[0.25; 128]);
+        assert!(node.stream.is_none());
+        stereo.set_paused(true);
+        assert!(!node.process(&mut scope, &[], &mut out, &params));
+        assert!(out[0].is_silent());
     }
 }

@@ -35,7 +35,9 @@ struct State {
     /// output's base.
     frames: u64,
     at: Instant,
-    last_pull: Option<Instant>,
+    /// Deadline for the fallback consumer. A graph starting up gets
+    /// the same first quantum opportunity as one already pulling.
+    fallback_at: Instant,
     /// The fallback consumer thread is running.
     consumer: bool,
 }
@@ -66,7 +68,7 @@ impl Tap {
                     paused: true,
                     frames: 0,
                     at: Instant::now(),
-                    last_pull: None,
+                    fallback_at: Instant::now(),
                     consumer: false,
                 }),
                 wake: Condvar::new(),
@@ -103,24 +105,40 @@ impl Tap {
     /// The graph's side: up to `frames` frames of the playing element's
     /// audio, interleaved, appended to `out`; `None` while nothing plays.
     pub fn pull(&self, frames: usize, out: &mut Vec<f32>) -> Option<Format> {
+        self.pull_for(|_, _| frames, out).map(|(format, _)| format)
+    }
+
+    /// Select and pull one quantum from the same renderer under one
+    /// lock. A concurrent resource change can change channel count,
+    /// sample rate, or CORS access even between two graph callbacks.
+    pub(crate) fn pull_for(
+        &self,
+        needed: impl FnOnce(Format, u64) -> usize,
+        out: &mut Vec<f32>,
+    ) -> Option<(Format, bool)> {
         let mut state = self.lock();
         if state.paused {
             return None;
         }
         let source = state.source.as_ref()?;
         let format = source.format;
-        let render = source.render.clone();
+        let frames = needed(format, source.serial);
         let start = out.len();
-        out.resize(start + frames * usize::from(format.channels), 0.0);
-        render.render(&mut out[start..]);
-        if source.opaque.load(std::sync::atomic::Ordering::Acquire) {
+        if frames > 0 {
+            out.resize(start + frames * usize::from(format.channels), 0.0);
+            source.render.render(&mut out[start..]);
+        }
+        let opaque = source.opaque.load(std::sync::atomic::Ordering::Acquire);
+        if opaque {
             out[start..].fill(0.0);
         }
         let now = Instant::now();
-        state.frames += frames as u64;
-        state.at = now;
-        state.last_pull = Some(now);
-        Some(format)
+        if frames > 0 {
+            state.frames += frames as u64;
+            state.at = now;
+        }
+        state.fallback_at = now + IDLE;
+        Some((format, opaque))
     }
 
     /// Attach a player's renderer; returns the output's serial.
@@ -179,10 +197,9 @@ impl Tap {
                 continue;
             }
             let now = Instant::now();
-            let idle = state
-                .last_pull
-                .is_none_or(|pull| now.duration_since(pull) >= IDLE);
-            if idle && let Some(source) = state.source.as_ref() {
+            if now >= state.fallback_at
+                && let Some(source) = state.source.as_ref()
+            {
                 let rate = f64::from(source.format.rate);
                 let due = (now.duration_since(state.at).as_secs_f64() * rate) as usize;
                 if due > 0 {
@@ -194,11 +211,13 @@ impl Tap {
                     state.frames += due as u64;
                     state.at = now;
                 }
+                state.fallback_at = now + Duration::from_millis(10);
             }
+            let wait = state.fallback_at.saturating_duration_since(Instant::now());
             state = self
                 .0
                 .wake
-                .wait_timeout(state, Duration::from_millis(10))
+                .wait_timeout(state, wait)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
@@ -231,7 +250,9 @@ impl Backend for TapOutput {
         {
             state.paused = paused;
             state.at = Instant::now();
-            state.last_pull = None;
+            // The fallback must not race the first graph pull and
+            // silently consume the beginning of the media.
+            state.fallback_at = state.at + IDLE;
         }
         self.tap.0.wake.notify_all();
     }
@@ -311,6 +332,13 @@ mod tests {
         let mut out = Vec::new();
         assert!(tap.pull(10, &mut out).is_none(), "paused");
         output.set_paused(false);
+        // A fresh output is never overdue. Waking the consumer at
+        // play() must leave the beginning available to the graph.
+        {
+            let state = tap.lock();
+            assert_eq!(state.fallback_at, state.at + IDLE);
+            assert_eq!(state.frames, 500);
+        }
         assert_eq!(tap.pull(10, &mut out), Some(format));
         assert_eq!(out, vec![0.5; 10]);
         assert_eq!(output.position().frames, 510);
