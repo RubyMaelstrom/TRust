@@ -1039,7 +1039,7 @@ fn raster_color(
     color::conversion(&tag)
 }
 
-fn cur_hotspot(bytes: &[u8]) -> Option<(u16, u16)> {
+pub(crate) fn cur_hotspot(bytes: &[u8]) -> Option<(u16, u16)> {
     (bytes.len() >= 14 && bytes[..4] == [0, 0, 2, 0] && bytes[4..6] != [0, 0]).then(|| {
         (
             u16::from_le_bytes([bytes[10], bytes[11]]),
@@ -1048,7 +1048,7 @@ fn cur_hotspot(bytes: &[u8]) -> Option<(u16, u16)> {
     })
 }
 
-fn decode_cur(bytes: &[u8]) -> Result<(DynamicImage, &'static str), String> {
+pub(crate) fn decode_cur(bytes: &[u8]) -> Result<(DynamicImage, &'static str), String> {
     // ICO and CUR share the same directory/image representation; CUR replaces
     // the planes/bit-depth fields with hotspot coordinates. `image`'s bounded
     // ICO decoder intentionally accepts both directory variants but its magic

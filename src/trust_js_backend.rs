@@ -583,6 +583,10 @@ enum TrustJsHostTask {
         height: u32,
         density: f32,
     },
+    ImageDecoded {
+        id: usize,
+        success: bool,
+    },
     ImageDone {
         id: usize,
         result: Option<image_host::LoadedImage>,
@@ -1514,6 +1518,7 @@ struct HostState {
     /// the group's arenas and which may move between them.
     available_images: image_host::AvailableImages,
     image_payloads: HashMap<u64, image_host::ImagePayload>,
+    image_decodes: Option<Arc<image_bitmap_host::ImageDecodes>>,
     element_image_payloads: HashMap<usize, u64>,
     next_image_payload: u64,
     /// Presentation images the document requested for its rendering, in flight.
@@ -1906,6 +1911,7 @@ impl HostState {
             images: Default::default(),
             available_images: Default::default(),
             image_payloads: HashMap::new(),
+            image_decodes: None,
             element_image_payloads: HashMap::new(),
             next_image_payload: 1,
             pending_document_images: 0,
@@ -2633,6 +2639,7 @@ impl RetainedMemory for HostState {
             available_images,
             image_payloads,
             element_image_payloads,
+            image_decodes,
             next_image_payload: _,
             pending_document_images: _,
             task_events,
@@ -2942,6 +2949,7 @@ impl RetainedMemory for HostState {
                 .capacity()
                 .saturating_mul(std::mem::size_of::<(u64, image_host::ImagePayload)>())
                 .saturating_add(available_images.bytes())
+                .saturating_add(image_decodes.as_ref().map_or(0, |c| c.bytes()))
                 .saturating_add(
                     element_image_payloads
                         .capacity()
@@ -17617,6 +17625,49 @@ mod desktop {
             assert_eq!(
                 result,
                 "null|null|InvalidStateError|null|null|null|InvalidStateError|null"
+            );
+        }
+
+        #[tokio::test]
+        async fn image_request_complete_is_distinct_from_fully_decodable() {
+            // HTML #img-good, #dom-img-decode. PNG 3 §11.2.4 permits
+            // individual empty IDAT chunks. Here the entire compressed
+            // stream is absent but the 3x2 RGBA header is valid.
+            let server = crate::http::referer_server::Server::start(|_| {
+                ("image/png".into(), String::new(), crate::img::red_png())
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/doc", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<button>keep</button><output></output><script>
+            (async()=>{
+                const bad="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAAElEQVQ1rwYeAAAAAElFTkSuQmCC";
+                const log=[], image=new Image(), ctx=document.createElement("canvas").getContext("2d");
+                const result=p=>p.then(()=>"ok",e=>e.name);
+                await new Promise((res,rej)=>{image.onload=res;image.onerror=rej;image.src=bad;});
+                log.push(image.complete,image.naturalWidth,image.naturalHeight);
+                log.push(...await Promise.all([result(image.decode()),result(image.decode())]));
+                log.push(await result(createImageBitmap(image)));
+                ctx.drawImage(image,0,0);
+                log.push(ctx.createPattern(image,"repeat")===null);
+                // A pending replacement leaves the complete (damaged)
+                // request current until the replacement finishes.
+                const next=new Promise((res,rej)=>{image.onload=res;image.onerror=rej;});
+                image.src="/red.png";
+                const previous=result(image.decode());
+                await next;
+                log.push(await previous);
+                log.push(...await Promise.all([result(image.decode()),result(image.decode())]));
+                ctx.drawImage(image,0,0);
+                log.push(Array.from(ctx.getImageData(1,1,1,1).data).join(","));
+                await new Promise((res,rej)=>{image.onload=res;image.onerror=rej;image.src=bad;});
+                log.push(await result(image.decode()));
+                document.querySelector("output").textContent="done"+" "+log.join("|");
+            })().catch(e=>{document.querySelector("output").textContent="done"+" "+e});
+            </script>"#;
+            assert_eq!(
+                page_result(html, env).await,
+                "true|3|2|EncodingError|EncodingError|InvalidStateError|true|EncodingError|ok|ok|255,0,0,255|EncodingError"
             );
         }
 
@@ -34387,6 +34438,7 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
         TrustJsHostTask::ImageDone { timing_context, .. } => *timing_context,
         TrustJsHostTask::PrivateResponseReady { id, .. }
         | TrustJsHostTask::FetchDone { id, .. }
+        | TrustJsHostTask::ImageDecoded { id, .. }
         | TrustJsHostTask::FetchHead { id, .. }
         | TrustJsHostTask::FetchBodyReady { id, .. }
         | TrustJsHostTask::FetchBodyEnd { id, .. }
@@ -34657,6 +34709,9 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                     }
                 })?;
             }
+        }
+        TrustJsHostTask::ImageDecoded { id, success } => {
+            settle_network_task(engine, id, move |_| Value::Bool(success))?;
         }
         TrustJsHostTask::ImageDone {
             id,
@@ -65986,8 +66041,9 @@ mod tests {
                 imageResults.push('broken:' + brokenImage.complete + ':' + brokenImage.naturalWidth + ':' + event.isTrusted);
             };
             brokenImage.src = 'data:image/png,invalid';
-            // HTML #img-error: dimensions decode, so a truncated PNG is
-            // completely available, showing the rows that decoded.
+            // HTML #img-error: the dimensions decode, so the truncated PNG
+            // is completely available. Display can salvage rows, but canvas
+            // #check-the-usability-of-the-image-argument requires #img-good.
             globalThis.damagedImage = new Image();
             damagedImage.onload = function (event) {
                 const canvas = document.createElement('canvas');
@@ -66037,7 +66093,7 @@ mod tests {
         }
         assert_eq!(
             string_value(&mut engine, "imageResults.sort().join('|')"),
-            "broken:true:0:true|damaged:true:2:8:true:200:255:0|good:true:2:1:2:1:false:true:255|\
+            "broken:true:0:true|damaged:true:2:8:true:0:0:0|good:true:2:1:2:1:false:true:255|\
              opaque:true:2:1:2:1:false:true:SecurityError"
         );
         assert_eq!(

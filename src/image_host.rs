@@ -499,6 +499,7 @@ pub(super) fn call<'s>(
             )));
         }
         "pixels" => return Ok(pixels(ctx, args)),
+        "decode" => return Ok(start_decode(ctx, args)),
         "adopt" => {
             adopt(ctx, args);
             return Ok(Value::Undefined);
@@ -793,6 +794,72 @@ pub(super) fn call<'s>(
     Ok(promise)
 }
 
+/// HTML #dom-img-decode. Decode only on demand, off the page actor.
+/// Use the image event queue and existing pending-operation lifetime
+/// so an active document cannot retire between decode and settlement.
+fn start_decode<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Value<'s> {
+    let token = args.get(1).and_then(Value::as_num_opt).unwrap_or(-1.) as u64;
+    let context = ctx.host_job_context();
+    let Some(state) = ctx.host_mut::<HostState>() else {
+        return Value::Bool(false);
+    };
+    let Some(payload) = state.image_payloads.get(&token) else {
+        return Value::Bool(false);
+    };
+    let image = payload.image.clone();
+    let decodes = state
+        .image_decodes
+        .get_or_insert_with(Default::default)
+        .clone();
+    if let Some(success) = decodes.known_result(&image) {
+        return Value::Bool(success);
+    }
+    let (Some(events), Some(network)) = (state.task_events.clone(), state.network.as_mut()) else {
+        // Script-only embeddings have no page event loop.
+        return Value::Bool(decodes.prepare(&image));
+    };
+    let id = network.next_fetch_id;
+    network.next_fetch_id += 1;
+    let handle = network.handle.clone();
+    let cache = network.cache.clone();
+    let (promise, resolve, _) = ctx.new_promise_with_resolvers();
+    let resolve = super::hold(ctx, &resolve);
+    let network = ctx
+        .host_mut::<HostState>()
+        .unwrap()
+        .network
+        .as_mut()
+        .unwrap();
+    network.pending_fetches.insert(
+        id,
+        TrustJsPendingFetch {
+            context,
+            resolve,
+            native_lease: None,
+            navigation_target: None,
+            connection: None,
+            keepalive: false,
+            task: None,
+        },
+    );
+    cache.spawn(&handle, async move {
+        // Limit simultaneous full-size decodes, including in other tabs.
+        // Keep the permit on the blocking worker if the page goes away.
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let Ok(permit) = SLOTS.acquire().await else {
+            return;
+        };
+        let success = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            decodes.prepare(&image)
+        })
+        .await
+        .unwrap_or(false);
+        let _ = events.send(TrustJsHostTask::ImageDecoded { id, success });
+    });
+    promise
+}
+
 pub(super) fn payload_bytes(ctx: &mut Ctx<'_>, token: u64) -> Option<Arc<[u8]>> {
     ctx.host_mut::<HostState>()
         .and_then(|state| state.image_payloads.get(&token))
@@ -803,10 +870,13 @@ pub(super) fn payload_bytes(ctx: &mut Ctx<'_>, token: u64) -> Option<Arc<[u8]>> 
 /// presentation), materialized for a canvas, WebGL or ImageBitmap consumer.
 fn pixels<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Value<'s> {
     let token = args.get(1).and_then(Value::as_num_opt).unwrap_or(-1.) as u64;
-    let bytes = payload_bytes(ctx, token);
+    let image = ctx
+        .host::<HostState>()
+        .and_then(|state| state.image_payloads.get(&token))
+        .map(|payload| payload.image.clone());
     let ignore_profile = args.get(2).and_then(Value::as_num_opt) == Some(1.);
     let flip = args.get(3).and_then(Value::as_num_opt) == Some(1.);
-    bytes
+    image
         .and_then(|b| super::image_bitmap_host::loaded(ctx, &b, ignore_profile, flip))
         .unwrap_or(Value::Null)
 }

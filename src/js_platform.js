@@ -19130,6 +19130,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (source.kind === "image") {
             if (source.broken) throw error("InvalidStateError", "Broken image");
             if (!source.payload && source.pending) return false;
+            // A successful header probe is enough for load, but HTML
+            // #img-good also requires the pixel data to decode cleanly.
+            if (source.payload && !source.payload[2]) return false;
         }
         return true;
     }
@@ -20831,19 +20834,46 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             finishImageDecode(waiter, decoded && imageDocumentFullyActive(waiter.image));
         });
     }
+    // HTML #dom-img-decode. A vector requires no pixel decoding. A
+    // raster can have a complete but undecodable stream. Share just the
+    // current in-flight work across callers and keep pixels native until
+    // a drawing operation needs them. [13] is a previous pixel read.
+    function decodeAvailableRequest(waiter, current) {
+        if (!current || current[9] !== undefined || current[13] !== undefined) {
+            settleImageDecode(waiter, !!current && current[13] !== false);
+            return;
+        }
+        const operation = current[12] || imageNative("decode", current[6]);
+        if (typeof operation === "boolean") {
+            settleImageDecode(waiter, operation);
+            return;
+        }
+        current[12] = operation;
+        const complete = function (ok) {
+            if (current[12] === operation) current[12] = undefined;
+            // #dom-img-decode waits for the first condition. Once this
+            // completely available request won, decode that response.
+            // Upgrading a later pending request cannot change its result.
+            if (!waiter.settled) settleImageDecode(waiter, ok === true);
+        };
+        imageApply(imageThen, operation, [complete, () => complete(false)]);
+    }
     function waitForImageRequest(waiter, state) {
         if (waiter.settled) return;
         if (!state || state.request === "broken") finishImageDecode(waiter, false);
         // A request that is already completely available needs no further
         // wait (the "becomes completely available" case).
-        else if (state.request === "available") settleImageDecode(waiter, true);
+        else if (state.request === "available") decodeAvailableRequest(waiter, state.current);
         else (state.decodes || (state.decodes = [])).push(waiter);
     }
     function settleImageDecodes(state, decoded) {
         const waiters = state.decodes;
         if (!waiters) return;
         state.decodes = null;
-        for (const waiter of waiters) if (!waiter.settled) settleImageDecode(waiter, decoded);
+        for (const waiter of waiters) if (!waiter.settled) {
+            if (decoded) decodeAvailableRequest(waiter, state.current);
+            else settleImageDecode(waiter, false);
+        }
     }
     // The current request changed, or was mutated: every call waiting on the
     // request it replaced is rejected.
@@ -20985,6 +21015,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             get() {
                 if (pixels === undefined) {
                     const decoded = imageNative("pixels", token);
+                    result[13] = !!decoded;
                     if (!decoded) return (pixels = null);
                     pixels = decoded[0];
                     result[7] = decoded[1]; result[8] = decoded[2];

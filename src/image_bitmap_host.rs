@@ -3,7 +3,9 @@
 //! rooted JS typed arrays, so closing or collecting a bitmap releases its storage.
 use super::{Ctx, Value, host_arg_string};
 use crate::canvas::Format;
+use crate::page_images::FetchedImage;
 use image::{ImageDecoder, RgbaImage, imageops::FilterType};
+use std::sync::{Arc, Mutex, Weak};
 
 const MAX_BYTES: usize = 256 * 1024 * 1024;
 
@@ -15,6 +17,13 @@ fn byte_len(width: u32, height: u32) -> Option<usize> {
 }
 
 fn decode(bytes: &[u8], from_image: bool, ignore_profile: bool) -> Option<Pixels> {
+    // A CUR uses the ICO directory format with a different signature.
+    // It is the extra raster format recognized by the page image loader.
+    if crate::img::cur_hotspot(bytes).is_some() {
+        let (image, _) = crate::img::decode_cur(bytes).ok()?;
+        byte_len(image.width(), image.height())?;
+        return Some(Pixels::rgba((image.into_rgba8(), false), Format::default()));
+    }
     // AVIF's transformative properties (clap, irot, imir) are part of
     // producing its image, not EXIF-style orientation metadata, so they apply
     // whatever `imageOrientation` says.
@@ -191,25 +200,113 @@ pub(super) fn video(
 }
 
 /// HTML image records keep compressed data until the first pixel consumer.
-/// A decoder unsupported by the bitmap path (e.g. SVG) uses the browser's
-/// ordinary graphical decoder and its existing safety checks.
+/// Reuse the result of a preceding decode() with matching options.
 pub(super) fn loaded<'s>(
     ctx: &mut Ctx<'s>,
-    bytes: &[u8],
+    image: &Arc<FetchedImage>,
     ignore_profile: bool,
     flip: bool,
 ) -> Option<Value<'s>> {
-    let (samples, format) = if let Some(pixels) = decode(bytes, !flip, ignore_profile) {
-        (ctx.make_uint8array(&pixels.bytes).ok()?, pixels.format)
+    // HTML #img-good. A corrupt image with a decodable header can
+    // still present partial rows. Such a fallback is never a successful
+    // decode for drawing APIs, even if every missing row is transparent.
+    let prepared = if ignore_profile || flip {
+        None
     } else {
-        let image = crate::img::decode_graphical(bytes).ok()?;
-        (ctx.make_uint8array(&image.rgba).ok()?, Format::default())
+        ctx.host::<super::HostState>()
+            .and_then(|s| s.image_decodes.as_ref()?.get(image))
     };
+    let pixels = match prepared {
+        Some(cached) => cached?,
+        None => Arc::new(decode(&image.body, !flip, ignore_profile)?),
+    };
+    let samples = ctx.make_uint8array(&pixels.bytes).ok()?;
     Some(ctx.make_array(vec![
         samples,
-        Value::Num(f64::from(format.space)),
-        Value::Bool(format.half),
+        Value::Num(f64::from(pixels.format.space)),
+        Value::Bool(pixels.format.half),
     ]))
+}
+
+/// HTML #dom-img-decode. Keep explicitly prepared pixels available for
+/// subsequent consumers, without copying them all into the script heap.
+/// Cache by shared response identity so neither URL reuse nor a redirect
+/// grants access to another request. No lock spans actual decoding.
+#[derive(Default)]
+pub(super) struct ImageDecodes(Mutex<PreparedImages>);
+
+#[derive(Default)]
+struct PreparedImages {
+    bytes: usize,
+    entries: std::collections::VecDeque<PreparedImage>,
+}
+
+struct PreparedImage {
+    response: Weak<FetchedImage>,
+    pixels: Option<Arc<Pixels>>,
+}
+
+impl ImageDecodes {
+    pub(super) fn bytes(&self) -> usize {
+        let cache = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.bytes + cache.entries.capacity() * std::mem::size_of::<PreparedImage>()
+    }
+
+    fn get(&self, image: &Arc<FetchedImage>) -> Option<Option<Arc<Pixels>>> {
+        let key = Arc::downgrade(image);
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| Weak::ptr_eq(&entry.response, &key))
+            .map(|entry| entry.pixels.clone())
+    }
+
+    pub(super) fn known_result(&self, image: &Arc<FetchedImage>) -> Option<bool> {
+        self.get(image).map(|pixels| pixels.is_some())
+    }
+
+    pub(super) fn prepare(&self, image: &Arc<FetchedImage>) -> bool {
+        if let Some(pixels) = self.get(image) {
+            return pixels.is_some();
+        }
+        let pixels = decode(&image.body, true, false).map(Arc::new);
+        let success = pixels.is_some();
+        const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+        const MAX_CACHE_ENTRIES: usize = 32;
+        let size = pixels.as_ref().map_or(0, |p| p.bytes.capacity());
+        if size > MAX_CACHE_BYTES {
+            return success;
+        }
+        let response = Arc::downgrade(image);
+        let mut cache = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let PreparedImages { entries, bytes } = &mut *cache;
+        entries.retain(|entry| {
+            if entry.response.strong_count() == 0 || Weak::ptr_eq(&response, &entry.response) {
+                *bytes -= entry.pixels.as_ref().map_or(0, |p| p.bytes.capacity());
+                false
+            } else {
+                true
+            }
+        });
+        while entries.len() >= MAX_CACHE_ENTRIES || *bytes + size > MAX_CACHE_BYTES {
+            let Some(evicted) = entries.pop_front() else {
+                break;
+            };
+            *bytes -= evicted.pixels.as_ref().map_or(0, |p| p.bytes.capacity());
+        }
+        *bytes += size;
+        entries.push_back(PreparedImage { response, pixels });
+        success
+    }
 }
 
 /// HTML #cropped-to-the-source-rectangle-with-formatting. Resolve the
@@ -612,6 +709,37 @@ mod tests {
     fn options() -> [f64; 9] {
         [0., 0., f64::NAN, f64::NAN, f64::NAN, f64::NAN, 0., -1., 0.]
     }
+    #[test]
+    fn image_decode_cache_retains_recent_responses_without_owning_requests() {
+        let cache = ImageDecodes::default();
+        let response = || {
+            Arc::new(FetchedImage::new(
+                200,
+                Arc::from(crate::img::red_png()),
+                vec![],
+                None,
+            ))
+        };
+        let mut images = Vec::new();
+        for _ in 0..40 {
+            let image = response();
+            assert_eq!(cache.known_result(&image), None);
+            assert!(cache.prepare(&image));
+            images.push(image);
+        }
+        assert!(cache.get(&images[0]).is_none());
+        let last = images.pop().unwrap();
+        let pixels = cache.get(&last).unwrap().unwrap();
+        assert!(cache.prepare(&last));
+        assert!(Arc::ptr_eq(&pixels, &cache.get(&last).unwrap().unwrap()));
+        assert_eq!(Arc::strong_count(&last), 1);
+        drop(images);
+        let invalid = Arc::new(FetchedImage::new(200, Arc::from([1, 2, 3]), vec![], None));
+        assert!(!cache.prepare(&invalid));
+        assert_eq!(cache.known_result(&invalid), Some(false));
+        assert_eq!(cache.0.lock().unwrap().entries.len(), 2);
+    }
+
     #[test]
     fn video_bitmap_uses_native_samples_and_display_dimensions() {
         use crate::media::{
