@@ -1164,6 +1164,25 @@ cross-origin HTTPS subresources fail. Testdriver (WebDriver) actions do not
 run, so such tests time out; they are flagged `testdriver`. Reftests and
 crashtests are not run. Only testharness.js tests are supported.
 
+### HTML functionality audit
+
+Run the ten local fixtures in an isolated profile after a release build.
+The second command also replays all 37 original parser aborts. Use a WPT
+checkout at `a4621c409d75116bd06b82a382a1acb104ffe881` for a comparable run.
+
+```sh
+python3 tools/check_html5_audit.py
+python3 tools/check_html5_audit.py --wpt /path/to/wpt
+```
+
+Each run writes separate logs under `target/html5-audit-checks`. Use
+`--output DIR` to choose another parent or `--binary FILE` for a specific
+release headless executable. The check exits unsuccessfully on a missing
+fixture outcome, missing parser URL, process error or failed assertion.
+The original parser URLs and assertion counts come from
+`docs/html5-audit/results.csv`. The check starts only loopback servers.
+No desktop instance or saved profile is needed.
+
 ### Captured-document diagnostics
 
 These ignored `--lib` tests read saved files and use no network.

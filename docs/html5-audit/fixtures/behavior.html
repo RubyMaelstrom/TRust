@@ -132,7 +132,7 @@ check("input.step", "0.3", () => {
 check("input.stepMismatch", true, () =>
     Object.assign(input("number"),{step:"3e-15",value:"17"}).validity.stepMismatch);
 check("input.rangeMiddle", "50", () => input("range").value);
-check("input.color", "#ff0000", () => Object.assign(input("color"), {value:"red"}).value);
+check("input.colorValue", "#ff0000", () => Object.assign(input("color"), {value:"red"}).value);
 check("input.typeMismatch", true, () => Object.assign(input("email"), {value:"invalid"}).validity.typeMismatch);
 check("input.pattern", true, () => markup('<input pattern="[a-z]+" value="1">').validity.patternMismatch);
 check("input.switch", false, () => {
