@@ -1191,12 +1191,21 @@ impl Profile {
                         "Service-worker modules cannot use top-level await",
                     ));
                 }
-                for (specifier, kind) in inspection.requests {
+                for (index, (specifier, kind)) in inspection.requests.into_iter().enumerate() {
+                    if inspection.first_unsupported_attribute == Some(index) {
+                        return Err(Error::type_error("Unsupported import attribute"));
+                    }
                     let url =
                         resolve_module_specifier(&options.script, &specifier, script.url.as_str())
                             .ok_or_else(|| {
                                 Error::type_error("Invalid service-worker module specifier")
                             })?;
+                    if kind
+                        .as_deref()
+                        .is_some_and(|ty| !matches!(ty, "json" | "text"))
+                    {
+                        return Err(Error::type_error("Invalid service-worker module type"));
+                    }
                     if queued.insert((url.to_string(), kind.clone())) {
                         if queued.len() > 512 {
                             return Err(Error::new(

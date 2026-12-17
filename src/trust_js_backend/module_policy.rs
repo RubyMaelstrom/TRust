@@ -110,6 +110,7 @@ impl Active {
 pub(super) struct Fetch {
     pub options: Arc<Options>,
     policies: Option<Arc<Policies>>,
+    window: bool,
 }
 struct Policies {
     origin: Origin,
@@ -122,6 +123,7 @@ impl Fetch {
     pub fn new(state: &mut HostState, context: u64, options: Arc<Options>) -> Self {
         let lists = super::environment_policies(state, context);
         Self {
+            window: state.worker_self.is_none() && state.service_scope.is_none(),
             options,
             policies: (!lists.is_empty()).then(|| {
                 Arc::new(Policies {
@@ -138,7 +140,13 @@ impl Fetch {
         Self {
             options: self.options.response(headers),
             policies: self.policies.clone(),
+            window: self.window,
         }
+    }
+
+    /// HTML #module-type-allowed also applies to transitive dependencies.
+    pub fn allows_type(&self, kind: Option<&str>) -> bool {
+        matches!(kind, None | Some("json" | "text")) || (kind == Some("css") && self.window)
     }
 
     /// HTML #fetch-destination-from-module-type and CSP3

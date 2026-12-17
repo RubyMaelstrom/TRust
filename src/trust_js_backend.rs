@@ -2534,7 +2534,9 @@ impl HostState {
                         }
                         Some(Box::new(request))
                     }
-                    Err(ModuleFailure::Resolve) => return ImportAction::Reject,
+                    Err(ModuleFailure::Resolve | ModuleFailure::Attribute) => {
+                        return ImportAction::Reject;
+                    }
                     Err(ModuleFailure::Fetch) => {
                         pending_dynamic_modules.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let _ = events.send(TrustJsHostTask::DynamicModule {
@@ -22159,6 +22161,61 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test]
+        async fn typed_module_attribute_validation_precedes_fetch_in_source_order() {
+            // HTML #hostloadimportedmodule. Unknown keys precede resolution
+            // of that request. A previous specifier still wins, and nothing
+            // in the same request list starts fetching until it is valid.
+            let server = crate::http::referer_server::Server::start(|_| {
+                (
+                    "text/javascript".into(),
+                    String::new(),
+                    b"export default 4;".to_vec(),
+                )
+            })
+            .await;
+            let html = r#"<!doctype html><body><output></output>
+                <script>
+                    const seen=[];
+                    function record(s){seen.push(s); if (seen.length===4)document.querySelector("output").textContent=seen.join("|");}
+                    addEventListener("error",e=>{e.preventDefault();record(e.error.name)});
+                </script>
+                <script type=module>import "./a"; import "INVALID" with {other:"bad"}</script>
+                <script type=module>import "INVALID"; import "./b" with {other:"bad"}</script>
+                <script type=module>
+                    const bad = "data:text/javascript,"+encodeURIComponent("export * from 'INVALID' with {unknown:'key'}");
+                    for (const name of [bad, "./c"]) {
+                       try { await (name===bad ? import(name) : import(name,{with:{extra:"v"}})); record("oops"); }
+                       catch(e){record(e.name)}
+                    }
+                </script>"#;
+            let mut env = PageEnv::bare(&server.base);
+            env.net = Some(tokio::runtime::Handle::current());
+            let (_handle, mut events) = spawn_page(html.to_owned(), env);
+            let mut last = String::new();
+            let result = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match events.recv().await {
+                        Some(
+                            PageEvt::Updated { html, outcome } | PageEvt::Static { html, outcome },
+                        ) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            last = html;
+                            if last.contains("SyntaxError|TypeError|SyntaxError|TypeError") {
+                                break;
+                            }
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(_) => {}
+                        None => panic!("missing errors: {last}"),
+                    }
+                }
+            })
+            .await;
+            assert!(result.is_ok(), "{last}");
+            assert!(server.log.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
         async fn typed_module_requests_select_style_and_connect_policy() {
             // CSP3 #effective-directive-for-a-request, HTML
             // #fetch-destination-from-module-type. No resource reaches
@@ -33145,6 +33202,7 @@ fn context_import_map<'s>(ctx: &mut Ctx<'s>, context: u64) -> crate::import_maps
 /// A network, integrity or MIME failure yields a null script instead.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ModuleFailure {
+    Attribute,
     Resolve,
     Fetch,
 }
@@ -33828,16 +33886,17 @@ fn run_resource_task(
                         fire_engine_script_event(engine, node_id, "error");
                         return Ok(());
                     }
-                    Some(Err(ModuleFailure::Resolve)) => {
+                    Some(Err(failure)) => {
                         let base = script_base.as_deref().unwrap_or(&name);
+                        let (kind, message) = if failure == ModuleFailure::Attribute {
+                            ("SyntaxError", "Unsupported import attribute")
+                        } else {
+                            ("TypeError", "Cannot resolve module specifier")
+                        };
                         engine.scope(|ctx| {
-                            let error =
-                                ctx.make_error("TypeError", "Cannot resolve module specifier");
+                            let error = ctx.make_error(kind, message);
                             if host_report_exception(ctx, error, base, false, Some((base, 1))) {
-                                host_push_injected_error(
-                                    ctx,
-                                    format!("module {base}: Cannot resolve module specifier"),
-                                );
+                                host_push_injected_error(ctx, format!("module {base}: {message}"));
                             }
                             host_finish_module(ctx, node_id, external);
                         });
@@ -34817,6 +34876,10 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
             let callbacks = callbacks
                 .as_deref()
                 .unwrap_or(std::slice::from_ref(&request_id));
+            if matches!(result, Err(ModuleFailure::Attribute)) {
+                engine.reject_dynamic_module_attributes(callbacks);
+                return Ok(());
+            }
             if matches!(result, Err(ModuleFailure::Resolve)) {
                 // HTML #hostloadimportedmodule: the static request list
                 // failed before linking. Propagate the graph's resolution

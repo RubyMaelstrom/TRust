@@ -402,16 +402,14 @@ impl PageEnv {
 /// Parse static ModuleRequests only. Text inside a comment, a string or
 /// import() cannot start a fetch. The actual Realm creates and reports
 /// syntax errors when it consumes the module.
-pub(crate) fn module_requests(bytes: &[u8]) -> Vec<(String, Option<String>)> {
+pub(crate) fn module_inspection(bytes: &[u8]) -> trust_js::ModuleInspection {
     let text = crate::document_encoding::decode_utf8(bytes);
     // Import and export declarations cannot escape their keywords. Avoid
     // a parser pass on leaves that cannot possibly have dependencies.
     if !text.contains("import") && !(text.contains("export") && text.contains("from")) {
-        return Vec::new();
+        return Default::default();
     }
-    trust_js::inspect_module(&text)
-        .map(|module| module.requests)
-        .unwrap_or_default()
+    trust_js::inspect_module(&text).unwrap_or_default()
 }
 
 pub fn css_bake(

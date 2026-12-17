@@ -245,6 +245,12 @@ impl Worklet for AudioWorkletScope {
             &resolved,
             response_url.as_deref(),
             move |specifier, referrer, module_type| {
+                // CSSStyleSheet is not exposed to AudioWorkletGlobalScope
+                // (HTML #module-type-allowed).
+                if module_type == Some("css") {
+                    failed.set(Some(super::ModuleFailure::Resolve));
+                    return None;
+                }
                 let result = module_dependency_loader(
                     &page,
                     &cookie_context,
@@ -267,6 +273,9 @@ impl Worklet for AudioWorkletScope {
                 return Err(String::from(
                     "AbortError:The imported module could not be fetched",
                 ));
+            }
+            Some(super::ModuleFailure::Attribute) => {
+                return Err(String::from("SyntaxError:Unsupported import attribute"));
             }
             Some(super::ModuleFailure::Resolve) => {
                 return Err(String::from("TypeError:Cannot resolve module specifier"));

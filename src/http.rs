@@ -1984,7 +1984,7 @@ impl Default for PageCache {
     }
 }
 
-type ModuleRequests = std::sync::Arc<std::sync::OnceLock<Vec<(String, Option<String>)>>>;
+type ModuleRequests = std::sync::Arc<std::sync::OnceLock<trust_js::ModuleInspection>>;
 
 struct CachedFetch {
     future: SharedFetch,
@@ -2624,11 +2624,11 @@ impl PageCache {
         )
     }
 
-    pub(crate) fn module_requests(&self, url: &Url, body: &[u8]) -> Vec<(String, Option<String>)> {
+    pub(crate) fn module_inspection(&self, url: &Url, body: &[u8]) -> trust_js::ModuleInspection {
         let Some(slot) = self.module_request_slot(url, body) else {
-            return crate::js::module_requests(body);
+            return crate::js::module_inspection(body);
         };
-        slot.get_or_init(|| crate::js::module_requests(body))
+        slot.get_or_init(|| crate::js::module_inspection(body))
             .clone()
     }
 
@@ -8102,7 +8102,7 @@ pub(crate) fn prefetch_parser_scripts(
                         && module_script_response_allowed(response.status, &response.content_type)
                         && let Some(slot) = cache.module_request_slot(&url, &response.body)
                     {
-                        slot.get_or_init(|| crate::js::module_requests(&response.body));
+                        slot.get_or_init(|| crate::js::module_inspection(&response.body));
                     }
                 });
             }
@@ -13819,14 +13819,17 @@ mod tests {
                     let slot = cache.module_request_slot(&url, &response.body).unwrap();
                     slot.get_or_init(|| {
                         winners.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        crate::js::module_requests(&response.body)
+                        crate::js::module_inspection(&response.body)
                     });
                 });
             }
         });
         assert_eq!(winners.load(std::sync::atomic::Ordering::Relaxed), 1);
         for _ in 0..3 {
-            assert_eq!(cache.module_requests(&url, body), [("pkg".into(), None)]);
+            assert_eq!(
+                cache.module_inspection(&url, body).requests,
+                [("pkg".into(), None)]
+            );
             let response = PageCache::block_on_fetch(None, cache.peek(&url).unwrap()).unwrap();
             assert_eq!(response.body, body, "required consumers retain the source");
         }
@@ -13848,7 +13851,7 @@ mod tests {
             "a new response needs discovery"
         );
         assert_eq!(
-            cache.module_requests(&url, second),
+            cache.module_inspection(&url, second).requests,
             [("./new".into(), None)]
         );
         cache.cancel();
@@ -15821,11 +15824,11 @@ mod tests {
                 .get(module.as_str())
                 .and_then(|entry| entry.module_requests.as_ref()?.get())
                 .cloned();
-            if let Some(requests) = parsed
+            if let Some(inspection) = parsed
                 && let SpeculativeTimings::Held(held) = &*cache.speculative_timings.lock().unwrap()
                 && held.len() >= 3
             {
-                assert_eq!(requests, [("./d.js".to_string(), None)]);
+                assert_eq!(inspection.requests, [("./d.js".to_string(), None)]);
                 break;
             }
             assert!(

@@ -16,7 +16,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use url::Url;
 
-type Requests = Vec<(String, Option<String>)>;
 type Key = (Url, Option<String>);
 
 pub(super) type Completion = Option<Box<Result<Prepared, ModuleFailure>>>;
@@ -184,7 +183,7 @@ impl DynamicRequest {
             let integrity = map.integrity(&url).to_owned();
             (url, integrity)
         };
-        if kind.is_some_and(|k| !matches!(k, "json" | "css" | "text")) {
+        if !loader.policy.allows_type(kind) {
             return Err(ModuleFailure::Resolve);
         }
         let started = loader.start(Request {
@@ -349,11 +348,11 @@ impl Loader {
     }
 
     pub(super) async fn external(self, base: &Url, bytes: &[u8]) -> Completion {
-        let requests = self.network.cache.module_requests(base, bytes);
-        if requests.is_empty() {
+        let inspection = self.network.cache.module_inspection(base, bytes);
+        if inspection.requests.is_empty() {
             return None;
         }
-        Pending::new(self, base, requests).finish().await
+        Pending::new(self, base, inspection).finish().await
     }
 }
 
@@ -370,23 +369,23 @@ impl Work {
         policy: &Fetch,
         map: &crate::import_maps::Handle,
         base: &Url,
-        requests: Requests,
+        inspection: trust_js::ModuleInspection,
     ) -> Result<(), ModuleFailure> {
-        if requests.is_empty() {
+        if inspection.requests.is_empty() {
             return Ok(());
         }
         // Validate the whole list before sending any request from this
         // module. Do not hold the map over I/O or calls into JavaScript.
         let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
         let resolved = self.prepared.urls.entry(base.to_string()).or_default();
-        for (specifier, kind) in requests {
+        for (index, (specifier, kind)) in inspection.requests.into_iter().enumerate() {
+            if inspection.first_unsupported_attribute == Some(index) {
+                return Err(ModuleFailure::Attribute);
+            }
             let url = map
                 .resolve(&specifier, base)
                 .ok_or(ModuleFailure::Resolve)?;
-            if kind
-                .as_deref()
-                .is_some_and(|t| !matches!(t, "json" | "text" | "css"))
-            {
+            if !policy.allows_type(kind.as_deref()) {
                 return Err(ModuleFailure::Resolve);
             }
             resolved.insert(specifier, url.clone());
@@ -426,7 +425,10 @@ impl Work {
                     &policy,
                     &loader.map,
                     base,
-                    loader.network.cache.module_requests(&key.0, &response.body),
+                    loader
+                        .network
+                        .cache
+                        .module_inspection(&key.0, &response.body),
                 )?;
             }
             self.prepared.responses.insert(key, response);
@@ -441,10 +443,10 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    fn new(loader: Loader, base: &Url, requests: Requests) -> Self {
+    fn new(loader: Loader, base: &Url, inspection: trust_js::ModuleInspection) -> Self {
         let mut work = Work::default();
         let work = work
-            .resolve_all(&loader.policy, &loader.map, base, requests)
+            .resolve_all(&loader.policy, &loader.map, base, inspection)
             .map(|()| work);
         Self { loader, work }
     }
@@ -484,14 +486,14 @@ impl Pending {
                 .script_line(node)
                 .saturating_sub(1)
         };
-        let requests = ctx.prepare_module_requests_at(&key, name, source, line);
-        if requests.is_empty() {
+        let inspection = ctx.prepare_module_inspection_at(&key, name, source, line);
+        if inspection.requests.is_empty() {
             return None;
         }
         Some(Self::new(
             Loader::new(ctx, context, options)?,
             &base,
-            requests,
+            inspection,
         ))
     }
 
