@@ -393,6 +393,9 @@ pub(crate) struct WebRequestOptions {
     /// an enforcing parent. Keep ordinary subresource requests small.
     pub container: Option<Box<cross_origin::Container>>,
     pub(crate) omit_no_cors_credentials: bool,
+    /// Fetch #concept-request-tainted-origin. Both non-same-origin
+    /// redirect-taint values serialize the request origin as "null".
+    pub(crate) redirect_tainted: bool,
 }
 
 /// A browser consumption choice, separate from Fetch's request mode and
@@ -447,6 +450,7 @@ impl Default for WebRequestOptions {
             reporter: None,
             container: None,
             omit_no_cors_credentials: false,
+            redirect_tainted: false,
         }
     }
 }
@@ -667,6 +671,50 @@ pub(crate) struct FetchMetadata {
 }
 
 impl Request {
+    fn origin_client(&self) -> Option<&Url> {
+        self.fetch_policy
+            .as_ref()
+            .map(|policy| &policy.origin)
+            .or_else(|| {
+                self.cookie_context
+                    .as_ref()
+                    .and_then(|context| context.client.as_ref())
+            })
+            .or(self.timing_client.as_ref())
+    }
+
+    fn serialized_origin(&self) -> String {
+        self.origin_client()
+            .filter(|_| !self.web.redirect_tainted)
+            .map_or_else(
+                || "null".into(),
+                |client| client.origin().ascii_serialization(),
+            )
+    }
+
+    /// Fetch #http-redirect-fetch recurses into main fetch with the
+    /// original URL list. Retain its origin taint in constant time, even
+    /// when the next URL is back at the request origin.
+    fn follow_redirect(&mut self, target: Url) {
+        if !same_origin(&self.url, &target) {
+            if self
+                .origin_client()
+                .is_some_and(|client| !same_origin(client, &self.url))
+            {
+                self.web.redirect_tainted = true;
+            }
+            // Fetch §4.5 removes CORS non-wildcard request headers
+            // as soon as a redirect crosses origin.
+            self.headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+        }
+        self.url = target;
+    }
+
+    fn basic_response_for(&self, client: &Url) -> bool {
+        !self.web.redirect_tainted && same_origin(client, &self.url)
+    }
+
     /// Fetch #concept-request-destination. Only the wire-level
     /// Sec-Fetch-Dest field uses the token "empty" for an empty string.
     fn destination(&self) -> &'static str {
@@ -3179,7 +3227,12 @@ async fn fetch_cors_with_preflight(
             referrer_policy: request.referrer_policy,
             redirect: RedirectMode::Error,
             service_worker: None,
-            web: Default::default(),
+            // Fetch #cors-preflight-fetch-0 clones the URL list. Keep
+            // the same serialized origin and never regain cookies.
+            web: WebRequestOptions {
+                redirect_tainted: request.web.redirect_tainted,
+                ..Default::default()
+            },
             fetch_policy: Some(FetchPolicy {
                 origin: policy.origin.clone(),
                 mode: RequestMode::Cors,
@@ -3252,7 +3305,7 @@ impl PreflightKey {
                 .and_then(|context| context.top_level_site.clone())
                 .or_else(|| cookie_site(&policy.origin)),
             // #byte-serializing-a-request-origin
-            origin: policy.origin.origin().ascii_serialization(),
+            origin: request.serialized_origin(),
             url: request.url.to_string(),
             credentials: policy.credentials == CredentialsMode::Include,
         })
@@ -3565,11 +3618,7 @@ fn validate_cors_preflight(
         .fetch_policy
         .as_ref()
         .is_some_and(|policy| policy.credentials == CredentialsMode::Include);
-    let origin = request
-        .fetch_policy
-        .as_ref()
-        .map(|policy| policy.origin.origin().ascii_serialization())
-        .unwrap_or_default();
+    let origin = request.serialized_origin();
     let allowed_origin = header("access-control-allow-origin").unwrap_or_default();
     let allowed_origin = allowed_origin.trim();
     if allowed_origin != origin && !(allowed_origin == "*" && !credentials) {
@@ -3627,11 +3676,7 @@ fn validate_cors_preflight(
 
 async fn fetch_preflight(request: &Request) -> Result<Response, TimedFetchError> {
     let start = crate::performance::now_ms();
-    let origin = request_origin_header(
-        request,
-        Default::default(),
-        std::slice::from_ref(&request.url),
-    );
+    let origin = request_origin_header(request, Default::default());
     let response = tokio::time::timeout(FETCH_TIMEOUT, fetch_once(request, origin.as_deref()))
         .await
         .map_err(|_| TimedFetchError::network(String::from("timed out"), start))?
@@ -3772,7 +3817,7 @@ async fn fetch_redirecting_inner(
         {
             return Err(String::from("same-origin fetch crossed origins").into());
         }
-        let origin = request_origin_header(&request, policy, &url_list);
+        let origin = request_origin_header(&request, policy);
         let service_response = crate::trust_js_backend::service_worker_fetch::intercept(&request)
             .await
             .map_err(|error| TimedFetchError::network(error, navigation_start))?;
@@ -3821,7 +3866,7 @@ async fn fetch_redirecting_inner(
             }
             if let Some(fetch_policy) = &request.fetch_policy
                 && fetch_policy.mode == RequestMode::Cors
-                && !same_origin(&fetch_policy.origin, &request.url)
+                && !request.basic_response_for(&fetch_policy.origin)
                 && (cors_preflight_required(&request) || request.use_cors_preflight)
                 && let Err(error) = fetch_cors_with_preflight(&request, fetch_policy).await
             {
@@ -4176,13 +4221,6 @@ async fn fetch_redirecting_inner(
         if top_level {
             opener_redirects.push(opener::Policy::for_response(&response));
         }
-        if !same_origin(&request.url, &target) {
-            // Fetch §4.5 step 13 removes CORS non-wildcard request headers,
-            // including Authorization, as soon as a redirect crosses origin.
-            request
-                .headers
-                .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
-        }
         update_navigation_metadata_for_redirect(&mut request, &target);
         if let Some(updated) =
             crate::referrer_policy::ReferrerPolicy::from_headers(&response.headers)
@@ -4230,7 +4268,7 @@ async fn fetch_redirecting_inner(
         redirect_end = crate::performance::now_ms();
         url_list.push(target.clone());
         request.web.cache_access.clear_admission();
-        request.url = target;
+        request.follow_redirect(target);
         if mode == "navigate"
             && let Some(context) = &navigation_context
         {
@@ -4249,11 +4287,7 @@ async fn fetch_redirecting_inner(
 /// therefore retain their existing presentation behavior.
 #[cfg(test)]
 fn enforce_fetch_policy(request: &Request, response: Response) -> Result<Response, String> {
-    let origin = request_origin_header(
-        request,
-        Default::default(),
-        std::slice::from_ref(&request.url),
-    );
+    let origin = request_origin_header(request, Default::default());
     enforce_fetch_policy_for_redirect_chain(request, response, origin.as_deref(), false)
 }
 
@@ -4413,7 +4447,7 @@ fn credentials_included(request: &Request) -> bool {
     };
     match policy.credentials {
         CredentialsMode::Include => true,
-        CredentialsMode::SameOrigin => same_origin(&policy.origin, &request.url),
+        CredentialsMode::SameOrigin => request.basic_response_for(&policy.origin),
         CredentialsMode::Omit => false,
     }
 }
@@ -6242,20 +6276,9 @@ pub(crate) fn download_referrer(source: &Url, target: &Url) -> Option<String> {
 fn request_origin_header(
     request: &Request,
     referrer_policy: crate::referrer_policy::ReferrerPolicy,
-    url_list: &[Url],
 ) -> Option<String> {
     use crate::referrer_policy::ReferrerPolicy;
-    let client = request
-        .fetch_policy
-        .as_ref()
-        .map(|policy| &policy.origin)
-        .or_else(|| {
-            request
-                .cookie_context
-                .as_ref()
-                .and_then(|context| context.client.as_ref())
-        })
-        .or(request.timing_client.as_ref());
+    let client = request.origin_client();
     let mode = request.fetch_policy.as_ref().map_or_else(
         || {
             request
@@ -6264,20 +6287,12 @@ fn request_origin_header(
         },
         |policy| policy.mode.as_str(),
     );
-    let cors_response = mode == "cors"
-        && client.is_some_and(|client| url_list.iter().any(|url| !same_origin(client, url)));
+    let cors_response =
+        mode == "cors" && client.is_some_and(|client| !request.basic_response_for(client));
     if !cors_response && matches!(request.method.as_str(), "GET" | "HEAD") {
         return None;
     }
-    let tainted = client.is_none_or(|client| {
-        url_list
-            .windows(2)
-            .any(|hop| !same_origin(&hop[0], &hop[1]) && !same_origin(client, &hop[0]))
-    });
-    let mut serialized = client.filter(|_| !tainted).map_or_else(
-        || String::from("null"),
-        |client| client.origin().ascii_serialization(),
-    );
+    let mut serialized = request.serialized_origin();
     if mode != "cors" {
         let hidden = match referrer_policy {
             ReferrerPolicy::NoReferrer => true,
@@ -15095,21 +15110,23 @@ mod tests {
                 .headers
                 .push(("Origin".into(), "https://forged.example".into()));
             assert_eq!(
-                request_origin_header(&request, policy, std::slice::from_ref(&request.url))
-                    .as_deref(),
+                request_origin_header(&request, policy).as_deref(),
                 expected,
                 "{method} {mode:?} {target} {policy:?}"
             );
         }
         let a = Url::parse("https://app.example/").unwrap();
         let b = Url::parse("https://other.example/").unwrap();
-        let request = scripted_request(a.as_str(), RequestMode::Cors, CredentialsMode::SameOrigin);
+        let mut request =
+            scripted_request(a.as_str(), RequestMode::Cors, CredentialsMode::SameOrigin);
+        request.follow_redirect(b);
         assert_eq!(
-            request_origin_header(&request, Origin, &[a.clone(), b.clone()]).as_deref(),
+            request_origin_header(&request, Origin).as_deref(),
             Some("https://app.example")
         );
+        request.follow_redirect(a.clone());
         assert_eq!(
-            request_origin_header(&request, Origin, &[a.clone(), b, a.clone()]).as_deref(),
+            request_origin_header(&request, Origin).as_deref(),
             Some("null")
         );
         let returned = policy_response(a.as_str(), 200, &[("access-control-allow-origin", "null")]);
@@ -15130,14 +15147,12 @@ mod tests {
         navigation.method = "POST".into();
         navigation.cookie_context = Some(CookieContext::subresource(&a));
         assert_eq!(
-            request_origin_header(&navigation, Origin, std::slice::from_ref(&navigation.url))
-                .as_deref(),
+            request_origin_header(&navigation, Origin).as_deref(),
             Some("https://app.example")
         );
         navigation.cookie_context = None;
         assert_eq!(
-            request_origin_header(&navigation, Origin, std::slice::from_ref(&navigation.url))
-                .as_deref(),
+            request_origin_header(&navigation, Origin).as_deref(),
             Some("null")
         );
     }
@@ -24432,37 +24447,129 @@ customElements.define('lit-counter', LitCounter);
         );
     }
 
+    async fn serve_and_record(
+        listener: tokio::net::TcpListener,
+        replies: Vec<String>,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        for reply in replies {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 1024];
+            while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buffer).await.unwrap();
+                assert_ne!(n, 0);
+                bytes.extend_from_slice(&buffer[..n]);
+            }
+            requests
+                .lock()
+                .unwrap()
+                .push(String::from_utf8(bytes).unwrap());
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    }
+
+    // Fetch #http-network-or-cache-fetch, #cors-preflight-fetch-0.
+    // A redirect from another origin back to the client still goes through
+    // CORS. Both the preflight and the GET carry the serialized origin "null".
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn cors_return_to_client_keeps_the_redirect_taint_for_credentials_and_preflight() {
+        let _guard = COOKIE_TEST_LOCK.lock().unwrap();
+        set_cookies_enabled(true);
+        for credentials in [CredentialsMode::SameOrigin, CredentialsMode::Include] {
+            let client = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", client.local_addr().unwrap());
+            let first = format!("http://{}/redirect", remote.local_addr().unwrap());
+            let path = format!("/return-{}", client.local_addr().unwrap().port());
+            let target = format!("{origin}{path}");
+            let mut direct = scripted_request(&target, RequestMode::Cors, credentials);
+            direct.fetch_policy.as_mut().unwrap().origin = Url::parse(&origin).unwrap();
+            direct.cookie_context = Some(CookieContext::subresource(&direct.url));
+            response_cookie(&direct, &format!("returned=initial; Path={path}"));
+            assert!(request_cookies(&direct).contains("returned=initial"));
+            let mut request = direct.clone();
+            request.url = Url::parse(&first).unwrap();
+            request.headers.push(("X-Check".into(), "yes".into()));
+
+            let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let headers = |allow: &str| {
+                format!(
+                    "Access-Control-Allow-Origin: {allow}\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Allow-Headers: x-check\r\nAccess-Control-Max-Age: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            };
+            let redirect = tokio::spawn(serve_and_record(
+                remote,
+                vec![
+                    format!("HTTP/1.1 200 OK\r\n{}", headers(&origin)),
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {target}\r\n{}",
+                        headers(&origin)
+                    ),
+                ],
+                records.clone(),
+            ));
+            let returned = tokio::spawn(serve_and_record(
+                client,
+                vec![
+                    format!("HTTP/1.1 200 OK\r\n{}", headers("null")),
+                    format!(
+                        "HTTP/1.1 200 OK\r\nSet-Cookie: returned=changed; Path={path}\r\n{}",
+                        headers("null")
+                    ),
+                ],
+                records.clone(),
+            ));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                assert_eq!(fetch_script(&request).await.unwrap().status, 200);
+                redirect.await.unwrap();
+                returned.await.unwrap();
+            })
+            .await
+            .unwrap();
+
+            let records = records.lock().unwrap();
+            assert_eq!(records.len(), 4);
+            for (i, raw) in records.iter().enumerate() {
+                let allowed = if i < 2 { &origin } else { "null" };
+                let headers = raw.to_ascii_lowercase();
+                assert!(
+                    headers.contains(&format!("\r\norigin: {allowed}\r\n")),
+                    "{raw}"
+                );
+                assert!(headers.starts_with(if i % 2 == 0 { "options " } else { "get " }));
+                assert_eq!(
+                    headers.contains("returned=initial"),
+                    i == 3 && credentials == CredentialsMode::Include,
+                    "{raw}"
+                );
+            }
+            let expected = if credentials == CredentialsMode::Include {
+                "changed"
+            } else {
+                "initial"
+            };
+            assert!(request_cookies(&direct).contains(&format!("returned={expected}")));
+            response_cookie(&direct, &format!("returned=; Path={path}; Max-Age=0"));
+            request.follow_redirect(direct.url.clone());
+            let mut cache = PREFLIGHT_CACHE.lock().unwrap();
+            assert!(cache.header_match(&request, "x-check"));
+            assert!(!cache.header_match(&direct, "x-check"));
+            cache.clear_for(&request);
+        }
+    }
+
     #[tokio::test]
     async fn fetch_metadata_preserves_redirect_taint_and_final_referrer() {
         use std::sync::Arc;
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let a_url = format!("http://127.0.0.1:{}", a.local_addr().unwrap().port());
         let b_url = format!("http://127.0.0.1:{}", b.local_addr().unwrap().port());
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        async fn serve(
-            listener: tokio::net::TcpListener,
-            replies: Vec<String>,
-            requests: Arc<std::sync::Mutex<Vec<String>>>,
-        ) {
-            for reply in replies {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                let mut buffer = [0; 1024];
-                while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
-                    let n = stream.read(&mut buffer).await.unwrap();
-                    assert_ne!(n, 0);
-                    bytes.extend_from_slice(&buffer[..n]);
-                }
-                requests
-                    .lock()
-                    .unwrap()
-                    .push(String::from_utf8(bytes).unwrap());
-                stream.write_all(reply.as_bytes()).await.unwrap();
-            }
-        }
-        let a_job = tokio::spawn(serve(
+        let a_job = tokio::spawn(serve_and_record(
             a,
             vec![
                 format!(
@@ -24472,7 +24579,7 @@ customElements.define('lit-counter', LitCounter);
             ],
             requests.clone(),
         ));
-        let b_job = tokio::spawn(serve(
+        let b_job = tokio::spawn(serve_and_record(
             b,
             vec![format!(
                 "HTTP/1.1 302 Found\r\nLocation: {a_url}/final\r\nReferrer-Policy: origin, no-referrer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
