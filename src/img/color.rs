@@ -820,15 +820,54 @@ fn lookup(table: &[f32], x: f32) -> f32 {
     table[index] + (table[index + 1] - table[index]) * fraction
 }
 
+/// The same H.273 primaries and chromatic adaptation apply to SDR and
+/// HDR display light. Keep values outside the sRGB gamut until projection
+/// into the destination space.
+fn display_matrix(primaries: u8) -> Option<([[f32; 3]; 3], [f32; 3])> {
+    let primaries = if primaries == 2 { 1 } else { primaries };
+    let source = h273_primaries(primaries)?;
+    let srgb = h273_primaries(1)?;
+    let source_to_xyz = rgb_to_xyz(source)?;
+    let xyz_to_srgb = invert(rgb_to_xyz(srgb)?)?;
+    let adapt = bradford([source[6], source[7]], [srgb[6], srgb[7]])?;
+    let to_srgb = multiply(xyz_to_srgb, multiply(adapt, source_to_xyz));
+    Some((
+        to_srgb.map(|row| row.map(|v| v as f32)),
+        source_to_xyz[1].map(|v| v as f32),
+    ))
+}
+
+/// HTML #dom-createImageBitmap's default conversion of video frames.
+/// ITU-T H.273 (2024) §8.2 Note 1 recommends the display EOTF in
+/// ITU-R BT.1886 Annex 1 for these four opto-electronic transfer codes.
+/// Relative to the canvas's black (0) and white (1), a=1 and b=0.
+pub(crate) struct SdrVideo {
+    matrix: [[f32; 3]; 3],
+    eotf: &'static [f32],
+}
+impl SdrVideo {
+    pub(crate) fn new(primaries: u8, transfer: u8) -> Option<Self> {
+        if !matches!(transfer, 1 | 6 | 14 | 15) {
+            return None;
+        }
+        static EOTF: std::sync::LazyLock<Box<[f32]>> =
+            std::sync::LazyLock::new(|| sample_table(|v| v.powf(2.4)));
+        let (matrix, _) = display_matrix(primaries)?;
+        Some(Self {
+            matrix,
+            eotf: &EOTF,
+        })
+    }
+
+    pub(crate) fn linear_rgb(&self, signal: [f32; 3]) -> [f32; 3] {
+        let [r, g, b] = signal.map(|c| lookup(self.eotf, c));
+        self.matrix.map(|row| row[0] * r + row[1] * g + row[2] * b)
+    }
+}
+
 impl Hdr {
     fn new(primaries: u8, transfer: u8, full_range: bool, peak: Option<f32>) -> Option<Self> {
-        let primaries = if primaries == 2 { 1 } else { primaries };
-        let source = h273_primaries(primaries)?;
-        let srgb = h273_primaries(1)?;
-        let source_to_xyz = rgb_to_xyz(source)?;
-        let xyz_to_srgb = invert(rgb_to_xyz(srgb)?)?;
-        let adapt = bradford([source[6], source[7]], [srgb[6], srgb[7]])?;
-        let to_srgb = multiply(xyz_to_srgb, multiply(adapt, source_to_xyz));
+        let (to_srgb, luminance) = display_matrix(primaries)?;
         let hlg = transfer == 18;
         // ITU-R BT.2100: HLG's nominal display peak is 1000 cd/m²; PQ can
         // reach 10 000 cd/m² unless the image declares its own peak.
@@ -836,8 +875,8 @@ impl Hdr {
         Some(Self {
             hlg,
             full_range,
-            to_srgb: to_srgb.map(|row| row.map(|v| v as f32)),
-            luminance: source_to_xyz[1].map(|v| v as f32),
+            to_srgb,
+            luminance,
             peak: (peak / HDR_REFERENCE_WHITE).max(1.0),
             signal: if hlg {
                 sample_table(hlg_inverse_oetf)

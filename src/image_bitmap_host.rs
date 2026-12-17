@@ -128,7 +128,12 @@ pub(super) fn video(
     }
     // H.273 (2024) §§8.1-8.3. The Y'CbCr matrix already expands the
     // quantization range, so the RGB input to the transfer curve is full.
-    let cms = if raw {
+    let display = if raw {
+        None
+    } else {
+        crate::img::color::SdrVideo::new(frame.color.primaries, frame.color.transfer)
+    };
+    let cms = if raw || display.is_some() {
         None
     } else {
         conversion(&Tag::Cicp {
@@ -138,7 +143,26 @@ pub(super) fn video(
             peak: None,
         })
     };
-    let mut source = if frame.bit_depth == 8 && cms.is_none() {
+    let mut source = if let Some(display) = display {
+        let format = Format::new(1, true);
+        let mut bytes = vec![0; format.len(w, h)?];
+        let matrix = frame.rgb_rows();
+        for (y, row) in bytes.chunks_exact_mut(w as usize * 8).enumerate() {
+            for (x, pixel) in row.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let (l, u, v) = frame.sample(x, y);
+                let rgb = matrix.map(|[a, b, c, d]| l as f32 * a + u as f32 * b + v as f32 * c + d);
+                let [r, g, b] = display.linear_rgb(rgb);
+                format.store(pixel, [r, g, b, 1.]);
+            }
+        }
+        Pixels {
+            width: w,
+            height: h,
+            bytes,
+            format,
+            pre: true,
+        }
+    } else if frame.bit_depth == 8 && cms.is_none() {
         let (rgba, _, _) = frame.to_rgba(1)?;
         Pixels {
             width: w,
@@ -738,6 +762,54 @@ mod tests {
         assert!(!cache.prepare(&invalid));
         assert_eq!(cache.known_result(&invalid), Some(false));
         assert_eq!(cache.0.lock().unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn video_bitmap_uses_display_light_for_standard_dynamic_range() {
+        use crate::media::{
+            frame::{Layout, Plane, VideoFrame},
+            track::ColorInfo,
+        };
+        let mut frame = VideoFrame {
+            width: 4,
+            height: 1,
+            display_width: 4,
+            display_height: 1,
+            pts: 0,
+            duration: 1,
+            bit_depth: 8,
+            layout: Layout::Planar {
+                chroma_shift: (1, 1),
+            },
+            color: ColorInfo {
+                matrix: 6,
+                transfer: 6,
+                primaries: 6,
+                full_range: false,
+            },
+            planes: vec![
+                Plane::u8(vec![16, 25, 126, 235], 4, 4, 1),
+                Plane::u8(vec![128; 2], 2, 2, 1),
+                Plane::u8(vec![128; 2], 2, 2, 1),
+            ],
+        };
+        for transfer in [1, 6, 14, 15] {
+            frame.color.transfer = transfer;
+            let image = video(&frame, false).unwrap();
+            let raw = video(&frame, true).unwrap();
+            for (i, y) in [16., 25., 126., 235.].into_iter().enumerate() {
+                let v: f32 = (y - 16.) / 219.;
+                let linear = Format::new(1, true).premul_from(image.format.space, image.at(i));
+                for component in &linear[..3] {
+                    assert!((v.powf(2.4) - component).abs() < 0.0004, "{i}: {linear:?}");
+                }
+                assert!((raw.at(i)[0] - v).abs() <= 1. / 255.);
+            }
+        }
+        frame.color.transfer = 13;
+        let srgb = video(&frame, false).unwrap();
+        let encoded = Format::default().premul_from(srgb.format.space, srgb.at(2));
+        assert!((encoded[0] - 110. / 219.).abs() < 0.01);
     }
 
     #[test]
