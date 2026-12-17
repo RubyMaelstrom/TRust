@@ -6906,7 +6906,7 @@ impl Dom {
         &self,
         context: NodeId,
         fragment: &str,
-        precision_box: Option<crate::render::CssRect>,
+        bbox: crate::render::CssRect,
     ) -> Option<(crate::canvas_filter::Resolved, bool)> {
         const SVG: &str = "http://www.w3.org/2000/svg";
         if fragment.is_empty()
@@ -6929,10 +6929,11 @@ impl Dom {
             return None;
         }
         let sensitive = self.canvas_filter_sensitive(target, document);
-        // Native filter graphs preserve half-float samples. Template and
-        // image references still need the outer SVG's resource dictionary.
-        if let Some(bbox) = precision_box
-            && self.attr(target, "href").is_none()
+        // SVG 2 #VisibilityControl: display:none on a referring
+        // element's SVG ancestor does not suppress the referenced
+        // filter. Build it from the DOM in every canvas color space.
+        // Template and image references need the outer dictionary.
+        if self.attr(target, "href").is_none()
             && !self
                 .descendants(target)
                 .into_iter()

@@ -210,7 +210,7 @@ impl<'a> Environment<'a> {
         &self,
         filter: &crate::canvas_filter::Filter,
         base: &url::Url,
-        precision_box: Option<crate::render::CssRect>,
+        canvas_box: crate::render::CssRect,
     ) -> Option<crate::canvas_filter::Chain> {
         use crate::canvas_filter::{Resolved, Step};
         let mut chain = Vec::with_capacity(filter.steps.len());
@@ -234,7 +234,7 @@ impl<'a> Environment<'a> {
                     let (resolved, protected) = match external {
                         None => {
                             self.dom
-                                .canvas_svg_filter(self.document?, &fragment, precision_box)?
+                                .canvas_svg_filter(self.document?, &fragment, canvas_box)?
                         }
                         // A filter in an external resource document, loaded
                         // as for CSS references (`dom::svg_external`); the
@@ -249,7 +249,7 @@ impl<'a> Environment<'a> {
                             document.dom.canvas_svg_filter(
                                 document.dom.document(),
                                 &fragment,
-                                precision_box,
+                                canvas_box,
                             )?
                         }
                     };
@@ -1135,9 +1135,7 @@ fn context_op<'s>(
             environment.filter_chain(
                 filter,
                 base,
-                (canvas.format.half || canvas.format.space != 0).then(|| {
-                    crate::render::CssRect::new(0., 0., canvas.width as f32, canvas.height as f32)
-                }),
+                crate::render::CssRect::new(0., 0., canvas.width as f32, canvas.height as f32),
             )
         });
     }

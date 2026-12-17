@@ -1918,7 +1918,7 @@ impl Canvas {
         if self.format.half
             || source.format.half
             || self.format.space != source.format.space
-            || (self.format.space != 0 && self.filter_chain.is_some())
+            || self.use_filter_graph()
         {
             if let Some(mut raster) = self.raster() {
                 raster.image(source, transform, rect);

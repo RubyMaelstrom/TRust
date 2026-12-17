@@ -23,9 +23,23 @@ fn mask_paint() -> sk::Paint<'static> {
 }
 
 impl Canvas {
+    pub(super) fn use_filter_graph(&self) -> bool {
+        self.filter_chain.as_ref().is_some_and(|chain| {
+            self.format.space != 0
+                || chain.steps.iter().any(|step| {
+                    matches!(
+                        step,
+                        crate::canvas_filter::Resolved::Function(crate::render::CssFilter::Graph(
+                            _
+                        ))
+                    )
+                })
+        })
+    }
+
     pub(super) fn precision_source(&self, stroke: bool) -> bool {
         self.format.half
-            || (self.format.space != 0 && self.filter_chain.is_some())
+            || self.use_filter_graph()
             || self.state.patterns[usize::from(stroke)]
                 .as_ref()
                 .is_some_and(|p| p.image.format.space != self.format.space || p.image.format.half)

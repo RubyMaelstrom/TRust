@@ -137,6 +137,13 @@
         denied(read, "mixed currentColor");
         g.reset(); read();
     }
+    holder.innerHTML = '<svg style="display:none"><filter id="hidden" color-interpolation-filters="sRGB">'
+        + '<feFlood flood-color="lime"/></filter></svg>';
+    check(near(fill("url(#hidden)"), [0,255,0,255]),"indirect filter in hidden SVG");
+    holder.innerHTML = '<svg><filter id="opaque"><feImage href="https://other.invalid/test.png"/></filter></svg>';
+    check(holder.querySelector("feimage") === null && holder.querySelector("feImage") !== null,"case-sensitive SVG selector");
+    ctx.filter = "url(#opaque)"; ctx.fillRect(0,0,10,10);
+    denied(()=>px(1,1), "cross-origin filter image");
     // OffscreenCanvas contexts filter too.
     const offscreen = new OffscreenCanvas(4, 4).getContext("2d");
     offscreen.filter = "invert(1)"; offscreen.fillStyle = "red"; offscreen.fillRect(0, 0, 4, 4);
