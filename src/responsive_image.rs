@@ -75,8 +75,23 @@ pub fn select(
     viewport: Viewport,
     device_pixel_ratio: f32,
 ) -> Option<SelectedImage> {
+    select_for_request(dom, img, page_url, viewport, device_pixel_ratio)
+        .ok()
+        .flatten()
+}
+
+/// HTML #updating-the-image-data distinguishes an empty source set
+/// (Ok(None)) from a selected string which fails URL parsing. Only the
+/// latter must become currentSrc verbatim in the queued error task.
+pub(crate) fn select_for_request(
+    dom: &Dom,
+    img: NodeId,
+    page_url: &Url,
+    viewport: Viewport,
+    device_pixel_ratio: f32,
+) -> Result<Option<SelectedImage>, String> {
     let base = dom.resource_base_url(img, page_url);
-    select_at_base(
+    select_candidate(
         dom,
         img,
         &base,
@@ -96,27 +111,47 @@ pub(crate) fn select_at_base(
     viewport: Viewport,
     device_pixel_ratio: f32,
 ) -> Option<SelectedImage> {
+    select_candidate(dom, img, base, encoding, viewport, device_pixel_ratio)
+        .ok()
+        .flatten()
+}
+
+fn select_candidate(
+    dom: &Dom,
+    img: NodeId,
+    base: &Url,
+    encoding: &'static encoding_rs::Encoding,
+    viewport: Viewport,
+    device_pixel_ratio: f32,
+) -> Result<Option<SelectedImage>, String> {
+    let resolve = |raw: &str, density, dimension_source| {
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        // HTML #resolve-a-url with this Document's encoding. Leave
+        // whitespace processing to URL #concept-basic-url-parser.
+        let text = crate::dom::display_text(raw);
+        let url = crate::form_encoding::encoding_parse_url(&text, Some(base), encoding)
+            .map_err(|_| raw.to_owned())?;
+        Ok(Some(SelectedImage {
+            source: url.into(),
+            density,
+            dimension_source,
+        }))
+    };
     // SVG 2 #ImageElementHrefAttribute and #processingURL-fetch.
     // SVG image has one URL, without HTML's source sets and sizes.
     if dom.tag_name(img) == Some("image") && dom.is_image_element(img) {
-        return Some(SelectedImage {
-            source: resolve_url(base, dom.image_source_attribute(img)?, encoding)?,
-            density: 1.,
-            dimension_source: img,
-        });
+        return resolve(dom.image_source_attribute(img).unwrap_or_default(), 1., img);
     }
     if !matches!(dom.tag_name(img), Some("img" | "link")) {
-        return None;
+        return Ok(None);
     }
     // HTML #create-a-source-set/#normalise-the-source-densities.
     // With only src, sizes cannot affect the single 1x candidate. Avoid
     // building a list or resolving viewport lengths on this common path.
     if dom.tag_name(img) == Some("img") && !uses_srcset_or_picture(dom, img) {
-        return Some(SelectedImage {
-            source: resolve_url(base, dom.attr(img, "src")?, encoding)?,
-            density: 1.,
-            dimension_source: img,
-        });
+        return resolve(dom.attr(img, "src").unwrap_or_default(), 1., img);
     }
     let (candidates, dimension_source) = update_source_set(dom, img, viewport, device_pixel_ratio);
     let target = if device_pixel_ratio.is_finite() && device_pixel_ratio > 0.0 {
@@ -140,13 +175,10 @@ pub(crate) fn select_at_base(
             best = Some((candidate, density));
         }
     }
-    let (candidate, density) = best?;
-    let source = resolve_url(base, &candidate.url, encoding)?;
-    Some(SelectedImage {
-        source,
-        density,
-        dimension_source,
-    })
+    let Some((candidate, density)) = best else {
+        return Ok(None);
+    };
+    resolve(&candidate.url, density, dimension_source)
 }
 
 /// Whether the selected URL can be consumed by TRust's image pipeline.
@@ -715,19 +747,6 @@ fn supported_image_mime(input: &str) -> bool {
         essence.as_str(),
         "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif" | "image/svg+xml"
     )
-}
-
-fn resolve_url(base: &Url, raw: &str, encoding: &'static encoding_rs::Encoding) -> Option<String> {
-    if raw.is_empty() {
-        return None;
-    }
-    // URL #concept-basic-url-parser removes C0 controls and ASCII
-    // spaces at the ends. Other whitespace is part of the URL.
-    let raw = crate::dom::display_text(raw);
-    crate::form_encoding::encoding_parse_url(&raw, Some(base), encoding)
-        .or_else(|_| Url::parse(&raw))
-        .ok()
-        .map(|url| url.to_string())
 }
 
 #[cfg(test)]

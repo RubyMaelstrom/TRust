@@ -19053,7 +19053,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             } else {
                 const state=imageState(image);
                 if (state) {
-                    if (state.broken) throw new DOMException("Broken texture image", "InvalidStateError");
+                    if (state.request === "broken") throw new DOMException("Broken texture image", "InvalidStateError");
                     record=state.current;
                 } else return canvasAPI.textureSource(image);
             }
@@ -21238,7 +21238,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let state = imageState(image);
         if (!state) {
             state = {
-                generation: 0, current: null, partial: null, url: "", pending: false, broken: false, lazy: null,
+                generation: 0, current: null, partial: null, url: "", pending: false, lazy: null,
                 request: "unavailable", decodes: null, selecting: 0, releaseDelay: null,
             };
             imageApply(imageSet, imageSlots, [image, state]);
@@ -21265,7 +21265,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             state.releaseDelay = null;
             state.pending = false;
             state.selecting = 0;
-            state.broken = false;
             state.url = "";
             replaceImageCurrentRequest(state, "available");
             state.current = imageRecord(available);
@@ -21285,7 +21284,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (state.generation !== generation) return;
             state.selecting = 0;
             const id = nodeIds.get(image);
-            const source = __image_current_src(id);
+            const source = __image_current_src(id, environment);
             // No request is created for an inactive document. If it
             // gains a navigable, a newer update supersedes this one.
             if (source === null) {
@@ -21293,24 +21292,41 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 attachEarlyImageDecodes(image, state);
                 return;
             }
-            if (environment && (!source || source === state.url)) {
+            const invalid = typeof source !== "string";
+            if (environment && (!source || invalid || source === state.url)) {
                 state.pending = false;
                 return;
             }
-            // HTML #update-the-image-data: a null selection breaks the current
-            // request at once; a new request replaces a current request that
-            // is unavailable or broken, and otherwise waits as the pending
-            // request until it completes. Promises that waited for this
-            // update then see the current request it left.
-            if (!environment) {
-                if (!source) replaceImageCurrentRequest(state, "broken");
-                else if (!state.current) replaceImageCurrentRequest(state, "unavailable");
-                attachEarlyImageDecodes(image, state);
-            }
-            const hasSource = imageHasSource(image, id);
-            if (!state.current) state.url = source;
             const previous = state.releaseDelay;
             state.releaseDelay = null;
+            const hasSource = imageHasSource(image, id);
+            // HTML #updating-the-image-data and #abort-the-image-request.
+            // A null selection or a URL parse failure immediately forgets
+            // the pixels and dimensions. The current URL changes only in
+            // the element task, before firing the error event.
+            if (!source || invalid) {
+                state.pending = false;
+                state.current = null;
+                imageNative("adopt", id, null, true);
+                replaceImageCurrentRequest(state, "broken");
+                attachEarlyImageDecodes(image, state);
+                __queue_dom_task(function () {
+                    if (state.generation !== generation) return;
+                    state.url = invalid ? source[0] : "";
+                    if (invalid || hasSource) dispatch(image, createTrustedEvent(Event, "error"), false);
+                });
+                if (previous) previous();
+                return;
+            }
+            // An available request remains current while its replacement
+            // loads. A previously broken request is replaced immediately.
+            if (!environment) {
+                if (!state.current) {
+                    replaceImageCurrentRequest(state, "unavailable");
+                    state.url = source;
+                }
+                attachEarlyImageDecodes(image, state);
+            }
             let delayed = false;
             const release = function () {
                 if (!delayed) return;
@@ -21331,7 +21347,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                             state.current = result;
                             state.partial = null;
                             state.url = source;
-                            state.broken = !result;
                             // This request is now the current request, either
                             // all along or by "upgrade the pending request to
                             // the current request", in its final state.
@@ -21353,7 +21368,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (networking && result) complete(result);
                 else __queue_dom_task(function () { complete(result); });
             };
-            if (!source) { finish(null); if (previous) previous(); return; }
             // "Let delay load event be true if the img's lazy loading
             // attribute is in the Eager state" (scripting is enabled here).
             const lazy = !environment && willLazyLoad(image);
@@ -21463,7 +21477,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             requireElementKind(this, "HTMLImageElement");
             if (reflectedValue(this, "srcset") === null && !reflectedValue(this, "src")) return true;
             const state = imageState(this);
-            return !!state && !state.pending && !!(state.current || state.broken);
+            return !!state && !state.pending && !!(state.current || state.request === "broken");
         }
         get naturalWidth() { requireElementKind(this, "HTMLImageElement"); return imageNaturalDimension(this, 0); }
         get naturalHeight() { requireElementKind(this, "HTMLImageElement"); return imageNaturalDimension(this, 1); }

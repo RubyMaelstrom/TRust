@@ -17785,6 +17785,61 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn image_selection_forgets_unavailable_data_before_the_error_task() {
+            // HTML #updating-the-image-data / #abort-the-image-request:
+            // current request, current URL, and error event change in
+            // distinct steps, including when the URL parser fails.
+            let mut env = PageEnv::bare("https://example.test/doc");
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><button>keep</button><output id=result></output>
+            <script>
+            (async()=>{
+                const good='data:image/svg+xml,'+encodeURIComponent(
+                    '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="8"/>');
+                const g=document.createElement('canvas').getContext('2d');
+                const outcomes=[];
+                const check=(ok,message)=>{if(!ok)throw Error(message)};
+                for(const kind of ['empty','missing','malformed','srcset']) {
+                    const image=new Image();
+                    await new Promise((resolve,reject)=>{
+                        image.onload=resolve; image.onerror=reject; image.src=good;
+                    });
+                    let errors=0;
+                    const event=new Promise(resolve=>image.onerror=()=>{errors++;resolve()});
+                    if(kind==='missing')image.removeAttribute('src');
+                    else if(kind==='srcset')image.srcset='http://[bad 1x, http://[bad 2x';
+                    else image.src=kind==='empty'?'':'http://[bad';
+                    check(image.naturalWidth===12 && image.currentSrc===good,kind+' sync');
+                    g.drawImage(image,0,0);
+                    await Promise.resolve();
+                    check(image.naturalWidth===0 && image.naturalHeight===0,kind+' dimensions');
+                    check(image.complete && !errors && image.currentSrc===good,kind+' microtask');
+                    let thrown;
+                    try{g.drawImage(image,0,0)}catch(e){thrown=e.name}
+                    check(thrown==='InvalidStateError',kind+' drawing');
+                    const decoded=image.decode().then(()=>false,e=>e.name==='EncodingError');
+                    if(kind==='missing') {
+                        // No event in this case. Wait for a later element
+                        // task on the same source, not a decode microtask.
+                        await new Promise(resolve=>{
+                            const marker=new Image(); marker.onerror=resolve; marker.src='';
+                        });
+                    } else await event;
+                    check(await decoded,kind+' decode');
+                    check(errors===(kind==='missing'?0:1),kind+' error');
+                    check(image.currentSrc===(kind==='malformed'||kind==='srcset'?'http://[bad':''),kind+' URL '+image.currentSrc);
+                    outcomes.push(kind);
+                }
+                document.querySelector('output').textContent='done'+' '+outcomes.join('|');
+            })().catch(e=>document.querySelector('output').textContent='done'+' '+e);
+            </script>"#;
+            assert_eq!(
+                page_result(html, env).await,
+                "empty|missing|malformed|srcset"
+            );
+        }
+
+        #[tokio::test]
         async fn image_request_complete_is_distinct_from_fully_decodable() {
             // HTML #img-good, #dom-img-decode. PNG 3 §11.2.4 permits
             // individual empty IDAT chunks. Here the entire compressed
@@ -41225,7 +41280,7 @@ fn host_image_current_src<'s>(
         };
         let base = state.window_request_urls.get(&owner).unwrap_or(&state.base);
         (
-            crate::responsive_image::select(
+            crate::responsive_image::select_for_request(
                 &dom,
                 id,
                 base,
@@ -41236,10 +41291,24 @@ fn host_image_current_src<'s>(
             state.dom.clone(),
         )
     };
+    let environment = matches!(args.get(1).map(|v| v.kind()), Some(ValueKind::Bool(true)));
+    let selected = match selected {
+        Ok(selected) => selected,
+        // A one-item list tags a URL parse error without reserving
+        // any string value or allocating a wrapper on successful loads.
+        Err(input) => {
+            if !environment {
+                dom.borrow_mut().set_requested_image(id, None);
+            }
+            return Ok(ctx.make_array(vec![ctx.string(input)]));
+        }
+    };
     let source = selected
         .as_ref()
         .map_or_else(String::new, |image| image.source.clone());
-    dom.borrow_mut().set_requested_image(id, selected);
+    if selected.is_some() || !environment {
+        dom.borrow_mut().set_requested_image(id, selected);
+    }
     Ok(ctx.string(source))
 }
 
