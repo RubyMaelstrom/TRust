@@ -17840,6 +17840,37 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn frame_media_query_changes_follow_resize_and_precede_frame_callbacks() {
+            // HTML #update-the-rendering and CSSOM View §4.2. The
+            // matches getter is live and does not consume a change.
+            let mut env = PageEnv::bare("https://example.test/frame");
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><button>keep</button><output></output>
+            <script>
+            const frame=document.createElement('iframe');
+            frame.style.cssText='width:100px;height:100px';
+            frame.onload=()=>{
+                const w=frame.contentWindow, a=w.matchMedia('(max-width: 150px)'), b=w.matchMedia('(orientation: portrait)');
+                const steps=[a.matches,b.matches];
+                b.addEventListener('change',e=>steps.push('b:'+e.matches));
+                a.addEventListener('change',e=>steps.push('a:'+e.matches));
+                w.addEventListener('resize',()=>steps.push('resize'));
+                frame.style.width="200px";
+                steps.push(a.matches,b.matches,a.matches);
+                requestAnimationFrame(()=>{
+                    steps.push('frame');
+                    document.querySelector('output').textContent='done'+' '+steps.join('|');
+                });
+            };
+            document.body.append(frame);
+            </script>"#;
+            assert_eq!(
+                page_result(html, env).await,
+                "true|true|false|false|false|resize|a:false|b:false|frame"
+            );
+        }
+
+        #[tokio::test]
         async fn document_readiness_events_respect_previously_queued_image_tasks() {
             // HTML #the-end queues DOMContentLoaded, then load, on
             // the same source as an invalid selected URL's error task.

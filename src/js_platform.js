@@ -22243,7 +22243,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function rememberFrameViewport(frame, width, height) {
         frameViewportSizes.set(frame, [width, height]);
     }
-    function fireChangedFrameViewportResizes() {
+    function fireChangedFrameViewportResizes(duringFrame = false) {
+        if (duringFrame && !childWindowTrusts.size) return 0;
         let frames = [];
         try { frames = g.document.querySelectorAll("iframe, frame"); } catch (e) { return 0; }
         let changed = 0;
@@ -22253,7 +22254,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // are sampled only after that parent callback has completed.
         for (let i = 0; i < frames.length; i++) {
             const frame = frames[i];
-            if (!internalsOf(frame).frameUrl) continue;
+            if (!internalsOf(frame).frameUrl && !internalsOf(frame).contentRealmWindow) continue;
             const width = frameViewportDimension(frame, "width");
             const height = frameViewportDimension(frame, "height");
             const old = frameViewportSizes.get(frame);
@@ -22268,7 +22269,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const childWindow = internalsOf(frame).contentRealmWindow;
             if (childWindow && childWindow !== g && trustOf(childWindow) &&
                 typeof trustOf(childWindow).setViewport === "function") {
-                try { trustOf(childWindow).setViewport(width, height); }
+                try { trustOf(childWindow).setViewport(width, height, false, duringFrame); }
                 catch (e) { trust.errors.push("frame resize handler: " + ((e && e.message) || e)); }
             } else {
                 runInFrame(frame, function () {
@@ -22279,6 +22280,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return changed;
     }
     trust.updateFrameResizes = fireChangedFrameViewportResizes;
+    trust.reportMediaQueryChanges = reportMediaQueryChanges;
     // CSSOM View §4.2 #the-mediaquerylist-interface: an EventTarget whose
     // matches state is the associated media query list evaluated against its
     // viewport. "Evaluate media queries and report changes" fires change at
@@ -22340,21 +22342,31 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return state;
     }
     function mediaQueryMatches(state) {
-        const size = state.viewport();
-        // Media Queries 4 `device-*` features describe the web-exposed
-        // screen, which is the top-level viewport in every navigable.
-        return !!__match_media(state.query, size[0], size[1],
-            screenDimension("width"), screenDimension("height"));
+        // CSSOM View #evaluate-media-queries-and-report-changes. Keep
+        // the last read independent of the last event report. A script
+        // reading matches between resize and delivery cannot eat a change.
+        const size = state.viewport(), w = size[0], h = size[1];
+        const sw = screenDimension("width"), sh = screenDimension("height");
+        const density = windowAttributes.devicePixelRatio;
+        if (state.w !== w || state.h !== h || state.sw !== sw || state.sh !== sh ||
+            state.density !== density) {
+            state.matches = !!__match_media(state.query, w, h, sw, sh);
+            state.w = w; state.h = h; state.sw = sw; state.sh = sh; state.density = density;
+        }
+        return state.matches;
     }
     function mediaQueryListForViewport(query, viewport) {
-        const q = String(query);
+        const q = domString(query);
         const list = Reflect.construct(EventTarget, [], MediaQueryList);
-        // The media is the serialized media query list (CSSOM #serialize-a-media-query-list).
-        const size = viewport();
-        const initial = __match_media(q, size[0], size[1], screenDimension("width"), screenDimension("height"), true);
-        const state = {query: q, viewport, sequence: mediaQueryListSequence++,
-            media: initial[1], reported: initial[0]};
-        internalsFor(list).mediaQueryList = state;
+        const size = viewport(), w = size[0], h = size[1];
+        const sw = screenDimension("width"), sh = screenDimension("height");
+        const density = windowAttributes.devicePixelRatio;
+        // One host parse supplies the serialized list and initial state.
+        const initial = __match_media(q, w, h, sw, sh, true);
+        internalsFor(list).mediaQueryList = {
+            query: q, viewport, sequence: mediaQueryListSequence++,
+            media: initial[1], reported: initial[0], matches: initial[0], w, h, sw, sh, density,
+        };
         return list;
     }
     // Only lists with change listeners can observe "report changes"; keep
@@ -36268,7 +36280,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     defineWindowAttribute("scrollY", "replaceable", viewportY);
     defineWindowAttribute("pageYOffset", "replaceable", viewportY);
     // The host's device pixel ratio changed (a window moved between screens).
-    trust.setDevicePixelRatio = function (ratio) { windowAttributes.devicePixelRatio = ratio; };
+    trust.setDevicePixelRatio = function (ratio) {
+        windowAttributes.devicePixelRatio = ratio;
+        for (const child of renderingChildren()) child.setDevicePixelRatio(ratio);
+    };
     // WHATWG HTML §7.2.5 "The History interface", shared history
     // (local snapshot e5071a20, 2026-09-06); Web IDL §§js-interfaces,
     // interface-object, and interface-prototype-object require the exposed
@@ -39582,7 +39597,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // fetch-time size for the page's whole life — a few rows taller than the
     // browser view (the startup screen's layout), so "the app's bottom" sat
     // short of the engine's and geometry-driven reveals aimed past the reader.
-    trust.setViewport = function (w, h, initializing = false) {
+    trust.setViewport = function (w, h, initializing = false, duringFrame = false) {
         w = +w || 0; h = +h || 0;
         // HTML #the-page: a non-rendered child navigable has a zero-size
         // viewport. Do not retain its former dimensions when it is hidden.
@@ -39610,7 +39625,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!cfg.parentWindow && trust.screenOrientationChange) trust.screenOrientationChange();
         // HTML #update-the-rendering runs "evaluate media queries and report
         // changes" after the resize and scroll steps.
-        reportMediaQueryChanges();
+        if (!duringFrame) reportMediaQueryChanges();
         // HTML's next rendering opportunity recalculates layout before CSSOM
         // View §13.1 runs resize steps for every nested Document. The actor's
         // rendering update invokes updateFrameResizes after fresh geometry;
@@ -45349,7 +45364,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // HTML #update-the-rendering: flush autofocus candidates for the
             // top-level Document, before the resize and scroll steps.
             trust.flushAutofocusCandidates(records);
+            // HTML #update-the-rendering and CSSOM View. A synchronous
+            // geometry read can expose a new child viewport before the
+            // render opportunity. Report it after resize and scroll and
+            // before sampling animations or invoking any frame callback.
+            for (const [documentTrust, active] of records)
+                if (active()) documentTrust.updateFrameResizes(true);
             runDocumentScrollSteps(records);
+            for (const [documentTrust, active] of records)
+                if (active()) documentTrust.reportMediaQueryChanges();
             // HTML #update-the-rendering / Web Animations #animation-frame-loop:
             // sample effects and dispatch their events before invoking rAF.
             sampleDocumentTimelines(frameTime, records);

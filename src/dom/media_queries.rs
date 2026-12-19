@@ -276,6 +276,11 @@ impl Query {
             Err(_) => {
                 // MQ4 #general-enclosed preserves future syntax inside a
                 // condition. A sibling true branch can still match.
+                // CSS Syntax 3 #any-value excludes unmatched closers
+                // and bad strings/URLs, even inside general-enclosed.
+                if !properties::valid_tokens(p.slice_from(start)) {
+                    return None;
+                }
                 if let Some(out) = &mut self.text {
                     out.truncate(before);
                     out.push_str(p.slice_from(start));
@@ -378,7 +383,7 @@ impl Query {
                     out.push_str("px");
                 }
             } else {
-                out.push_str(&super::normalize_css_value(raw));
+                out.push_str(&properties::specified_math(raw, &kind)?);
             }
         }
         Some(n)
@@ -622,6 +627,17 @@ mod tests {
             ("(feature) and,all", true, "not all, all"),
             ("(aspect-ratio:4/3)", true, "(aspect-ratio: 4 / 3)"),
             ("(aspect-ratio:1)", false, "(aspect-ratio: 1 / 1)"),
+            (
+                "(resolution: calc(1x + 192dpi))",
+                false,
+                "(resolution: calc(3dppx))",
+            ),
+            (
+                "(width: calc(2em + 4px))",
+                false,
+                "(width: calc(2em + 4px))",
+            ),
+            ("(color) or (])", false, "not all"),
             ("(Width>=0)", true, "(width >= 0px)"),
         ] {
             assert_eq!(test_query(input), (matches, serialized.into()), "{input}");

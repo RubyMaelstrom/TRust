@@ -273,21 +273,13 @@ pub(super) fn parse<'i>(
 
 /// CSS Values 4 #calc-serialize, before computed-value time. Keep
 /// calc() even when the tree simplifies to a single numeric value.
-pub(super) fn specified_length(text: &str) -> Option<String> {
+pub(in crate::dom) fn specified_math(text: &str, kind: &Kind) -> Option<String> {
     let ctx = Context {
         preserve_relative_lengths: true,
         ..Context::validation()
     };
     let mut parser = Parser::new(text);
-    let value = resolve(
-        &mut parser,
-        &Kind::Length,
-        &ctx,
-        0,
-        f64::NEG_INFINITY,
-        f64::INFINITY,
-    )
-    .ok()?;
+    let value = resolve(&mut parser, kind, &ctx, 0, f64::NEG_INFINITY, f64::INFINITY).ok()?;
     parser.expect_exhausted().ok()?;
     Some(match value {
         Node::Value(n, u) if n.is_finite() => format!("calc({}{u})", number(n)),

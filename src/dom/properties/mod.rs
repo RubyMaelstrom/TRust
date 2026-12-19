@@ -10,6 +10,7 @@ pub(super) mod fonts;
 mod gradients;
 pub(super) mod grammar;
 mod math;
+pub(super) use math::specified_math;
 mod matrix;
 pub(super) mod numeric;
 mod resolution;
@@ -304,7 +305,8 @@ impl CanvasSpacing {
                 Self::Literal(*value, values::length_unit(&unit)?)
             }
             Token::Function(_) => {
-                return math::specified_length(text).map(|s| Self::Calculation(s.into()));
+                return math::specified_math(text, &Kind::Length)
+                    .map(|s| Self::Calculation(s.into()));
             }
             _ => return None,
         };
