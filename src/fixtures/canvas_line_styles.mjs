@@ -19,6 +19,19 @@
         check(ctx.lineWidth === 1 && ctx.miterLimit === 10, "reset stroke");
         ctx.miterLimit = 2; canvas.width = canvas.width;
         check(ctx.miterLimit === 10, "resize stroke");
+        const alpha = (x,y) => ctx.getImageData(x,y,1,1).data[3];
+        ctx.beginPath(); ctx.rect(72,72,8,8);
+        ctx.lineWidth = 20;
+        ctx.lineCap = "round";
+        ctx.strokeRect(15,20,40,0);
+        check(alpha(10,20) === 0 && alpha(40,20) === 255, "collapsed rectangle has no caps");
+        ctx.lineJoin = "round";
+        ctx.lineCap = "butt";
+        ctx.strokeRect(20,65,0,-20);
+        check(alpha(20,70) === 255 && alpha(20,40) === 255, "join on both ends");
+        ctx.strokeRect(51,56,0,0);
+        check(alpha(51,56) === 0, "point has no stroke");
+        check(ctx.isPointInPath(75,75) && !ctx.isPointInPath(40,20), "current path preserved");
     }
     return "stroke-ok";
 })()

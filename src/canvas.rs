@@ -1185,8 +1185,11 @@ impl Canvas {
             path.line_to(self.point(x + w, y));
             path.line_to(self.point(x + w, y + h));
             path.line_to(self.point(x, y + h));
-            path.close_path();
         }
+        // HTML #dom-context-2d-strokerect and #trace-a-path. A rectangle
+        // collapsed on one axis still outlines a closed box. Supply its
+        // one nonzero edge, then let tracing close it and join its ends.
+        path.close_path();
         self.paint(path, op == "strokeRect", false, op == "clearRect");
     }
 
