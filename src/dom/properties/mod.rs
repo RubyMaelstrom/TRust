@@ -236,6 +236,54 @@ pub(super) fn resolve_contextual_font_units(
     })
 }
 
+/// MQ4 #units, CSS Values 4 #font-relative-lengths. Queries and
+/// sizes are evaluated outside an element. Initial font metrics and
+/// the actual viewport apply, including in nested math expressions.
+pub(super) fn media_number(
+    text: &str,
+    kind: &Kind,
+    (w, h): (f32, f32),
+    minimum: f64,
+) -> Option<f64> {
+    let scale = |unit: &str| {
+        let viewport = match unit
+            .strip_prefix(['s', 'l', 'd'])
+            .filter(|_| unit.len() >= 3)
+            .unwrap_or(unit)
+        {
+            "vw" | "vi" | "cqw" | "cqi" => w,
+            "vh" | "vb" | "cqh" | "cqb" => h,
+            "vmin" | "cqmin" => w.min(h),
+            "vmax" | "cqmax" => w.max(h),
+            _ => {
+                let style = crate::text::TextStyle::default;
+                return Some(f64::from(match unit {
+                    "em" | "rem" => FONT_SIZE_INITIAL,
+                    "ex" | "rex" => crate::text::x_height(&style()),
+                    "cap" | "rcap" => crate::text::cap_height(&style()),
+                    "lh" | "rlh" => crate::text::initial_normal_line_height(),
+                    "ch" | "rch" => crate::text::zero_advance(&style()),
+                    "ic" | "ric" => crate::text::shape("水", &style()).advance,
+                    _ => return None,
+                }));
+            }
+        };
+        Some(f64::from(viewport) / 100.)
+    };
+    let ctx = Context {
+        inline_unit: Some(&scale),
+        ..Context::validation()
+    };
+    let mut p = Parser::new(text);
+    let value = math::computed_number(&mut p, kind, &ctx, minimum, f64::INFINITY).ok()??;
+    p.expect_exhausted().ok()?;
+    Some(value)
+}
+
+pub(crate) fn source_size_length(text: &str, viewport: (f32, f32)) -> Option<f32> {
+    media_number(text, &Kind::Length, viewport, 0.).map(|n| n as f32)
+}
+
 /// HTML #dom-context-2d-letterspacing and #dom-context-2d-wordspacing.
 /// Keep specified relative units until the hypothetical inline box exists.
 #[derive(Clone, Debug, PartialEq)]

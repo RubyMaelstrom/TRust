@@ -307,6 +307,14 @@ pub(super) fn parse_range<'i>(
     minimum: f64,
     maximum: f64,
 ) -> ParseResult<String> {
+    // CSS Values 4 #resolution. A property disallows negative
+    // resolutions. MQ4 #mq-range-context explicitly accepts them, so
+    // the numeric evaluator uses the range selected by its caller.
+    let minimum = if *kind == Kind::Resolution {
+        minimum.max(0.)
+    } else {
+        minimum
+    };
     Ok(resolve(p, kind, ctx, depth, minimum, maximum)?.computed_text())
 }
 
@@ -332,7 +340,7 @@ fn resolve<'i>(
     kind: &Kind,
     ctx: &Context<'_>,
     depth: usize,
-    mut minimum: f64,
+    minimum: f64,
     maximum: f64,
 ) -> ParseResult<Node> {
     let hint = match kind {
@@ -389,9 +397,6 @@ fn resolve<'i>(
         if let Node::Value(n, u) = value.node {
             value.node = Node::Value((n + 0.5).floor(), u);
         }
-    }
-    if *kind == Kind::Resolution {
-        minimum = minimum.max(0.);
     }
     if let Node::Value(n, u) = &mut value.node {
         if calculation && n.is_nan() {

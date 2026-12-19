@@ -22350,9 +22350,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const q = String(query);
         const list = Reflect.construct(EventTarget, [], MediaQueryList);
         // The media is the serialized media query list (CSSOM #serialize-a-media-query-list).
+        const size = viewport();
+        const initial = __match_media(q, size[0], size[1], screenDimension("width"), screenDimension("height"), true);
         const state = {query: q, viewport, sequence: mediaQueryListSequence++,
-            media: q.trim() ? cssSplitList(q).map(part => part || "not all").join(", ") : ""};
-        state.reported = mediaQueryMatches(state);
+            media: initial[1], reported: initial[0]};
         internalsFor(list).mediaQueryList = state;
         return list;
     }
@@ -26508,7 +26509,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // A MediaList's media query list; `read` refreshes it from an owner's
     // media attribute before each observation.
     function mediaListSet(list, text) {
-        internalsFor(list).parts = String(text || "").trim() ? cssSplitList(String(text)).map((q) => q || "not all") : [];
+        // CSSOM #parse-a-media-query-list, including recovery of an
+        // invalid member as "not all" at the next top-level comma.
+        internalsFor(list).parts = text ? __match_media(String(text), null) : [];
     }
     function mediaListRead(list) {
         const read = internalsFor(list).read;
@@ -26527,12 +26530,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         item(index) {mediaListRead(this); return internalsFor(this).parts[Number(index) >>> 0] ?? null; }
         appendMedium(medium) {
             mediaListRead(this);
-            const parts = cssSplitList(domString(medium)); if (parts.length !== 1 || !parts[0]) return;
+            const parts = __match_media(domString(medium), null); if (parts.length !== 1) return;
             if (!internalsFor(this).parts.includes(parts[0])) { internalsFor(this).parts.push(parts[0]); internalsFor(this).changed(); }
         }
         deleteMedium(medium) {
             mediaListRead(this);
-            const parts = cssSplitList(domString(medium)); if (parts.length !== 1 || !parts[0]) return;
+            const parts = __match_media(domString(medium), null); if (parts.length !== 1) return;
             if (!internalsFor(this).parts.includes(parts[0])) throw new DOMException("Media query not found", "NotFoundError");
             internalsFor(this).parts = internalsFor(this).parts.filter((q) => q !== parts[0]); internalsFor(this).changed();
         }

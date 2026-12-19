@@ -536,7 +536,7 @@ fn feature_eval(dom: &Dom, node: NodeId, size: [f32; 2], text: &str) -> Option<b
     let value = |text: &str, ratio: bool| {
         let text = dom.resolve_vars(node, text);
         if ratio {
-            media_ratio(&text)
+            media_queries::container_ratio(&text, dom.viewport_px())
         } else {
             // CSS Conditional 5 #size-container: evaluate relative lengths
             // in the queried container's context.

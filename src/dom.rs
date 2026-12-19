@@ -40,7 +40,7 @@ pub(crate) fn clip_margin_parts(value: &str) -> (&'static str, &str) {
 
 pub(crate) use properties::{
     CanvasSpacing, canvas_color, resolved_color, select_css_image, select_image_set_option,
-    valid_legacy_color,
+    source_size_length, valid_legacy_color,
 };
 
 #[cfg(feature = "architecture-diagnostics")]
@@ -117,6 +117,8 @@ pub(crate) fn css_transform_list_matrix(text: &str) -> Option<([f64; 16], bool)>
 mod animations;
 pub(crate) use animations::CompositorStack;
 pub(crate) mod icons;
+mod media_queries;
+pub use media_queries::set_grid_output;
 mod move_node;
 mod rule_index;
 pub(crate) mod shadow;
@@ -4289,12 +4291,8 @@ impl Dom {
         }
     }
 
-    /// Evaluate a CSS media-query text (as `window.matchMedia(query).matches`)
-    /// against the current viewport — the SAME evaluator the `@media` cascade
-    /// uses, so JS `matchMedia` and stylesheet `@media` agree. Covers
-    /// width/height/orientation + `screen`/`all`/`not`/`only`/`and`/comma;
-    /// unrecognized features (e.g. `prefers-*`, `hover`, `pointer`) don't match
-    /// (the conservative default the old stub had for every query).
+    /// Media Queries 4: CSSOM View, the stylesheet cascade and
+    /// responsive images share feature semantics and error recovery.
     pub fn media_matches(&self, query: &str) -> bool {
         self.media_matches_for(self.document(), query)
     }
@@ -29801,11 +29799,6 @@ pub(crate) fn nested_current_color_is_valid<T>(
 }
 
 /// Does a CSS `@media` query list match the viewport (CSS px; `0` = unknown)?
-/// A comma list is OR. Within one query, conditions join with `and`; a
-/// recognized media type (`screen`/`all`) and the width/height/orientation
-/// features are evaluated, `not`/`only` honored. Anything unrecognized — or a
-/// width/height test with an unknown viewport — makes that query NOT match,
-/// which drops its rules exactly as skipping the whole `@media` block used to.
 #[cfg(test)]
 fn media_query_matches(query: &str, vp: (f32, f32)) -> bool {
     media_query_matches_with_density(query, vp, 1.0)
@@ -29832,157 +29825,7 @@ fn media_query_matches_on_screen(
     } else {
         1.0
     };
-    query.split(',').any(|q| {
-        media_query_one(
-            &q.trim().to_ascii_lowercase(),
-            vp,
-            screen,
-            density,
-            scripting,
-        )
-    })
-}
-
-/// One comma-separated media query (already lowercased). A leading
-/// `not`/`only` is a prefix on the whole query (not an `and`-joined part);
-/// the rest is a media type and/or `and`-joined `(feature: value)` conditions.
-fn media_query_one(
-    q: &str,
-    vp: (f32, f32),
-    screen: (f32, f32),
-    density: f32,
-    scripting: bool,
-) -> bool {
-    let mut q = q.trim();
-    let mut negate = false;
-    if let Some(rest) = q.strip_prefix("not ") {
-        negate = true;
-        q = rest.trim();
-    } else if let Some(rest) = q.strip_prefix("only ") {
-        q = rest.trim();
-    }
-    if q.is_empty() {
-        return !negate; // bare `@media { }` / `@media only` applies to all
-    }
-    let mut matches = true;
-    for part in q.split(" and ") {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        if let Some(inner) = part.strip_prefix('(') {
-            if !media_feature_matches(inner.trim_end_matches(')'), vp, screen, density, scripting) {
-                matches = false;
-            }
-        } else {
-            // A bare token: only `screen`/`all` are our medium; any other type
-            // (print/speech/tv/…) or unknown word can't match.
-            match part {
-                "screen" | "all" => {}
-                _ => matches = false,
-            }
-        }
-    }
-    matches ^ negate
-}
-
-/// A single media condition against the viewport: the classic
-/// `feature: value` form, the Media Queries L4 range form (`width >= 40em`,
-/// `400px <= width < 900px`), or a boolean feature (`(hover)`).
-///
-/// The environment answers reflect what the terminal actually is: a
-/// hover-dispatching (MQ4 §7.1: `hover`), mouse-driven (`pointer: fine`)
-/// interactive browser (`display-mode: browser`) on a color output device
-/// (`color: 8` — the terminal is truecolor even though the render style is
-/// monochromatic), a CHARACTER GRID (`grid: 1` — the tty case the feature
-/// was specified for), at 1 device pixel per CSS pixel (`resolution:
-/// 1dppx`). The preferences: `prefers-reduced-motion` (see
-/// [`set_prefers_reduced_motion`]) and `prefers-color-scheme: dark` (the
-/// terminal aesthetic).
-fn media_feature_matches(
-    inner: &str,
-    vp: (f32, f32),
-    screen: (f32, f32),
-    density: f32,
-    scripting: bool,
-) -> bool {
-    let (vw, vh) = vp;
-    let (sw, sh) = screen;
-    let Some((name, value)) = inner.split_once(':') else {
-        // No colon: the L4 range syntax when a comparison operator is
-        // present, else the boolean-context form (MQ4 §2.4.1: false when
-        // the feature's value would be zero/none).
-        if inner.contains(['<', '>', '=']) {
-            return media_range_matches(inner, vp, screen);
-        }
-        return match inner.trim() {
-            "width" => vw != 0.0,
-            "height" => vh != 0.0,
-            "device-width" => sw != 0.0,
-            "device-height" => sh != 0.0,
-            "aspect-ratio" | "orientation" => vw != 0.0 && vh != 0.0,
-            "color" | "color-gamut" | "hover" | "any-hover" | "pointer" | "any-pointer"
-            | "update" | "resolution" | "grid" => true,
-            "scripting" => scripting,
-            "prefers-reduced-motion" => reduced_motion_matches(None),
-            "monochrome" => false,
-            _ => false,
-        };
-    };
-    let value = value.trim();
-    let ratio = || {
-        (vw != 0.0 && vh != 0.0)
-            .then(|| media_ratio(value).map(|r| (vw / vh, r)))
-            .flatten()
-    };
-    let num = || value.parse::<f32>().ok();
-    match name.trim() {
-        "min-width" => vw != 0.0 && media_px(value).is_some_and(|n| vw >= n),
-        "max-width" => vw != 0.0 && media_px(value).is_some_and(|n| vw <= n),
-        "width" => vw != 0.0 && media_px(value).is_some_and(|n| vw == n),
-        "min-height" => vh != 0.0 && media_px(value).is_some_and(|n| vh >= n),
-        "max-height" => vh != 0.0 && media_px(value).is_some_and(|n| vh <= n),
-        "height" => vh != 0.0 && media_px(value).is_some_and(|n| vh == n),
-        // `device-*` (deprecated in MQ4 but still served) describe the
-        // web-exposed screen area, which is the top-level viewport.
-        "min-device-width" => sw != 0.0 && media_px(value).is_some_and(|n| sw >= n),
-        "max-device-width" => sw != 0.0 && media_px(value).is_some_and(|n| sw <= n),
-        "device-width" => sw != 0.0 && media_px(value).is_some_and(|n| sw == n),
-        "min-device-height" => sh != 0.0 && media_px(value).is_some_and(|n| sh >= n),
-        "max-device-height" => sh != 0.0 && media_px(value).is_some_and(|n| sh <= n),
-        "device-height" => sh != 0.0 && media_px(value).is_some_and(|n| sh == n),
-        "orientation" if vw != 0.0 && vh != 0.0 => match value {
-            "portrait" => vh >= vw,
-            "landscape" => vw > vh,
-            _ => false,
-        },
-        "aspect-ratio" => ratio().is_some_and(|(a, r)| (a - r).abs() < 1e-3),
-        "min-aspect-ratio" => ratio().is_some_and(|(a, r)| a >= r),
-        "max-aspect-ratio" => ratio().is_some_and(|(a, r)| a <= r),
-        "hover" | "any-hover" => value == "hover",
-        "pointer" | "any-pointer" => value == "fine",
-        "prefers-color-scheme" => value == color_scheme::PREFERRED.keyword(),
-        "prefers-reduced-motion" => reduced_motion_matches(Some(value)),
-        "prefers-contrast" => value == "no-preference",
-        "forced-colors" => value == "none",
-        "color" => num() == Some(8.0),
-        "min-color" => num().is_some_and(|n| n <= 8.0),
-        "max-color" => num().is_some_and(|n| n >= 8.0),
-        "monochrome" | "min-monochrome" => num() == Some(0.0),
-        "max-monochrome" => num().is_some_and(|n| n >= 0.0),
-        "color-gamut" => value == "srgb",
-        "display-mode" => value == "browser",
-        "update" => value == "fast",
-        "scripting" => value == if scripting { "enabled" } else { "none" },
-        "grid" => matches!(value, "1"),
-        "resolution" => media_dppx(value) == Some(density),
-        "min-resolution" => media_dppx(value).is_some_and(|n| n <= density),
-        "max-resolution" => media_dppx(value).is_some_and(|n| n >= density),
-        "-webkit-device-pixel-ratio" => num() == Some(density),
-        "-webkit-min-device-pixel-ratio" => num().is_some_and(|n| n <= density),
-        "-webkit-max-device-pixel-ratio" => num().is_some_and(|n| n >= density),
-        _ => false,
-    }
+    media_queries::evaluate(query, vp, screen, density, scripting, None)
 }
 
 static PREFERS_REDUCED_MOTION: std::sync::atomic::AtomicBool =
@@ -30012,110 +29855,6 @@ fn reduced_motion_feature(value: Option<&str>, reduce: bool) -> bool {
     }
 }
 
-/// A media `<ratio>`: `4/3`, `16 / 9`, or a bare number (MQ4 allows both).
-fn media_ratio(value: &str) -> Option<f32> {
-    if let Some((a, b)) = value.split_once('/') {
-        let a: f32 = a.trim().parse().ok()?;
-        let b: f32 = b.trim().parse().ok()?;
-        return (b > 0.0).then(|| a / b);
-    }
-    value.trim().parse().ok()
-}
-
-/// A media `<resolution>` in device-pixels-per-CSS-px: `dppx`/`x`, `dpi`
-/// (96/in), `dpcm` (96/2.54).
-fn media_dppx(value: &str) -> Option<f32> {
-    let v = value.trim();
-    let split = v
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(v.len());
-    let n: f32 = v[..split].parse().ok()?;
-    match v[split..].trim() {
-        "dppx" | "x" => Some(n),
-        "dpi" => Some(n / 96.0),
-        "dpcm" => Some(n / (96.0 / 2.54)),
-        _ => None,
-    }
-}
-
-/// The Media Queries L4 range syntax: `width >= 40em`, `width < 900px`,
-/// `400px <= width <= 900px` (Tailwind v4 and modern sheets emit these).
-/// Only `width`/`height` and their `device-*` forms are evaluated; an unknown
-/// feature name, an unknown viewport (0), or an unparsable form doesn't
-/// match — the same conservative default as the colon form.
-fn media_range_matches(inner: &str, vp: (f32, f32), screen: (f32, f32)) -> bool {
-    // Split into operands and comparison operators. Operators are ASCII, so
-    // the byte positions sliced at are always char boundaries.
-    let bytes = inner.as_bytes();
-    let (mut operands, mut ops) = (Vec::new(), Vec::new());
-    let (mut start, mut i) = (0usize, 0usize);
-    while i < bytes.len() {
-        let len = match bytes[i] {
-            b'<' | b'>' => {
-                if bytes.get(i + 1) == Some(&b'=') {
-                    2
-                } else {
-                    1
-                }
-            }
-            b'=' => 1,
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        operands.push(inner[start..i].trim());
-        ops.push(&inner[i..i + len]);
-        i += len;
-        start = i;
-    }
-    operands.push(inner[start..].trim());
-    let actual = |name: &str| -> Option<f32> {
-        let v = match name {
-            "width" => vp.0,
-            "height" => vp.1,
-            "device-width" => screen.0,
-            "device-height" => screen.1,
-            _ => return None,
-        };
-        (v != 0.0).then_some(v)
-    };
-    let cmp = |a: f32, op: &str, b: f32| match op {
-        "<" => a < b,
-        "<=" => a <= b,
-        ">" => a > b,
-        ">=" => a >= b,
-        "=" => a == b,
-        _ => false,
-    };
-    match operands.as_slice() {
-        // `width >= 40em`
-        [name, value] if actual(name).is_some() => {
-            let (Some(a), Some(v)) = (actual(name), media_px(value)) else {
-                return false;
-            };
-            cmp(a, ops[0], v)
-        }
-        // `400px <= width` (feature on the right: flip the comparison)
-        [value, name] => {
-            let (Some(a), Some(v)) = (actual(name), media_px(value)) else {
-                return false;
-            };
-            cmp(v, ops[0], a)
-        }
-        // `400px <= width <= 900px`
-        [lo, name, hi] => {
-            let (Some(a), Some(l), Some(h)) = (actual(name), media_px(lo), media_px(hi)) else {
-                return false;
-            };
-            cmp(l, ops[0], a) && cmp(a, ops[1], h)
-        }
-        _ => false,
-    }
-}
-
-/// A media-feature length as CSS pixels: `px`/unitless as-is, `em`/`rem` at
-/// 16px. Other units (or unparseable) → `None` (the condition won't match).
 /// The icon NAME inside a token, if it carries a Font-Awesome / icon-set
 /// prefix: `fa-NAME` / `fas-fa-NAME` (FA), `bi-NAME` (Bootstrap Icons),
 /// `icon-NAME`. Returns the longest trailing icon name (`svg-fas-fa-ellipsis`
@@ -30199,30 +29938,6 @@ fn icon_glyph_for(name: &str) -> Option<&'static str> {
         "external-link" | "arrow-up-right-from-square" | "up-right-from-square" => "↗",
         _ => return None,
     })
-}
-
-fn media_px(value: &str) -> Option<f32> {
-    let v = value.trim();
-    let split = v
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(v.len());
-    let n: f32 = v[..split].parse().ok()?;
-    // Media Queries 5 #units and CSS Values 4 #font-relative-lengths:
-    // outside an element's context relative units use initial font metrics.
-    let px = match v[split..].trim() {
-        "px" | "" => n,
-        "em" | "rem" => n * 16.0,
-        "lh" | "rlh" => n * crate::text::initial_normal_line_height(),
-        "ex" | "ch" => n * 8.0,
-        "pt" => n * 4.0 / 3.0,
-        "pc" => n * 16.0,
-        "in" => n * 96.0,
-        "cm" => n * 96.0 / 2.54,
-        "mm" => n * 96.0 / 25.4,
-        "q" => n * 96.0 / 101.6,
-        _ => return None,
-    };
-    Some(px.max(0.0))
 }
 
 /// Parse the declarations of an `@keyframes` rule. CSS Animations 1 §3

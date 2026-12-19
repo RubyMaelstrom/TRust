@@ -304,6 +304,7 @@ fn string(option: &str, args: &mut impl Iterator<Item = String>) -> Result<Strin
 }
 
 fn main() {
+    trust::dom::set_grid_output(false);
     let options = match parse_args() {
         Ok(Some(options)) => options,
         Ok(None) => {

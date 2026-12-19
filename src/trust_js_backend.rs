@@ -41356,6 +41356,21 @@ fn host_match_media<'s>(
         .and_then(|s| window_document(s, &dom, context))
         .unwrap_or(dom.document());
     let viewport = size(1).unwrap_or_else(|| dom.viewport_px());
+    let list = matches!(args.get(1).map(|arg| arg.kind()), Some(ValueKind::Null));
+    if list
+        || matches!(
+            args.get(5).map(|arg| arg.kind()),
+            Some(ValueKind::Bool(true))
+        )
+    {
+        let (matches, members) =
+            dom.parsed_media_list(document, &query, viewport, size(3).unwrap_or(viewport));
+        return Ok(if list {
+            ctx.make_array(members.into_iter().map(|q| ctx.string(q)).collect())
+        } else {
+            ctx.make_array(vec![Value::Bool(matches), ctx.string(members.join(", "))])
+        });
+    }
     let matches = dom.media_matches_for_device(
         document,
         &query,
@@ -51173,6 +51188,31 @@ mod tests {
                   URL.createObjectURL(new Blob([])).length > 40].join('|')"
             ),
             "false|Crypto|false|false|undefined|2|true"
+        );
+    }
+
+    #[test]
+    fn media_list_and_match_media_share_query_parsing_and_recovery() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            const m=matchMedia(" only ALL and ( COLOR ), invalid), ,not print");
+            const style=document.createElement("style");
+            document.head.append(style);
+            const list=style.sheet.media;
+            list.mediaText=" screen ,( min-width: 01px), only (orientation)";
+            const out=[m.media,m.matches,list.length,list.item(1),list[2]];
+            list.appendMedium("SCREEN");
+            list.deleteMedium("(min-width:1px)");
+            out.push(list.mediaText,matchMedia("not (width:bad)").matches,
+                     matchMedia("(width >= 0px) or (future)").matches);
+            return out.join("|");
+        })()"#,
+        );
+        assert_eq!(
+            result,
+            "(color), not all, not all, not print|true|3|(min-width: 1px)|not all|screen, not all|false|true"
         );
     }
 

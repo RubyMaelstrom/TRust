@@ -535,7 +535,7 @@ fn parse_sizes(
         let size = if value.eq_ignore_ascii_case("auto") {
             img.and_then(|img| auto_source_size(dom, img, viewport))
         } else {
-            crate::layout2::image_source_size_px(dom, element, value, viewport)
+            crate::dom::source_size_length(value, (viewport.width, viewport.height))
         };
         let Some(size) = size.filter(|size| *size >= 0.0) else {
             continue;
@@ -547,7 +547,7 @@ fn parse_sizes(
             let _ = index;
             return size;
         }
-        if dom.media_matches_for_device(
+        if dom.media_condition(
             element,
             condition,
             (viewport.width, viewport.height),
