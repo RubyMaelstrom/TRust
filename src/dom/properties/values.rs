@@ -67,6 +67,9 @@ pub(super) fn length_scale(unit: &str, ctx: &Context<'_>) -> Option<f64> {
     if absolute.is_some() {
         return absolute;
     }
+    if let Some(scale) = ctx.inline_unit.and_then(|resolve| resolve(unit)) {
+        return Some(scale);
+    }
     let font = matches!(
         unit,
         "em" | "rem" | "ex" | "rex" | "cap" | "rcap" | "ch" | "rch" | "ic" | "ric" | "lh" | "rlh"

@@ -2587,10 +2587,7 @@ mod tests {
             let mut full = Canvas::new(160, 120, true).unwrap();
             let mut untouched = Canvas::new(160, 120, true).unwrap();
             for canvas in [&mut bounded, &mut full, &mut untouched] {
-                canvas
-                    .state
-                    .text
-                    .set_font(case.font, crate::layout2::Units::default(), 400.);
+                canvas.state.text.set_test_font(case.font);
                 canvas.state.text.align = case.align.into();
                 canvas.state.transform = case.transform;
                 canvas.state.alpha = case.alpha;

@@ -1150,8 +1150,11 @@ fn context_op<'s>(
         "setTextStyle" => {
             let index = n.first().copied().unwrap_or(0.) as u8;
             if index == crate::canvas_text::FONT {
-                let (units, weight) = environment.font_units();
-                canvas.state.text.set_font(text, units, weight);
+                let source = environment
+                    .element
+                    .or(environment.document)
+                    .unwrap_or_else(|| environment.dom.document());
+                canvas.state.text.set_font(text, environment.dom, source);
             } else {
                 canvas.state.text.set_attribute(index, text);
             }

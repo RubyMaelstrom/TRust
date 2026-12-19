@@ -156,7 +156,7 @@ pub(in crate::dom) fn resolve_container_units<B: StyleBackend + ?Sized>(
         pseudo,
         base: None,
         property: None,
-        independent: false,
+        ..Context::validation()
     };
     rewrite_lengths(value, |unit| {
         matches!(unit, "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax")
@@ -207,7 +207,7 @@ pub(super) fn resolve_contextual_font_units(
         pseudo,
         base: None,
         property: Some(property),
-        independent: false,
+        ..Context::validation()
     };
     let mut scales = [None; 16];
     rewrite_lengths(value, |unit| {
@@ -234,6 +234,113 @@ pub(super) fn resolve_contextual_font_units(
         };
         *scales[index].get_or_insert_with(|| values::length_scale(unit, &ctx))
     })
+}
+
+/// Canvas forces the computed line-height to normal, but the *specified*
+/// component must still be a valid CSS Inline 3 #line-height-property.
+pub(super) fn canvas_line_height(value: &str) -> bool {
+    value.eq_ignore_ascii_case("normal")
+        || [Kind::Number, Kind::LengthPercentage].iter().any(|kind| {
+            let mut parser = Parser::new(value);
+            math::parse_range(
+                &mut parser,
+                kind,
+                &Context::validation(),
+                0,
+                0.,
+                f64::INFINITY,
+            )
+            .is_ok()
+                && parser.expect_exhausted().is_ok()
+        })
+}
+
+impl Dom {
+    /// HTML #dom-context-2d-font, CSS Values 4 #font-relative-lengths.
+    /// The hypothetical inline box inherits from the canvas element.
+    /// A relative size therefore reads the element itself (not its
+    /// parent), and root-relative units use the node document's root.
+    pub(crate) fn canvas_font_metrics(
+        &self,
+        source: NodeId,
+        size: &str,
+        weight: &str,
+    ) -> Option<(f32, f32)> {
+        let view = ComputeView(self);
+        let rendered = std::cell::LazyCell::new(|| {
+            if self.tag_name(source) != Some("canvas") || !self.is_connected(source) {
+                return false;
+            }
+            let mut ancestor = Some(source);
+            while let Some(node) = ancestor {
+                if self.computed_value_resolved(node, "display").as_deref() == Some("none") {
+                    return false;
+                }
+                ancestor = self.parent_flat(node);
+            }
+            true
+        });
+        let parent_weight = if matches!(weight, "lighter" | "bolder") && *rendered {
+            self.computed_value_resolved(source, "font-weight")
+                .as_deref()
+                .and_then(crate::layout2::css_font_weight)
+                .unwrap_or(400.)
+        } else {
+            400.
+        };
+        let weight = crate::layout2::relative_font_weight(weight, parent_weight)?;
+        let size = size.to_ascii_lowercase();
+        let basis = || if *rendered { self.font_px(source) } else { 10. };
+        let px = match size.as_str() {
+            keyword if absolute_size_px(keyword).is_some() => absolute_size_px(keyword)?,
+            "larger" => basis() * 1.2,
+            "smaller" => basis() / 1.2,
+            "math" => basis(),
+            _ => {
+                // CSS Values 4 #calc-computed-value: percentages of the
+                // inherited font size resolve inside the calculation, before
+                // range checks. No style or glyph queries for absolute sizes.
+                let scale = |unit: &str| {
+                    if unit == "%" {
+                        return Some(f64::from(basis()) / 100.);
+                    }
+                    if !matches!(unit, "em" | "ex" | "cap" | "ch" | "ic" | "lh") || *rendered {
+                        return None;
+                    }
+                    let fallback = crate::text::TextStyle {
+                        size: 10.,
+                        ..Default::default()
+                    };
+                    Some(f64::from(match unit {
+                        "ex" => crate::text::x_height(&fallback),
+                        "ch" => crate::text::zero_advance(&fallback),
+                        "cap" => crate::text::cap_height(&fallback),
+                        "ic" => crate::text::shape("水", &fallback).advance,
+                        "lh" => crate::text::first_available_line_height(&fallback),
+                        _ => 10.,
+                    }))
+                };
+                let ctx = Context {
+                    dom: Some(&view),
+                    id: source,
+                    inline_unit: Some(&scale),
+                    ..Context::validation()
+                };
+                let mut parser = Parser::new(&size);
+                let computed = math::computed_number(
+                    &mut parser,
+                    &Kind::LengthPercentage,
+                    &ctx,
+                    0.,
+                    f64::INFINITY,
+                )
+                .ok()??;
+                parser.expect_exhausted().ok()?;
+                computed as f32
+            }
+        };
+        (px.is_finite() && px >= 0.).then_some((px, weight))
+    }
 }
 
 pub(super) fn may_have_line_height_units(value: &str) -> bool {
@@ -318,7 +425,7 @@ pub(in crate::dom) fn computed_length_percentage<B: StyleBackend + ?Sized>(
         pseudo,
         base: None,
         property: None,
-        independent: false,
+        ..Context::validation()
     };
     let mut parser = Parser::new(value);
     let computed = math::parse_range(
@@ -587,6 +694,8 @@ impl<B: StyleBackend + ?Sized> Host for ComputeView<'_, B> {
     }
 }
 
+type UnitScale<'a> = &'a dyn Fn(&str) -> Option<f64>;
+
 pub(super) struct Context<'a> {
     pub dom: Option<&'a dyn Host>,
     pub id: NodeId,
@@ -595,6 +704,10 @@ pub(super) struct Context<'a> {
     /// The property consuming the units. Registered custom properties
     /// compute independently from any later use in another declaration.
     pub property: Option<&'a str>,
+    /// A hypothetical inline box (e.g. canvas text) can have its own
+    /// font metrics and a percentage basis known at computed-value time.
+    /// Unhandled units use the element and its document as usual.
+    pub inline_unit: Option<UnitScale<'a>>,
     pub independent: bool,
 }
 
@@ -607,6 +720,7 @@ impl Context<'_> {
             pseudo: None,
             base: None,
             property: None,
+            inline_unit: None,
             independent: false,
         }
     }

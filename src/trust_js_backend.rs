@@ -62323,6 +62323,42 @@ mod tests {
     }
 
     #[test]
+    fn canvas_font_uses_live_root_and_source_metrics_and_freezes_at_assignment() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(()=>{
+                    const root=document.documentElement;
+                    root.style.cssText="font-size: 5px; line-height: 12px";
+                    const c=document.createElement("canvas");
+                    c.style.cssText="font-size:20px; line-height:40px; font-weight:300";
+                    document.body.append(c);
+                    const ctx=c.getContext("2d"),r=[];
+                    const put=value=>{ctx.font=value; r.push(ctx.font)};
+                    put("3rem serif"); ctx.save();
+                    root.style.fontSize="8px"; r.push(ctx.font);
+                    put("3rem serif"); put("2lh/100 serif"); put("2rlh serif");
+                    put("calc(1em + 25% + 1rem) serif");
+                    ctx.restore(); r.push(ctx.font);
+                    put("bolder 150% serif");
+                    put("oblique 20deg 450 12px/ 1.5 sans-serif");
+                    put('caption'); put('SMALL-CAPTION');
+                    put('math serif'); put('calc(min(150%, 3rem) - 1px) serif');
+                    put('calc(10% - 2em) serif');
+                    for(const invalid of ['15px / bad serif','16px / -2 serif','-1px sans-serif','15 serif','12px/2/1 serif','inherit','30px/ serif'])
+                        {const old=ctx.font; ctx.font=invalid; if(ctx.font!==old)r.push(invalid);}
+                    c.style.display='none'; put("3em serif");
+                    const off=new OffscreenCanvas(1,1).getContext('2d');
+                    off.font='2em serif'; r.push(off.font);
+                    return r.join('|');
+                })()"#
+            ),
+            "15px serif|15px serif|24px serif|80px serif|24px serif|33px serif|15px serif|30px serif|oblique 20deg 450 12px sans-serif|16px system-ui|13px system-ui|20px serif|23px serif|0px serif|30px serif|20px serif"
+        );
+    }
+
+    #[test]
     fn canvas_text_uses_real_glyphs_metrics_and_saved_state() {
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
             let mut engine = platform_engine();

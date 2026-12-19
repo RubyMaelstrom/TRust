@@ -532,7 +532,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                     .as_ref()
                     .or_else(|| self.property_base(id)),
                 property: None,
-                independent: false,
+                ..Context::validation()
             },
         )
     }
@@ -578,7 +578,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                         pseudo: None,
                         base: base.or_else(|| self.property_base(id)),
                         property: None,
-                        independent: false,
+                        ..Context::validation()
                     },
                 ),
                 None => Some(CustomValue::tokens(value)),
@@ -678,7 +678,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                                             .map(|b| b.as_ref())
                                             .or_else(|| self.property_base(id)),
                                         property: None,
-                                        independent: false,
+                                        ..Context::validation()
                                     },
                                 )
                                 .or_else(defaulted)

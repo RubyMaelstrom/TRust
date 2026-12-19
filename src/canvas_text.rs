@@ -217,7 +217,6 @@ impl Default for TextState {
 
 /// HTML's Canvas font setter uses the CSS family list. CSS Fonts 4
 /// distinguishes generic keywords from strings with the same spelling.
-/// The SVG shorthand parser exposes the original family tokens in its tail.
 fn serialize_canvas_font_families(value: &str) -> Option<String> {
     use crate::dom::{is_css_custom_ident, is_generic_font_family};
     use cssparser::{Parser, Token};
@@ -374,78 +373,60 @@ impl TextState {
     /// HTML #dom-context-2d-font setter. The 'font' shorthand also sets its
     /// font-stretch and font-variant-caps longhands and resets font-kerning
     /// (CSS Fonts 4 #font-prop), which these attributes reflect.
-    pub fn set_font(&mut self, value: &str, units: crate::layout2::Units, weight: f32) {
-        // Use the existing SVG/CSS shorthand parser and common CSS length
-        // conversion, with the canvas element's computed font environment.
-        let Ok(font) = svgtypes::FontShorthand::from_str(value) else {
+    pub fn set_font(&mut self, value: &str, dom: &crate::dom::Dom, source: usize) {
+        let Some(font) = crate::dom::FontShorthand::for_canvas(value) else {
             return;
         };
-        // SVG's legacy length grammar accepts nonzero unitless sizes; CSS
-        // font-size is a length-percentage and permits only unitless zero.
-        if font.font_size.parse::<f32>().is_ok_and(|n| n != 0.) {
-            return;
-        }
-        let Some(family) = serialize_canvas_font_families(font.font_family) else {
+        let Some(family) = serialize_canvas_font_families(&font.family) else {
             return;
         };
-        let size = match font.font_size {
-            keyword if crate::dom::absolute_size_px(keyword).is_some() => {
-                crate::dom::absolute_size_px(keyword)
-            }
-            "larger" => Some(units.fs * 1.2),
-            "smaller" => Some(units.fs / 1.2),
-            size if size.ends_with('%') => size[..size.len() - 1]
-                .parse::<f32>()
-                .ok()
-                .map(|n| n * units.fs / 100.),
-            size => crate::layout2::css_length_px(size, units),
-        };
-        let Some(size) = size.filter(|n| n.is_finite() && *n >= 0.) else {
+        let Some((size, weight)) = dom.canvas_font_metrics(
+            source,
+            &font.size,
+            font.weight.as_deref().unwrap_or("normal"),
+        ) else {
             return;
         };
-        let weight = match font.font_weight.unwrap_or("normal") {
-            "bolder" => {
-                if weight < 350. {
-                    400.
-                } else if weight < 550. {
-                    700.
-                } else if weight < 900. {
-                    900.
-                } else {
-                    weight
-                }
-            }
-            "lighter" => {
-                if weight < 100. {
-                    weight
-                } else if weight < 550. {
-                    100.
-                } else if weight < 750. {
-                    400.
-                } else {
-                    700.
-                }
-            }
-            value => crate::layout2::css_font_weight(value).unwrap_or(400.),
-        };
-        self.font_style = font.font_style.map(str::to_string);
-        self.variant_caps = if font.font_variant == Some("small-caps") {
+        let italic = font
+            .style
+            .as_deref()
+            .is_some_and(crate::layout2::css_is_italic);
+        let oblique = font
+            .style
+            .as_deref()
+            .and_then(|style| style.strip_prefix("oblique"))
+            .map(|angle| typography::parse_angle_deg(angle.trim()).unwrap_or(14.));
+        self.font_style = font.style;
+        self.variant_caps = if font.variant.as_deref() == Some("small-caps") {
             "small-caps"
         } else {
             "normal"
         };
         self.stretch = font
-            .font_stretch
-            .and_then(|stretch| STRETCH.iter().find(|(k, _)| *k == stretch))
+            .width
+            .as_deref()
+            .and_then(|width| STRETCH.iter().find(|(k, _)| *k == width))
             .map_or("normal", |(k, _)| k);
         self.kerning = "auto";
         self.style = TextStyle {
             family,
             size,
             weight,
-            italic: font.font_style.is_some(),
+            italic,
+            typography: oblique.map(|angle| {
+                Arc::new(crate::text::FontTypography {
+                    oblique: Some(angle),
+                    ..Default::default()
+                })
+            }),
             ..TextStyle::default()
         };
+    }
+
+    #[cfg(test)]
+    pub fn set_test_font(&mut self, value: &str) {
+        let dom = crate::dom::Dom::new();
+        self.set_font(value, &dom, dom.document());
     }
 
     /// HTML #text-preparation-algorithm (without maxWidth, which the painters
@@ -1168,11 +1149,7 @@ mod tests {
     fn the_font_shorthand_sets_and_serializes_its_longhands() {
         let mut state = TextState::default();
         assert_eq!(state.font(), "10px sans-serif");
-        state.set_font(
-            "italic small-caps bold condensed 12px serif",
-            crate::layout2::Units::default(),
-            400.,
-        );
+        state.set_test_font("italic small-caps bold condensed 12px serif");
         assert_eq!(state.font(), "italic small-caps bold condensed 12px serif");
         assert_eq!(
             (state.variant_caps, state.stretch, state.kerning),
@@ -1182,7 +1159,7 @@ mod tests {
         state.set_attribute(FONT_VARIANT_CAPS, "all-small-caps");
         state.set_attribute(FONT_KERNING, "none");
         assert_eq!(state.font(), "italic bold ultra-expanded 12px serif");
-        state.set_font("12px serif", crate::layout2::Units::default(), 400.);
+        state.set_test_font("12px serif");
         assert_eq!(
             (state.variant_caps, state.stretch, state.kerning),
             ("normal", "normal", "auto")
@@ -1208,7 +1185,7 @@ mod tests {
     fn canvas_font_families_keep_generic_keywords_and_literal_names_distinct() {
         let mut state = TextState::default();
         let set = |state: &mut TextState, value| {
-            state.set_font(value, crate::layout2::Units::default(), 400.);
+            state.set_test_font(value);
         };
         set(
             &mut state,
@@ -1286,7 +1263,7 @@ mod tests {
     #[test]
     fn prepared_text_metrics_hold_the_baseline_relations() {
         let mut state = TextState::default();
-        state.set_font("20px sans-serif", crate::layout2::Units::default(), 400.);
+        state.set_test_font("20px sans-serif");
         let environment = TextEnvironment::default();
         let plain = state.prepare("Hg", &environment);
         // The directional mark contributes no advance.

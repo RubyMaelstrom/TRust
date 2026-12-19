@@ -23335,6 +23335,107 @@ fn classify_font_size_zero(v: &str) -> Option<bool> {
 /// The initial `font-size` (CSS `medium`): 16 CSS px in every browser.
 pub(crate) const FONT_SIZE_INITIAL: f32 = 16.0;
 
+/// CSS Fonts 4 #font-prop. Share the component boundaries and prefix
+/// grammar between CSS declarations and CanvasTextDrawingStyles. Canvas
+/// needs only these seven values, without building a full declaration
+/// block (including all the implicit resets) for every font assignment.
+pub(crate) struct FontShorthand {
+    pub style: Option<String>,
+    pub variant: Option<String>,
+    pub weight: Option<String>,
+    pub width: Option<String>,
+    pub size: String,
+    pub line_height: Option<String>,
+    pub family: String,
+}
+
+impl FontShorthand {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let tokens = split_top_level_ws(value);
+        let mut size_index = None;
+        let mut index = 0;
+        // `[ <'font-style'> || <font-variant-css2> || <'font-weight'> ||
+        // <font-width-css3> ]?` before the size: each at most once, and
+        // `normal` stands for any of them. Anything else is invalid.
+        while let Some(&tok) = tokens.get(index) {
+            // CSS Syntax 3 #consume-component-value: a slash inside a
+            // calculation is not the font-size/line-height separator.
+            let t = split_top_level_slash(tok).map_or(tok, |(size, _)| size);
+            let lower = t.to_ascii_lowercase();
+            let angle = index > 0
+                && tokens[index - 1].eq_ignore_ascii_case("oblique")
+                && t.ends_with(|c: char| c.is_ascii_alphabetic())
+                && crate::text::typography::parse_angle_deg(t).is_some();
+            // Numbers from 1 to 1000 are weights; a font size has a unit
+            // (or is a unitless zero).
+            let weight = t.parse::<f32>().is_ok_and(|n| (1.0..=1000.0).contains(&n));
+            if !angle && !weight && font_size_token(&lower) {
+                size_index = Some(index);
+                break;
+            }
+            index += 1;
+        }
+        let index = size_index?;
+        let (style, variant, weight, width) = properties::fonts::font_prefix(&tokens[..index])?;
+        let tok = tokens[index];
+        let size = split_top_level_slash(tok)
+            .map_or(tok, |(size, _)| size)
+            .to_string();
+        // CSS Fonts 4 #font-prop allows whitespace on either side of '/'.
+        // Rejoin component values so both `16px/ 1.5 serif` and functional
+        // sizes/line heights preserve the following family list intact.
+        let suffix = tokens[index..].join(" ");
+        let suffix = suffix[size.len()..].trim_start();
+        let (line_height, family) = if let Some(rest) = suffix.strip_prefix('/') {
+            let rest = split_top_level_ws(rest);
+            let height = rest.first()?;
+            (Some((*height).to_string()), rest[1..].join(" "))
+        } else {
+            (None, suffix.to_string())
+        };
+        if family.is_empty() || split_top_level_slash(&family).is_some() {
+            return None;
+        }
+        Some(Self {
+            style,
+            variant,
+            weight,
+            width,
+            size,
+            line_height,
+            family,
+        })
+    }
+
+    pub(crate) fn for_canvas(value: &str) -> Option<Self> {
+        let value = strip_css_comments(value);
+        let value = value.trim();
+        // HTML #dom-context-2d-font computes system font keywords to
+        // explicit values. A CSS declaration keeps its specified form.
+        // CSS Fonts 4 #font-prop allows the UA default in the
+        // absence of individual system font preferences. Keep small
+        // captions smaller and expand the keyword only as a whole.
+        let value = if value.len() <= 13 && !value.contains(char::is_whitespace) {
+            match value.to_ascii_lowercase().as_str() {
+                "small-caption" => "small system-ui",
+                "caption" | "icon" | "menu" | "message-box" | "status-bar" => "medium system-ui",
+                _ => value,
+            }
+        } else {
+            value
+        };
+        let font = Self::parse(value)?;
+        if font
+            .line_height
+            .as_deref()
+            .is_some_and(|v| !properties::canvas_line_height(v))
+        {
+            return None;
+        }
+        Some(font)
+    }
+}
+
 /// Whether a `font` shorthand token is the `<font-size>` component: a
 /// numeric length, calculation, or absolute/relative size keyword.
 /// (Weight numbers are matched by the shorthand's weight arm first.)
@@ -23351,6 +23452,7 @@ fn font_size_token(t: &str) -> bool {
             | "xxx-large"
             | "larger"
             | "smaller"
+            | "math"
     ) || crate::layout2::value::is_math_function(t)
         || t.as_bytes()
             .first()
@@ -24603,63 +24705,18 @@ fn expand_box_shorthand(prop: &str, value: &str) -> Vec<(String, String)> {
                 .map(|name| (name.to_string(), value.to_string()))
                 .collect();
         }
-        let tokens = split_top_level_ws(value);
-        let mut size_index = None;
-        let mut index = 0;
-        // `[ <'font-style'> || <font-variant-css2> || <'font-weight'> ||
-        // <font-width-css3> ]?` before the size: each at most once, and
-        // `normal` stands for any of them. Anything else is invalid. TRust
-        // tracks no font-variant or font-width longhand, so those two are
-        // only validated.
-        while let Some(&tok) = tokens.get(index) {
-            // CSS Syntax 3 #consume-component-value: a slash inside a
-            // calculation is not the font-size/line-height separator.
-            let t = split_top_level_slash(tok).map_or(tok, |(size, _)| size);
-            let lower = t.to_ascii_lowercase();
-            let angle = index > 0
-                && tokens[index - 1].eq_ignore_ascii_case("oblique")
-                && t.ends_with(|c: char| c.is_ascii_alphabetic())
-                && crate::text::typography::parse_angle_deg(t).is_some();
-            // Numbers from 1 to 1000 are weights; a font size has a unit
-            // (or is a unitless zero).
-            let weight = t.parse::<f32>().is_ok_and(|n| (1.0..=1000.0).contains(&n));
-            if !angle && !weight && font_size_token(&lower) {
-                size_index = Some(index);
-                break;
-            }
-            index += 1;
-        }
-        // No size ⇒ not a valid `font` shorthand (a system-font keyword or
-        // garbage) — drop whole.
-        let Some(index) = size_index else {
-            return Vec::new();
-        };
-        let Some((style, variant, weight, width)) =
-            properties::fonts::font_prefix(&tokens[..index])
+        let Some(FontShorthand {
+            style,
+            variant,
+            weight,
+            width,
+            size,
+            line_height,
+            family,
+        }) = FontShorthand::parse(value)
         else {
             return Vec::new();
         };
-        let tok = tokens[index];
-        let size = split_top_level_slash(tok)
-            .map_or(tok, |(size, _)| size)
-            .to_string();
-        // CSS Fonts 4 #font-prop allows whitespace on either side of '/'.
-        // Rejoin component values so both `16px/ 1.5 serif` and functional
-        // sizes/line heights preserve the following family list intact.
-        let suffix = tokens[index..].join(" ");
-        let suffix = suffix[size.len()..].trim_start();
-        let (line_height, family) = if let Some(rest) = suffix.strip_prefix('/') {
-            let rest = split_top_level_ws(rest);
-            let Some(height) = rest.first() else {
-                return Vec::new();
-            };
-            (Some((*height).to_string()), rest[1..].join(" "))
-        } else {
-            (None, suffix.to_string())
-        };
-        if family.is_empty() || split_top_level_slash(&family).is_some() {
-            return Vec::new();
-        }
         let normal = || String::from("normal");
         let mut out = vec![
             ("font-style".to_string(), style.unwrap_or_else(normal)),

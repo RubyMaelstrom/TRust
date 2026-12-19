@@ -353,7 +353,7 @@ pub(in crate::dom) fn computed(
         pseudo,
         base: None,
         property: Some(property),
-        independent: false,
+        ..Context::validation()
     };
     if property == "overflow-clip-margin" {
         if wide_keyword(value).is_some() {

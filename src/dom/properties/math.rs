@@ -398,7 +398,13 @@ fn value<'i>(
     let value = match p.next()?.clone() {
         Token::Number { value, .. } => Numeric::literal(value.into(), NUMBER, ""),
         Token::Percentage { unit_value, .. } => {
-            Numeric::literal(f64::from(unit_value) * 100., hint.unwrap_or(PERCENT), "%")
+            if hint == Some(LENGTH)
+                && let Some(basis) = ctx.inline_unit.and_then(|scale| scale("%"))
+            {
+                Numeric::literal(f64::from(unit_value) * 100. * basis, LENGTH, "px")
+            } else {
+                Numeric::literal(f64::from(unit_value) * 100., hint.unwrap_or(PERCENT), "%")
+            }
         }
         Token::Dimension {
             value, unit: raw, ..
