@@ -17840,6 +17840,33 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn frame_stylesheets_recheck_their_own_viewport_and_keep_the_screen() {
+            let mut env = PageEnv::bare("https://example.test/page");
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><button>keep</button><output></output>
+            <script>
+            const f=document.createElement("iframe");
+            f.width=210;f.height=120;
+            f.onload=()=>{
+                const d=f.contentDocument,w=f.contentWindow,el=d.querySelector("p"),s=d.getElementById("gate");
+                const read=()=>[w.getComputedStyle(el).width,w.getComputedStyle(el).height,w.matchMedia("(min-width:240px)").matches].join(",");
+                const log=[read()];
+                f.width=320;log.push(read());
+                s.media="(max-width:240px)";log.push(read());
+                f.width=160;log.push(read());
+                f.width=310;log.push(read());
+                document.querySelector('output').textContent="done"+" "+log.join("|");
+            };
+            f.srcdoc="<!doctype html><style>p{width:10px;height:14px}@media(min-width:240px) and (min-device-width:400px){p{width:20px}}</style><style id=gate media=print>p{height:28px}</style><p>target</p>";
+            document.body.append(f);
+            </script>"#;
+            assert_eq!(
+                page_result(html, env).await,
+                "10px,14px,false|20px,14px,true|20px,14px,true|10px,28px,false|20px,14px,true"
+            );
+        }
+
+        #[tokio::test]
         async fn frame_media_query_changes_follow_resize_and_precede_frame_callbacks() {
             // HTML #update-the-rendering and CSSOM View §4.2. The
             // matches getter is live and does not consume a change.

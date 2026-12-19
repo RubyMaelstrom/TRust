@@ -693,7 +693,10 @@ impl Dom {
     /// Container rules and observed container-relative lengths require a
     /// settled layout before computed styles or incremental patches escape.
     pub(crate) fn style_depends_on_layout(&self) -> bool {
-        self.style_index().has_container_queries || self.has_container_unit_dependencies()
+        let index = self.style_index();
+        index.has_container_queries
+            || !index.media_documents.is_empty()
+            || self.has_container_unit_dependencies()
     }
 
     pub(crate) fn update_container_sizes(&self, sizes: FxHashMap<NodeId, [f32; 2]>) -> bool {
@@ -702,8 +705,22 @@ impl Dom {
         }
         let previous = std::mem::replace(&mut *self.container_sizes.borrow_mut(), sizes);
         let mut affected = FxHashSet::default();
+        let mut media_changed = false;
         let broad = {
             let sizes = self.container_sizes.borrow();
+            // Parsed sheets are keyed by their viewport. Expire the
+            // assembled index only on a relevant child resize and reuse
+            // the other parsed sheets. Invalidate the resized document's
+            // style readers through the ordinary flat-tree propagation.
+            if let Some((epoch, index)) = self.style_cache.borrow_mut().as_mut() {
+                for &document in &index.media_documents {
+                    if previous.get(&document) != sizes.get(&document) {
+                        affected.insert(document);
+                        media_changed = true;
+                        *epoch = self.style_epoch.wrapping_sub(1);
+                    }
+                }
+            }
             let dependencies = self.container_dependencies.borrow();
             for (&container, readers) in &dependencies.readers {
                 let changed_axes = match (previous.get(&container), sizes.get(&container)) {
@@ -719,6 +736,15 @@ impl Dom {
             }
             dependencies.broad || dependencies.epoch != self.style_value_epoch
         };
+        // A different set of active @media rules can change the
+        // positions of matching rules, not just their declarations.
+        // Retire selector results in those scopes before the next match.
+        if media_changed {
+            self.style_sharing.borrow_mut().clear_graph();
+            if broad {
+                *self.selector_cache.borrow_mut() = NodeCache::default();
+            }
+        }
         if !broad {
             if affected.is_empty() {
                 return false;
@@ -745,6 +771,7 @@ impl Dom {
             let mut computed = self.computed_cache.borrow_mut();
             let mut custom = self.custom_prop_cache.borrow_mut();
             let mut matched = self.matched_cache.borrow_mut();
+            let mut selectors = media_changed.then(|| self.selector_cache.borrow_mut());
             let mut cascaded = self.cascaded_cache.borrow_mut();
             let mut hidden = self.hidden_cache.borrow_mut();
             let mut fonts = self.font_cache.borrow_mut();
@@ -756,6 +783,9 @@ impl Dom {
                 computed.1.remove_node(node);
                 custom.1.remove(&node);
                 matched.invalidate(node);
+                if let Some(selectors) = selectors.as_mut() {
+                    selectors.invalidate(node);
+                }
                 cascaded.invalidate(node);
                 hidden.invalidate(node);
                 fonts.invalidate(node);
@@ -855,6 +885,35 @@ mod tests {
         dependencies.remove_node(40);
         assert_eq!(dependencies.edges, 0);
         assert!(dependencies.subjects.is_empty());
+    }
+
+    #[test]
+    fn media_changes_retire_selector_positions_when_a_frame_loses_all_rules() {
+        let mut dom = Dom::parse_document("<!doctype html><iframe id=f></iframe>");
+        let frame = dom.get_by_id("f").unwrap();
+        dom.install_frame_document(
+            frame,
+            "<!doctype html><style>@media (width > 100px){ p{display:flex} }</style><p>item</p>",
+            "https://example.test/",
+        )
+        .unwrap();
+        let doc = dom.frame_document(frame).unwrap();
+        let p = dom
+            .composed_descendants(doc)
+            .into_iter()
+            .find(|&n| dom.tag_name(n) == Some("p"))
+            .unwrap();
+        assert!(dom.style_depends_on_layout());
+        for width in [120., 80., 160., 95., 130., 0.] {
+            let size = [(doc, [width, 100.])].into_iter().collect();
+            assert!(dom.update_container_sizes(size));
+            assert_eq!(
+                dom.computed_value_resolved(p, "display").as_deref(),
+                Some(if width > 100. { "flex" } else { "block" }),
+                "{width}"
+            );
+            assert!(!dom.update_container_sizes([(doc, [width, 100.])].into_iter().collect()));
+        }
     }
 
     #[test]

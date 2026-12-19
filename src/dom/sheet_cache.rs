@@ -309,6 +309,7 @@ mod tests {
                     MediaEnvironment {
                         scripting: true,
                         viewport: (800., 600.),
+                        screen: (800., 600.),
                         density,
                         quirks: false,
                     },
@@ -488,6 +489,7 @@ mod tests {
                     MediaEnvironment {
                         scripting: true,
                         viewport: (800., 600.),
+                        screen: (800., 600.),
                         density: 1.,
                         quirks: false,
                     },

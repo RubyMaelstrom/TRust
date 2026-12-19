@@ -204,6 +204,7 @@ impl Rules {
                 MediaEnvironment {
                     scripting: self.scripting,
                     viewport,
+                    screen: viewport,
                     density,
                     quirks: false,
                 },

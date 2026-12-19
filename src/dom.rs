@@ -4297,11 +4297,28 @@ impl Dom {
         self.media_matches_for(self.document(), query)
     }
 
+    /// HTML Rendering #the-page: a child navigable fills the
+    /// container's content box, or has a zero viewport if not rendered.
+    /// Keep the outer screen for device-* queries (MQ4 Appendix A).
+    pub(crate) fn document_viewport(&self, node: NodeId) -> (f32, f32) {
+        let document = self.registration_document(node);
+        if document == self.document() || self.frame_owner(document).is_none() {
+            return self.viewport_px;
+        }
+        let [w, h] = self
+            .container_sizes
+            .borrow()
+            .get(&document)
+            .copied()
+            .unwrap_or_default();
+        (w, h)
+    }
+
     pub(crate) fn media_matches_for(&self, node: NodeId, query: &str) -> bool {
         self.media_matches_for_device(
             node,
             query,
-            self.viewport_px,
+            self.document_viewport(node),
             self.viewport_px,
             self.device_pixel_ratio,
         )
@@ -13030,7 +13047,8 @@ impl Dom {
 
     fn sheet_environment(&self, node: NodeId) -> MediaEnvironment {
         MediaEnvironment {
-            viewport: self.viewport_px,
+            viewport: self.document_viewport(node),
+            screen: self.viewport_px,
             density: self.device_pixel_ratio,
             quirks: self.in_quirks_mode(node),
             scripting: self.scripting_enabled_for(node),
@@ -13054,11 +13072,27 @@ impl Dom {
                 // including when it declares no downloadable fonts at all.
                 font_faces.entry(id).or_default();
             }
+            // Evaluate the media attribute before sheet_cascade_text
+            // filters disabled and currently non-matching sheets.
+            if (matches!(self.tag_name(id), Some("style" | "link")) || self.is_style_pi(id))
+                && (self.attr(id, "media").is_some()
+                    || self
+                        .cssom_sheets
+                        .get(&id)
+                        .is_some_and(|s| !s.media.is_empty())
+                    || self.is_style_pi(id))
+                && self.frame_owner(id).is_some()
+            {
+                index.media_documents.insert(self.registration_document(id));
+            }
             let Some(css) = self.sheet_cascade_text(id) else {
                 continue;
             };
             let scope = self.tree_scope(id);
             let document = self.registration_document(id);
+            if document != self.document() && css.contains('@') {
+                index.media_documents.insert(document);
+            }
             let base = if self.tag_name(id) == Some("link") || self.is_style_pi(id) {
                 // A redirect changes the sheet base, even after CSSOM edits.
                 self.external_sheets
@@ -13121,6 +13155,9 @@ impl Dom {
             } else {
                 self.registration_document(*scope)
             };
+            if document != self.document() && css.contains('@') {
+                index.media_documents.insert(document);
+            }
             let sources = self
                 .properties
                 .adopted_sources
@@ -13198,6 +13235,7 @@ impl Dom {
         }) {
             return StyleIndex {
                 scopes: index.scopes,
+                media_documents: index.media_documents,
                 font_sets: index.font_sets,
                 font_faces: index.font_faces,
                 keyframes: index.keyframes,
@@ -26596,6 +26634,9 @@ struct StyleIndex {
     /// stylesheet's selectors, cascade layers and source ordering.
     font_faces: FxHashMap<NodeId, Vec<crate::http::CssFontFace>>,
     has_container_queries: bool,
+    /// Nested Documents with a media-dependent sheet. An unmatched
+    /// sheet is a dependency, too: a resize can make it start matching.
+    media_documents: FxHashSet<NodeId>,
     /// Some declaration uses a container query length unit, whose computed
     /// value depends on laid-out container sizes (CSS Conditional 5
     /// #container-lengths), so shared style records cannot be reused.
@@ -26921,6 +26962,7 @@ impl StyleIndex {
             font_sets,
             font_faces,
             has_container_queries,
+            media_documents,
             has_container_units,
             has_revert_layer,
             selector_dependencies,
@@ -26966,6 +27008,7 @@ impl StyleIndex {
             .capacity()
             .saturating_mul(std::mem::size_of::<(NodeId, Vec<StyleRule>)>());
         bytes += rule_scope_documents.capacity() * std::mem::size_of::<(NodeId, NodeId)>();
+        bytes += media_documents.capacity() * std::mem::size_of::<NodeId>();
         bytes += properties.capacity() * std::mem::size_of::<(NodeId, properties::Registry)>();
         bytes += properties
             .values()
@@ -28928,6 +28971,7 @@ struct MediaEnvironment {
     // cache key. Equal CSS in two navigables can select different rules.
     scripting: bool,
     viewport: (f32, f32),
+    screen: (f32, f32),
     density: f32,
     /// The sheet's Document is in quirks mode, so declarations also accept
     /// CSS Values 4 #deprecated-quirky-length.
@@ -28939,7 +28983,7 @@ impl MediaEnvironment {
         media_query_matches_on_screen(
             query,
             self.viewport,
-            self.viewport,
+            self.screen,
             self.density,
             self.scripting,
         )
