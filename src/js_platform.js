@@ -7233,17 +7233,44 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         ftrace("queueInitialFrameNavigations");
         queueFrameNavigationsIn(g.document);
     };
-    // HTML #the-end: the native page actor runs each of these steps as one
-    // task through the private control object (never an author script).
+    // HTML #the-end: both readiness events use the DOM manipulation
+    // task source. Keep the actor's direct dispatch when the source is
+    // empty and preserve FIFO order when earlier element tasks exist.
+    let loadAfterDOM = null;
     trust.parserFinished = function () {
+        loadAfterDOM = null;
         if (cfg.resumedDocument && !documentStreamGeneration) return;
         trust.setDocumentReadiness("interactive");
     };
     trust.fireDOMContentLoaded = function () {
         trust.queueInitialFrameNavigations();
         if (cfg.resumedDocument && !documentStreamGeneration) return;
-        trust.fire(g.document, "DOMContentLoaded", true);
-        if (realmRootFrame && trust.takeScrollFragment) trust.takeScrollFragment();
+        const generation = documentStreamGeneration;
+        const fire = () => {
+            if (generation !== documentStreamGeneration || trust.activeParserWasAborted) return;
+            trust.fire(g.document, "DOMContentLoaded", true);
+            if (realmRootFrame && trust.takeScrollFragment) trust.takeScrollFragment();
+        };
+        // Navigation/traversal work shares this implementation's
+        // queue, but is a different task source (HTML §8.1.7.3).
+        // An iframe navigation alone need not hold up the parent.
+        for (let i = 0; i < domTasks.length; i++) {
+            if (!domTasks[i].navigation) {
+                __queue_dom_task(fire);
+                return;
+            }
+        }
+        fire();
+    };
+    trust.loadTaskDelayed = function () {
+        if (trust.loadEventDelayed()) {
+            loadAfterDOM = null;
+            return true;
+        }
+        // Record the position at which the actor's load task was queued.
+        // A task which keeps queuing more work cannot starve window.load.
+        if (loadAfterDOM === null) loadAfterDOM = domTaskSerial;
+        return domTasks.length > 0 && domTasks[0].serial <= loadAfterDOM;
     };
     trust.completeDocumentLoad = function () {
         // An aborted parser never reaches HTML #the-end, whose steps fire load.
@@ -7260,7 +7287,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return true;
     };
     trust.writerMayCompleteLoad = function () {
-        return !!realmRootFrame && !trust.loadEventDelayed() && !linkedStylesheetsPending(g.document);
+        return !!realmRootFrame && !linkedStylesheetsPending(g.document) && !trust.loadTaskDelayed();
     };
     trust.completeWriterFrameLoad = function () {
         const document = g.document;

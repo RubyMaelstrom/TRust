@@ -4163,7 +4163,7 @@ mod desktop {
             }
             if !lifecycle_complete
                 && pending_resources(&mut page) == 0
-                && !trust_bool(&mut page, "loadEventDelayed")
+                && !trust_bool(&mut page, "loadTaskDelayed")
             {
                 let _ = call_trust(&mut page, "completeDocumentLoad", &[], "load event");
                 checkpoint(&mut page, "load event");
@@ -5628,7 +5628,7 @@ mod desktop {
         let load_ready = !page.lifecycle_complete
             && !resident_parser
             && pending_resources(page) == 0
-            && !trust_bool(page, "loadEventDelayed");
+            && !trust_bool(page, "loadTaskDelayed");
         let navigation_ready = (timer_due || load_ready)
             && (navigation_input || platform_ready && trust_bool(page, "hasReadyNavigation"))
             && !(timer_due && trust_bool(page, "nextDeadlineIsAnimationFrame"));
@@ -17836,6 +17836,30 @@ mod desktop {
             assert_eq!(
                 page_result(html, env).await,
                 "empty|missing|malformed|srcset"
+            );
+        }
+
+        #[tokio::test]
+        async fn document_readiness_events_respect_previously_queued_image_tasks() {
+            // HTML #the-end queues DOMContentLoaded, then load, on
+            // the same source as an invalid selected URL's error task.
+            let mut env = PageEnv::bare("https://example.test/page");
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><button>keep</button><output></output>
+            <script>
+            const events=[];
+            const note=type=>events.push(type+":"+document.readyState+":"+picture.currentSrc);
+            addEventListener('DOMContentLoaded',()=>note('DCL'));
+            addEventListener('load',()=>{
+                note('window');
+                document.querySelector("output").textContent="done"+" "+events.join("|");
+            });
+            </script>
+            <img id=picture src="//[" onerror="note('error'); queueMicrotask(()=>note('microtask'))">
+            <script>note('script')</script>"#;
+            assert_eq!(
+                page_result(html, env).await,
+                "script:loading:|error:interactive://[|microtask:interactive://[|DCL:interactive://[|window:complete://["
             );
         }
 
