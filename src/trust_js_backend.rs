@@ -17840,6 +17840,82 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn picture_source_changes_enqueue_selection_before_the_next_promise() {
+            let mut env = PageEnv::bare("https://example.test/page");
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><button>keep</button><output></output>
+            <script>
+            (async()=>{
+                const p=document.createElement("picture"), img=new Image(), other=new Image();
+                const source=name=>{const s=document.createElement("source");s.srcset="data:,"+name;return s};
+                const first=source("a"), second=source("b");
+                img.src="data:,c";other.src="data:,d";
+                p.append(first,second);document.body.append(p);
+                await Promise.resolve();
+                const log=[img.currentSrc];
+                p.append(img,other);
+                log.push(img.currentSrc);
+                await Promise.resolve();
+                log.push(img.currentSrc,other.currentSrc);
+                first.remove();
+                await Promise.resolve();
+                log.push(img.currentSrc,other.currentSrc);
+                document.body.moveBefore(second,null);
+                await Promise.resolve();
+                log.push(img.currentSrc,other.currentSrc);
+                // DOM move runs HTML's moving steps only. Adding a
+                // source via insertBefore runs insertion steps as well.
+                p.moveBefore(second,img);
+                await Promise.resolve();
+                log.push(img.currentSrc);
+                p.insertBefore(first,second);
+                await Promise.resolve();
+                log.push(img.currentSrc);
+                img.remove();
+                await Promise.resolve();
+                log.push(img.currentSrc);
+                document.querySelector("output").textContent="done"+" "+log.join("|");
+            })().catch(e=>document.querySelector("output").textContent="done"+" "+e);
+            </script>"#;
+            assert_eq!(
+                page_result(html, env).await,
+                "data:,c|data:,c|data:,a|data:,a|data:,b|data:,b|data:,c|data:,d|data:,c|data:,a|data:,c"
+            );
+        }
+
+        #[tokio::test]
+        async fn image_policy_equivalent_values_do_not_restart_the_request() {
+            let mut env = PageEnv::bare("https://example.test/page");
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><button>keep</button><output></output>
+            <script>
+            (async()=>{
+                const img=new Image(); img.crossOrigin="anonymous";
+                const log=[];
+                await new Promise(resolve=>{img.onerror=resolve;img.src="data:,bad"});
+                img.onerror=()=>log.push("error");
+                img.crossOrigin="";log.push(img.complete);
+                img.setAttribute("crossorigin","invalid");log.push(img.complete);
+                img.referrerPolicy="invalid";log.push(img.complete);
+                img.removeAttribute("referrerpolicy");log.push(img.complete);
+                img.width=20;log.push(img.complete);
+                const marker=new Image();
+                await new Promise(resolve=>{marker.onerror=resolve;marker.src=""});
+                img.removeAttribute("crossorigin");log.push(img.complete);
+                await new Promise(resolve=>{img.onerror=resolve});
+                img.referrerPolicy="no-referrer";log.push(img.complete);
+                await new Promise(resolve=>{img.onerror=resolve});
+                img.referrerPolicy="NO-REFERRER";log.push(img.complete);
+                document.querySelector("output").textContent="done"+" "+log.join("|");
+            })().catch(e=>document.querySelector("output").textContent="done"+" "+e);
+            </script>"#;
+            assert_eq!(
+                page_result(html, env).await,
+                "true|true|true|true|true|false|false|true"
+            );
+        }
+
+        #[tokio::test]
         async fn image_request_complete_is_distinct_from_fully_decodable() {
             // HTML #img-good, #dom-img-decode. PNG 3 §11.2.4 permits
             // individual empty IDAT chunks. Here the entire compressed
@@ -39151,8 +39227,8 @@ fn host_has_frames<'s>(
 /// `node` (argument 0) into `parent` (argument 1), as bits the platform shares with this function:
 /// 1 a live Range may exist, 2 the node's subtree holds a listener-bearing node (see
 /// `host_listener_subtree`), 4 the parent can change slot assignment (see `host_slot_scope`), and
-/// 8/16/32 the node is a `script`, `link` or `base` element, 64 form-state controls, and 128 a
-/// media child change is journaled. One crossing replaces a query per step for the
+/// 8/16/32 the node is a `script`, `link` or `base` element, 64 form-state controls, 128 a
+/// media child change, 512 a disclosure, 1024 a queued image change. One crossing replaces a query per step for the
 /// common insertion. An unknown node or parent answers every bit.
 fn host_insertion_effects<'s>(
     ctx: &mut Ctx<'s>,
@@ -39163,9 +39239,12 @@ fn host_insertion_effects<'s>(
     let dom = state.dom.borrow();
     let (Some(node), Some(parent)) = (host_arg_node(&dom, args, 0), host_arg_node(&dom, args, 1))
     else {
-        return Ok(Value::Num(255.0));
+        return Ok(Value::Num(2047.0));
     };
     let mut effects = 0u32;
+    if dom.has_created_images() && matches!(dom.tag_name(node), Some("img" | "source")) {
+        effects |= 1024;
+    }
     if dom.has_details_changes() {
         effects |= 512;
     }
@@ -39206,7 +39285,7 @@ fn host_insertion_effects<'s>(
 /// Which of DOM #concept-node-remove's remaining steps can have an effect once the arena removed
 /// `node` (argument 0) from `parent` (argument 1): 1 the node's subtree holds a navigable container
 /// (see `host_has_frames`), 2 a listener-bearing node, 4 the parent can change slot assignment,
-/// 8 form-state controls, and 16 a media child change is journaled. An unknown node or
+/// 8 form-state controls, 16 a media child change, 32 media removal and 64 a queued image change. An unknown node or
 /// parent answers every bit.
 fn host_removal_effects<'s>(
     ctx: &mut Ctx<'s>,
@@ -39217,9 +39296,12 @@ fn host_removal_effects<'s>(
     let dom = state.dom.borrow();
     let (Some(node), Some(parent)) = (host_arg_node(&dom, args, 0), host_arg_node(&dom, args, 1))
     else {
-        return Ok(Value::Num(63.0));
+        return Ok(Value::Num(127.0));
     };
     let mut effects = 0u32;
+    if dom.has_created_images() && matches!(dom.tag_name(node), Some("img" | "source")) {
+        effects |= 64;
+    }
     if dom.shadow_including_subtree_has_frames(node) {
         effects |= 1;
     }

@@ -10296,7 +10296,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // runs: only internal bookkeeping precedes the last of them.
     const INSERT_RANGES = 1, INSERT_LISTENERS = 2, INSERT_SLOTS = 4,
         INSERT_SCRIPT = 8, INSERT_LINK = 16, INSERT_BASE = 32, INSERT_FORM_STATE = 64, INSERT_TRACK = 128,
-        INSERT_DETAILS = 512;
+        INSERT_DETAILS = 512, INSERT_PICTURE = 1024;
     function insertedNodeSteps(parent, node, oldParent, oldIndex, silent = false) {
         const id = nodeIds.get(node);
         const effects = __dom_insertion_effects(id, nodeIds.get(parent));
@@ -10308,6 +10308,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (effects & INSERT_FORM_STATE) processSelectChanges(id);
         if (effects & INSERT_SLOTS) slotQueueCheck(parent, true);
         if (effects & INSERT_DETAILS) processDetailsChanges(id);
+        if (effects & INSERT_PICTURE) pictureChildChanged(parent, oldParent, node);
         if (!silent) moChildInsert(parent, node);
         // HTML #sourcing-out-of-band-text-tracks: a track element's parent
         // changed (its old parent's removal included).
@@ -10384,7 +10385,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // arena removal one query tells which remaining steps have work; with a
     // navigable container in the subtree, whose destruction can run author
     // code, each later step asks again as before.
-    const REMOVE_FRAMES = 1, REMOVE_LISTENERS = 2, REMOVE_SLOTS = 4, REMOVE_FORM_STATE = 8, REMOVE_TRACK = 16,
+    const REMOVE_FRAMES = 1, REMOVE_LISTENERS = 2, REMOVE_SLOTS = 4, REMOVE_FORM_STATE = 8, REMOVE_TRACK = 16, REMOVE_PICTURE = 64,
         REMOVE_MEDIA = 32;
     function removeChildSteps(parent, c, silent = false) {
         rangesRemove(c, parent, c);
@@ -10408,6 +10409,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         if (effects & REMOVE_FORM_STATE) processSelectChanges(id);
         if (effects & REMOVE_TRACK) processTrackChanges();
+        if (effects & REMOVE_PICTURE) pictureChildChanged(null, parent, c);
         if (effects & REMOVE_MEDIA) mediaSubtreeRemoved(c);
         // HTML #cereactions: disconnectedCallback runs once the removal is
         // complete (after an enclosing operation's, when one is deferring).
@@ -10463,6 +10465,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // ancestor select; a moved base element changes the base URL.
         processSelectChanges(nodeId);
         baseHrefCache = null;
+        if (htmlElementName(oldParent) === "picture") pictureChildChanged(null, oldParent, node);
         if (speculationAgent.used) speculation.baseChanged(nodeDocumentOf(parent));
         // Steps 22–23.
         if (recording) {
@@ -21131,9 +21134,39 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             __dom_attr_ns(id, "get", XLINK_NS, "href", null, null) !== null;
         return contentAttribute(id, "src") !== null || contentAttribute(id, "srcset") !== null || imageInPicture(image);
     }
-    function imageRelevantAttribute(name) {
-        return name === "src" || name === "srcset" || name === "sizes" || name === "width" ||
-            name === "crossorigin" || name === "referrerpolicy";
+    // HTML #reacting-to-dom-mutations: compare enumerated states,
+    // including their distinct missing and invalid defaults. Setting a
+    // URL attribute is relevant even when its spelling did not change.
+    function imageRequestPolicy(name) {
+        return name === "crossorigin" ? CROSS_ORIGIN :
+            name === "referrerpolicy" ? REFERRER_POLICY : null;
+    }
+    function imageRelevantAttribute(name, policy, old, value) {
+        if (policy) return enumeratedKeyword(policy, old) !== enumeratedKeyword(policy, value);
+        return name === "src" || name === "srcset" || name === "sizes";
+    }
+    // A picture child change queued by the arena must start source
+    // selection now, including inside a promise reaction. Waiting for
+    // the next checkpoint puts it behind the caller's next microtask.
+    function pictureChildChanged(parent, oldParent, child) {
+        if (htmlElementName(child) === "img") {
+            if ((!parent || htmlElementName(parent) !== "picture") &&
+                (!oldParent || htmlElementName(oldParent) !== "picture")) return;
+            if (imageNative("queued", nodeIds.get(child))) updateImageData(child);
+            return;
+        }
+        if (htmlElementName(child) !== "source") return;
+        const refresh = picture => {
+            if (!picture || htmlElementName(picture) !== "picture") return;
+            const ids = __dom_children(nodeIds.get(picture));
+            for (let i = 0; i < ids.length; i++) {
+                const image = wrap(ids[i]);
+                if (image && htmlElementName(image) === "img" && imageNative("queued", ids[i]))
+                    updateImageData(image);
+            }
+        };
+        refresh(oldParent);
+        if (oldParent !== parent) refresh(parent);
     }
     // HTML #reacting-to-dom-mutations: setting, changing or removing a source
     // element's srcset, sizes, media, type, width or height attribute is a
@@ -27628,7 +27661,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const localName = nodeLocalName(element);
         const state = internalsFor(element);
         if (state.canvasPlaceholder) checkPlaceholderSize(element, n, write === writeAttributeByName);
-        const old = (state.ceUpgraded || MO.length) ? read(element, n) : null;
+        const imagePolicy = localName === "img" && imageRequestPolicy(lower);
+        const old = (state.ceUpgraded || MO.length || imagePolicy) ? read(element, n) : null;
         // HTML #input-type-change can set a second content attribute.
         // The arena performs the write synchronously. Keep its previous
         // value only when a consumer can observe the nested mutation.
@@ -27699,7 +27733,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Changing src/srcdoc re-runs "process the iframe attributes".
         if (localName === "embed" || localName === "object") embeddedAttribute(element, n);
         if (n === "src" || n === "srcdoc") { if (localName === "iframe" || localName === "frame") queueFrameNavigation(element, null, n); }
-        if (localName === "img" && imageRelevantAttribute(lower)) updateImageData(element);
+        if (localName === "img" && imageRelevantAttribute(lower, imagePolicy, old, v)) updateImageData(element);
         if (localName === "source") pictureSourceAttributeChanged(element, lower);
         if (lower === "loading" && localName === "img" && v.toLowerCase() !== "lazy") resumeLazyImage(element);
         if (lower === "loading" && localName === "iframe" && v.toLowerCase() !== "lazy") resumeLazyFrame(element);
@@ -27731,7 +27765,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         const lower = n.toLowerCase();
         const localName = nodeLocalName(element);
-        const old = (internalsFor(element).ceUpgraded || MO.length) ? read() : null;
+        const imagePolicy = localName === "img" && imageRequestPolicy(lower);
+        const old = (internalsFor(element).ceUpgraded || MO.length || imagePolicy) ? read() : null;
         const linkOld = localName === "link" &&
             ["rel", "href", "as", "imagesrcset", "imagesizes", "media", "type", "crossorigin", "disabled", "title"].includes(lower)
             ? read() : undefined;
@@ -27762,7 +27797,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Removing src/srcdoc re-runs "process the iframe attributes".
         if (localName === "embed" || localName === "object") embeddedAttribute(element, n);
         if (n === "src" || n === "srcdoc") { if (localName === "iframe" || localName === "frame") queueFrameNavigation(element, null, n); }
-        if (localName === "img" && imageRelevantAttribute(lower)) updateImageData(element);
+        if (localName === "img" && imageRelevantAttribute(lower, imagePolicy, old, null)) updateImageData(element);
         if (localName === "source") pictureSourceAttributeChanged(element, lower);
         // HTML #lazy-loading-attributes: the Eager state resumes a lazy load.
         if (lower === "loading" && localName === "img") resumeLazyImage(element);

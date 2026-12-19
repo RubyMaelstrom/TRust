@@ -167,7 +167,8 @@ impl Dom {
         self.reset_separated_forms(node);
         self.radio_tree_changed(node);
         self.child_collection_changed(new_parent, node, true);
-        self.note_picture_child_change(new_parent, node);
+        // HTML #the-source-element and #the-img-element: moving steps
+        // count the old picture ancestor only (DOM #concept-node-move).
         self.note_track_parent_change(new_parent, node, true);
         self.select_tree_changed(node, super::select::Change::Move(old_parent));
         // The focused area stays focused, but `:focus-within` changes on the
