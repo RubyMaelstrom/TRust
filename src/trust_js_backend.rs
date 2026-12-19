@@ -63329,6 +63329,15 @@ mod tests {
     }
 
     #[test]
+    fn canvas_stroke_limits_and_joins_round_trip_in_both_contexts() {
+        let mut engine = platform_engine();
+        assert_eq!(
+            string_value(&mut engine, include_str!("fixtures/canvas_line_styles.mjs")),
+            "stroke-ok"
+        );
+    }
+
+    #[test]
     fn canvas_native_pixels_and_drawing_state_conformance() {
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
             let mut engine = platform_engine();

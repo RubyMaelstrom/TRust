@@ -1499,25 +1499,19 @@ fn context_op<'s>(
         }
         "getAlpha" => Value::Num(canvas.state.alpha as f64),
         "setWidth" => {
-            if let Some(&value) = n.first()
-                && value > 0.
-                && value.is_finite()
-            {
-                canvas.state.stroke.width = value as f32;
+            if let Some(&value) = n.first() {
+                canvas.state.set_line_width(value);
             }
             Value::Undefined
         }
-        "getWidth" => Value::Num(canvas.state.stroke.width as f64),
+        "getWidth" => Value::Num(canvas.state.line_width()),
         "setMiter" => {
-            if let Some(&value) = n.first()
-                && value > 0.
-                && value.is_finite()
-            {
-                canvas.state.stroke.miter_limit = value as f32;
+            if let Some(&value) = n.first() {
+                canvas.state.set_miter_limit(value);
             }
             Value::Undefined
         }
-        "getMiter" => Value::Num(canvas.state.stroke.miter_limit as f64),
+        "getMiter" => Value::Num(canvas.state.miter_limit()),
         "setCap" => {
             canvas.state.stroke.line_cap = match text.as_str() {
                 "butt" => sk::LineCap::Butt,

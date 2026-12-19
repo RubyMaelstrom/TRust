@@ -509,7 +509,12 @@ pub(crate) struct State {
     pub shadow: crate::canvas_shadow::Shadow,
     pub alpha: f32,
     pub composite: String,
+    // HTML #canvaspathdrawingstyles uses unrestricted doubles. Keep the
+    // original values for IDL and vector operations alongside the f32
+    // raster stroke so drawing never has to clone its dash buffer.
     pub stroke: sk::Stroke,
+    line_width: f64,
+    miter_limit: f64,
     pub dash: Vec<f64>,
     pub dash_offset: f64,
     pub smoothing: bool,
@@ -521,6 +526,28 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub fn line_width(&self) -> f64 {
+        self.line_width
+    }
+
+    pub fn miter_limit(&self) -> f64 {
+        self.miter_limit
+    }
+
+    pub fn set_line_width(&mut self, width: f64) {
+        if width.is_finite() && width > 0. {
+            self.line_width = width;
+            self.stroke.width = (width as f32).clamp(f32::MIN_POSITIVE, f32::MAX);
+        }
+    }
+
+    pub fn set_miter_limit(&mut self, limit: f64) {
+        if limit.is_finite() && limit > 0. {
+            self.miter_limit = limit;
+            self.stroke.miter_limit = (limit as f32).clamp(f32::MIN_POSITIVE, f32::MAX);
+        }
+    }
+
     /// HTML #image-smoothing: nearest-neighbor when smoothing is disabled;
     /// otherwise imageSmoothingQuality guides the filter.
     pub fn filter_quality(&self) -> sk::FilterQuality {
@@ -555,7 +582,14 @@ impl Default for State {
             shadow: crate::canvas_shadow::Shadow::default(),
             alpha: 1.,
             composite: "source-over".into(),
-            stroke: sk::Stroke::default(),
+            // HTML #dom-context-2d-miterlimit specifies 10. tiny-skia's
+            // default of 4 would bevel even moderately acute corners.
+            stroke: sk::Stroke {
+                miter_limit: 10.,
+                ..Default::default()
+            },
+            line_width: 1.,
+            miter_limit: 10.,
             dash: Vec::new(),
             dash_offset: 0.,
             smoothing: true,
@@ -1319,10 +1353,10 @@ impl Canvas {
             sk::LineJoin::Bevel => Join::Bevel,
             _ => Join::Miter,
         };
-        let pen = Stroke::new(f64::from(state.stroke.width))
+        let pen = Stroke::new(state.line_width)
             .with_caps(cap)
             .with_join(join)
-            .with_miter_limit(f64::from(state.stroke.miter_limit))
+            .with_miter_limit(state.miter_limit)
             .with_dashes(state.dash_offset, state.dash.iter().copied());
         let mut resources = Resources::new();
         let mut stroke_cache = glifo::GlyphPrepCache::default();
@@ -2188,10 +2222,10 @@ pub(crate) fn convert(mut rgb: [f32; 3], source: u8, destination: u8) -> [f32; 3
 /// half-width.
 fn stroke_reach(state: &State) -> (f64, f64) {
     let pen = &state.stroke;
-    let reach = f64::from(pen.width)
+    let reach = state.line_width
         * 0.5
         * if matches!(pen.line_join, sk::LineJoin::Miter | sk::LineJoin::MiterClip) {
-            f64::from(pen.miter_limit).max(std::f64::consts::SQRT_2)
+            state.miter_limit.max(std::f64::consts::SQRT_2)
         } else {
             std::f64::consts::SQRT_2
         };
@@ -2561,9 +2595,9 @@ mod tests {
                 canvas.state.fill = [0.1, 0.4, 0.8, 0.9];
                 canvas.state.stroke_color = [0.7, 0.2, 0.1, 1.];
                 if let Some((width, join, miter)) = case.stroke {
-                    canvas.state.stroke.width = width;
+                    canvas.state.set_line_width(f64::from(width));
                     canvas.state.stroke.line_join = join;
-                    canvas.state.stroke.miter_limit = miter;
+                    canvas.state.set_miter_limit(f64::from(miter));
                 }
                 if case.clip {
                     let mut mask = sk::Mask::new(160, 120).unwrap();
