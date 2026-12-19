@@ -53,8 +53,20 @@ pub(super) fn parse<'i>(
     }
 }
 
-pub(super) fn length_scale(unit: &str, ctx: &Context<'_>) -> Option<f64> {
-    let absolute = match unit {
+/// CSS Values 4 §6, CSS Conditional 5 #container-lengths. Used for
+/// specified lengths which must retain their units through serialization.
+pub(super) fn length_unit(unit: &str) -> Option<&'static str> {
+    const UNITS: &[&str] = &[
+        "px", "cm", "mm", "q", "in", "pt", "pc", "em", "rem", "ex", "rex", "ch", "rch", "cap",
+        "rcap", "ic", "ric", "lh", "rlh", "vw", "vh", "vi", "vb", "vmin", "vmax", "svw", "svh",
+        "svi", "svb", "svmin", "svmax", "lvw", "lvh", "lvi", "lvb", "lvmin", "lvmax", "dvw", "dvh",
+        "dvi", "dvb", "dvmin", "dvmax", "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax",
+    ];
+    UNITS.iter().copied().find(|u| *u == unit)
+}
+
+pub(super) fn absolute_scale(unit: &str) -> Option<f64> {
+    match unit {
         "px" => Some(1.),
         "in" => Some(96.),
         "cm" => Some(96. / 2.54),
@@ -63,9 +75,12 @@ pub(super) fn length_scale(unit: &str, ctx: &Context<'_>) -> Option<f64> {
         "pt" => Some(96. / 72.),
         "pc" => Some(16.),
         _ => None,
-    };
-    if absolute.is_some() {
-        return absolute;
+    }
+}
+
+pub(super) fn length_scale(unit: &str, ctx: &Context<'_>) -> Option<f64> {
+    if let Some(scale) = absolute_scale(unit) {
+        return Some(scale);
     }
     if let Some(scale) = ctx.inline_unit.and_then(|resolve| resolve(unit)) {
         return Some(scale);

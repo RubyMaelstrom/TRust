@@ -39,7 +39,8 @@ pub(crate) fn clip_margin_parts(value: &str) -> (&'static str, &str) {
 }
 
 pub(crate) use properties::{
-    canvas_color, resolved_color, select_css_image, select_image_set_option, valid_legacy_color,
+    CanvasSpacing, canvas_color, resolved_color, select_css_image, select_image_set_option,
+    valid_legacy_color,
 };
 
 #[cfg(feature = "architecture-diagnostics")]

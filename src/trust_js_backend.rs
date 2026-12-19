@@ -62359,6 +62359,37 @@ mod tests {
     }
 
     #[test]
+    fn canvas_spacing_resolves_math_and_root_units_when_measured() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(()=>{
+                    const root=document.documentElement;
+                    root.style.cssText="font-size: 5px; line-height: 12px";
+                    const g=document.createElement("canvas").getContext("2d");
+                    g.font="20px serif";
+                    const r=[], width=()=>g.measureText("AB").width;
+                    const original=width();
+                    g.letterSpacing="calc(1rlh + 0.5em)";
+                    g.letterSpacing="calc(1px + 10%)";
+                    r.push(g.letterSpacing, Math.round(width()-original));
+                    g.save();g.letterSpacing="2px";g.restore();
+                    root.style.lineHeight="7px";
+                    r.push(Math.round(width()-original));
+                    g.font="10px serif";const withFont=width();g.letterSpacing="0";
+                    r.push(Math.round(withFont-width()));
+                    const initial=g.measureText("A B").width;
+                    g.wordSpacing="min(1em, 1rem)";
+                    r.push(g.wordSpacing,Math.round(g.measureText("A B").width-initial));
+                    return r.join("|");
+                })()"#
+            ),
+            "calc(0.5em + 1rlh)|44|34|24|min(1em, 1rem)|5"
+        );
+    }
+
+    #[test]
     fn canvas_text_uses_real_glyphs_metrics_and_saved_state() {
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
             let mut engine = platform_engine();

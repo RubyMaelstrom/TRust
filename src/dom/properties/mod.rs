@@ -236,6 +236,71 @@ pub(super) fn resolve_contextual_font_units(
     })
 }
 
+/// HTML #dom-context-2d-letterspacing and #dom-context-2d-wordspacing.
+/// Keep specified relative units until the hypothetical inline box exists.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CanvasSpacing {
+    Literal(f32, &'static str),
+    Calculation(Arc<str>),
+}
+
+impl CanvasSpacing {
+    pub const ZERO: Self = Self::Literal(0., "px");
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parser = Parser::new(text);
+        let spacing = match parser.next().ok()? {
+            Token::Number { value: 0., .. } => Self::ZERO,
+            Token::Dimension { value, unit, .. } if value.is_finite() => {
+                let unit = unit.to_ascii_lowercase();
+                Self::Literal(*value, values::length_unit(&unit)?)
+            }
+            Token::Function(_) => {
+                return math::specified_length(text).map(|s| Self::Calculation(s.into()));
+            }
+            _ => return None,
+        };
+        parser.expect_exhausted().ok()?;
+        Some(spacing)
+    }
+
+    pub fn serialize(&self) -> String {
+        match self {
+            Self::Literal(value, unit) => format!("{}{unit}", math::number((*value).into())),
+            Self::Calculation(text) => text.to_string(),
+        }
+    }
+
+    pub fn resolve(&self, source: Option<(&Dom, NodeId)>, font_scale: UnitScale<'_>) -> f32 {
+        if let Self::Literal(px, "px") = self {
+            return *px;
+        }
+        let view = source.map(|(dom, _)| ComputeView(dom));
+        let ctx = Context {
+            dom: view.as_ref().map(|v| v as &dyn Host),
+            id: source.map_or(0, |(_, id)| id),
+            inline_unit: Some(font_scale),
+            ..Context::validation()
+        };
+        let value = match self {
+            Self::Literal(value, unit) => {
+                f64::from(*value) * values::length_scale(unit, &ctx).unwrap_or_default()
+            }
+            Self::Calculation(text) => math::computed_number(
+                &mut Parser::new(text),
+                &Kind::Length,
+                &ctx,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+            )
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        };
+        value.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+    }
+}
+
 /// Canvas forces the computed line-height to normal, but the *specified*
 /// component must still be a valid CSS Inline 3 #line-height-property.
 pub(super) fn canvas_line_height(value: &str) -> bool {
@@ -708,6 +773,9 @@ pub(super) struct Context<'a> {
     /// font metrics and a percentage basis known at computed-value time.
     /// Unhandled units use the element and its document as usual.
     pub inline_unit: Option<UnitScale<'a>>,
+    /// Serialize a specified length expression before the font,
+    /// viewport and query container are known (CSS Values 4 §10).
+    pub preserve_relative_lengths: bool,
     pub independent: bool,
 }
 
@@ -721,6 +789,7 @@ impl Context<'_> {
             base: None,
             property: None,
             inline_unit: None,
+            preserve_relative_lengths: false,
             independent: false,
         }
     }

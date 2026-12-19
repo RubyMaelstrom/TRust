@@ -5,9 +5,11 @@
 //! CSS Inline 3 #baseline-tables and appendix A (local September 6, 2026
 //! WHATWG e5071a20 and CSSWG 81c27f68 snapshots).
 
+use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::dom::CanvasSpacing as Spacing;
 use crate::text::typography::{self, SMALL_CAPS_SCALE};
 use crate::text::{CanvasTypography, ShapedText, TextStyle};
 use vello_common::paint::{Image, ImageSource, PaintType, Tint};
@@ -59,8 +61,8 @@ pub(crate) const LANG: u8 = 10;
 
 /// What the font style source object contributes to text preparation:
 /// "inherit" direction and language, and the environment of relative units.
-#[derive(Clone, Debug)]
-pub(crate) struct TextEnvironment {
+#[derive(Default)]
+pub(crate) struct TextEnvironment<'a> {
     /// CSS Font Loading #font-face-source of the canvas's owning context.
     pub font_set: Option<Arc<crate::text::FontSet>>,
     /// The canvas element's directionality, or the OffscreenCanvas's
@@ -69,109 +71,8 @@ pub(crate) struct TextEnvironment {
     /// The canvas element's language, or the OffscreenCanvas's inherited
     /// language; None is "explicitly unknown".
     pub language: Option<String>,
-    pub root_font_size: f32,
-    pub viewport: (f32, f32),
-}
-
-impl Default for TextEnvironment {
-    fn default() -> Self {
-        Self {
-            font_set: None,
-            rtl: false,
-            language: None,
-            root_font_size: 16.,
-            viewport: (0., 0.),
-        }
-    }
-}
-
-/// A letter or word spacing: a CSS `<length>` kept as specified, because
-/// font-relative units resolve against the font in effect when text is
-/// prepared (the hypothetical inline box's 'font').
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Spacing {
-    value: f32,
-    unit: &'static str,
-}
-
-const LENGTH_UNITS: [&str; 39] = [
-    "px", "cm", "mm", "q", "in", "pt", "pc", "em", "rem", "ex", "rex", "ch", "rch", "cap", "rcap",
-    "ic", "ric", "lh", "rlh", "vw", "vh", "vi", "vb", "vmin", "vmax", "svw", "svh", "svmin",
-    "svmax", "lvw", "lvh", "lvmin", "lvmax", "dvw", "dvh", "dvmin", "dvmax", "svi", "svb",
-];
-
-impl Spacing {
-    const ZERO: Self = Self {
-        value: 0.,
-        unit: "px",
-    };
-
-    /// HTML #dom-context-2d-letterspacing setter step 1: parse a CSS
-    /// `<length>` (a dimension with a length unit, or unitless zero).
-    pub fn parse(text: &str) -> Option<Self> {
-        use cssparser::{Parser, Token};
-        let mut parser = Parser::new(text);
-        let spacing = match parser.next().ok()?.clone() {
-            Token::Number { value: 0., .. } => Self::ZERO,
-            Token::Dimension { value, unit, .. } => {
-                let lower = unit.to_ascii_lowercase();
-                let unit = LENGTH_UNITS.iter().find(|known| **known == lower)?;
-                Self { value, unit }
-            }
-            _ => return None,
-        };
-        parser.expect_exhausted().ok()?;
-        spacing.value.is_finite().then_some(spacing)
-    }
-
-    /// CSSOM #serialize-a-css-component-value for a `<length>`.
-    pub fn serialize(&self) -> String {
-        let value = if self.value == 0. { 0. } else { self.value };
-        format!("{value}{}", self.unit)
-    }
-
-    fn resolve(&self, units: &FontUnits) -> f32 {
-        let n = self.value;
-        let (vw, vh) = units.viewport;
-        match self.unit {
-            "px" => n,
-            "cm" => n * 96. / 2.54,
-            "mm" => n * 96. / 25.4,
-            "q" => n * 96. / 101.6,
-            "in" => n * 96.,
-            "pt" => n * 4. / 3.,
-            "pc" => n * 16.,
-            "em" => n * units.size,
-            "rem" => n * units.root,
-            "ex" => n * units.x_height,
-            "rex" => n * units.root * 0.5,
-            "ch" => n * units.zero,
-            "rch" => n * units.root * 0.5,
-            "cap" => n * units.cap_height,
-            "rcap" => n * units.root * units.cap_height / units.size.max(f32::MIN_POSITIVE),
-            "ic" => n * units.ideograph,
-            "ric" => n * units.root,
-            "lh" => n * units.line_height,
-            "rlh" => n * units.root * 1.2,
-            "vw" | "vi" | "svw" | "lvw" | "dvw" | "svi" => n * vw / 100.,
-            "vh" | "vb" | "svh" | "lvh" | "dvh" | "svb" => n * vh / 100.,
-            "vmin" | "svmin" | "lvmin" | "dvmin" => n * vw.min(vh) / 100.,
-            "vmax" | "svmax" | "lvmax" | "dvmax" => n * vw.max(vh) / 100.,
-            _ => 0.,
-        }
-    }
-}
-
-/// The resolved font-relative unit bases of the first available font.
-struct FontUnits {
-    size: f32,
-    root: f32,
-    x_height: f32,
-    cap_height: f32,
-    zero: f32,
-    ideograph: f32,
-    line_height: f32,
-    viewport: (f32, f32),
+    /// The owning context supplies root, viewport and container units.
+    pub source: Option<(&'a crate::dom::Dom, usize)>,
 }
 
 #[derive(Clone)]
@@ -433,7 +334,7 @@ impl TextState {
     /// apply as a horizontal scale): the shaped glyphs of the hypothetical
     /// inline box, its anchor point for textAlign/textBaseline and the
     /// metrics of its first available font.
-    pub fn prepare(&self, text: &str, environment: &TextEnvironment) -> PreparedText {
+    pub fn prepare(&self, text: &str, environment: &TextEnvironment<'_>) -> PreparedText {
         // Step 2: ASCII whitespace becomes U+0020.
         let text: String = text
             .chars()
@@ -473,34 +374,38 @@ impl TextState {
         let primary = crate::text::shape_canvas_with(" ", &style, &plain);
         let face = primary.runs.first().map(|run| face_tables(&run.font));
         let size = style.size;
-        let units = FontUnits {
-            size,
-            root: environment.root_font_size,
-            x_height: face
-                .as_ref()
-                .and_then(|face| face.x_height)
-                .map_or(size * 0.5, |ratio| ratio * size),
-            cap_height: face
-                .as_ref()
-                .and_then(|face| face.cap_height)
-                .map_or(primary.ascent.max(0.), |ratio| ratio * size),
-            zero: crate::text::shape_canvas_with("0", &style, &plain)
-                .advance
-                .max(size * 0.25),
-            ideograph: {
-                let shaped = crate::text::shape_canvas_with("\u{6C34}", &style, &plain);
-                if shaped.advance > 0. {
-                    shaped.advance
-                } else {
-                    size
-                }
-            },
-            line_height: primary.ascent + primary.descent + primary.leading,
-            viewport: environment.viewport,
+        // Step 7: letter and word spacing are computed on the
+        // hypothetical inline box. Shape 0 and 水 only for ch and ic
+        // (including in calculations), once across both properties.
+        let zero = LazyCell::new(|| {
+            let advance = crate::text::shape_canvas_with("0", &style, &plain).advance;
+            if advance > 0. { advance } else { size * 0.5 }
+        });
+        let ideograph = LazyCell::new(|| {
+            let advance = crate::text::shape_canvas_with("\u{6C34}", &style, &plain).advance;
+            if advance > 0. { advance } else { size }
+        });
+        let scale = |unit: &str| {
+            Some(f64::from(match unit {
+                "em" => size,
+                "ex" => face
+                    .as_ref()
+                    .and_then(|face| face.x_height)
+                    .map_or(size * 0.5, |ratio| ratio * size),
+                "cap" => face
+                    .as_ref()
+                    .and_then(|face| face.cap_height)
+                    .map_or(primary.ascent.max(0.), |ratio| ratio * size),
+                "ch" => *zero,
+                "ic" => *ideograph,
+                "lh" => primary.ascent + primary.descent + primary.leading,
+                _ => return None,
+            }))
         };
-        // Step 7's hypothetical inline box: 'letter-spacing', 'word-spacing'.
-        style.letter_spacing = self.letter_spacing.resolve(&units);
-        style.word_spacing = self.word_spacing.resolve(&units);
+        let letter = self.letter_spacing.resolve(environment.source, &scale);
+        let word = self.word_spacing.resolve(environment.source, &scale);
+        style.letter_spacing = letter;
+        style.word_spacing = word;
         // 'font-kerning' (CSS Fonts 4: "auto" is at the UA's discretion; SVG
         // 'text-rendering: optimizeSpeed' trades kerning and optional
         // ligatures for speed, other values keep them).
@@ -1104,6 +1009,12 @@ mod tests {
             ("2rem", "2rem"),
             ("1in", "1in"),
             (" 4px ", "4px"),
+            ("calc(1px)", "calc(1px)"),
+            ("calc(2 * 3px + 1em)", "calc(1em + 6px)"),
+            ("calc(3ch - 1ch)", "calc(2ch)"),
+            ("min(1ic, 12px)", "min(1ic, 12px)"),
+            ("2DVB", "2dvb"),
+            ("1cqmin", "1cqmin"),
         ] {
             assert_eq!(
                 Spacing::parse(text).map(|s| s.serialize()).as_deref(),
@@ -1117,23 +1028,33 @@ mod tests {
             "10%",
             "inherit",
             "1px 2px",
-            "calc(1px)",
+            "calc(1px + 1%)",
+            "calc(3)",
+            "calc(2px + 1)",
+            "var(--length)",
             "1zz",
             "nan px",
         ] {
             assert!(Spacing::parse(invalid).is_none(), "{invalid}");
         }
-        let units = FontUnits {
-            size: 20.,
-            root: 16.,
-            x_height: 9.,
-            cap_height: 14.,
-            zero: 11.,
-            ideograph: 20.,
-            line_height: 23.,
-            viewport: (800., 600.),
+        let mut dom = crate::dom::Dom::new();
+        dom.set_viewport_px(800., 600.);
+        let scale = |unit: &str| {
+            Some(match unit {
+                "em" => 20.,
+                "ex" => 9.,
+                "cap" => 14.,
+                "ch" => 11.,
+                "ic" => 20.,
+                "lh" => 23.,
+                _ => return None,
+            })
         };
-        let px = |text: &str| Spacing::parse(text).unwrap().resolve(&units);
+        let px = |text: &str| {
+            Spacing::parse(text)
+                .unwrap()
+                .resolve(Some((&dom, dom.document())), &scale)
+        };
         assert_eq!(px("1em"), 20.);
         assert_eq!(px("2rem"), 32.);
         assert_eq!(px("1ex"), 9.);
@@ -1143,6 +1064,14 @@ mod tests {
         assert_eq!(px("10vw"), 80.);
         assert_eq!(px("10vmin"), 60.);
         assert_eq!(px("3pt"), 4.);
+        assert_eq!(px("calc(1ex + 2ch)"), 31.);
+        assert_eq!(px("calc(1em / 2 - 1ic)"), -10.);
+        assert_eq!(px("min(1ch, 12px)"), 11.);
+        assert_eq!(px("max(1ch, 12px)"), 12.);
+        assert_eq!(px("clamp(1px, 2em, 3pt)"), 4.);
+        assert_eq!(px("10dvi"), 80.);
+        assert_eq!(px("10lvb"), 60.);
+        assert_eq!(px("10cqmin"), 60.);
     }
 
     #[test]

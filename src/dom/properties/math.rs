@@ -71,13 +71,6 @@ fn unit(dim: Dim) -> &'static str {
 }
 
 impl Node {
-    fn scalar(&self) -> Option<(f64, &'static str)> {
-        if let Self::Value(v, u) = self {
-            Some((*v, *u))
-        } else {
-            None
-        }
-    }
     fn contains_percentage(&self) -> bool {
         match self {
             Self::Keyword(_) => false,
@@ -137,6 +130,16 @@ impl Node {
 }
 
 impl Numeric {
+    /// CSS Values 4 #calc-simplification. A relative length awaiting
+    /// its basis cannot take part in a numeric product or comparison.
+    fn scalar(&self) -> Option<f64> {
+        match self.node {
+            Node::Value(_, unit) if self.dim == LENGTH && unit != "px" && unit != "%" => None,
+            Node::Value(v, _) => Some(v),
+            _ => None,
+        }
+    }
+
     fn literal(v: f64, dim: Dim, unit: &'static str) -> Self {
         Self {
             dim,
@@ -243,7 +246,7 @@ impl Numeric {
             scaled.percent = percent;
             return Some(scaled);
         }
-        if let (Some((a, _)), Some((b, _))) = (self.node.scalar(), other.node.scalar())
+        if let (Some(a), Some(b)) = (self.scalar(), other.scalar())
             && (hint.is_none()
                 || !self.node.contains_percentage() && !other.node.contains_percentage())
         {
@@ -266,6 +269,30 @@ pub(super) fn parse<'i>(
     depth: usize,
 ) -> ParseResult<String> {
     parse_range(p, kind, ctx, depth, f64::NEG_INFINITY, f64::INFINITY)
+}
+
+/// CSS Values 4 #calc-serialize, before computed-value time. Keep
+/// calc() even when the tree simplifies to a single numeric value.
+pub(super) fn specified_length(text: &str) -> Option<String> {
+    let ctx = Context {
+        preserve_relative_lengths: true,
+        ..Context::validation()
+    };
+    let mut parser = Parser::new(text);
+    let value = resolve(
+        &mut parser,
+        &Kind::Length,
+        &ctx,
+        0,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+    )
+    .ok()?;
+    parser.expect_exhausted().ok()?;
+    Some(match value {
+        Node::Value(n, u) if n.is_finite() => format!("calc({}{u})", number(n)),
+        _ => value.computed_text(),
+    })
 }
 
 /// Apply a grammar's range only at its top-level numeric argument. A literal
@@ -423,6 +450,11 @@ fn value<'i>(
                 "hz" => (1., [0, 0, 0, 1, 0, 0, 0], "Hz"),
                 "khz" => (1000., [0, 0, 0, 1, 0, 0, 0], "Hz"),
                 "fr" => (1., [0, 0, 0, 0, 0, 1, 0], "fr"),
+                _ if ctx.preserve_relative_lengths && values::absolute_scale(&raw).is_none() => (
+                    1.,
+                    LENGTH,
+                    values::length_unit(&raw).ok_or_else(|| cssparser::ParseError::custom(()))?,
+                ),
                 _ => (
                     values::length_scale(&raw, ctx)
                         .ok_or_else(|| cssparser::ParseError::custom(()))?,
@@ -611,7 +643,7 @@ fn function<'i>(
         "log" if same && (count == 1 || count == 2) && input_dim == NUMBER => NUMBER,
         _ => return Err(cssparser::ParseError::custom(())),
     };
-    let constants: Option<Vec<_>> = args.iter().map(|a| a.node.scalar().map(|v| v.0)).collect();
+    let constants: Option<Vec<_>> = args.iter().map(Numeric::scalar).collect();
     if let Some(v) = constants
         && (hint.is_none() || !args.iter().any(|a| a.node.contains_percentage()))
     {

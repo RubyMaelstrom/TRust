@@ -120,7 +120,7 @@ impl<'a> Environment<'a> {
 
     /// HTML #text-preparation-algorithm "inherit" sources and the unit
     /// environment of letter and word spacing.
-    fn text(&self) -> crate::canvas_text::TextEnvironment {
+    fn text(&self) -> crate::canvas_text::TextEnvironment<'_> {
         let (rtl, language) = match self.element {
             Some(id) => (
                 self.dom.html_directionality_rtl(id),
@@ -139,8 +139,10 @@ impl<'a> Environment<'a> {
             },
             rtl,
             language,
-            root_font_size: self.dom.root_font_px(),
-            viewport: self.dom.viewport_px(),
+            source: Some((
+                self.dom,
+                self.document.unwrap_or_else(|| self.dom.document()),
+            )),
         }
     }
 
