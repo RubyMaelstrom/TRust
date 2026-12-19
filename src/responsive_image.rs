@@ -504,57 +504,52 @@ fn parse_sizes(
     viewport: Viewport,
     device_pixel_ratio: f32,
 ) -> f32 {
-    // If the following img allows auto-sizes, an omitted `sizes` on a picture
-    // source is equivalent to `auto` (HTML §4.8.2). This differs from an
-    // explicitly empty attribute, which falls through to 100vw.
-    let sizes_attribute = if dom.tag_name(element) == Some("link") {
-        "imagesizes"
-    } else {
-        "sizes"
-    };
-    let raw_sizes = match dom.attr(element, sizes_attribute) {
-        Some(value) => value,
-        None if dom.tag_name(element) == Some("source")
-            && img.is_some_and(|img| allows_auto_sizes(dom, img)) =>
-        {
-            "auto"
-        }
-        None => "",
-    };
-    let input = strip_css_comments(raw_sizes);
-    let entries = split_component_list(&input);
-    for (index, entry) in entries.iter().enumerate() {
-        let entry = entry.trim_end();
-        if entry.is_empty() {
-            continue;
-        }
-        let Some((condition, value)) = trailing_component(entry) else {
-            continue;
-        };
-        let value = value.trim();
-        let size = if value.eq_ignore_ascii_case("auto") {
-            img.and_then(|img| auto_source_size(dom, img, viewport))
-        } else {
-            crate::dom::source_size_length(value, (viewport.width, viewport.height))
-        };
-        let Some(size) = size.filter(|size| *size >= 0.0) else {
-            continue;
-        };
-        let condition = condition.trim_end();
-        if condition.is_empty() {
-            // A bare source size is accepted immediately; being non-final is
-            // a conformance error, not a parser-recovery change.
-            let _ = index;
+    use cssparser::{Delimiter, ParseError, Parser, Token};
+    // HTML #update-the-source-set: an omitted sizes on source uses
+    // the following img's value. An explicit empty attribute instead
+    // yields an empty list, hence the 100vw fallback.
+    let raw = match dom.tag_name(element) {
+        Some("link") => dom.attr(element, "imagesizes"),
+        Some("source") => dom
+            .attr(element, "sizes")
+            .or_else(|| img.and_then(|img| dom.attr(img, "sizes"))),
+        _ => dom.attr(element, "sizes"),
+    }
+    .unwrap_or_default();
+    // CSS Syntax 3 #parse-comma-separated-list-of-component-values.
+    // Work on slices and stop at the first match. In particular a comma
+    // inside min(), an escaped dimension, and an implicitly closed
+    // function must not be split by string or whitespace scans.
+    let mut input = Parser::new(raw);
+    let vp = (viewport.width, viewport.height);
+    while !input.is_exhausted() {
+        let result:Result<Option<f32>,ParseError<()>>=input.parse_until_before(Delimiter::Comma,|p|{
+            p.skip_whitespace();
+            let entry=p.position();
+            let mut last=None;
+            while !p.is_exhausted(){
+                let start=p.position();
+                let auto=matches!(p.next()?,Token::Ident(keyword) if keyword.eq_ignore_ascii_case("auto"));
+                p.skip_whitespace();
+                last=Some((start,auto));
+            }
+            let Some((start,auto))=last else{return Ok(None)};
+            let condition=p.slice(entry..start);
+            if auto {
+                return Ok(if condition.is_empty() {
+                    img.and_then(|img|auto_source_size(dom,img,viewport))
+                } else {None});
+            }
+            let Some(size)=crate::dom::source_size_length(p.slice_from(start),vp) else{return Ok(None)};
+            let matches=condition.is_empty() ||
+                dom.media_condition(element,condition,vp,vp,device_pixel_ratio);
+            Ok(matches.then_some(size))
+        });
+        if let Ok(Some(size)) = result {
             return size;
         }
-        if dom.media_condition(
-            element,
-            condition,
-            (viewport.width, viewport.height),
-            (viewport.width, viewport.height),
-            device_pixel_ratio,
-        ) {
-            return size;
+        if input.next().is_err() {
+            break;
         }
     }
     viewport.width.max(0.0) // the specified 100vw fallback
@@ -609,144 +604,17 @@ fn normalize_densities(candidates: &mut [Candidate], source_size: f32) {
     }
 }
 
-/// CSS Syntax's comma-separated component-value list boundary. Commas inside
-/// functions, blocks, strings, and escaped text do not split an entry.
-fn split_component_list(input: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut stack = Vec::new();
-    let mut quote = None;
-    let mut escaped = false;
-    for (index, ch) in input.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(ch, '\'' | '"') {
-            quote = Some(ch);
-            continue;
-        }
-        match ch {
-            '(' | '[' | '{' => stack.push(ch),
-            ')' | ']' | '}' => {
-                stack.pop();
-            }
-            ',' if stack.is_empty() => {
-                out.push(input[start..index].to_string());
-                start = index + ch.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    out.push(input[start..].to_string());
-    out
-}
-
-/// Split one sizes entry into its optional media condition and final CSS
-/// component value. A function is one component even when it contains spaces.
-fn trailing_component(entry: &str) -> Option<(&str, &str)> {
-    let end = entry.trim_end().len();
-    if end == 0 {
-        return None;
-    }
-    let bytes = entry.as_bytes();
-    if bytes[end - 1] == b')' {
-        let mut depth = 0usize;
-        let mut quote = None;
-        let mut escaped = false;
-        for (index, ch) in entry[..end].char_indices().rev() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-                continue;
-            }
-            if let Some(q) = quote {
-                if ch == q {
-                    quote = None;
-                }
-                continue;
-            }
-            if matches!(ch, '\'' | '"') {
-                quote = Some(ch);
-                continue;
-            }
-            match ch {
-                ')' => depth += 1,
-                '(' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        let mut start = index;
-                        while start > 0 {
-                            let c = entry[..start].chars().next_back().unwrap();
-                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                                start -= c.len_utf8();
-                            } else {
-                                break;
-                            }
-                        }
-                        return Some((&entry[..start], &entry[start..end]));
-                    }
-                }
-                _ => {}
-            }
-        }
-        return None;
-    }
-    let start = entry[..end].rfind(char::is_whitespace).map_or(0, |index| {
-        index + entry[index..].chars().next().unwrap().len_utf8()
-    });
-    Some((&entry[..start], &entry[start..end]))
-}
-
-fn strip_css_comments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes.get(index..index + 2) == Some(b"/*") {
-            out.push(' ');
-            index += 2;
-            while index < bytes.len() && bytes.get(index..index + 2) != Some(b"*/") {
-                index += 1;
-            }
-            index = (index + 2).min(bytes.len());
-        } else {
-            let ch = input[index..].chars().next().unwrap();
-            out.push(ch);
-            index += ch.len_utf8();
-        }
-    }
-    out
-}
-
-/// HTML #update-the-source-set (local snapshot e5071a2): a `source` whose
-/// `type` is an unknown or unsupported MIME type is skipped. These are the
-/// image formats `img` decodes, AVIF included.
+/// HTML #update-the-source-set and MIME Sniffing #parse-a-mime-type.
+/// Match the decoder registry rather than a second list of formats.
 fn supported_image_mime(input: &str) -> bool {
-    let essence = input
-        .trim_matches(|ch: char| matches!(ch, ' ' | '\t' | '\n' | '\r'))
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        essence.as_str(),
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif" | "image/svg+xml"
-    )
+    if input.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
+        // No type hint. Defer format recognition to the resource.
+        return true;
+    }
+    crate::media::container::parse_mime_type(input).is_some_and(|mime| {
+        mime.kind == "image"
+            && (mime.subtype == "svg+xml" || crate::img::raster_mime_supported(&mime.essence()))
+    })
 }
 
 #[cfg(test)]
@@ -1103,6 +971,65 @@ mod tests {
         );
         assert_eq!(selected.source, "https://example.test/path/b.png");
         assert!((selected.density - (800.0 / 560.0)).abs() < 0.001);
+    }
+
+    #[test]
+    fn sizes_uses_component_boundaries_and_media_conditions() {
+        for (value, width) in [
+            (r"1\p\x", 1.),
+            ("(unknown) or (width) min(120px, 25vw), 2px", 120.),
+            ("not print 20px, 10px", 10.),
+            ("not (future) 20px, 10px", 10.),
+            ("(width >= 10em)calc(20vw - 1px)", 119.),
+            ("(width: 1px) 30px, calc(10px + 5px", 15.),
+            ("/* before */20px/**/, 40px", 20.),
+            ("-20px, 30px", 30.),
+            ("1/**/px, 30px", 30.),
+            ("calc(40% + 2px), 50px", 50.),
+            ("var(--x), 80px", 80.),
+            ("calc(10em / 2)", 80.),
+            ("(height < 120px) 20px", 600.),
+        ] {
+            let image = select_at(
+                &format!(r#"<img sizes="{value}" srcset="a.png 600w">"#),
+                600.,
+                1.,
+            );
+            assert!(
+                (image.density - 600. / width).abs() < 0.001,
+                "{value}: {}",
+                image.density
+            );
+        }
+    }
+
+    #[test]
+    fn picture_sizes_fall_back_to_the_matching_image_per_sibling() {
+        for (attr, file) in [
+            ("", "small.ico"),
+            ("sizes=''", "large.ico"),
+            ("sizes='90vw'", "large.ico"),
+        ] {
+            let selected = select_at(
+                &format!(
+                    r#"<picture>
+                <source type='image/unknown' srcset='unsupported'>
+                <source type='IMAGE/X-ICON; foo=bar' {attr} srcset='small.ico 50w, large.ico 500w'>
+                <img sizes='20px' src='fallback.png'>
+            </picture>"#
+                ),
+                500.,
+                1.,
+            );
+            assert!(
+                selected.source.ends_with(file),
+                "{attr}: {}",
+                selected.source
+            );
+        }
+        assert!(supported_image_mime("image/vnd.microsoft.icon"));
+        assert!(!supported_image_mime("image /png"));
+        assert!(!supported_image_mime("image/*"));
     }
 
     #[test]
