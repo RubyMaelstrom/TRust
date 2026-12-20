@@ -98,6 +98,27 @@ pub(crate) fn blocked_host(url: &Url) -> bool {
     })
 }
 
+/// Compare a single path segment or parameter name. The labels in the
+/// decision rules are ASCII unreserved characters (RFC 3986 §2.3). Split
+/// on the wire delimiters *first* and decode at most once, so a quoted
+/// slash or ampersand never introduces another segment or parameter.
+fn label_is(value: &str, names: &[&str]) -> bool {
+    // The longest name in this set is "vast_version". Avoid searching
+    // a large opaque segment or key even for the first escape.
+    if value.len() > 3 * "vast_version".len() {
+        return false;
+    }
+    if !value.as_bytes().contains(&b'%') {
+        return names.iter().any(|name| value.eq_ignore_ascii_case(name));
+    }
+    names.iter().any(|name| {
+        (name.len()..=3 * name.len()).contains(&value.len())
+            && percent_encoding::percent_decode_str(value)
+                .map(|b| b.to_ascii_lowercase())
+                .eq(name.bytes())
+    })
+}
+
 /// An ad zone may move between delivery domains. Recognize the ad decision
 /// endpoint, not a player library, a URL inside a query value, or the media
 /// URL itself. An unavailable VAST request leaves ad fallback and content
@@ -107,48 +128,53 @@ fn video_ad_tag(url: &Url) -> bool {
     let Some((prefix, last)) = path.rsplit_once('/') else {
         return false;
     };
-    if last.eq_ignore_ascii_case("vast") || last.eq_ignore_ascii_case("vmap") {
+    if label_is(last, &["vast", "vmap"]) {
         if let Some((parent, zone)) = prefix.rsplit_once('/')
             && !zone.is_empty()
             && parent
                 .rsplit('/')
                 .next()
-                .is_some_and(|s| s.eq_ignore_ascii_case("do2"))
+                .is_some_and(|s| label_is(s, &["do2"]))
         {
             return true;
         }
-    } else if !["vast.php", "vast.xml", "vast.aspx", "vmap.xml", "adraw"]
-        .iter()
-        .any(|name| last.eq_ignore_ascii_case(name))
-    {
+    } else if !label_is(
+        last,
+        &["vast.php", "vast.xml", "vast.aspx", "vmap.xml", "adraw"],
+    ) {
         return false;
     }
-    if prefix.rsplit('/').next().is_some_and(|part| {
-        ["ads", "adserver", "adtag", "preroll"]
-            .iter()
-            .any(|name| part.eq_ignore_ascii_case(name))
-    }) {
+    if prefix
+        .rsplit('/')
+        .next()
+        .is_some_and(|part| label_is(part, &["ads", "adserver", "adtag", "preroll"]))
+    {
         return true;
     }
     url.query().is_some_and(|query| {
-        query.split('&').take(64).any(|pair| {
-            pair.split_once('=').is_some_and(|(key, value)| {
-                !value.is_empty()
-                    && [
-                        "zone",
-                        "zoneid",
-                        "idzone",
-                        "zid",
-                        "adunit",
-                        "ad_unit",
-                        "adslot",
-                        "ad_type",
-                        "vast_version",
-                    ]
-                    .iter()
-                    .any(|name| key.eq_ignore_ascii_case(name))
+        // URL #concept-urlencoded-parser. Only the name is relevant.
+        // All recognized names exclude both space and '+'.
+        query[..query.floor_char_boundary(MATCH_LIMIT)]
+            .split('&')
+            .any(|pair| {
+                pair.split_once('=').is_some_and(|(key, value)| {
+                    !value.is_empty()
+                        && label_is(
+                            key,
+                            &[
+                                "zone",
+                                "zoneid",
+                                "idzone",
+                                "zid",
+                                "adunit",
+                                "ad_unit",
+                                "adslot",
+                                "ad_type",
+                                "vast_version",
+                            ],
+                        )
+                })
             })
-        })
     })
 }
 
@@ -169,6 +195,8 @@ fn request_type(destination: &str, beacon: bool) -> &'static str {
     }
 }
 
+const MATCH_LIMIT: usize = 64 * 1024;
+
 /// Match the wire URL without credentials or fragment. Fetch's origin,
 /// cookies, redirect taint and CSP all use the original URLs independently.
 /// Treat a final DNS dot as an alias for blocking, never for granting access.
@@ -176,8 +204,7 @@ fn match_url<'a>(url: &'a Url, host: &str) -> Cow<'a, str> {
     // Bound the temporary lowercase URL, token vector and regex work on
     // very long queries. The authority and beginning of the path always
     // participate. Special URLs parsed by url have ASCII serialization.
-    const LIMIT: usize = 64 * 1024;
-    let bounded = |s: &'a str| &s[..s.floor_char_boundary(LIMIT)];
+    let bounded = |s: &'a str| &s[..s.floor_char_boundary(MATCH_LIMIT)];
     if url.username().is_empty() && url.password().is_none() && url.host_str() == Some(host) {
         Cow::Borrowed(bounded(&url[..Position::AfterQuery]))
     } else {
@@ -191,6 +218,51 @@ fn match_url<'a>(url: &'a Url, host: &str) -> Cow<'a, str> {
 pub(crate) fn cosmetic_key(url: &Url) -> Cow<'_, str> {
     let host = url.host_str().unwrap_or("").trim_end_matches('.');
     match_url(url, host)
+}
+
+/// RFC 3986 §6.2.2.2, URL #url-path-segment and
+/// #concept-urlencoded-parser. Build an extra spelling for rule matching
+/// only. Leave query values intact. They may be signatures, opaque data or
+/// other URLs. Escape sequences for reserved characters and non-ASCII text
+/// retain their original bytes. The URL used by Fetch never changes.
+fn filter_alias(wire: &str) -> Option<String> {
+    let bytes = wire.as_bytes();
+    let mut i = wire.find('%')?;
+    let mut query = false;
+    let mut value = false;
+    let mut alias = None;
+    // The first escape might itself be in a value.
+    if let Some((_, tail)) = wire[..i].split_once('?') {
+        query = true;
+        value = tail
+            .rsplit('&')
+            .next()
+            .is_some_and(|pair| pair.contains('='));
+    }
+    let mut start = 0;
+    while i + 2 < bytes.len() {
+        match bytes[i] {
+            b'?' if !query => query = true,
+            b'&' if query => value = false,
+            b'=' if query => value = true,
+            b'%' if !value => {
+                let decoded = percent_encoding::percent_decode(&bytes[i..i + 3]).next()?;
+                if decoded.is_ascii_alphanumeric() || matches!(decoded, b'-' | b'.' | b'_' | b'~') {
+                    let out = alias.get_or_insert_with(|| String::with_capacity(wire.len()));
+                    out.push_str(&wire[start..i]);
+                    out.push(char::from(decoded));
+                    i += 3;
+                    start = i;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let mut alias = alias?;
+    alias.push_str(&wire[start..]);
+    Some(alias)
 }
 
 fn matches(url: &Url, client: Option<&Url>, kind: &str, method: &str) -> bool {
@@ -213,7 +285,35 @@ fn check(filters: &Engine, url: &Url, client: Option<&Url>, kind: &str, method: 
     let wire = match_url(url, host);
     let input =
         adblock::request::Request::preparsed(&wire, host, source, kind, third_party, method);
-    filters.check_network_request(&input).should_block()
+    // The popup subscription matches "&popunder=". Also recognize
+    // an explicit affirmative first parameter on a new window. Do not
+    // search inside a return URL or infer an opt-in from "popunder=0".
+    let popunder = kind == "document"
+        && url
+            .query()
+            .and_then(|query| query.split('&').next())
+            .and_then(|first| first.split_once('='))
+            .is_some_and(|(key, val)| {
+                label_is(key, &["popunder"]) && label_is(val, &["1", "yes", "true"])
+            });
+    // Honor explicit exceptions written for either spelling. An important
+    // subscription rule takes precedence, as on an unescaped request.
+    let alias = filter_alias(&wire);
+    let original = filters.check_network_request_subset(&input, popunder, alias.is_some());
+    if original.important {
+        return true;
+    }
+    let matched = popunder || original.filter.is_some();
+    let Some(alias) = alias else {
+        return matched && original.exception.is_none();
+    };
+    let other =
+        adblock::request::Request::preparsed(&alias, host, source, kind, third_party, method);
+    let expanded = filters.check_network_request_subset(&other, matched, true);
+    expanded.important
+        || ((matched || expanded.filter.is_some())
+            && original.exception.is_none()
+            && expanded.exception.is_none())
 }
 
 /// HTML #the-rules-for-choosing-a-navigable. Consult only the explicit
@@ -251,8 +351,10 @@ pub(super) fn blocked(request: &super::Request) -> bool {
     }
     let kind = request_type(metadata.destination, request.web.beacon);
     blocked_host(&request.url)
-        || (matches!(kind, "xmlhttprequest" | "media" | "subdocument" | "object")
-            && video_ad_tag(&request.url))
+        || (matches!(
+            kind,
+            "xmlhttprequest" | "media" | "subdocument" | "object" | "script" | "beacon"
+        ) && video_ad_tag(&request.url))
         || matches(&request.url, request.origin_client(), kind, &request.method)
 }
 
@@ -321,6 +423,101 @@ mod tests {
     }
 
     #[test]
+    fn content_filter_uses_an_extra_spelling_only_for_unreserved_bytes_and_keys() {
+        for escaped in [
+            "https://host/ordinary",
+            "https://host/%2Fads%2Fserve/%3D%26%3F",
+            "https://host/%2561ds/",
+            "https://host/%00%FF%C3%A9",
+            "https://host/%?q=%3a%7A",
+            "https://host/path?asset=%61ds&sig=ab%5F%7E%2D",
+            "https://host/?sig=abc?x=%61ds&next=%76ast%2ephp",
+        ] {
+            assert_eq!(filter_alias(escaped), None, "{escaped}");
+        }
+        for (escaped, want) in [
+            ("https://host/a%64s/s%65rve", "https://host/ads/serve"),
+            (
+                "https://host/%41%42%2e%7E%2d%5F%C3%A9",
+                "https://host/AB.~-_%C3%A9",
+            ),
+            (
+                "https://host/?q=%41&ad%5funit=%42&z%69d=5",
+                "https://host/?q=%41&ad_unit=%42&zid=5",
+            ),
+            (
+                "https://host/%6g%2f%61?%61%3D=b%61",
+                "https://host/%6g%2fa?a%3D=b%61",
+            ),
+            (
+                "https://host/a%62?sig=%63&a%64",
+                "https://host/ab?sig=%63&ad",
+            ),
+        ] {
+            assert_eq!(filter_alias(escaped).as_deref(), Some(want), "{escaped}");
+        }
+    }
+
+    #[test]
+    fn content_filter_subscription_aliases_honor_either_exception_and_important() {
+        let page = url("https://publisher.example/");
+        let request = url("https://cdn.example/a%64s/serve?placement=5");
+        let check_list = |rules: &str| {
+            let filters = Engine::new_with_list_text(rules);
+            check(&filters, &request, Some(&page), "script", "GET")
+        };
+        assert!(check_list("/ads/serve?$script"));
+        assert!(check_list("/a%64s/serve?$script"));
+        assert!(!check_list("/ads/serve?$script\n@@/a%64s/serve?$script"));
+        assert!(!check_list("/a%64s/serve?$script\n@@/ads/serve?$script"));
+        assert!(check_list(
+            "/ads/serve?$script,important\n@@/a%64s/serve?$script"
+        ));
+        assert!(check_list(
+            "/a%64s/serve?$script,important\n@@/ads/serve?$script"
+        ));
+        assert!(!check_list("/ads/serve?$image"));
+    }
+
+    #[test]
+    fn content_filter_decodes_ad_labels_once_without_joining_components() {
+        let page = url("https://example.org/");
+        for path in [
+            "/do2/slot/%76ast",
+            "/news/%64o2/slot/vM%41p",
+            "/%61ds/vast%2exml",
+            "/content/vast.php?ZONE%49D=77",
+            "/content/vast?p=ok&ad%5Funit=x",
+        ] {
+            let target = page.join(path).unwrap();
+            assert!(video_ad_tag(&target), "{path}");
+            for kind in ["empty", "script", "video", "iframe", "object"] {
+                let request = super::super::Request::subresource(target.clone(), &page, kind, None);
+                assert!(blocked(&request), "{path} {kind}");
+                assert_eq!(request.url, target);
+            }
+            assert!(!blocked(&super::super::Request::get(target)));
+        }
+        let padding = "p=1&".repeat(128);
+        assert!(video_ad_tag(
+            &page.join(&format!("/vast.php?{padding}idzone=1")).unwrap()
+        ));
+        for path in [
+            "/do2/slot/%2576ast",
+            "/doc%2fdo2/zone/vast",
+            "/%61ds%2fvast.php",
+            "/vast?value=x%26zoneid=4",
+            "/vast?ad+unit=3",
+            "/vmap?zid%3D3",
+            "/vmap?zid=",
+            "/vmap?z%6fneid%00=4",
+            "/video/vast%2ejs?zoneid=2",
+        ] {
+            assert!(!video_ad_tag(&page.join(path).unwrap()), "{path}");
+        }
+    }
+
+    #[test]
     fn content_filter_applies_subscriptions_to_the_real_client_and_destination() {
         let page = url("https://news.publisher.example/");
         let local = url("https://www.hotjar.com/");
@@ -383,6 +580,47 @@ mod tests {
         assert!(!video_ad_tag(&url(
             "https://example.test/player?next=/vast.php?zoneid=1"
         )));
+    }
+
+    #[test]
+    fn content_filter_explicit_popunder_as_first_or_later_query_parameter() {
+        let page = url("https://example.org/");
+        for query in [
+            "p%6fpunder=yes",
+            "popunder=1",
+            "popunder=TRUE&id=1",
+            "id=2&p%6fpunder=yes",
+        ] {
+            let target = page.join(&format!("/offer?{query}")).unwrap();
+            assert!(popup(&target, &page, "GET"), "{query}");
+            let mut explicit = super::super::Request::get(target);
+            super::super::set_navigation_metadata(&mut explicit, Some(&page));
+            assert!(!blocked(&explicit));
+        }
+        for query in [
+            "popunder=no",
+            "popunder=0",
+            "popunder=",
+            "next=/item?popunder=yes",
+            "next=%26popunder=yes",
+        ] {
+            assert!(
+                !popup(
+                    &page.join(&format!("/offer?{query}")).unwrap(),
+                    &page,
+                    "GET"
+                ),
+                "{query}"
+            );
+        }
+        let filters = Engine::new_with_list_text("@@||example.org/offer?$document");
+        assert!(!check(
+            &filters,
+            &page.join("/offer?popunder=yes").unwrap(),
+            Some(&page),
+            "document",
+            "GET"
+        ));
     }
 
     #[test]

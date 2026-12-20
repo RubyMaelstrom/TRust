@@ -5,6 +5,7 @@ A loopback page uses TRust's silent one-second AV1 test pattern for both
 the sponsor and the program, then tries beacons and a pair of popups.
 No live ad service or user profile is involved.
 Each pair alternates which run has filtering enabled.
+Use --encoded to check encoded ad URLs and intact signed query strings.
 Use --scripts to measure a chain of parser-blocking scripts.
 Use --links to check link and image rules alongside ordinary article links.
 Use --windows to check new-window destinations across redirects and assignments.
@@ -155,9 +156,11 @@ document.querySelector("button").onclick=()=>{
     const blank=open("", "newborn");
     if (blank) blank.location.href="/offer?id=assigned&popunder=yes";
     const reader=open("/read", "reader");
+    const first=open("/offer?p%6Fpunder=yes&id=first", "first");
+    const normal=open("/ordinary?popunder=no", "ordinary");
     document.querySelector("form").submit();
     document.querySelector("output").textContent =
-        "Windows " + [!!direct, !!redirect, !!blank, !!reader].join();
+        "Windows " + [!!direct, !!redirect, !!blank, !!reader, !!first, !!normal].join();
     setTimeout(() => {
         document.querySelector("output").textContent +=
             " Closed " + [redirect.closed, blank.closed, reader.closed].join();
@@ -208,6 +211,51 @@ class Page(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'")
         self.end_headers()
         self.wfile.write(data)
+
+
+# Exercise escaped unreserved characters without turning quoted delimiters,
+# nested URLs or fragment text into new request components.
+ENCODED_TAGS = (
+    "/do2/rotated/v%61st",
+    "/api/%64o2/slot/vmap",
+    "/available/vast.php?z%6Fneid=9",
+    "/preroll/vmap%2Exml",
+)
+ENCODED_CONTROLS = (
+    "/guide%2Fdo2%2Ftopic%2Fvast",
+    "/do2/sample/v%2561st",
+    "/features/vast.php?next=zone%3Dtest",
+    "/catalog?asset=%2Fdo2%2Fslot%2Fvast",
+    "/v%69deo/select.php?signature=A%42%2f%3d%26z%3D1",
+)
+ENCODED_SCRIPT = "/a%64s/serve?placement=1"
+ENCODED_FEATURE = "/features/%61rticle.js"
+
+
+class Encoded(Page):
+    def do_GET(self):
+        with self.server.lock:
+            self.server.seen[self.path] += 1
+        if self.path == "/":
+            scripts = (ENCODED_SCRIPT, ENCODED_FEATURE)
+            checks = list(ENCODED_TAGS + ENCODED_CONTROLS)
+            page = """<!doctype html><meta charset="utf-8"><title>Escaped URLs</title>
+                <body><output>Checking</output><script>let tags=0, articles=0;</script>"""
+            page += "".join(f'<script src="{src}"></script>' for src in scripts)
+            page += f"""<script>
+              Promise.all({checks!r}.map(url=>fetch(url).then(r=>r.ok?1:2,()=>0)))
+                .then(values=>document.querySelector("output").textContent =
+                    "Checks "+values.join("")+" scripts "+tags+","+articles);
+            </script>"""
+            self.respond(page.encode(), "text/html")
+        elif self.path in ENCODED_TAGS + ENCODED_CONTROLS:
+            self.respond(b"response", "text/plain")
+        elif self.path == ENCODED_SCRIPT:
+            self.respond(b"tags++;", "application/javascript")
+        elif self.path == ENCODED_FEATURE:
+            self.respond(b"articles++;", "application/javascript")
+        else:
+            self.send_error(404)
 
 
 class Windows(Page):
@@ -355,22 +403,41 @@ def run_links(binary, enabled):
     return elapsed
 
 
+def run_encoded(binary, enabled):
+    proc, seen = visit(binary, enabled, Encoded)
+    expected = Counter(("/", ENCODED_FEATURE, *ENCODED_CONTROLS))
+    if not enabled:
+        expected.update((ENCODED_SCRIPT, *ENCODED_TAGS))
+    bit = "0" if enabled else "1"
+    passed = bit * len(ENCODED_TAGS) + "1" * len(ENCODED_CONTROLS)
+    if f"Checks {passed} scripts {bit},1" not in proc.stdout or seen != expected:
+        raise SystemExit(f"URL check failed with filtering={enabled}, requests={dict(seen)}\n"
+                         f"{proc.stdout}\n{proc.stderr}")
+    mode = "default" if enabled else "off"
+    print(f"{mode:>7}  {0 if enabled else len(ENCODED_TAGS) + 1} ad destinations reached, "
+          "all ordinary URLs received unchanged", flush=True)
+
+
 def run_windows(binary, enabled):
     proc, seen = visit(binary, enabled, Windows)
     expected = Counter(("GET", path) for path in
-                       (WINDOW_ADDRESS, "/departure", "/via", "/trip", "/read", "/article"))
+                       (WINDOW_ADDRESS, "/departure", "/via", "/trip", "/read", "/article",
+                        "/ordinary?popunder=no"))
     expected["POST", "/post"] += 1
-    ids = ("direct", "redirect", "noopener", "assigned", "post")
+    offers = [f"/offer?id={key}&popunder=yes"
+              for key in ("direct", "redirect", "noopener", "assigned", "post")]
+    offers.append("/offer?p%6Fpunder=yes&id=first")
     if not enabled:
-        expected.update(("GET", f"/offer?id={key}&popunder=yes") for key in ids)
+        expected.update(("GET", path) for path in offers)
     direct = "false" if enabled else "true"
     closed = "true,true,false" if enabled else "false,false,false"
-    if f"Windows {direct},true,true,true Closed {closed}" not in proc.stdout or seen != expected:
+    result = f"Windows {direct},true,true,true,{direct},true Closed {closed}"
+    if result not in proc.stdout or seen != expected:
         raise SystemExit(f"Window check failed with filtering={enabled}, requests={dict(seen)}\n"
                          f"{proc.stdout}\n{proc.stderr}")
     mode = "default" if enabled else "off"
-    print(f"{mode:>7}  {0 if enabled else len(ids)} ad destinations reached, "
-          "direct page and article opened", flush=True)
+    print(f"{mode:>7}  {0 if enabled else len(offers)} ad destinations reached, "
+          "direct page, ordinary window and article opened", flush=True)
 
 
 def main():
@@ -380,15 +447,17 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--scripts", action="store_true", help="compare parser script time")
     group.add_argument("--links", action="store_true", help="check links and slot reuse")
+    group.add_argument("--encoded", action="store_true", help="check percent-encoded request URLs")
     group.add_argument("--windows", action="store_true", help="check window redirects and assignments")
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
     timings = {True: [], False: []}
-    if args.windows:
+    if args.windows or args.encoded:
+        check = run_windows if args.windows else run_encoded
         for index in range(args.pairs):
             for enabled in ((False, True) if index % 2 else (True, False)):
-                run_windows(args.binary.resolve(), enabled)
+                check(args.binary.resolve(), enabled)
         return
     measure, label = run, "click to program playback"
     if args.scripts:

@@ -1223,6 +1223,7 @@ python3 tools/check_content_filter.py --pairs 3
 python3 tools/check_content_filter.py --scripts --pairs 9
 python3 tools/check_content_filter.py --links --pairs 9
 python3 tools/check_content_filter.py --windows
+python3 tools/check_content_filter.py --encoded
 ```
 
 The printed time runs from the click to the program’s `playing` event.
@@ -1242,11 +1243,20 @@ visible. A click replaces the sponsored items with regular content. No
 link is followed. The timer measures computed display reads for 3,000
 unrelated links on the same page, including the cost of JavaScript.
 
-The fourth command checks five paths to a sponsored destination. They
+The fourth command checks six paths to a sponsored destination. They
 include an initially blank window, both opener modes, chained redirects
-and a form POST that redirects to a GET. The address entered by the
-user and an ordinary article redirect must both succeed. Once the first
+and a form POST that redirects to a GET. A second direct popup has an
+encoded first parameter explicitly requesting a popunder. The address
+entered by the user, a request with that parameter set to `no` and an
+ordinary article redirect must all succeed. Once the first
 navigation commits, later requests in the window use the usual policy.
+
+The encoded URL check exercises four ad decisions and a script whose
+paths or parameter names contain percent escapes. The server must still
+receive the ordinary script and all five control requests byte for byte.
+For filtering, TRust recognizes a second spelling of unreserved ASCII
+characters in paths and parameter names. Reserved delimiters and query
+values stay intact. The matcher leaves a quoted percent sign encoded.
 
 ### HTML functionality audit
 
