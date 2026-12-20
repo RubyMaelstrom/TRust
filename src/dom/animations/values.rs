@@ -14,6 +14,9 @@ use color::{ColorSpaceTag as Space, DynamicColor, HueDirection};
 /// The animation type of a supported property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::dom) enum Kind {
+    /// CSS Viewport 1 #zoom-property: percentages compute to factors,
+    /// not to clamped alpha values.
+    Zoom,
     /// CSS Overflow 3 #overflow-clip-margin: continuous for matching boxes.
     ClipMargin,
     /// `<color>`.
@@ -103,6 +106,7 @@ impl Kind {
             "letter-spacing" | "word-spacing" => Self::Spacing,
             "background-position-x" => Self::Position { vertical: false },
             "background-position-y" => Self::Position { vertical: true },
+            "zoom" => Self::Zoom,
             "flex-grow" | "flex-shrink" | "stroke-miterlimit" => Self::Number {
                 unit: false,
                 integer: false,
@@ -668,6 +672,18 @@ impl Value {
                 .map(|layer| parse_position(dom, id, layer, vertical, vp))
                 .collect::<Option<Vec<_>>>()
                 .map(Self::Positions),
+            Kind::Zoom => crate::dom::properties::numeric::computed(
+                &crate::dom::ComputeView(dom),
+                id,
+                None,
+                "zoom",
+                trimmed,
+            )
+            .ok()
+            .flatten()
+            .and_then(|n| n.parse::<f32>().ok())
+            .filter(|n| n.is_finite())
+            .map(Self::Number),
             Kind::Number { unit: true, .. } if trimmed.ends_with('%') => trimmed
                 [..trimmed.len() - 1]
                 .trim()
@@ -744,6 +760,7 @@ impl Value {
             Self::Number(n) => match kind {
                 Kind::Number { unit: true, .. } => *n = n.clamp(0., 1.),
                 Kind::Number { integer: true, .. } => *n = (*n + 0.5).floor(),
+                Kind::Zoom if *n <= 0. => *n = 1.,
                 Kind::FontWeight => *n = n.clamp(1., 1000.),
                 _ => *n = n.max(0.),
             },
@@ -938,6 +955,7 @@ fn mix_value_range(
                     // CSS Values 4 #combine-integers: round to the nearest
                     // integer, towards positive infinity at .5.
                     Kind::Number { integer: true, .. } => value = (value + 0.5).floor(),
+                    Kind::Zoom if value <= 0. => value = 1.,
                     Kind::FontWeight => value = value.clamp(1.0, 1000.0),
                     _ => value = value.max(0.0),
                 }
@@ -1271,6 +1289,7 @@ mod tests {
             "2"
         );
         assert_eq!(mix(&dom, Kind::FontWeight, "normal", "bold", 0.5), "550");
+        assert_eq!(mix(&dom, Kind::of("zoom"), "0", "300%", 0.5), "2");
         assert_eq!(
             mix(
                 &dom,

@@ -906,3 +906,67 @@ fn registered_css_wide_fallbacks_obey_the_registration_inherit_flag() {
     assert_eq!(compute("<color>", "rgb(10%, 0, 0)"), None);
     assert_eq!(compute("<color>", "rgb(none, 0, 0)"), None);
 }
+
+// CSS Viewport 1 #zoom-property, CSS Values 4 #calc-range, CSS Cascade
+// #inheriting. Non-inherited computed factors compose later in layout.
+#[test]
+fn zoom_property_accepts_factors_with_percentages_and_computes_before_inheritance() {
+    for v in [
+        "1",
+        "0",
+        "0%",
+        "75%",
+        "1.5",
+        "calc(125% * 2)",
+        "calc(-2)",
+        "initial",
+        "inherit",
+    ] {
+        assert!(cssom::supports("zoom", v), "{v}");
+    }
+    for v in [
+        "-1",
+        "-1%",
+        "1px",
+        "1 2",
+        "auto",
+        "reset",
+        "document",
+        "normal",
+        "calc(2em * 2)",
+    ] {
+        assert!(!cssom::supports("zoom", v), "{v}");
+    }
+    let mut dom = Dom::parse_document(
+        r#"<!doctype html>
+      <main id=p style="font-size:20px;zoom:calc(1 + sign(1em - 16px))">
+        <div id=i style="font-size:10px;zoom:inherit"></div>
+        <div id=c></div>
+      </main>"#,
+    );
+    let id = |s: &str| dom.get_by_id(s).unwrap();
+    for (node, want) in [(id("p"), "2"), (id("i"), "2"), (id("c"), "1")] {
+        assert_eq!(
+            dom.cssom_resolved_value(node, "zoom").as_deref(),
+            Some(want)
+        );
+    }
+    let c = id("c");
+    for (css, want) in [
+        ("zoom:0", "1"),
+        ("zoom:0%", "1"),
+        ("zoom:75%", "0.75"),
+        ("zoom:calc(100% - 50%)", "0.5"),
+        ("zoom:calc(-1)", "1"),
+        ("zoom:2;zoom:-1", "2"),
+        ("zoom:2;--bad: -3%;zoom:var(--bad)", "1"),
+        ("zoom:var(--p);--p:calc(1.5 * 100%)", "1.5"),
+    ] {
+        dom.set_attr(c, "style", css);
+        assert_eq!(
+            dom.cssom_resolved_value(c, "zoom").as_deref(),
+            Some(want),
+            "{css}"
+        );
+    }
+}

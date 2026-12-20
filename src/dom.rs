@@ -8308,7 +8308,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let _timer = StyleTimer::start();
         let parent_computed = || {
             let parent = self.style_parent(id)?;
-            if is_contain_intrinsic_longhand(name) {
+            if name == "zoom" || is_contain_intrinsic_longhand(name) {
                 return self.computed_value_resolved(parent, name);
             }
             let value = self.computed_value(parent, name)?;
@@ -22953,6 +22953,9 @@ const PROPS: &[PropDef] = &[
     prop("pointer-events", true, true),
     prop("interactivity", true, true),
     prop("opacity", false, false),
+    // CSS Viewport 1 #zoom-property. The computed number is local.
+    // Layout multiplies it by the flat tree ancestors' factors.
+    prop("zoom", false, true),
     prop("animation-name", false, false),
     prop("animation-duration", false, false),
     prop("animation-timing-function", false, false),
@@ -23334,7 +23337,7 @@ fn cssom_initial_value(name: &str) -> Option<&'static str> {
         "list-style-image" => Some("none"),
         "list-style-position" => Some("outside"),
         "list-style-type" => Some("disc"),
-        "opacity" => Some("1"),
+        "opacity" | "zoom" => Some("1"),
         "transition-property" => Some("all"),
         "transition-duration" | "transition-delay" => Some("0s"),
         "transition-timing-function" => Some("ease"),

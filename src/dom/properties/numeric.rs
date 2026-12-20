@@ -93,6 +93,9 @@ fn grammar(property: &str) -> Option<(&'static [Production], bool)> {
         | "stop-opacity"
         | "flood-opacity"
         | "shape-image-threshold" => (&[NUMBER_PERCENTAGE], false),
+        // CSS Viewport 1 #zoom-property. A percentage resolves to a
+        // number, but magnification is not clamped to a unit interval.
+        "zoom" => (&[AMOUNT], false),
         // CSS Flexbox 1 #flex-grow-property and #flex-shrink-property, CSS
         // Animations 1 #animation-iteration-count, CSS Fonts 5
         // #font-size-adjust-prop and CSS Sizing 4 #aspect-ratio's <ratio>.
@@ -355,6 +358,17 @@ pub(in crate::dom) fn computed(
         property: Some(property),
         ..Context::validation()
     };
+    if property == "zoom" {
+        if wide_keyword(value).is_some() {
+            return Ok(None);
+        }
+        let mut p = Parser::new(value);
+        let factor = AMOUNT.resolve(&mut p, &ctx).map_err(|_| ())?.ok_or(())?;
+        p.expect_exhausted().map_err(|_| ())?;
+        // CSS Viewport 1 #zoom-property's compatibility rule applies to
+        // zero, including percentages and range-clamped calculations.
+        return Ok(Some(math::number(if factor == 0. { 1. } else { factor })));
+    }
     if property == "overflow-clip-margin" {
         if wide_keyword(value).is_some() {
             return Ok(None);
@@ -503,7 +517,7 @@ fn parts<'a>(value: &'a str, productions: &[Production]) -> Option<Vec<Part<'a>>
 /// Transforms 2 #propdef-scale and #propdef-rotate. `None` for other
 /// properties.
 pub(in crate::dom) fn valid_value(property: &str, value: &str) -> Option<bool> {
-    if !matches!(property, "tab-size" | "scale" | "rotate") {
+    if !matches!(property, "tab-size" | "scale" | "rotate" | "zoom") {
         return None;
     }
     let (productions, _) = grammar(property)?;
@@ -516,7 +530,7 @@ pub(in crate::dom) fn valid_value(property: &str, value: &str) -> Option<bool> {
     };
     let number = |part: &Part| matches!(part, Part::Numeric(Type::Number, _));
     Some(match (property, parts.as_slice()) {
-        ("tab-size", [Part::Numeric(..)]) => true,
+        ("tab-size" | "zoom", [Part::Numeric(..)]) => true,
         ("scale" | "rotate", [none]) if keyword(none, &["none"]) => true,
         ("scale", parts) => {
             (1..=3).contains(&parts.len())

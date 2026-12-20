@@ -178,6 +178,7 @@ pub(in crate::dom) fn valid(property: &str, value: &str) -> Option<bool> {
                         || component(p, Kind::LengthPercentage, Some(0.0))
                 })
         }
+        "zoom" => return numeric::valid_value(property, value),
         "tab-size" => all(value, |p| {
             component(p, Kind::Number, Some(0.0)) || component(p, Kind::Length, Some(0.0))
         }),
