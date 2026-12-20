@@ -18861,6 +18861,66 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn form_submission_in_a_replaced_frame_cannot_navigate_the_top_level() {
+            let server = crate::http::referer_server::Server::start(|_| {
+                (
+                    "text/html".into(),
+                    String::new(),
+                    b"<!doctype html><p>new</p>".to_vec(),
+                )
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/top", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><output></output><script>
+                const frame=document.createElement('frame');
+                document.body.append(frame);
+                const original=frame.contentDocument;
+                const f=original.body.appendChild(document.createElement('form'));
+                f.action='/stale';
+                let calls=0;
+                f.onformdata=()=>calls++;
+                f.onsubmit=()=>calls++;
+                frame.onload=()=>{
+                    if(frame.contentWindow.location.pathname!='/replacement')return;
+                    f.requestSubmit();
+                    f.submit();
+                    document.querySelector('output').textContent='replacement:'+calls;
+                };
+                frame.src='/replacement';
+            </script>"#;
+            let (_handle, mut events) = spawn_buffered_navigation(
+                html.to_string(),
+                env,
+                crate::http::ParserRefresh {
+                    directive: None,
+                    allow_meta: true,
+                },
+            );
+            let output = tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(event) = events.recv().await {
+                    match event {
+                        PageEvt::Updated { html, outcome } | PageEvt::Static { html, outcome } => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            if html.contains(">replacement:") {
+                                return html;
+                            }
+                        }
+                        PageEvt::Trouble(errors) => panic!("{errors:?}"),
+                        _ => {}
+                    }
+                }
+                panic!("navigation closed the active document");
+            })
+            .await
+            .unwrap();
+            assert!(output.contains(">replacement:0</output>"), "{output}");
+            let requests = server.log.lock().unwrap();
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            assert_eq!(requests[0].0, "/replacement");
+        }
+
+        #[tokio::test]
         async fn lazy_iframe_captures_url_and_yields_to_navigation_without_delaying_load() {
             // HTML #the-iframe-element, #navigate. Wait for the parent's
             // load, replace one child directly and resume the other.
@@ -48922,6 +48982,30 @@ mod tests {
     }
 
     #[test]
+    fn single_line_input_scroll_maps_caret_hits_and_rects_through_the_same_offset() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine, r#"(() => {
+            const a = document.body.appendChild(document.createElement("input"));
+            a.style.cssText = 'font:20px/22px monospace;width:150px;height:26px;padding:0;border:0';
+            a.value="text".repeat(25);
+            for (const display of ["inline-block","block"]) {
+                a.style.display=display;
+                a.scrollLeft=0;
+                const box = a.getBoundingClientRect();
+                const position=(x)=>document.caretPositionFromPoint(box.left+x,box.top+12);
+                const at = position(99), before = at?.getClientRect()?.left;
+                a.scrollLeft=50;
+                const moved=position(49);
+                if (moved?.offsetNode!==a || moved.offset !== at.offset ||
+                    Math.abs(at.getClientRect().left - before + 50) > .1 ||
+                    a.getBoundingClientRect().left !== box.left ||
+                    document.elementFromPoint(box.left+1,box.top+12)!==a)
+                    throw Error(display + " " + [at?.offset,moved?.offset,before,at?.getClientRect()?.left]);
+            }
+        })()"#, "scrolled input caret").unwrap();
+    }
+
+    #[test]
     fn single_line_input_scroll_uses_the_shaped_inline_extent_and_tracks_mutation() {
         let mut engine = platform_engine_with_body();
         eval(&mut engine, r#"(() => {
@@ -51708,6 +51792,42 @@ mod tests {
              t=v1&c2=on&r=r1&s=s1&s=s3v&leg=yes&img.x=0&img.y=0&dir=abc&t.dir=ltr&_charset_=UTF-8&up=File(,application/octet-stream)&out=o&extra=x ; \
              TypeError ; InvalidStateError"
         );
+    }
+
+    #[test]
+    fn form_submission_requires_an_active_document_and_unshadowed_internal_state() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine, r#"(() => {
+            const check=(v,m)=>{if(!v)throw Error(m)};
+            const form=document.createElement("form");
+            form.innerHTML='<input name=ownerDocument><input name=getAttribute>' +
+                '<input name=isConnected><input name=target><button>Go</button>';
+            const seen=[];
+            form.addEventListener("submit", () => seen.push("submit"));
+            form.addEventListener("formdata", e => seen.push(Array.from(e.formData.keys()).join()));
+            const request=()=>HTMLFormElement.prototype.requestSubmit.call(form);
+            request();
+            check(!seen.length,"detached");
+            const dialog = document.body.appendChild(document.createElement("dialog"));
+            dialog.appendChild(form);
+            form.method = "dialog";
+            dialog.show();
+            request();
+            check(!dialog.open && seen.join("|")==="submit|ownerDocument,getAttribute,isConnected,target","named controls " + seen);
+            form.addEventListener("submit", () => form.remove(), {once:true});
+            request();
+            check(seen.length === 3 && seen[2] === "submit", "removed during submit");
+            document.body.append(form);
+            form.addEventListener("formdata", () => form.remove(), {once:true});
+            request();
+            check(!form.parentNode && seen.length === 5, "removed during formdata");
+            const frame = document.body.appendChild(document.createElement("iframe"));
+            const doc = frame.contentDocument;
+            doc.body.append(form);
+            frame.remove();
+            request();
+            check(seen.length === 5, "retained inactive document");
+        })()"#, "form owner and active document").unwrap();
     }
 
     #[test]

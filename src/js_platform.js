@@ -9094,9 +9094,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #cannot-navigate for a form: not connected, or its document is
     // not fully active.
     function formCannotNavigate(form) {
-        if (!form.isConnected) return true;
-        const document = form.ownerDocument;
-        return !document || !document.defaultView;
+        // A discarded frame's Document can still have a Window and
+        // connected descendants. It cannot initiate a new submission.
+        // HTMLFormElement named properties must not affect these checks.
+        return !nativeDomRelative(form, 12) || !documentFullyActive(nodeDocumentOf(form));
     }
     // HTML #concept-input-type-image-coordinate: the click position relative
     // to the image when activated by a pointing device, otherwise (0, 0).
@@ -9210,7 +9211,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // the document's character encoding; then its output encoding.
     function formEncoding(form) {
         return __form_encode("pick", messageApply(elementGetAttribute, form, ["accept-charset"]),
-            documentQueryEncoding(form.ownerDocument));
+            documentQueryEncoding(nodeDocumentOf(form)));
     }
     // URL #concept-urlencoded-serializer with an encoding: each name and
     // value is percent-encoded after encoding, an unencodable code point as
@@ -9275,7 +9276,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function submitForm(form, submitter, fromSubmitMethod, plan = true, user = false) {
         const slots = internalsFor(form);
         if (formCannotNavigate(form) || slots.constructingEntryList) return {handled: true};
-        if (internalsOf(nodeDocumentOf(form)).sandbox & SANDBOX_FORMS) return {handled: true, prevented: true};
+        const formDocument = nodeDocumentOf(form);
+        if (internalsOf(formDocument).sandbox & SANDBOX_FORMS) return {handled: true, prevented: true};
         if (!fromSubmitMethod) {
             if (slots.firingSubmissionEvents) return {handled: true};
             slots.firingSubmissionEvents = true;
@@ -9315,11 +9317,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return {handled: true};
         }
         let action = submissionAction(form, submitter);
-        const document = (submitter || form).ownerDocument;
-        if (action === "") action = document ? document.URL : g.location.href;
+        // #form-submission-algorithm captures the form document before
+        // dispatch. Resolve relative actions in the submitter’s current
+        // document, even if a listener adopted it into another tree.
+        const document = nodeDocumentOf(submitter || form);
+        if (action === "") action = documentURLs.get(formDocument) || cfg.url;
         // HTML #form-submission-algorithm: encoding-parse the action relative
         // to the submitter's node document.
-        const parsed = encodingParseURL(action, document && document.baseURI ? document.baseURI : baseHref(), document);
+        const parsed = encodingParseURL(action, baseForDocument(document), document);
         if (!parsed) return {handled: true};
         const enctype = submissionEnctype(form, submitter);
         const record = formSubmissionRecord(form, submitter, entries, method, parsed[0], enctype, encoding);
@@ -9333,11 +9338,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // else the form's, else the document's base target). A new
             // top-level traversable gets the submission instead.
             const target = elementTarget(form, submitter && submitter !== form
-                ? submitter.getAttribute("formtarget") : null);
+                ? reflectedValue(submitter, "formtarget") : null);
             const keyword = asciiLower(target);
             const named = keyword !== "" && keyword !== "_blank" && keyword !== "_self"
                 && keyword !== "_parent" && keyword !== "_top";
-            const namedTraversable = named && !frameNamed(form.ownerDocument, target)
+            const namedTraversable = named && !frameNamed(nodeDocumentOf(form), target)
                 ? trust.namedTraversable(target) : null;
             const requestsNew = keyword === "_blank" || namedTraversable === undefined;
             const choice = requestsNew ? newTraversableChoice(form) : "existing";
@@ -9356,7 +9361,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 newTraversableRequests.push([parsed[0], "", trust.resourceClientContext(nodeIds.get(form)),
                     targetName, noopener || !record, true,
                     nodeIds.get(form), submitter && submitter !== form ? nodeIds.get(submitter) : -1,
-                    record ? record.id : -1, internalsOf(form.ownerDocument).sandbox]);
+                    record ? record.id : -1, internalsOf(nodeDocumentOf(form)).sandbox]);
                 return {handled: true};
             }
             if (namedTraversable && namedTraversable.record && !namedTraversable.frame) {
@@ -9369,7 +9374,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     submitter && submitter !== form ? nodeIds.get(submitter) : -1, namedTraversable.record.id]);
                 return {handled: true};
             }
-            const frame=named ? namedTraversable?.frame || frameNamed(form.ownerDocument,target) : null;
+            const frame=named ? namedTraversable?.frame || frameNamed(nodeDocumentOf(form),target) : null;
             const control=frame ? trustOf(internalsOf(frame).contentRealmWindow)
                 : keyword==="_top" ? topTrust()
                 : keyword==="_parent" && cfg.parentWindow ? trustOf(cfg.parentWindow) : trust;
@@ -10245,11 +10250,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!record) return "";
         // HTML #form-submission-algorithm: a noreferrer form navigates with
         // referrerPolicy "no-referrer"; its node document is the source.
-        const rel = form.getAttribute("rel");
+        const rel = reflectedValue(form, "rel");
         record.referrerPolicy = rel !== null &&
             asciiLower(rel).split(/[\t\n\f\r ]+/).includes("noreferrer") ? "no-referrer" : "";
         record.context = trust.resourceClientContext(formId);
-        record.sourceSandbox = internalsOf(form.ownerDocument).sandbox;
+        record.sourceSandbox = internalsOf(nodeDocumentOf(form)).sandbox;
         return JSON.stringify(record);
     };
 
@@ -24531,7 +24536,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (target === null) {
             target = reflectedValue(element, "target");
             if (target === null) {
-                const document = element.ownerDocument;
+                const document = nodeDocumentOf(element);
                 const bases = document && Document.prototype.querySelectorAll.call(document, "base[target]");
                 for (let i = 0; bases && i < bases.length; ++i) {
                     if (bases[i].namespaceURI !== HTML_NS) continue;
@@ -24549,7 +24554,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // entry's origin is not same site with the top-level origin) is the
     // host's, which resolves the entry for the navigation.
     function elementNoopener(element, target) {
-        const rel = element.getAttribute("rel");
+        const rel = reflectedValue(element, "rel");
         const types = rel === null ? [] : asciiLower(rel).split(/[\t\n\f\r ]+/);
         if (types.includes("noopener") || types.includes("noreferrer")) return true;
         return !types.includes("opener") && asciiLower(target) === "_blank";
@@ -24602,7 +24607,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function newTraversableChoice(element) {
         if (internalsOf(nodeDocumentOf(element)).sandbox & SANDBOX_AUXILIARY) return "blocked";
-        const state = windowStateForNode(element.ownerDocument || element);
+        const state = windowStateForNode(nodeDocumentOf(element) || element);
         if (popupAllowance) {
             if (!popupAllowance.remaining) return "blocked";
             popupAllowance.remaining--;
