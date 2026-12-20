@@ -8,15 +8,19 @@
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub(crate) fn now_ms() -> f64 {
+fn clock_anchor() -> &'static (Instant, f64) {
     static ORIGIN: OnceLock<(Instant, f64)> = OnceLock::new();
-    let (instant, epoch) = ORIGIN.get_or_init(|| {
+    ORIGIN.get_or_init(|| {
         let instant = Instant::now();
         let epoch = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |duration| duration.as_secs_f64() * 1000.0);
         (instant, epoch)
-    });
+    })
+}
+
+pub(crate) fn now_ms() -> f64 {
+    let (instant, epoch) = clock_anchor();
     epoch + instant.elapsed().as_secs_f64() * 1000.0
 }
 
@@ -300,6 +304,11 @@ impl FetchTiming {
             "timeOrigin": origin,
             "name": url,
             "type": self.navigation_type.as_str(),
+            // Navigation Timing #sec-performance-timing-confidence-value.
+            // The first second of browser timing can include one-time
+            // startup costs. Use no profile or hardware characteristics.
+            // The exposed result is randomized once by the entry's realm.
+            "underlyingConfidence": if self.start_time < clock_anchor().1 + 1000.0 { "low" } else { "high" },
             "fetchStart": relative(self.fetch_start),
             "workerStart": relative(self.worker_start),
             "redirectStart": if self.navigation_redirect_count == 0 { 0.0 } else { relative(self.redirect_start) },
@@ -525,6 +534,26 @@ mod tests {
         let xml = dom.create_document("application/xhtml+xml");
         dom.append(xml, script);
         assert!(!blocks(&dom, script, true));
+    }
+
+    #[test]
+    fn navigation_timing_confidence_tracks_only_the_startup_interval() {
+        let start = clock_anchor().1;
+        for (offset, expected) in [
+            (0., "low"),
+            (999., "low"),
+            (1000., "high"),
+            (12000., "high"),
+        ] {
+            let nav = FetchTiming {
+                start_time: start + offset,
+                ..Default::default()
+            };
+            assert_eq!(
+                nav.navigation_data("https://example.test/")["underlyingConfidence"],
+                expected
+            );
+        }
     }
 
     #[test]

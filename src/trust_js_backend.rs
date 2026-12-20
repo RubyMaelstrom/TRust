@@ -578,9 +578,9 @@ enum TrustJsHostTask {
         url: String,
         imports: crate::http::SheetImports,
     },
-    /// A speculative parser fetch of traversable `traversable`'s Document
-    /// finished (`http::prefetch_page_scripts`).
-    ParserResourceTiming {
+    /// A fetch completed independently of its resource consumer
+    /// (a font source or speculative parser fetch, see `http::prefetch_page_scripts`).
+    ResourceTiming {
         traversable: TraversableId,
         context: Option<u64>,
         timing: TrustJsResourceTiming,
@@ -660,6 +660,7 @@ enum TrustJsHostTask {
         details: Option<Box<crate::http::FetchResponseDetails>>,
         node: Option<usize>,
         target: String,
+        timing_owner: Option<u64>,
         allows_download: Option<bool>,
         destination: &'static str,
     },
@@ -7544,7 +7545,7 @@ mod desktop {
         let host_tasks = host_tasks.clone();
         let report: Arc<dyn Fn(crate::performance::ResourceTiming) + Send + Sync> =
             Arc::new(move |timing| {
-                let _ = host_tasks.send(TrustJsHostTask::ParserResourceTiming {
+                let _ = host_tasks.send(TrustJsHostTask::ResourceTiming {
                     traversable,
                     context: None,
                     timing,
@@ -10208,9 +10209,14 @@ mod desktop {
                 let blobs = blob_environment
                     .as_ref()
                     .map(|e| (&e.blobs, e.storage_key.as_str()));
-                let bytes =
-                    crate::http::fetch_font_bytes(request, &client, Some(&loading_cache), blobs)
-                        .await;
+                let bytes = crate::http::fetch_font_bytes(
+                    request,
+                    &client,
+                    Some(&loading_cache),
+                    blobs,
+                    None,
+                )
+                .await;
                 let _ = events.send(TrustJsHostTask::FontDone {
                     traversable,
                     document,
@@ -17623,6 +17629,93 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn resource_timing_font_sources_preserve_sheet_origin_and_preload_ownership() {
+            // CSS Values 4 #fetch-a-style-resource: an opaque sheet may
+            // render the font, but must not reveal its source to the page.
+            let remote = crate::http::referer_server::Server::start(|path| {
+                if path.ends_with(".css") {
+                    (
+                        "text/css".into(),
+                        String::new(),
+                        b"@font-face{font-family:Remote;src:url(/private.ttf)}".to_vec(),
+                    )
+                } else {
+                    (
+                        "font/ttf".into(),
+                        "Access-Control-Allow-Origin: *\r\n".into(),
+                        include_bytes!("../assets/fonts/dejavu/DejaVuSans.ttf").to_vec(),
+                    )
+                }
+            })
+            .await;
+            let local = crate::http::referer_server::Server::start(|_| {
+                (
+                    "font/ttf".into(),
+                    String::new(),
+                    include_bytes!("../assets/fonts/dejavu/DejaVuSerif.ttf").to_vec(),
+                )
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/doc", local.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html>
+                <link rel="preload" as="font" href="/one.ttf" crossorigin>
+                <link rel="stylesheet" href="REMOTE/site.css">
+                <style>
+                  @font-face {font-family:Local; src:url(/one.ttf)}
+                  @font-face {font-family:Other; src:url(/other.ttf)}
+                </style><output></output>
+                <script>
+                onload=async()=>{
+                  const out=document.querySelector("output");
+                  try {
+                    const results=[];
+                    for (const name of ["Local","Other","Remote"]) {
+                      const loaded=await document.fonts.load("16px "+name);
+                      results.push(loaded[0]?.status);
+                    }
+                    const entries=performance.getEntriesByType("resource").filter(e=>e.name.endsWith(".ttf"))
+                      .map(e=>[new URL(e.name).pathname,e.initiatorType,e.responseStatus].join(":")).sort();
+                    out.textContent="done "+results.join()+"|"+entries.join();
+                  } catch(e){out.textContent="done "+e.name;}
+                };
+                </script>"#.replace("REMOTE",&remote.base);
+            // Load the linked sheet through the parser. spawn_page expects
+            // the caller to have supplied the document's external sheets.
+            let (_handle, events) = spawn_buffered_navigation(
+                html,
+                env,
+                crate::http::ParserRefresh {
+                    directive: None,
+                    allow_meta: true,
+                },
+            );
+            let result = page_output(events).await;
+            assert_eq!(
+                result,
+                "loaded,loaded,loaded|/one.ttf:link:200,/other.ttf:css:200"
+            );
+            assert_eq!(
+                local
+                    .log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(url, _)| url == "/one.ttf")
+                    .count(),
+                1
+            );
+            assert!(
+                remote
+                    .log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(url, _)| url == "/private.ttf")
+            );
+        }
+
+        #[tokio::test]
         async fn font_policy_checks_css_fontface_local_sources_and_fallback_once() {
             // CSS Font Loading 3 #font-face-load. A CSS-connected face
             // and a script-created face use the same CSP rules. Repeated
@@ -19604,11 +19697,17 @@ mod desktop {
         /// Run `html` in a resident page actor until its `<output id=result>` reads "done …";
         /// returns the text after "done ".
         async fn page_result(html: &str, env: PageEnv) -> String {
-            let (_handle, mut events) = spawn_page(html.to_string(), env);
+            let (_handle, events) = spawn_page(html.to_string(), env);
+            page_output(events).await
+        }
+
+        async fn page_output(mut events: tokio::sync::mpsc::Receiver<PageEvt>) -> String {
             let html = tokio::time::timeout(Duration::from_secs(40), async {
                 loop {
                     match events.recv().await {
-                        Some(PageEvt::Updated { html, .. }) if html.contains("done ") => {
+                        Some(PageEvt::Updated { html, .. } | PageEvt::Static { html, .. })
+                            if html.contains("done ") =>
+                        {
                             break html;
                         }
                         Some(PageEvt::Trouble(errors)) => panic!("page failed: {errors:?}"),
@@ -27829,6 +27928,7 @@ struct NavigationFetch {
     policy: crate::referrer_policy::ReferrerPolicy,
     node: Option<usize>,
     target: String,
+    timing_owner: Option<u64>,
     allows_download: Option<bool>,
     destination: &'static str,
     prefetched: Option<Option<crate::http::FetchResponseDetails>>,
@@ -27965,8 +28065,8 @@ fn prepare_navigation_fetch<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Option
     )?;
     let origin = request_origin_for_context(state, context, &client);
     crate::http::set_fetch_metadata(&mut request, &origin, destination, "navigate");
-    if let Some(parent) =
-        node.and_then(|node| node_window_context(state, &state.dom.borrow(), node))
+    let parent = node.and_then(|node| node_window_context(state, &state.dom.borrow(), node));
+    if let Some(parent) = parent
         && let Some(owner) = service_worker_host::client_for_context(state, parent)
         && owner.checks_embedder()
     {
@@ -27980,6 +28080,11 @@ fn prepare_navigation_fetch<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Option
     let mode = args.get(6).and_then(Value::as_text);
     request.web.reload_navigation = mode.as_deref() == Some("reload");
     request.web.history_navigation = mode.as_deref() == Some("traverse");
+    // HTML #create-navigation-params-by-fetching: set an initiator type
+    // only when the source snapshot's fetch client is the container
+    // document's settings object. A history replay is not an attribute
+    // request, even if the frontend runs it from the container's realm.
+    let timing_owner = parent.filter(|id| *id == context && !request.web.history_navigation);
     let prefetched = node
         .filter(|_| {
             method == "GET" && !request.web.reload_navigation && !request.web.history_navigation
@@ -28036,6 +28141,7 @@ fn prepare_navigation_fetch<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Option
         policy,
         node,
         target,
+        timing_owner,
         allows_download,
         destination,
         prefetched,
@@ -28059,15 +28165,22 @@ fn host_http_navigate<'s>(
         policy,
         node,
         target,
+        timing_owner,
         allows_download,
         destination,
         prefetched,
     } = navigation;
     if let Some(prefetched) = prefetched {
         return match prefetched {
-            Some(details) => {
-                navigation_result_value(ctx, details, node, &target, destination, allows_download)
-            }
+            Some(details) => navigation_result_value(
+                ctx,
+                details,
+                node,
+                &target,
+                destination,
+                allows_download,
+                timing_owner,
+            ),
             None => Ok(Value::Null),
         };
     }
@@ -28082,7 +28195,15 @@ fn host_http_navigate<'s>(
     let Some(details) = receiver.recv().ok().flatten() else {
         return Ok(Value::Null);
     };
-    navigation_result_value(ctx, details, node, &target, destination, allows_download)
+    navigation_result_value(
+        ctx,
+        details,
+        node,
+        &target,
+        destination,
+        allows_download,
+        timing_owner,
+    )
 }
 
 /// HTML #navigate: the fetch runs in parallel and its response is processed
@@ -28134,6 +28255,7 @@ fn host_http_navigate_async<'s>(
         policy,
         node,
         target,
+        timing_owner,
         allows_download,
         destination,
         prefetched,
@@ -28160,6 +28282,7 @@ fn host_http_navigate_async<'s>(
             details: details.map(Box::new),
             node,
             target,
+            timing_owner,
             allows_download,
             destination,
         });
@@ -28184,6 +28307,7 @@ fn navigation_result_value<'s>(
     target: &str,
     destination: &str,
     allows_download: Option<bool>,
+    timing_owner: Option<u64>,
 ) -> Result<Value<'s>, Value<'s>> {
     // HTML #process-a-navigate-response. Apply restrictions to navigable
     // documents before exposing the response to the child realm. A raster
@@ -28330,8 +28454,21 @@ fn navigation_result_value<'s>(
     // container measures only its fallback lifetime at the element load task.
     // The child's NavigationTiming has different exposure rules and MUST NOT
     // be reused as the parent's ResourceTiming entry.
+    // Object, embed and frame do not run the iframe fallback. A
+    // completed response still contributes its filtered timing even
+    // when object selection falls back on an unsuccessful HTTP status.
+    // Check ownership again: the node can be adopted during the fetch.
+    let can_report = timing_owner.is_some_and(|owner| {
+        ctx.host::<HostState>().is_some_and(|state| {
+            node.is_some_and(|node| {
+                node_window_context(state, &state.dom.borrow(), node) == Some(owner)
+            })
+        })
+    });
     let resource_timing = match details.response.timing.as_ref() {
-        Some(timing) if node.is_some() && timing.resource_timing_allowed => {
+        Some(timing)
+            if can_report && (timing.resource_timing_allowed || destination != "iframe") =>
+        {
             host_timing_data_value(ctx, &timing.resource_data(target, destination))?
         }
         _ => Value::Null,
@@ -28466,7 +28603,21 @@ fn host_resource_timing_value<'s>(ctx: &mut Ctx<'s>, data: &serde_json::Value) -
         "contentType",
         "contentEncoding",
     ];
-    let mut fields = Vec::with_capacity(26);
+    // Service Workers #service-worker-timing-info: absent static routing
+    // leaves this suffix at its default, including when the fetch event
+    // fires. Preserve that compact representation on the common path.
+    const ROUTE_TIMES: [&str; 2] = ["workerRouterEvaluationStart", "workerCacheLookupStart"];
+    const ROUTE_SOURCES: [&str; 2] = ["workerMatchedRouterSource", "workerFinalRouterSource"];
+    let routing = data.get(ROUTE_TIMES[0]).is_some();
+    let mut fields = Vec::with_capacity(
+        1 + NUMBERS.len()
+            + STRINGS.len()
+            + if routing {
+                ROUTE_TIMES.len() + ROUTE_SOURCES.len()
+            } else {
+                0
+            },
+    );
     fields.push(ctx.string(data["name"].as_str().unwrap_or("").to_owned()));
     fields.extend(
         NUMBERS
@@ -28478,6 +28629,18 @@ fn host_resource_timing_value<'s>(ctx: &mut Ctx<'s>, data: &serde_json::Value) -
             .iter()
             .map(|name| ctx.string(data[name].as_str().unwrap_or("").to_owned())),
     );
+    if routing {
+        fields.extend(
+            ROUTE_TIMES
+                .iter()
+                .map(|name| Value::Num(data[name].as_f64().unwrap_or(0.))),
+        );
+        fields.extend(
+            ROUTE_SOURCES
+                .iter()
+                .map(|name| ctx.string(data[name].as_str().unwrap_or("").to_owned())),
+        );
+    }
     ctx.make_array(fields)
 }
 
@@ -36201,7 +36364,7 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
         | TrustJsHostTask::FontFaceDone { traversable, .. }
         | TrustJsHostTask::FontDone { traversable, .. }
         | TrustJsHostTask::StyleImportsDone { traversable, .. }
-        | TrustJsHostTask::ParserResourceTiming { traversable, .. }
+        | TrustJsHostTask::ResourceTiming { traversable, .. }
         | TrustJsHostTask::ResourceDone { traversable, .. } => return Some(*traversable),
         TrustJsHostTask::CanvasFrame { node } => return state.traversable_of_node(*node),
         TrustJsHostTask::Media { id, .. } => {
@@ -36442,7 +36605,7 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                 let _ = host_call_trust(cx, "styleImportsArrived", &[]);
             });
         }
-        TrustJsHostTask::ParserResourceTiming {
+        TrustJsHostTask::ResourceTiming {
             timing, context, ..
         } => {
             if let Some(context) = context {
@@ -36536,6 +36699,7 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
             details,
             node,
             target,
+            timing_owner,
             destination,
             allows_download,
         } => {
@@ -36550,6 +36714,7 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                     &target,
                     destination,
                     allows_download,
+                    timing_owner,
                 )
                 .unwrap_or(Value::Null);
                 if let (Some(body), Some(frame)) = (body, node)
@@ -36567,6 +36732,7 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                                 body,
                                 frame,
                                 target,
+                                timing_owner,
                                 destination,
                             },
                         );
@@ -91739,6 +91905,8 @@ mod tests {
                 "finalResponseHeadersStart":1012.0, "responseStart":1013.0, "responseEnd":1014.0,
                 "transferSize":315, "encodedBodySize":16, "decodedBodySize":17, "responseStatus":218,
                 "initiatorType":"fetch", "deliveryType":"cache", "nextHopProtocol":"http/1.1",
+                "workerRouterEvaluationStart":1001.0, "workerCacheLookupStart":1001.5,
+                "workerMatchedRouterSource":"cache", "workerFinalRouterSource":"network",
                 "renderBlockingStatus":"blocking", "contentType":"text/plain", "contentEncoding":"gzip"
             });
             for empty in [false, true] {
@@ -91763,7 +91931,7 @@ mod tests {
                         const entries=performance.getEntriesByType('resource');
                         const a=entries[entries.length-2],b=entries[entries.length-1];
                         const x=a.toJSON(),y=b.toJSON();
-                        if(Object.keys(x).length!==29||Object.keys(y).length!==29)return false;
+                        if(Object.keys(x).length!==33||Object.keys(y).length!==33)return false;
                         for(const key of Object.keys(x))if(x[key]!==y[key]||a[key]!==b[key])return false;
                         return a!==b && Object.keys(b).length===0 && b instanceof PerformanceResourceTiming;
                     })()"#
@@ -91902,6 +92070,41 @@ mod tests {
         "#
             ),
             "subgrid [a] [b] [b] [b] [c]|subgrid [a] [b] [c]|subgrid [a] [b] [c]|80"
+        );
+    }
+
+    #[test]
+    fn navigation_timing_legacy_and_confidence_slots_follow_the_entry_realm() {
+        let mut engine = platform_engine();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            (() => {
+                const root=document.createElement('html'); document.appendChild(root);
+                const frame=document.createElement('iframe'); root.appendChild(frame);
+                const child=frame.contentWindow, nav=performance.navigation;
+                const remote=child.performance.navigation;
+                const getter=(object,key)=>Object.getOwnPropertyDescriptor(object.prototype,key).get;
+                const legacy=getter(child.Performance,'navigation').call(performance);
+                const result=[legacy===nav && legacy!==remote, nav.type, nav.redirectCount];
+                __trust.replaceNavigationTiming({name:location.href,type:'back_forward',domInteractive:1,
+                    redirectCount:3,legacyRedirectCount:0,underlyingConfidence:'low'});
+                const entry=performance.getEntriesByType('navigation')[0];
+                const confidence=getter(child.PerformanceNavigationTiming,'confidence').call(entry);
+                result.push(nav===performance.navigation,nav.type,nav.redirectCount,entry.redirectCount,
+                    confidence instanceof PerformanceTimingConfidence,confidence===entry.confidence,
+                    !(confidence instanceof child.PerformanceTimingConfidence),
+                    child.PerformanceNavigation.prototype.toJSON.call(nav).type);
+                __trust.replaceNavigationTiming({name:location.href,type:'reload',legacyRedirectCount:2});
+                result.push(nav.type,nav.redirectCount,remote.type,entry.confidence===confidence);
+                __trust.replaceNavigationTiming({timeOrigin:19});
+                result.push(nav.type,nav.redirectCount);
+                return result.join();
+            })()
+        "#
+            ),
+            "true,0,0,true,2,0,3,true,true,true,2,1,2,0,true,0,0"
         );
     }
 

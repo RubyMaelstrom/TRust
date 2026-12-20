@@ -11,11 +11,12 @@ pub(super) struct Start {
     pub body: Box<FrameBody>,
     pub frame: usize,
     pub target: String,
+    pub timing_owner: Option<u64>,
     pub destination: &'static str,
 }
 
 pub(super) struct Transfer {
-    owner: u64,
+    owner: Option<u64>,
     report: TrustJsResourceTiming,
 }
 
@@ -38,7 +39,11 @@ impl Reader {
             if dom.frame_document(start.frame) != Some(document) {
                 return None;
             }
-            node_window_context(state, &dom, start.frame)?
+            // Keep the response in the child's own navigation timeline.
+            // The parent only gets container-initiated resource timing.
+            start
+                .timing_owner
+                .filter(|owner| node_window_context(state, &dom, start.frame) == Some(*owner))
         };
         let net = &state.network.as_ref()?.handle;
         let queued = state.task_events.clone()?;
@@ -128,8 +133,10 @@ pub(super) fn dispatch(
     };
     if let Some(end) = end {
         finish_transfer(engine, context, &end.report.timing);
-        if end.report.timing.resource_timing_allowed {
-            record_resource_timing_in(engine, end.owner, Some(end.report))?;
+        if let Some(owner) = end.owner
+            && (end.report.timing.resource_timing_allowed || end.report.initiator != "iframe")
+        {
+            record_resource_timing_in(engine, owner, Some(end.report))?;
         }
     } else {
         reader.available.set(reader.available.get() + 1);

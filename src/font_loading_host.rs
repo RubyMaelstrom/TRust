@@ -346,6 +346,19 @@ pub(super) fn load<'s>(
     else {
         return Ok(Value::Bool(false));
     };
+    let report: Option<crate::http::TimingForward> = options
+        .as_ref()
+        .filter(|v| v["originClean"].as_bool() == Some(true))
+        .map(|_| {
+            let tasks = events.clone();
+            Arc::new(move |timing| {
+                let _ = tasks.send(TrustJsHostTask::ResourceTiming {
+                    traversable,
+                    context: Some(context),
+                    timing,
+                });
+            }) as crate::http::TimingForward
+        });
     let loading_cache = cache.clone();
     cache.spawn(&handle, async move {
         let loaded = crate::http::load_font_face(
@@ -358,6 +371,7 @@ pub(super) fn load<'s>(
             &environment.blobs,
             &environment.storage_key,
             policy.as_ref(),
+            report.as_ref(),
         )
         .await;
         let (source, bytes) = match loaded {

@@ -163,7 +163,7 @@ fn start_fetch(ctx: &mut Ctx<'_>, context: u64, client: &Url, job: SpeculativeFe
                     timing,
                     cached: false,
                 };
-                let _ = events.send(TrustJsHostTask::ParserResourceTiming {
+                let _ = events.send(TrustJsHostTask::ResourceTiming {
                     traversable,
                     context: Some(context),
                     timing,
@@ -200,7 +200,7 @@ fn start_image(ctx: &mut Ctx<'_>, context: u64, job: SpeculativeFetch) -> bool {
         if let Some(timing) =
             image_host::request_timing(&name, Some(job.initiator), join, context, &result, started)
         {
-            let _ = events.send(TrustJsHostTask::ParserResourceTiming {
+            let _ = events.send(TrustJsHostTask::ResourceTiming {
                 traversable,
                 context: Some(context),
                 timing,

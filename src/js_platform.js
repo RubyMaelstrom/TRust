@@ -6771,7 +6771,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // about:srcdoc: the markup IS the document; base/origin inherit the
             // parent document.
             if (!commitFrameTraversal(frame)) return;
-            const generation = beginFrameLoad(frame, "about:srcdoc");
+            const generation = beginFrameLoad(frame, locationNavigation ? null : "about:srcdoc");
             loadFrameMarkup(frame, srcdoc, restored?.base || nodeBaseHref(frame), restored?.url || "about:srcdoc", generation);
             return;
         }
@@ -6825,7 +6825,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (frameAncestorHasUrl(frame, url)) return;
             if (!locationNavigation) internalsFor(frame).loadedSrc = url;
             if (!commitFrameTraversal(frame)) return;
-            const generation = beginFrameLoad(frame, url);
+            const generation = beginFrameLoad(frame, locationNavigation ? null : url);
             // Fetch #data-url-processor excludes the fragment from the
             // bytes. Navigation keeps it for :target and fragment scroll.
             const parts = fetchAPI.dataURLProcessor(url);
@@ -6837,7 +6837,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (frameAncestorHasUrl(frame, url)) return;
             if (!locationNavigation) internalsFor(frame).loadedSrc = url;
             if (!commitFrameTraversal(frame)) return;
-            const generation = beginFrameLoad(frame, url);
+            const generation = beginFrameLoad(frame, locationNavigation ? null : url);
             const entry = capturedURL
                 ? __blobURLParts(capturedURL.blob) : __resolveBlobURL(url);
             if (entry) {
@@ -6852,7 +6852,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (frameAncestorHasUrl(frame, url)) return;
             if (!locationNavigation) internalsFor(frame).loadedSrc = url;
             if (!commitFrameTraversal(frame)) return;
-            const generation = beginFrameLoad(frame, url);
+            const generation = beginFrameLoad(frame, locationNavigation ? null : url);
             const initiator=restored?.aboutSource ?? navigationURL?.navigationData?.aboutSource;
             if (initiator) {
                 slot.historyNavigation.aboutSource=initiator;
@@ -6866,7 +6866,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // Fetch #scheme-fetch only supplies a response for blank.
             // about:srcdoc needs an actual source document resource.
             if (!locationNavigation) slot.loadedSrc=url;
-            loadFrameFailure(frame,url);
+            loadFrameFailure(frame,url,locationNavigation ? null : navigationFloorTime(__clockNow()*10)/10);
             return;
         }
         // File navigation shares the native document loader; it retains the
@@ -6875,7 +6875,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (frameAncestorHasUrl(frame, url)) return; // circular-navigation guard
         ftrace("processIframeAttributes resource src=" + url);
         if (!locationNavigation) internalsFor(frame).loadedSrc = url; // set before fetching so a re-sweep won't double-load
-        const timingStart = navigationFloorTime(__clockNow()*10)/10;
+        // HTML #navigate-an-iframe-or-frame: only processing the
+        // container's attributes installs an iframe load timing fallback.
+        // In particular a child Location change cannot publish its URL.
+        const timingStart = locationNavigation ? null : navigationFloorTime(__clockNow()*10)/10;
         const sourceURL = locationNavigation ? navigationURL.sourceURL : frame.ownerDocument.URL;
         const sourceContext = locationNavigation ? navigationURL.sourceContext : undefined;
         const sourcePolicy = locationNavigation ? navigationURL.sourcePolicy : policy;
@@ -6925,7 +6928,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function loadFrameFailure(frame,url,timingStart=null) {
         const slot=internalsFor(frame);
         if (!slot.historyNavigation || !commitFrameTraversal(frame)) return;
-        const generation=beginFrameLoad(frame,url,timingStart);
+        const generation=beginFrameLoad(frame,timingStart === null ? null : url,timingStart);
         slot.historyNavigation.failure=true;
         frameResponseOrigins.set(frame,{__proto__:null,url,origin:"null",failure:true});
         frameBasePolicies.set(frame,"[]");
@@ -6953,7 +6956,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (r[8]) trust.recordResourceTiming(r[8]);
             return;
         }
-        const generation = beginFrameLoad(frame, url, timingStart);
+        const generation = beginFrameLoad(frame, timingStart === null ? null : url, timingStart);
         if (r[8]) {
             frameResourceTimings.delete(frame);
             if (!stream) trust.recordResourceTiming(r[8]);
@@ -7087,11 +7090,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         function consume(response) {
             if (!current()) { retire(); return; }
             if (!embeddedEligible(element)) { state.enabled = false; fallback(false); return; }
+            // Fetch #fetch-finale runs independently of HTML's object
+            // fallback. A 404 still has a resource entry before error.
+            if (response && response.length > 8 && response[8]) trust.recordResourceTiming(response[8]);
             if (!response || (tag === "object" && (response[0] < 200 || response[0] > 299))) {
                 fallback(true);
                 return;
             }
-            if (response[8]) trust.recordResourceTiming(response[8]);
             const target = response[5] || url;
             const bytes = response[3] instanceof ArrayBuffer || ArrayBuffer.isView(response[3])
                 ? response[3] : (response[2] || "");
@@ -11964,6 +11969,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     ];
     const fontTasks = [], fontSources = new Set(), pendingFontLoads = new Map();
     const fontPromise = Promise, fontReject = Promise.reject, fontDefine = Object.defineProperty;
+    const fontStringify = JSON.stringify;
     const nativeFontLoad = __font_load, nativeFontInstall = __font_install, nativeFontQuery = __font_query;
     const fontDeclarationGet = fontAdapter ? null : CSSStyleDeclaration.prototype.getPropertyValue;
     const fontDeclarationSet = fontAdapter ? null : CSSStyleDeclaration.prototype.setProperty;
@@ -12010,7 +12016,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             FONT_FACE_DESCRIPTORS.map(([key, name]) => name + ":" + state.descriptors[key] + ";").join("");
     }
     function newFontFace(face, family, source, descriptors, base) {
-        const state = {descriptors:{}, familyCSS:undefined, source:null, binary:null, bytes:null, base,
+        const state = {descriptors:{}, familyCSS:undefined, source:null, binary:null, bytes:null, base, originClean:true,
             status:"unloaded", sets:new Set(), connection:null, promise:null, resolve:null, reject:null,
             realm:fontRealm, load:() => loadFontFace(face)};
         fontSlots(face).fontFace = state;
@@ -12112,7 +12118,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         fontStart(face);
         const request = nextFontLoad++;
         pendingFontLoads.set(request, face);
-        const result = nativeFontLoad(request, fontCSS(face), JSON.stringify({base:state.base,css:!!(state.connection && state.connection.external)}), null);
+        // CSS Values 4 #fetch-a-style-resource. The rule's owning sheet
+        // controls whether a fetch may expose an initiator and its URL.
+        const options = fontStringify({__proto__:null, base:state.base,
+            css:!!(state.connection && state.connection.external), originClean:state.originClean});
+        const result = nativeFontLoad(request, fontCSS(face), options, null);
         if (result !== null) {
             pendingFontLoads.delete(request);
             fontTask(() => fontComplete(face, result, "NetworkError"));
@@ -12309,7 +12319,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const {rule, condition} = paths[i];
                 if (!fontRuleApplies(condition)) continue;
                 if (fontRead(rule).json.t === "font-face") {
-                    out.push([rule,base,scope,!!slots.location && !slots.constructed]);
+                    out.push([rule,base,scope,!!slots.location && !slots.constructed,!!slots.clean]);
                 } else {
                     const imported = importRuleSheet(rule);
                     if (imported) visit(imported, scope);
@@ -12331,7 +12341,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         own.syncing = true;
         try {
             const next = new Map(), connected = [];
-            for (const [rule, base, scope, external] of cssFontRules(own.document)) {
+            for (const [rule, base, scope, external, originClean] of cssFontRules(own.document)) {
                 const {source, family, values} = fontRuleDescriptors(rule);
                 if (!source || !family) continue;
                 let face = next.get(rule) || own.css.get(rule);
@@ -12364,6 +12374,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     }
                     state.base = base;
                 }
+                fontFaceState(face).originClean = originClean;
                 if (!next.has(rule)) { fontFaceState(face).connection.scopes = []; connected.push(face); }
                 fontFaceState(face).connection.scopes.push(scope);
                 next.set(rule, face);
@@ -64430,7 +64441,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // requires access to an active frame. A worker has no navigation.
     const owner = { kind: 'performance', now: () => clockTimestamp(oldNow()), timeOrigin: nativeOrigin,
         navigationId: worker ? 0 : 100 + floor(Math.random() * 9901),
-        worker, legacyTiming, clone, entries: [], latestMarks: new Map(), observers: [], queued: false,
+        worker, legacyTiming, legacyRedirectCount:0, navigation:null, clone, entries: [], latestMarks: new Map(), observers: [], queued: false,
         taskOrder: [], resourceLimit: 250, resourceCount: 0, resourceSecondary: [],
         resourceFullQueued: false, resourceDropped: 0, resourceHandler: null, resourceListener: null };
     const entryToken = {};
@@ -64718,10 +64729,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         'transferSize','encodedBodySize','decodedBodySize','responseStatus'];
     const resourceStrings = ['initiatorType','deliveryType','nextHopProtocol','renderBlockingStatus',
         'contentType','contentEncoding'];
-    const resourceFields = resourceNumbers.concat(resourceStrings);
+    // Service Workers #service-worker-timing-info. Keep the four routing
+    // fields in an optional suffix. A request with no router evaluation
+    // needs neither two extra numbers nor two empty strings in its tuple.
+    const routeNames = ['workerRouterEvaluationStart','workerCacheLookupStart',
+        'workerMatchedRouterSource','workerFinalRouterSource'];
+    const resourceFields = resourceNumbers.concat(resourceStrings,routeNames);
+    const routeOffset = resourceNumbers.length + resourceStrings.length;
     // Web IDL default toJSON visits exposed attributes in IDL declaration
     // order, independently of the private tuple's numeric/string grouping.
-    const resourceIDLOrder = [18,19,20,0,1,2,3,4,5,6,7,8,9,11,10,12,13,14,15,16,17,21,22,23];
+    const resourceIDLOrder = [18,19,20,0,1,2,3,4,5,6,7,8,9,11,10,12,13,24,25,26,27,14,15,16,17,21,22,23];
     const navigationNumbers = ['unloadEventStart','unloadEventEnd','domInteractive',
         'domContentLoadedEventStart','domContentLoadedEventEnd','domComplete','loadEventStart',
         'loadEventEnd','redirectCount','criticalCHRestart'];
@@ -64733,10 +64750,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function resourceField(state, index) {
         if (state.kind === 'navigation') return state[resourceFields[index]];
+        // Never read an absent suffix through Array.prototype.
+        if (index + 2 >= state.values.length) return index < routeOffset + 2 ? 0 : '';
         const value = state.values[index + 2];
         // Resource Timing #dfn-convert-fetch-timestamp: preserve absent zero
         // timestamps. The native record is already privacy filtered/coarsened.
-        return index < 14 && value !== 0 ? value - state.origin : value;
+        const timestamp = index < 14 || (index >= routeOffset && index < routeOffset + 2);
+        return timestamp && value !== 0 ? value - state.origin : value;
     }
     function resourceJSON(value) {
         const state = requireResource(value);
@@ -64761,10 +64781,38 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get startTime() { return requireKind(this,'visibility-state').startTime; }
         get duration() { requireKind(this,'visibility-state'); return 0; }
     }
+    // Navigation Timing #sec-performance-timing-confidence. Only a transient
+    // startup interval influences the underlying value. Replace one quarter
+    // of observations with a uniform choice. Sample lazily and remember the
+    // object on its entry, including when the first getter is borrowed.
+    const confidenceRandom = Math.random;
+    class PerformanceTimingConfidence {
+        constructor() { throw new TypeErrorCtor('Illegal constructor'); }
+        get randomizedTriggerRate() { return requireKind(this,'timing-confidence').rate; }
+        get value() { return requireKind(this,'timing-confidence').value; }
+        toJSON() {
+            const state = requireKind(this,'timing-confidence');
+            return {randomizedTriggerRate:state.rate,value:state.value};
+        }
+    }
+    function navConfidence(state) {
+        if (!state.domInteractive) return null;
+        if (state.confidence) return state.confidence;
+        const rate = 0.25;
+        const value = confidenceRandom() < rate
+            ? (confidenceRandom() < 0.5 ? 'high' : 'low') : state.underlyingConfidence;
+        const confidence = create(PerformanceTimingConfidence.prototype);
+        write(confidence,{kind:'timing-confidence',rate,value});
+        return state.confidence = confidence;
+    }
     class PerformanceNavigationTiming extends PerformanceResourceTiming {
         constructor() { throw new TypeErrorCtor('Illegal constructor'); }
         get type() { return requireKind(this,'navigation').type; }
         get notRestoredReasons() { return requireKind(this,'navigation').notRestoredReasons; }
+        get confidence() {
+            const state = requireKind(this,'navigation');
+            return state.navConfidence(state);
+        }
         toJSON() {
             const state = requireKind(this,'navigation'), result = resourceJSON(this);
             for (let i=0;i<navigationNumbers.length;i++) {
@@ -64773,6 +64821,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 define(result,name,{value:state[name],writable:true,enumerable:true,configurable:true});
             }
             define(result,'notRestoredReasons',{value:state.notRestoredReasons,writable:true,enumerable:true,configurable:true});
+            define(result,'confidence',{value:state.navConfidence(state),writable:true,enumerable:true,configurable:true});
             return result;
         }
     }
@@ -64786,6 +64835,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             for (const name of timingNames)
                 define(result,name,{value:state.legacyTiming[name],writable:true,enumerable:true,configurable:true});
             return result;
+        }
+    }
+    // Navigation Timing #the-performancenavigation-interface. The legacy
+    // counter excludes any chain with a cross-origin hop, irrespective of
+    // Timing-Allow-Origin. Keep the same object across record replacement.
+    function legacyNavigationType(owner) {
+        const type = owner.navigation && read(owner.navigation).type;
+        return !type || type === 'navigate' ? 0 : type === 'reload' ? 1 :
+            type === 'back_forward' ? 2 : 255;
+    }
+    class PerformanceNavigation {
+        constructor() { throw new TypeErrorCtor('Illegal constructor'); }
+        get type() { return legacyNavigationType(requireKind(this,'legacy-navigation').owner); }
+        get redirectCount() { return requireKind(this,'legacy-navigation').owner.legacyRedirectCount; }
+        toJSON() {
+            const state = requireKind(this,'legacy-navigation').owner;
+            return {type:legacyNavigationType(state),redirectCount:state.legacyRedirectCount};
         }
     }
     function timingAttribute(prototype,name,getter) {
@@ -65127,6 +65193,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         };
         installInterface(PerformanceNavigationTiming,'PerformanceNavigationTiming');
         installInterface(PerformanceTiming,'PerformanceTiming');
+        installInterface(PerformanceTimingConfidence,'PerformanceTimingConfidence');
+        installInterface(PerformanceNavigation,'PerformanceNavigation');
+        for (const [name,value] of [['TYPE_NAVIGATE',0],['TYPE_RELOAD',1],['TYPE_BACK_FORWARD',2],['TYPE_RESERVED',255]]) {
+            // Web IDL #js-constants, on both the interface and prototype.
+            define(PerformanceNavigation,name,{value,enumerable:true});
+            define(PerformanceNavigation.prototype,name,{value,enumerable:true});
+        }
         installInterface(VisibilityStateEntry,'VisibilityStateEntry');
         // Performance Timeline #queue-a-performanceentry with the entry
         // type's buffer limit (50, as engines register it): the Document's
@@ -65177,6 +65250,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const values = [data.name,data.startTime];
         for (let i=0;i<resourceNumbers.length;i++) append(values,data[resourceNumbers[i]] || 0);
         for (let i=0;i<resourceStrings.length;i++) append(values,data[resourceStrings[i]] || '');
+        for (let i=0;i<routeNames.length;i++) append(values,data[routeNames[i]] || (i<2 ? 0 : ''));
         recordResourceTimingPacked(values);
     };
     function installNavigation(data) {
@@ -65199,20 +65273,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             for (const name of timingNames) if (typeof data['legacy:' + name] === 'number')
                 owner.legacyTiming[name] = data['legacy:' + name];
         }
+        owner.legacyRedirectCount = data.legacyRedirectCount || 0;
         if (typeof data.name !== 'string') return;
         const entry = create(PerformanceNavigationTiming.prototype);
         const state = {kind:'navigation',name:data.name,startTime:0,duration:0,navigationId:owner.navigationId,type:data.type || 'navigate',
+            confidence:null,navConfidence,underlyingConfidence:data.underlyingConfidence === 'low' ? 'low' : 'high',
             notRestoredReasons:data.type==='back_forward' && adapter.notRestoredReasons
                 ? adapter.notRestoredReasons() : null};
         for (const name of resourceNumbers) state[name] = data[name] || 0;
         for (const name of resourceStrings) state[name] = data[name] || '';
+        for (let i=0;i<routeNames.length;i++) state[routeNames[i]] = data[routeNames[i]] || (i<2 ? 0 : '');
         for (const name of navigationNumbers) state[name] = data[name] || 0;
         state.initiatorType = 'navigation'; state.renderBlockingStatus = 'non-blocking';
         // Navigation Timing's entry exists from navigation start, before
         // the Document and its initial visibility state entry: first in
         // the timeline among entries at time zero.
         write(entry,state); owner.navigation = entry; apply(splice,owner.entries,[0,0,entry]);
-        owner.legacyRedirectCount = data.legacyRedirectCount || 0;
     }
     // Lifecycle hooks are host-side, not author Event listeners. Synthetic
     // dispatchEvent('load') must never modify the document's timing entry.
@@ -65281,11 +65357,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         delete oldPerformance.timing;
         timingAttribute(Performance.prototype,'timing',
             {get() { return requireKind(this,'performance').timing; }}.get);
-        define(oldPerformance.navigation,'redirectCount',{enumerable:true,configurable:true,
-            get() {return owner.legacyRedirectCount || 0;}});
-        define(oldPerformance.navigation,'type',{enumerable:true,configurable:true,
-            get() {const type = owner.navigation && read(owner.navigation).type;
-                return type === 'reload' ? 1 : type === 'back_forward' ? 2 : 0;}});
+        owner.legacyNavigation = create(PerformanceNavigation.prototype);
+        write(owner.legacyNavigation,{kind:'legacy-navigation',owner});
+        delete oldPerformance.navigation;
+        timingAttribute(Performance.prototype,'navigation',
+            {get() { return requireKind(this,'performance').legacyNavigation; }}.get);
     }
     // Keep the bootstrap identity; private slots contain the live timeline.
     for (const name of ['now','timeOrigin','mark','measure','clearMarks','clearMeasures',

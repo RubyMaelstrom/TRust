@@ -3814,6 +3814,14 @@ fn font_loading_uses_source_fallbacks_and_rejects_failed_decoding() {
         "log.includes('done') || log.some(x=>x.startsWith('failed:'))",
     );
     assert_eq!(log(&mut engine), "fallback:loaded|NetworkError:error|done");
+    assert_eq!(
+        string_value(
+            &mut engine,
+            r#"performance.getEntriesByType('resource')
+        .map(e=>[new URL(e.name).pathname,e.initiatorType,e.responseStatus].join(':')).join()"#
+        ),
+        "/bad.ttf:css:200,/missing.ttf:css:404"
+    );
     assert_eq!(runtime.block_on(server).unwrap().len(), 2);
 }
 
@@ -3838,6 +3846,8 @@ fn worker_font_source_loads_for_transferred_offscreen_canvas() {
                         fonts.onloadingdone=e=>events.push('done:'+e.isTrusted+':'+(e.fontfaces[0]===face));
                         ctx.fillText('iiii',0,30); // demand, without explicit load()
                         await fonts.ready;
+                        const entries=performance.getEntriesByType("resource").filter(e=>e.name.endsWith("/workers/font.ttf"));
+                        out.push("timing:"+entries.length+":"+entries[0]?.initiatorType+":"+entries[0]?.responseStatus);
                         out.push('loaded:'+face.status+':'+fonts.check('24px WorkerFont')+':'+(ctx.measureText('iiii').width<before));
                         ctx.clearRect(0,0,160,50); ctx.fillText('iiii',0,30);
                         const bad=new FontFace('Broken',new Uint8Array([1,2,3]));
@@ -3871,9 +3881,16 @@ fn worker_font_source_loads_for_transferred_offscreen_canvas() {
     run_until(&runtime, &mut engine, &mut tasks, "log.length>0");
     assert_eq!(
         log(&mut engine),
-        "empty:0:true|loaded:loaded:true:true|bad:SyntaxError|loading:true,done:true:true|removed:true"
+        "empty:0:true|timing:1:css:200|loaded:loaded:true:true|bad:SyntaxError|loading:true,done:true:true|removed:true"
     );
     assert_eq!(string_value(&mut engine, "document.fonts.size"), "0");
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "performance.getEntriesByType('resource').some(e=>e.name.endsWith('/workers/font.ttf'))"
+        ),
+        "false"
+    );
     eval(&mut engine, "worker.terminate()", "terminate").unwrap();
     assert_eq!(runtime.block_on(server).unwrap().len(), 2);
 }
@@ -3995,6 +4012,14 @@ fn font_ready_waits_for_pending_stylesheets_and_their_fonts() {
         "log.some(x=>x.startsWith('ready:'))",
     );
     assert_eq!(log(&mut engine), "initial|sheet|ready:1:loaded");
+    assert_eq!(
+        string_value(
+            &mut engine,
+            r#"performance.getEntriesByType('resource')
+        .filter(e=>e.name.endsWith('/late.ttf')).map(e=>[e.initiatorType,e.contentType,e.responseStatus].join(':')).join()"#
+        ),
+        "css:font/ttf:200"
+    );
     assert_eq!(runtime.block_on(server).unwrap().len(), 2);
 }
 

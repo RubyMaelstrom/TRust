@@ -35,6 +35,8 @@
         e.requestStart===11 && e.responseStart===15 && e.responseEnd===20 &&
         e.initiatorType==='fetch' && e.workerStart===0 && e.transferSize===305,'native scalar conversion');
     check(JSON.parse(JSON.stringify(e)).responseStatus===200,'resource JSON');
+    check(e.workerRouterEvaluationStart===0 && e.workerCacheLookupStart===0 &&
+        e.workerMatchedRouterSource==='' && e.workerFinalRouterSource==='', 'no service worker routing');
     let bad=0;
     try { new PerformanceResourceTiming(); } catch(e) { bad += e instanceof TypeError; }
     try { p.setResourceTimingBufferSize(); } catch(e) { bad += e instanceof TypeError; }
@@ -59,8 +61,10 @@
     const numbers=['workerStart','redirectStart','redirectEnd','fetchStart',
         'domainLookupStart','domainLookupEnd','connectStart','connectEnd','secureConnectionStart',
         'requestStart','firstInterimResponseStart','finalResponseHeadersStart','responseStart','responseEnd',
+        'workerRouterEvaluationStart','workerCacheLookupStart',
         'transferSize','encodedBodySize','decodedBodySize','responseStatus'];
-    const strings=['initiatorType','deliveryType','nextHopProtocol','renderBlockingStatus','contentType','contentEncoding'];
+    const strings=['initiatorType','deliveryType','nextHopProtocol','renderBlockingStatus','contentType','contentEncoding',
+        'workerMatchedRouterSource','workerFinalRouterSource'];
     for(const name of numbers.concat(strings)) {
         const d=Object.getOwnPropertyDescriptor(PerformanceResourceTiming.prototype,name);
         check(d.get.name==='get '+name && d.get.length===0 && d.set===undefined &&
@@ -68,8 +72,8 @@
     }
     const input={name:'https://original.test/snapshot',startTime:t+10}, expected={};
     for(let i=0;i<numbers.length;i++) {
-        expected[numbers[i]]=i<14 ? (i%3===0 ? 0 : 20+i) : 100+i;
-        input[numbers[i]]=i<14 && expected[numbers[i]]!==0 ? t+expected[numbers[i]] : expected[numbers[i]];
+        expected[numbers[i]]=i<16 ? (i%3===0 && i<14 ? 0 : 20+i) : 100+i;
+        input[numbers[i]]=i<16 && expected[numbers[i]]!==0 ? t+expected[numbers[i]] : expected[numbers[i]];
     }
     for(let i=0;i<strings.length;i++) input[strings[i]]=expected[strings[i]]='original-'+i;
     host.recordResourceTiming(input);
@@ -78,10 +82,11 @@
         input[name]='changed';check(snapshot[name]===expected[name],'snapshot getter '+name);
     }
     const json=snapshot.toJSON();
-    check(Object.keys(json).length===29 && json.navigationId===snapshot.navigationId && json.startTime===10 && json.duration===23,'complete scalar JSON');
+    check(Object.keys(json).length===33 && json.navigationId===snapshot.navigationId && json.startTime===10 && json.duration===23,'complete scalar JSON');
     check(Object.keys(json).join(',')==='name,entryType,startTime,duration,navigationId,initiatorType,deliveryType,nextHopProtocol,'+
         'workerStart,redirectStart,redirectEnd,fetchStart,domainLookupStart,domainLookupEnd,connectStart,connectEnd,'+
         'secureConnectionStart,requestStart,finalResponseHeadersStart,firstInterimResponseStart,responseStart,responseEnd,'+
+        'workerRouterEvaluationStart,workerCacheLookupStart,workerMatchedRouterSource,workerFinalRouterSource,'+
         'transferSize,encodedBodySize,decodedBodySize,responseStatus,renderBlockingStatus,contentType,contentEncoding','resource IDL JSON order');
     for(const name of numbers.concat(strings)) {
         check(json[name]===expected[name],'snapshot JSON '+name);json[name]='changed';

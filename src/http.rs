@@ -2028,7 +2028,8 @@ pub struct PageCache {
     fetched: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
-type TimingForward = std::sync::Arc<dyn Fn(crate::performance::ResourceTiming) + Send + Sync>;
+pub(crate) type TimingForward =
+    std::sync::Arc<dyn Fn(crate::performance::ResourceTiming) + Send + Sync>;
 
 enum SpeculativeTimings {
     Held(Vec<crate::performance::ResourceTiming>),
@@ -2340,6 +2341,21 @@ impl PageCache {
         destination: &'static str,
         credentials: Option<CredentialsMode>,
     ) -> SharedFetch {
+        self.fetch_prepared_reporting(handle, request, client, destination, credentials, None)
+    }
+
+    // Only the fetch that starts here can produce a report. A joined
+    // request or a consumed preload already has an initiator. Reporting
+    // must not turn an ordinary style fetch into a speculative preload.
+    fn fetch_prepared_reporting(
+        &self,
+        handle: &tokio::runtime::Handle,
+        request: Request,
+        client: &Url,
+        destination: &'static str,
+        credentials: Option<CredentialsMode>,
+        report: Option<FetchTimingReporter>,
+    ) -> SharedFetch {
         let effective = request
             .service_worker
             .as_ref()
@@ -2356,7 +2372,8 @@ impl PageCache {
         {
             context = ResourceCacheContext::CookieRestricted(Box::new(context));
         }
-        self.fetch_request(handle, request, context)
+        self.fetch_request_inner(handle, request, context, report, false)
+            .0
     }
 
     fn fetch_request(
@@ -4030,12 +4047,14 @@ async fn fetch_redirecting_inner(
                 } else {
                     mode != "no-cors" || !cross_origin_response
                 };
-                timing.resource_response_status = if mode == "navigate" {
-                    if opaque_origin { 0 } else { response.status }
-                } else if mode == "no-cors" && cross_origin_response {
-                    0
-                } else {
+                // Keep cross-origin container metadata private. TAO grants
+                // access to network phases, not to the status or type of a
+                // response hidden from the container. Child navigation
+                // entries still receive the document's own response status.
+                timing.resource_response_status = if timing.resource_body_exposed {
                     response.status
+                } else {
+                    0
                 };
                 timing.start_time = navigation_start;
                 timing.fetch_start = if redirect_end == 0.0 {
@@ -10502,6 +10521,7 @@ pub(crate) async fn fetch_font_bytes(
     client: &Url,
     cache: Option<&PageCache>,
     blobs: Option<(&crate::js::BlobMap, &str)>,
+    report: Option<&TimingForward>,
 ) -> Option<Vec<u8>> {
     let url = &request.url;
     let guard = request.web.request_policy.clone();
@@ -10522,13 +10542,31 @@ pub(crate) async fn fetch_font_bytes(
         _ => {}
     }
     if let Some(cache) = cache {
+        // CSS Fonts 4 #font-fetching-requirements and Fetch #fetch-finale.
+        // Report each network source before processing its status or font
+        // bytes, even if the src list falls back to another candidate.
+        let timing = report
+            .filter(|_| matches!(url.scheme(), "http" | "https"))
+            .map(|send| {
+                let send = send.clone();
+                let name = url.to_string();
+                let started = crate::performance::now_ms();
+                Box::new(move |timing| {
+                    if let Some(report) =
+                        crate::performance::ResourceTiming::fetched(name, "css", timing, started)
+                    {
+                        send(report);
+                    }
+                }) as FetchTimingReporter
+            });
         let response = cache
-            .fetch_prepared_resource(
+            .fetch_prepared_reporting(
                 &tokio::runtime::Handle::current(),
                 request,
                 client,
                 "font",
                 Some(CredentialsMode::SameOrigin),
+                timing,
             )
             .await
             .ok()?;
@@ -10562,6 +10600,7 @@ pub(crate) async fn load_font_face(
     blobs: &crate::js::BlobMap,
     storage_key: &str,
     policy: Option<&ResourcePolicies>,
+    report: Option<&TimingForward>,
 ) -> Option<(Option<String>, crate::font_system::PageFont)> {
     // CSS Fonts 4 #src-desc. A blocked or malformed source, including
     // an absent collection member, leaves later sources eligible.
@@ -10594,7 +10633,8 @@ pub(crate) async fn load_font_face(
                 referrer.apply(&mut request);
                 request.cookie_context = Some(cookies.clone());
                 let Some(bytes) =
-                    fetch_font_bytes(request, client, cache, Some((blobs, storage_key))).await
+                    fetch_font_bytes(request, client, cache, Some((blobs, storage_key)), report)
+                        .await
                 else {
                     continue;
                 };
@@ -10829,7 +10869,7 @@ async fn css_only_with_sheets(
                 cookies.cross_site_ancestor = restricted;
                 request.cookie_context = Some(cookies);
                 async move {
-                    let bytes = fetch_font_bytes(request, &client, None, None).await;
+                    let bytes = fetch_font_bytes(request, &client, None, None, None).await;
                     ((font.document, font.url.to_string()), bytes)
                 }
             },

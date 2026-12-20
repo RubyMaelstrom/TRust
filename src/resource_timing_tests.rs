@@ -25,6 +25,22 @@ async fn serve(body: String, extra: &'static str) -> (Url, tokio::task::JoinHand
                     .nth(1)
                     .unwrap();
                 let (mime, body) = match path {
+                    "/jump-frame" => (
+                        "text/html; charset=utf-8",
+                        r#"<!doctype html><script>
+                        onload=()=>setTimeout(()=>location.replace('/child-chosen'),0)
+                    </script>"#,
+                    ),
+                    "/child-chosen" => (
+                        "text/html; charset=utf-8",
+                        r#"<!doctype html><script>
+                        onload=()=>setTimeout(()=>{
+                            const entry=performance.getEntriesByType('navigation')[0];
+                            parent.postMessage(entry ? entry.name : 'no navigation timing','*');
+                        },0);
+                    </script>"#,
+                    ),
+                    "/missing-object" => ("text/plain; charset=utf-8", "not available"),
                     "/data" | "/xhr" => ("text/plain", "original bytes"),
                     "/child" => (
                         "text/html",
@@ -49,8 +65,13 @@ async fn serve(body: String, extra: &'static str) -> (Url, tokio::task::JoinHand
                     "/bad-image" => ("image/png", "not an image"),
                     _ => ("text/html", body.as_str()),
                 };
+                let status = if path == "/missing-object" {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{extra}\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{extra}\r\n{body}",
                     body.len()
                 );
                 socket.write_all(response.as_bytes()).await.unwrap();
@@ -154,6 +175,78 @@ async fn resource_timing_container_navigation_respects_tao_and_child_ownership()
         rendered.contains("data-resource-container=\"ok\""),
         "{rendered}"
     );
+}
+
+#[tokio::test]
+async fn resource_timing_child_location_never_exposes_its_url_to_the_parent() {
+    // HTML #create-navigation-params-by-fetching, #iframe-load-event-steps.
+    // Exercise the detailed and fallback paths. TAO cannot turn a child's
+    // own Location replacement into a request by the container.
+    let (remote, remote_server) = serve(String::new(), "").await;
+    let (allowed, allowed_server) = serve(String::new(), "Timing-Allow-Origin: *\r\n").await;
+    let html=r#"<!doctype html><body><script>
+    onload=async()=>{
+      try {
+        for (const base of [location.origin+'/','REMOTE','ALLOWED']) {
+          const frame=document.createElement('iframe');
+          const done=new Promise(resolve=>onmessage=e=>{if(e.source===frame.contentWindow)resolve(e.data)});
+          frame.src=base+'jump-frame';
+          document.body.appendChild(frame);
+          const result=await done;
+          if(result!==base+'child-chosen') throw Error('child '+result);
+          const entries=url=>performance.getEntriesByName(base+url,'resource');
+          if(entries('jump-frame').length!==1) throw Error('missing initial entry');
+          if(entries('child-chosen').length) throw Error('child location exposed');
+          frame.remove();
+        }
+        document.body.dataset.childTiming='ok';
+      } catch(e) {document.body.dataset.childTiming=e.message}
+    };</script>"#.replace("REMOTE",remote.as_str()).replace("ALLOWED",allowed.as_str());
+    let (url, server) = serve(html, "").await;
+    let response = fetch(&Request::get(url)).await.unwrap();
+    let response = execute_js(response, (80, 24), (8, 16), Default::default()).await;
+    let rendered =
+        super::tests::navigation_timing_snapshot_after(response, "data-child-timing=").await;
+    for handle in [server, remote_server, allowed_server] {
+        handle.abort();
+    }
+    assert!(rendered.contains("data-child-timing=\"ok\""), "{rendered}");
+}
+
+#[tokio::test]
+async fn resource_timing_non_ok_objects_report_before_error_without_disclosing_cross_origin_status()
+{
+    let (remote, remote_server) = serve(String::new(), "").await;
+    let (allowed, allowed_server) = serve(String::new(), "Timing-Allow-Origin: *\r\n").await;
+    let html=r#"<!doctype html><body><script>
+    onload=async()=>{
+      try {
+        for(const base of [location.origin+'/','REMOTE','ALLOWED']) {
+          const object=document.createElement('object'), url=base+'missing-object';
+          const entries=await new Promise((resolve,reject)=>{
+            object.onerror=()=>resolve(performance.getEntriesByName(url,'resource'));
+            object.onload=()=>reject(Error('unexpected load'));
+            object.data=url;document.body.appendChild(object);
+          });
+          if(entries.length!==1 || entries[0].initiatorType!=='object') throw Error('object '+entries.length);
+          const e=entries[0], same=base===location.origin+'/';
+          if(e.responseStatus!==(same?404:0) || e.contentType!==(same?'text/plain':''))
+            throw Error('unexpected metadata '+e.responseStatus+' '+e.contentType);
+          if(!same && e.decodedBodySize)throw Error('body exposed');
+          object.remove();
+        }
+        document.body.dataset.objectTiming='ok';
+      }catch(e){document.body.dataset.objectTiming=e.message}
+    };</script>"#.replace("REMOTE",remote.as_str()).replace("ALLOWED",allowed.as_str());
+    let (url, server) = serve(html, "").await;
+    let response = fetch(&Request::get(url)).await.unwrap();
+    let response = execute_js(response, (80, 24), (8, 16), Default::default()).await;
+    let rendered =
+        super::tests::navigation_timing_snapshot_after(response, "data-object-timing=").await;
+    for handle in [server, remote_server, allowed_server] {
+        handle.abort();
+    }
+    assert!(rendered.contains("data-object-timing=\"ok\""), "{rendered}");
 }
 
 #[tokio::test]
