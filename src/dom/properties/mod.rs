@@ -747,21 +747,7 @@ impl Syntax {
                 Some(CustomValue::tokens(text.to_owned()))
             }
             Self::Alternatives(components) => components.iter().find_map(|component| {
-                let mut parser = Parser::new(text);
-                let mut parts = Vec::new();
-                loop {
-                    if parts.len() >= MAX_COMPONENTS {
-                        return None;
-                    }
-                    parts.push(values::parse(&mut parser, &component.kind, context, 0).ok()?);
-                    if component.multiplier.is_none() || parser.is_exhausted() {
-                        break;
-                    }
-                    if component.multiplier == Some('#') {
-                        parser.expect_comma().ok()?;
-                    }
-                }
-                parser.expect_exhausted().ok()?;
+                let parts = component.computed_parts(text, context)?;
                 let separator = if component.multiplier == Some('#') {
                     ", "
                 } else {
@@ -774,6 +760,55 @@ impl Syntax {
             }),
         }
     }
+}
+
+impl Component {
+    fn computed_parts(&self, text: &str, context: &Context<'_>) -> Option<Vec<String>> {
+        let mut parser = Parser::new(text);
+        let mut parts = Vec::new();
+        loop {
+            if parts.len() >= MAX_COMPONENTS {
+                return None;
+            }
+            parts.push(values::parse(&mut parser, &self.kind, context, 0).ok()?);
+            if self.multiplier.is_none() || parser.is_exhausted() {
+                break;
+            }
+            if self.multiplier == Some('#') {
+                parser.expect_comma().ok()?;
+            }
+        }
+        parser.expect_exhausted().ok()?;
+        Some(parts)
+    }
+}
+
+/// CSS Properties and Values API #animation-behavior-of-custom-properties.
+/// Preserve component boundaries, including commas inside functions, and
+/// the particular grammar alternative that computed the declaration.
+pub(super) fn animation_components(
+    dom: &Dom,
+    target: StyleTarget,
+    name: &str,
+    text: &str,
+) -> Option<(Kind, Option<char>, Vec<String>)> {
+    let view = ComputeView(dom);
+    let reg = view.property_registration(target.0, name)?;
+    let Syntax::Alternatives(choices) = &reg.syntax else {
+        return None;
+    };
+    let context = Context {
+        dom: Some(&view),
+        id: target.0,
+        pseudo: target.1,
+        property: None,
+        base: view.property_base(target.0),
+        ..Context::validation()
+    };
+    choices.iter().find_map(|component| {
+        let parts = component.computed_parts(text, &context)?;
+        Some((component.kind.clone(), component.multiplier, parts))
+    })
 }
 
 /// What computing a registered property's value reads from its element:

@@ -442,6 +442,7 @@ impl Dom {
         }
         let mut part = pseudo;
         while let Some(pseudo) = part {
+            custom.extend(self.animations.custom_names((id, Some(pseudo))).cloned());
             if let Some(map) = self.cascaded_maps(id).pseudo(pseudo) {
                 custom.extend(map.keys().filter(|n| n.starts_with("--")).cloned());
             }
@@ -449,6 +450,7 @@ impl Dom {
         }
         let mut current = Some(id);
         while let Some(node) = current {
+            custom.extend(self.animations.custom_names((node, None)).cloned());
             custom.extend(
                 self.cascaded_maps(node)
                     .elem
@@ -642,9 +644,12 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         }
         let raw = match pseudo {
             Some(which) => self
-                .pseudo_style(id, which, name)
+                .pseudo_origin(id, which, name)
+                .or_else(|| self.pseudo_style(id, which, name))
                 .or_else(|| self.baked_pseudo_value(id, which, name)),
-            None => self.cascaded(id, name),
+            None => self
+                .animation_value(id, name)
+                .or_else(|| self.cascaded(id, name)),
         };
         let computed = match raw
             .as_deref()

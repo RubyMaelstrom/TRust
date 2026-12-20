@@ -375,10 +375,10 @@ struct Spec {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct Frame {
+struct Frame<T = Value> {
     offset: f64,
     /// `None` is an implicit 0%/100% keyframe holding the underlying value.
-    value: Option<Value>,
+    value: Option<T>,
     easing: Option<Easing>,
     composition: Composition,
 }
@@ -392,38 +392,33 @@ struct Track {
     underlying: Value,
 }
 
-impl Track {
-    /// Web Animations #the-effect-value-of-a-keyframe-animation-effect: the
-    /// interval endpoints and the eased interval distance at `progress`.
-    fn interval(&self, progress: f64, default: &Easing) -> (&Frame, &Frame, f32) {
-        let frames = &self.frames;
-        let zero = frames.iter().filter(|frame| frame.offset == 0.0).count();
-        let one = frames.iter().filter(|frame| frame.offset == 1.0).count();
-        if progress < 0.0 && zero > 1 {
-            return (&frames[0], &frames[0], 0.0);
-        }
-        if progress >= 1.0 && one > 1 {
-            let last = frames.last().expect("tracks have keyframes");
-            return (last, last, 0.0);
-        }
-        let start = frames
-            .iter()
-            .rposition(|frame| frame.offset <= progress && frame.offset < 1.0)
-            .unwrap_or_else(|| {
-                frames
-                    .iter()
-                    .rposition(|frame| frame.offset == 0.0)
-                    .unwrap_or(0)
-            });
-        let end = (start + 1).min(frames.len() - 1);
-        let (a, b) = (&frames[start], &frames[end]);
-        if start == end {
-            return (a, a, 0.0);
-        }
-        let distance = (progress - a.offset) / (b.offset - a.offset);
-        let eased = a.easing.as_ref().unwrap_or(default).sample(distance as f32);
-        (a, b, eased)
+/// Web Animations #the-effect-value-of-a-keyframe-animation-effect.
+/// Binary search the sorted offsets. Repeated endpoints use the outer
+/// values only for extrapolation, otherwise take the last equal offset.
+fn interval<'a, T>(
+    frames: &'a [Frame<T>],
+    progress: f64,
+    default: &Easing,
+) -> (&'a Frame<T>, &'a Frame<T>, f32) {
+    debug_assert!(frames.len() >= 2);
+    if progress < 0. && frames[1].offset == 0. {
+        return (&frames[0], &frames[0], 0.);
     }
+    if progress >= 1. && frames[frames.len() - 2].offset == 1. {
+        let last = &frames[frames.len() - 1];
+        return (last, last, 0.);
+    }
+    let first = frames
+        .partition_point(|frame| frame.offset <= progress && frame.offset < 1.)
+        .saturating_sub(1);
+    let (a, b) = (&frames[first], &frames[first + 1]);
+    let distance = (progress - a.offset) / (b.offset - a.offset);
+    let eased = a
+        .easing
+        .as_ref()
+        .unwrap_or(default)
+        .sample_at(distance, false) as f32;
+    (a, b, eased)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -506,7 +501,7 @@ impl CompositorStack {
             let Some((progress, _)) = animation.timing.progress(animation.current(seconds)) else {
                 continue;
             };
-            let (a, b, t) = track.interval(progress, &animation.timing.easing);
+            let (a, b, t) = interval(&track.frames, progress, &animation.timing.easing);
             let endpoint = |frame: &Frame| {
                 frame.value.as_ref().map_or_else(
                     || value.clone(),
@@ -755,6 +750,8 @@ pub(super) struct State {
     /// Web Animations script effects, in global animation list order.
     scripts: FxHashMap<StyleTarget, Vec<script::Effect>>,
     script_dirty: bool,
+    variables: FxHashMap<StyleTarget, FxHashMap<String, String>>,
+    excluded_variables: Cell<Option<StyleTarget>>,
     /// Animation-origin values by target, then `PROPS` index.
     values: FxHashMap<StyleTarget, Vec<(u16, String)>>,
     /// Animated elements compute their own (unshared) style rows.
@@ -804,7 +801,7 @@ impl State {
 
     /// No animation supplies an animation-origin value.
     pub(super) fn supplies_no_values(&self) -> bool {
-        self.values.is_empty()
+        self.values.is_empty() && self.variables.is_empty()
     }
 
     pub(super) fn supplies_content_visibility(&self) -> bool {
@@ -857,6 +854,12 @@ impl State {
     }
 
     fn target_value(&self, target: StyleTarget, name: &str) -> Option<String> {
+        if !self.variables.is_empty()
+            && name.starts_with("--")
+            && self.excluded_variables.get() != Some(target)
+        {
+            return self.variables.get(&target)?.get(name).cloned();
+        }
         if self.values.is_empty() {
             return None;
         }
@@ -871,12 +874,20 @@ impl State {
             .map(|(_, value)| value.clone())
     }
 
+    pub(super) fn custom_names(&self, target: StyleTarget) -> impl Iterator<Item = &String> {
+        self.variables
+            .get(&target)
+            .into_iter()
+            .flat_map(|vars| vars.keys())
+    }
+
     /// Elements with animation-origin values (on themselves or a
     /// pseudo-element) or private rows.
     pub(super) fn origin_elements(&self) -> FxHashSet<NodeId> {
         self.values
             .keys()
             .map(|&(id, _)| id)
+            .chain(self.variables.keys().map(|t| t.0))
             .chain(self.private.iter().copied())
             .collect()
     }
@@ -897,6 +908,7 @@ impl State {
         {
             self.elements.remove(&target);
             self.scripts.remove(&target);
+            self.variables.remove(&target);
             self.values.remove(&target);
         }
         self.private.remove(&node);
@@ -949,6 +961,7 @@ impl State {
         self.invalid.get_mut().retain(|&id| live(id));
         self.elements.retain(|&(id, _), _| live(id));
         self.scripts.retain(|&(id, _), _| live(id));
+        self.variables.retain(|&(id, _), _| live(id));
         self.values.retain(|&(id, _), _| live(id));
         self.private.retain(|&id| live(id));
         self.events.retain(|event| live(event.event.0));
@@ -981,7 +994,17 @@ impl State {
                 })
                 .sum::<usize>()
         };
-        self.scripts.capacity() * std::mem::size_of::<(StyleTarget, Vec<script::Effect>)>()
+        self.variables
+            .values()
+            .map(|vars| {
+                vars.capacity() * std::mem::size_of::<(String, String)>()
+                    + vars
+                        .iter()
+                        .map(|(name, value)| name.capacity() + value.capacity())
+                        .sum::<usize>()
+            })
+            .sum::<usize>()
+            + self.scripts.capacity() * std::mem::size_of::<(StyleTarget, Vec<script::Effect>)>()
             + self
                 .scripts
                 .values()
@@ -1448,7 +1471,7 @@ impl Dom {
     /// the animation origin, so a static presentation re-laid out by a
     /// frontend (images, viewport) would lose it.
     pub(crate) fn css_animations_keep_alive(&self) -> bool {
-        !self.animations.values.is_empty()
+        !self.animations.supplies_no_values()
             || self.animations.elements.values().any(|element| {
                 element.animations.iter().any(|animation| {
                     !animation.tracks.is_empty()
@@ -1800,8 +1823,10 @@ impl Dom {
         let diagnostic = casc_diag_on().then(std::time::Instant::now);
         let mut elements = std::mem::take(&mut self.animations.elements);
         let mut events = std::mem::take(&mut self.animations.events);
-        if full || !invalid.is_empty() {
+        if full || !invalid.is_empty() || script_dirty {
             self.resolve_script_effects(full, &invalid);
+        }
+        if full || !invalid.is_empty() {
             let keyframes = !self.style_index().keyframes.is_empty();
             self.animations.keyframes.set(keyframes);
             let candidates: Vec<NodeId> = if full {
@@ -2215,7 +2240,7 @@ impl Dom {
                 Some((track, progress, &Easing::Linear, effect.iterations()))
             });
             for (track, progress, easing, iterations) in declared.chain(scripted) {
-                let (a, b, t) = track.interval(progress, easing);
+                let (a, b, t) = interval(&track.frames, progress, easing);
                 let underlying = sampled
                     .as_ref()
                     .map(|(_, value)| value.clone())
@@ -2381,6 +2406,7 @@ impl Dom {
                 let mut stack = layout.to_vec();
                 while let Some(node) = stack.pop() {
                     computed.1.clear_node(node);
+                    self.custom_prop_cache.get_mut().1.remove(&node);
                     self.font_cache.borrow_mut().invalidate(node);
                     self.font_units_cache.borrow_mut().invalidate(node);
                     self.zoom_cache.borrow_mut().invalidate(node);

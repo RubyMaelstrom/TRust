@@ -46999,6 +46999,84 @@ mod tests {
     }
 
     #[test]
+    fn web_animation_custom_tokens_are_discrete_live_inherited_and_committable() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const b = document.body, c = b.appendChild(document.createElement('div'));
+            b.style.cssText = '--a: 0.2';
+            c.style.cssText = 'opacity:var(--a);width:var(--w,1px)';
+            const cs = getComputedStyle(c), log = [cs.opacity,cs.width];
+            const a = b.animate({'--a':['0','0.8'],'--w':['20px','50px']},1000);
+            a.currentTime=499;
+            log.push(cs.opacity,cs.width);
+            a.currentTime=500;
+            log.push(cs.opacity,cs.width,getComputedStyle(b).getPropertyValue('--a'));
+            a.finish();
+            log.push(cs.opacity,cs.width);
+            a.commitStyles(); a.cancel();
+            log.push(cs.opacity,cs.width);
+            return log.join(',');
+        })()"#
+            ),
+            "0.2,1px,0,20px,0.8,50px,0.8,0.2,1px,0.8,50px"
+        );
+    }
+
+    #[test]
+    fn web_animation_custom_typed_lists_match_component_boundaries_and_restore_the_base() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const b = document.body, c = b.appendChild(document.createElement('div'));
+            for (const [name,syntax,initialValue] of [['--x','<length>','10px'],
+                    ['--n','<number>#','0, 0'],['--z','<integer>+','0 0'],['--r','<angle>','0deg']])
+                CSS.registerProperty({name,syntax,initialValue,inherits:true});
+            c.style.marginLeft = 'var(--x)';
+            const cs=getComputedStyle(c), log=[cs.marginLeft];
+            const a=b.animate({'--x':'110px','--n':['2, 6','6, 8'],
+                          '--z':['1 2','5 6 7'],'--r':['0deg','0.5turn']},1000);
+            a.currentTime=500;
+            log.push(cs.marginLeft,cs.getPropertyValue('--n'),cs.getPropertyValue('--z'),cs.getPropertyValue('--r'));
+            a.cancel(); log.push(cs.marginLeft);
+            return log.join('|');
+        })()"#
+            ),
+            "10px|60px|4, 7|5 6 7|90deg|10px"
+        );
+    }
+
+    #[test]
+    fn web_animation_custom_values_compose_before_interpolation_and_stay_in_sync_with_var() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const b = document.body, cs=getComputedStyle(b);
+            CSS.registerProperty({name:'--delta',syntax:'<length>',initialValue:'5px',inherits:false});
+            const a=b.animate({'--delta':['10px','20px']},{duration:100,iterations:5,composite:'add',
+                iterationComposite:'accumulate'});
+            a.currentTime=250;
+            const log=[cs.getPropertyValue('--delta')];
+            const w=b.animate({width:['var(--delta)','var(--delta)']},1000);
+            log.push(cs.width);
+            a.currentTime=0;
+            log.push(cs.width);
+            a.cancel();
+            log.push(cs.width);
+            return log.join(',');
+        })()"#
+            ),
+            "60px,60px,15px,5px"
+        );
+    }
+
+    #[test]
     fn web_animation_pseudo_style_flushes_retargeting_and_seeking_immediately() {
         let mut engine = platform_engine_with_body();
         assert_eq!(

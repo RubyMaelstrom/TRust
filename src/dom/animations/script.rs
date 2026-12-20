@@ -2,6 +2,8 @@
 //! through the same grammars as CSS declarations and transition easing.
 use super::*;
 
+mod custom;
+
 /// #property-name-conversion and #processing-a-keyframes-argument.
 /// Filter unsupported properties *before* a caller reads their values.
 pub(crate) fn property(attribute: &str) -> Option<String> {
@@ -97,6 +99,8 @@ pub(super) struct Effect {
     pub(super) order: u64,
     frames: Vec<SpecifiedFrame>,
     pub(super) tracks: Vec<Track>,
+    custom: Vec<custom::Property>,
+    has_custom: bool,
     pub(super) progress: Option<f64>,
     accumulate: bool,
     iteration: f64,
@@ -106,9 +110,11 @@ impl Effect {
     fn new(order: u64, text: &str, progress: Option<f64>) -> Option<Self> {
         let input: Definition = serde_json::from_str(text).ok()?;
         let mut frames = Vec::with_capacity(input.frames.len());
+        let mut has_custom = false;
         for (offset, easing, composite, pairs) in input.frames {
             let mut properties = vec![];
             for (name, value) in pairs {
+                has_custom |= name.starts_with("--");
                 let expanded = cssom::expanded(&name, &value);
                 let width = expanded.len();
                 properties.extend(expanded.into_iter().map(|(k, v, _)| (k, v, width)));
@@ -123,6 +129,8 @@ impl Effect {
         Some(Self {
             order,
             frames,
+            custom: Vec::new(),
+            has_custom,
             progress,
             accumulate: input.accumulate,
             iteration: input.iteration.unwrap_or_default(),
@@ -140,6 +148,11 @@ impl Effect {
 
     pub(super) fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()
+            + self
+                .custom
+                .iter()
+                .map(custom::Property::bytes)
+                .sum::<usize>()
             + self.frames.capacity() * std::mem::size_of::<SpecifiedFrame>()
             + self
                 .frames
@@ -205,18 +218,7 @@ impl Effect {
             }
         }
         for track in &mut tracks {
-            let implicit = |offset| Frame {
-                offset,
-                value: None,
-                easing: None,
-                composition: Composition::Replace,
-            };
-            if track.frames[0].offset > 0. {
-                track.frames.insert(0, implicit(0.));
-            }
-            if track.frames.last().is_some_and(|f| f.offset < 1.) {
-                track.frames.push(implicit(1.));
-            }
+            complete(&mut track.frames);
             if track
                 .frames
                 .iter()
@@ -231,24 +233,52 @@ impl Effect {
     }
 }
 
+fn complete<T>(frames: &mut Vec<Frame<T>>) {
+    let implicit = |offset| Frame {
+        offset,
+        value: None,
+        easing: None,
+        composition: Composition::Replace,
+    };
+    if frames[0].offset > 0. {
+        frames.insert(0, implicit(0.));
+    }
+    if frames.last().is_some_and(|f| f.offset < 1.) {
+        frames.push(implicit(1.));
+    }
+}
+
 /// Web Animations 2 #effect-accumulation. Combine the last frame into
 /// each endpoint before interpolation. Even a seek across billions of
 /// iterations takes logarithmic work and never constructs a repeated list.
-pub(super) fn accumulate(track: &Track, base: &Value, mut endpoint: Value, mut n: u64) -> Value {
+pub(super) fn accumulate(track: &Track, base: &Value, endpoint: Value, n: u64) -> Value {
     if n == 0 {
         return endpoint;
     }
     let last = &track.frames[track.frames.len() - 1];
-    let mut addend = last.value.as_ref().unwrap_or(base).clone();
+    repeat_accumulation(last.value.as_ref().unwrap_or(base), endpoint, n, |a, b| {
+        values::compose(a, b, Composition::Accumulate)
+    })
+}
+fn repeat_accumulation<T: Clone>(
+    last: &T,
+    mut endpoint: T,
+    mut n: u64,
+    combine: impl Fn(&T, &T) -> T,
+) -> T {
+    if n == 0 {
+        return endpoint;
+    }
+    let mut addend = last.clone();
     loop {
         if n & 1 != 0 {
-            endpoint = values::compose(&addend, &endpoint, Composition::Accumulate);
+            endpoint = combine(&addend, &endpoint);
         }
         n >>= 1;
         if n == 0 {
             return endpoint;
         }
-        addend = values::compose(&addend, &addend, Composition::Accumulate);
+        addend = combine(&addend, &addend);
     }
 }
 
@@ -325,12 +355,24 @@ impl Dom {
     }
 
     pub(super) fn resolve_script_effects(&mut self, full: bool, invalid: &FxHashSet<NodeId>) {
-        if self.animations.scripts.is_empty() {
+        if self.animations.scripts.is_empty() && self.animations.variables.is_empty() {
             return;
         }
         let mut scripts = std::mem::take(&mut self.animations.scripts);
         for (&target, bucket) in &mut scripts {
-            if !full && !invalid.contains(&target.0) {
+            if !full && !invalid.contains(&target.0) || !bucket.iter().any(|e| e.has_custom) {
+                continue;
+            }
+            let important = self.important_properties(target);
+            let previous = self.animations.excluded_variables.replace(Some(target));
+            for effect in bucket.iter_mut().filter(|e| e.has_custom) {
+                effect.resolve_custom(self, target, &important);
+            }
+            self.animations.excluded_variables.set(previous);
+        }
+        let variables_changed = custom::publish(self, &scripts);
+        for (&target, bucket) in &mut scripts {
+            if !full && !variables_changed && !invalid.contains(&target.0) {
                 continue;
             }
             self.privatize_animation_style(target);
@@ -353,7 +395,7 @@ impl Dom {
         order: u64,
         text: &str,
         progress: Option<f64>,
-    ) -> Option<Vec<(&'static str, String)>> {
+    ) -> Option<Vec<(String, String)>> {
         if !transitions::participates(ComputeView(self), node, &mut FxHashMap::default()) {
             return None;
         }
@@ -383,6 +425,12 @@ impl Dom {
             properties,
         );
         let mut pairs = Vec::with_capacity(effect.tracks.len());
+        if effect.has_custom {
+            let old = self.animations.excluded_variables.replace(Some(target));
+            effect.resolve_custom(self, target, &FxHashSet::default());
+            self.animations.excluded_variables.set(old);
+            custom::commit(self, target, lower, &effect, &mut pairs);
+        }
         for track in effect.tracks {
             let name = PROPS[usize::from(track.property)].name;
             let value = result
@@ -391,7 +439,7 @@ impl Dom {
                 .map(|i| result.swap_remove(i).1)
                 .unwrap_or_else(|| self.underlying_value(target, name));
             if !value.is_empty() {
-                pairs.push((name, value));
+                pairs.push((name.to_owned(), value));
             }
         }
         self.animations.excluded.set(previous);
