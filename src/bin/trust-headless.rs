@@ -945,7 +945,25 @@ async fn navigate_and_settle(
                 if let Some(picker) = &mut dialog {
                     outcome = picker.key(&input, text);
                 } else {
-                    controller.handle_action(UserAction::Key(input.clone()));
+                    // UI Events #event-type-keydown and Input Events 2 §6.
+                    // Use the desktop's actor-owned editing default, after
+                    // key handlers have settled focus and cancellation.
+                    let action = match text {
+                        Some(text)
+                            if !input.modifiers.alt
+                                && !input.modifiers.control
+                                && !input.modifiers.meta
+                                && !text.chars().any(char::is_control) =>
+                        {
+                            UserAction::PageEditKey {
+                                node: None,
+                                input: input.clone(),
+                                text: Some(text.to_owned()),
+                            }
+                        }
+                        _ => UserAction::Key(input.clone()),
+                    };
+                    controller.handle_action(action);
                     input.state = KeyState::Released;
                     controller.handle_action(UserAction::Key(input));
                 }
@@ -2025,6 +2043,69 @@ mod tests {
             let text = lines_of_runs(&collect_runs(&page.layout.paint, None)).join("\n");
             assert_eq!(text.contains("dropped-here"), !cancel, "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn headless_character_keys_run_the_live_edit_after_cancelable_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controls.html");
+        std::fs::write(&path, r#"<!doctype html><meta charset=utf-8>
+            <textarea>abc</textarea><input readonly value="locked"><p></p>
+            <script>
+            const area = document.querySelector("textarea"), log=document.querySelector("p");
+            area.focus();
+            area.setSelectionRange(1,2);
+            const events = [];
+            for (const name of ["keydown", "beforeinput", "input","keyup"]) {
+                area.addEventListener(name, event => {
+                    if (!event.isTrusted) throw Error("untrusted " + name);
+                    if (event.key === "x" || event.data === "x") events.push(event.type);
+                    if (name === "keydown" && event.key === "b") event.preventDefault();
+                    if (name === "beforeinput" && event.data === "z") event.preventDefault();
+                    if (name === "keyup" && event.key === "x") log.textContent=events.join();
+                    if (name === "keyup" && event.key === "中") document.querySelector("input").focus();
+                });
+            }
+            </script>"#).unwrap();
+        let options = super::parse_options(
+            [
+                "--settle",
+                "0.15",
+                "--click-settle",
+                "0.1",
+                "--key",
+                "x",
+                "--key",
+                "b",
+                "--key",
+                "z",
+                "--key",
+                "Ctrl+C",
+                "--key",
+                "中",
+                "--key",
+                "y",
+                path.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        let mut controller = BrowserController::new(
+            tokio::runtime::Handle::current(),
+            || {},
+            CssSize::new(options.width, options.height),
+        );
+        super::navigate_and_settle(&mut controller, &options)
+            .await
+            .unwrap();
+        let page = controller.current_page().unwrap().rendered_page().unwrap();
+        let runs = collect_runs(&page.layout.paint, None);
+        let text = lines_of_runs(&runs).join("\n");
+        assert!(text.contains("keydown,beforeinput,input,keyup"), "{text}");
+        assert_eq!(page.forms[0].fields[0].value, "ax中c");
+        assert_eq!(page.forms[0].fields[1].value, "locked");
     }
 
     #[tokio::test]

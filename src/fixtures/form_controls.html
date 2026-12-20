@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Form entries and reset buttons</title>
+<style>
+* { box-sizing: border-box }
+body { font: 16px/1.4 sans-serif; color: #173641; margin: 0; background: #f2f6f4 }
+main { position: relative; max-width: 660px; height: 430px; padding: 24px }
+h1 { font-size: 24px; margin: 0 }
+p { margin: 6px 0 0 }
+label { display: block }
+#draft { position: absolute; top: 96px; left: 24px }
+textarea, button { color: inherit; font: inherit; border: 1px solid #789098; border-radius: 6px }
+textarea { display: block; width: 500px; height: 68px; margin-top: 5px; padding: 7px; font-family: monospace }
+#choice { position: absolute; top: 208px; left: 24px; padding: 6px 0 }
+#controls { position: absolute; top: 254px; left: 24px; display: flex; gap: 10px }
+button { width: 160px; height: 40px; background: white }
+#preview { background: #145c51; color: white; border-color: #145c51 }
+output { position: absolute; top: 316px; left: 24px; width: 500px; padding: 12px;
+         border-left: 4px solid #267965; background: #e1ede8; white-space: pre-wrap }
+button:focus-visible, textarea:focus-visible { outline: 2px solid #14737f; outline-offset: 2px }
+</style>
+<main>
+<h1>Message preview</h1>
+<p>Preview inserts a line break after every four characters.</p>
+<form>
+<label id="draft">Message
+<textarea cols="4" name="message" dirname="direction" dir="auto" wrap="hard">abcdefghij</textarea>
+</label>
+<label id="choice"><input type="checkbox" name="extra" value=""> Include an empty field</label>
+<div id="controls">
+<button id="preview" type="submit">Preview</button>
+<button id="keep" type="reset">Cancel reset</button>
+<button id="restore" type="reset">Reset</button>
+</div>
+</form>
+<output aria-live="polite">Choose Preview to see the form entries.</output>
+</main>
+<script>
+const form = document.querySelector('form');
+const output = document.querySelector('output');
+const message = document.querySelector('textarea');
+function show(action) {
+    const entries = new FormData(form);
+    const lines = entries.get('message').split('\n').join(' / ');
+    const extra = !entries.has('extra') ? 'omitted' : entries.get('extra') === '' ? 'empty' : 'filled';
+    output.textContent = action + ' · ' + entries.get('direction') + ' · ' + extra +
+        ' · ' + message.textLength + ' units\n' + lines;
+}
+form.addEventListener('submit', event => {
+    event.preventDefault();
+    show('Preview');
+});
+document.querySelector('#keep').addEventListener('click', event => {
+    event.preventDefault();
+    show('Canceled');
+});
+form.addEventListener('reset', () => requestAnimationFrame(() => show('Restored')));
+</script>
+</html>
