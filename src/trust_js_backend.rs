@@ -82916,6 +82916,28 @@ mod tests {
     }
 
     #[test]
+    fn shadow_point_queries_keep_split_inline_hosts_below_slotted_blocks() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            document.body.innerHTML='<section><span><strong>slot text</strong></span></section>';
+            const host=document.querySelector('span'),child=host.firstChild;
+            const shadow=host.attachShadow({mode:'closed'});
+            shadow.innerHTML='<div><slot></slot></div>';
+            const r=child.getBoundingClientRect();
+            const hits=()=>shadow.elementsFromPoint(r.left+r.width/2,r.top+r.height/2);
+            const log=hits().map(el=>el.localName);
+            host.style.pointerEvents='none';
+            child.style.pointerEvents='auto';
+            log.push(!hits().includes(host));
+            return log.join("/");
+        })()"#,
+        );
+        assert_eq!(result, "strong/div/span/section/body/html/true");
+    }
+
+    #[test]
     fn shadow_point_queries_retarget_closed_roots_and_preserve_hit_order() {
         let mut engine = platform_engine_with_body();
         let result = string_value(

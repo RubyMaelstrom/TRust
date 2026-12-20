@@ -343,6 +343,11 @@ impl ScrollTree {
                 transform,
             );
         }
+        if is_box && fragment.node == NO_NODE && fragment.paint.split_inline != NO_NODE {
+            self.nodes
+                .entry(fragment.paint.split_inline)
+                .or_insert(NodeSpaces { border, content });
+        }
         if is_box && fragment.node != NO_NODE {
             self.nodes
                 .insert(fragment.node, NodeSpaces { border, content });

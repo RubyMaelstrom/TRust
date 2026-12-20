@@ -269,6 +269,9 @@ pub(crate) struct PaintFlags {
     /// `z.unwrap_or(0)`.
     pub sc: bool,
     pub has_clip_path: bool,
+    /// The inline generating the anonymous wrapper for an in-flow
+    /// block split (CSS 2 §9.2.1.1). Only hit testing uses its identity.
+    pub split_inline: NodeId,
     pub z: Option<i32>,
     /// Exact group opacity retained from the typed box snapshot.
     pub opacity: f32,
@@ -318,6 +321,7 @@ impl Default for PaintFlags {
             positioned: false,
             sc: false,
             has_clip_path: false,
+            split_inline: NO_NODE,
             z: None,
             opacity: 1.0,
             filters: Default::default(),
@@ -356,6 +360,7 @@ pub(super) fn paint_flags(s: &BoxStyle, item: bool) -> PaintFlags {
         positioned: s.position.positioned(),
         sc: s.stacking_context(item),
         has_clip_path: s.has_clip_path,
+        split_inline: s.inline_context.unwrap_or(NO_NODE),
         z: s.z_index,
         opacity: s.opacity,
         filters: s.filters.clone(),

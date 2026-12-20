@@ -2389,6 +2389,8 @@ fn paint_fragment_in_scope(
     // The backdrop is a root sibling for both clipping and scrolling (CSS Position 4 #backdrop).
     let clip_node = if matches!(style, Some(PaintStyle::Pseudo(_, PseudoEl::Backdrop))) {
         NO_NODE
+    } else if fragment.node == NO_NODE && fragment.paint.split_inline != NO_NODE {
+        fragment.paint.split_inline
     } else {
         style_node
     };
@@ -2412,6 +2414,23 @@ fn paint_fragment_in_scope(
         builder.push_marquee_scope(scope);
     }
     let rect = CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h);
+    // CSSOM View #dom-document-elementsfrompoint. Preserve the
+    // enclosing inline at its depth in paint order even when all
+    // its visible content is an in-flow block (Builder::split_inline).
+    if fragment.node == NO_NODE
+        && fragment.paint.split_inline != NO_NODE
+        && matches!(fragment.kind, FragKind::Block)
+        && rect.width > 0.
+        && rect.height > 0.
+        && builder.dom.point_hit_testable(fragment.paint.split_inline)
+    {
+        inline_hit(
+            builder,
+            fragment.paint.split_inline,
+            rect,
+            PaintShape::Rect(rect),
+        );
+    }
     if let FragKind::TableCell(layers) = &fragment.kind {
         // CSS 2.2 §17.5.1: row-group, row, then cell. Paint only inside
         // occupied cell rectangles, leaving border-spacing transparent.

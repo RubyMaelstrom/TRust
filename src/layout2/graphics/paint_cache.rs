@@ -1290,6 +1290,7 @@ fn paint_flags_eq(a: &super::super::flow::PaintFlags, b: &super::super::flow::Pa
         positioned,
         sc,
         has_clip_path,
+        split_inline,
         z,
         opacity,
         filters,
@@ -1314,6 +1315,7 @@ fn paint_flags_eq(a: &super::super::flow::PaintFlags, b: &super::super::flow::Pa
         && *positioned == b.positioned
         && *sc == b.sc
         && *has_clip_path == b.has_clip_path
+        && *split_inline == b.split_inline
         && *z == b.z
         && opacity.to_bits() == b.opacity.to_bits()
         && arc_eq(filters, &b.filters)
@@ -1345,6 +1347,9 @@ fn chunk_nodes(fragment: &Frag) -> Box<[NodeId]> {
         }
     };
     add(fragment.node);
+    // The anonymous block wrapping an inline continuation has no
+    // element of its own. Its hit region reads the inline's style.
+    add(fragment.paint.split_inline);
     if let Some((node, _)) = fragment.paint.pseudo {
         add(node);
     }
@@ -1997,6 +2002,7 @@ mod tests {
         vary!(paint.positioned = true);
         vary!(paint.sc = true);
         vary!(paint.has_clip_path = true);
+        vary!(paint.split_inline = 42);
         vary!(paint.z = Some(1));
         vary!(paint.opacity = 0.5);
         vary!(paint.backdrop = true);
@@ -2084,6 +2090,19 @@ mod tests {
             fuzz.dom.set_attr(node, attr, value);
             let stats = fuzz.frame();
             assert!(stats.hits >= 40, "{name} {attr} {stats:?}");
+        }
+    }
+
+    #[test]
+    fn split_inline_hit_regions_repaint_with_their_owning_element() {
+        let _inputs = crate::layout2::stable_global_layout_inputs();
+        let mut fuzz = page("<span id=wrap><div style='pointer-events:auto'>block</div></span>");
+        fuzz.frame();
+        let owner = by_id(&fuzz, "wrap");
+        for state in ["none", "auto"] {
+            fuzz.dom
+                .set_attr(owner, "style", &format!("pointer-events:{state}"));
+            fuzz.frame();
         }
     }
 
