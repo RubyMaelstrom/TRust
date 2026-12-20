@@ -47682,7 +47682,7 @@ mod tests {
         )));
         let mut engine =
             configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
-        let source = crate::canvas::Canvas::new(2, 1, true).unwrap().data_url();
+        let source = crate::canvas::Canvas::new(4, 1, true).unwrap().data_url();
         eval(
             &mut engine,
             &format!(
@@ -47694,7 +47694,33 @@ mod tests {
             "first decoded source",
         )
         .unwrap();
+        // HTML #img-load publishes the geometry on acceptance in an
+        // element task. An earlier checkpoint alone has only decoded
+        // the bytes. A 4:1 source also distinguishes the final height
+        // from the 2:1 loading placeholder (CSS Images 3 #default-sizing).
+        let complete = |engine: &mut trust_js::Engine| {
+            run_microtask_checkpoint(engine);
+            for _ in 0..4 {
+                eval(engine, "__trust.runPlatformTask()", "image completion task").unwrap();
+                run_microtask_checkpoint(engine);
+            }
+        };
         run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "String(document.getElementById('first').naturalWidth)"
+            ),
+            "0"
+        );
+        complete(&mut engine);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "String(document.getElementById('first').naturalWidth)"
+            ),
+            "4"
+        );
         eval(
             &mut engine,
             r#"
@@ -47704,24 +47730,15 @@ mod tests {
         )
         .unwrap();
         let height = "String(document.getElementById('second').getBoundingClientRect().height)";
-        assert_eq!(string_value(&mut engine, height), "20");
+        assert_eq!(string_value(&mut engine, height), "10");
         let passes = crate::layout2::layout_pass_count();
-        run_microtask_checkpoint(&mut engine);
-        for _ in 0..4 {
-            eval(
-                &mut engine,
-                "__trust.runPlatformTask()",
-                "image completion task",
-            )
-            .unwrap();
-            run_microtask_checkpoint(&mut engine);
-        }
-        assert_eq!(string_value(&mut engine, height), "20");
+        complete(&mut engine);
+        assert_eq!(string_value(&mut engine, height), "10");
         assert_eq!(crate::layout2::layout_pass_count(), passes);
         assert_eq!(
             string_value(
                 &mut engine,
-                "String(document.getElementById('second').complete && document.getElementById('second').naturalWidth === 2)"
+                "String(document.getElementById('second').complete && document.getElementById('second').naturalWidth === 4)"
             ),
             "true"
         );
