@@ -657,6 +657,14 @@ enum NavigationIntent {
 }
 
 impl NavigationIntent {
+    fn submission(source: Option<&http::NavigationInitiator>) -> Self {
+        if source.is_some_and(|source| source.replace_submission) {
+            Self::Replace
+        } else {
+            Self::New
+        }
+    }
+
     fn timing_type(self) -> http::NavigationType {
         match self {
             Self::Reload => http::NavigationType::Reload,
@@ -5923,7 +5931,8 @@ impl BrowserController {
             self.begin_post_body(action, submission.content_type, submission.body, initiator);
         } else if !submission.method.eq_ignore_ascii_case("dialog") {
             action.set_query(submission.query());
-            self.begin_fetch_from(Link::Http(action), false, NavigationIntent::New, initiator);
+            let intent = NavigationIntent::submission(initiator.as_ref());
+            self.begin_fetch_from(Link::Http(action), false, intent, initiator);
         }
     }
 
@@ -5962,12 +5971,13 @@ impl BrowserController {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         let target = Link::Http(url.clone());
+        let intent = NavigationIntent::submission(source.as_ref());
         self.status = format!("POSTing to {url} …");
         self.pending = Some(PendingNavigation {
             generation,
             target: target.clone(),
             fallback_http: false,
-            intent: NavigationIntent::New,
+            intent,
         });
         let tx = self.tx.clone();
         let window_environment = self.window_environment.subscribe();
@@ -5979,7 +5989,11 @@ impl BrowserController {
             .map(|page| page.link().clone())
             .or_else(|| self.group_link.clone());
         let history = self.navigation.prepare(
-            crate::history::Mode::Push,
+            if intent == NavigationIntent::Replace {
+                crate::history::Mode::Replace
+            } else {
+                crate::history::Mode::Push
+            },
             crate::history::http_url(&target),
             &self.back,
             &self.forward,
@@ -5995,7 +6009,7 @@ impl BrowserController {
                 window_environment,
                 storage,
                 Some((content_type, body)),
-                NavigationIntent::New,
+                intent,
                 group,
                 &replaces_client_id,
                 false,
@@ -7182,6 +7196,85 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("expected {expected}, got {}", browser.status))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn page_form_history_uses_the_state_at_submission_for_get_and_post() {
+        // HTML #form-submission-algorithm and #completely-finish-loading.
+        // pageshow comes before the completely loaded time, even in a
+        // microtask queued by the listener. A later timer gets a new entry.
+        for (method, during_load, observe) in [
+            ("get", true, false),
+            ("post", true, true),
+            ("get", false, true),
+            ("post", false, false),
+        ] {
+            let server=crate::http::referer_server::Server::start(move |path| {
+                let body=match path {
+                    "/form"=>format!(r#"<!doctype html>
+                      <form action="/answer" method="{method}"><input name=k value=v></form>
+                      <script>
+                      const submit=()=>document.querySelector("form").requestSubmit();
+                      if ({observe}) navigation.onnavigate=e=>sessionStorage.kind=e.navigationType;
+                      onpageshow=()=>{{
+                        if ({during_load}) queueMicrotask(submit);
+                        else setTimeout(submit,0);
+                      }};
+                      </script>"#),
+                    "/answer?k=v"|"/answer"=>String::from(r#"<!doctype html><script>
+                      onload=()=>fetch('/seen/'+[history.length,navigation.currentEntry.index,
+                        navigation.activation.navigationType,sessionStorage.kind||'none'].join('/'));
+                    </script>"#),
+                    _=>String::from("<!doctype html><title>earlier</title>"),
+                };
+                ("text/html".into(), String::new(), body.into_bytes())
+            }).await;
+            let mut browser =
+                BrowserController::new(Handle::current(), || {}, CssSize::new(640., 480.));
+            let start = format!("{}/start", server.base);
+            browser.handle_action(UserAction::Navigate(start.clone()));
+            observe_browser(&mut browser, "previous committed page", |browser| {
+                (browser.snapshot().address == start && browser.pending.is_none()).then_some(())
+            })
+            .await;
+            browser.handle_action(UserAction::Navigate(format!("{}/form", server.base)));
+            let answer = if method == "get" {
+                "/answer?k=v"
+            } else {
+                "/answer"
+            };
+            let expected = format!("{}{answer}", server.base);
+            let seen = observe_browser(&mut browser, "submitted page and history", |browser| {
+                if browser.snapshot().address != expected || browser.pending.is_some() {
+                    return None;
+                }
+                server
+                    .log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(s, _)| s.starts_with("/seen/"))
+                    .map(|(s, _)| s.clone())
+            })
+            .await;
+            let before = if during_load { 1 } else { 2 };
+            let mode = if during_load { "replace" } else { "push" };
+            let kind = if observe { mode } else { "none" };
+            assert_eq!(
+                seen,
+                format!("/seen/{}/{before}/{mode}/{kind}", before + 1),
+                "{method} {during_load}"
+            );
+            assert_eq!((browser.back.len(), browser.forward.len()), (before, 0));
+            assert!(
+                server
+                    .heads
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.starts_with(&format!("{} {answer} ", method.to_ascii_uppercase())))
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

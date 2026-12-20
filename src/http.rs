@@ -11854,6 +11854,9 @@ pub struct NavigationInitiator {
     /// The page requested a new navigable (HTML #the-rules-for-choosing-a-navigable).
     /// Direct user commands and later navigations in an opened tab omit this.
     pub(crate) new_window: bool,
+    /// HTML #form-submission-algorithm selects history handling before
+    /// queuing the task. The source can finish loading before dispatch.
+    pub(crate) replace_submission: bool,
     /// The source Document's URL: Fetch Metadata's and SameSite's client.
     pub client: Url,
     /// Fetch #concept-request-referrer once "client" is resolved
@@ -11885,6 +11888,7 @@ impl NavigationInitiator {
             service_worker_reply: None,
             document_aborted: false,
             new_window: false,
+            replace_submission: false,
             client: url.clone(),
             referrer: url.origin().is_tuple().then(|| url.clone()),
             referrer_policy: policy,
@@ -11913,6 +11917,7 @@ impl NavigationInitiator {
             service_worker_reply: None,
             document_aborted: false,
             new_window: false,
+            replace_submission: false,
             referrer_policy: crate::referrer_policy::ReferrerPolicy::NoReferrer,
             policy_container: entry.referrer_policy,
             embedder_policy: Default::default(),

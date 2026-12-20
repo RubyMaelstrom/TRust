@@ -5624,7 +5624,7 @@ mod desktop {
         idle_deadline: Option<f64>,
         resident_parser_ready: bool,
         completing_writer: bool,
-        completing_frame: bool,
+        priority_platform_task: bool,
         document_task_ready: bool,
         load_ready: bool,
     }
@@ -5720,7 +5720,7 @@ mod desktop {
             idle_deadline,
             resident_parser_ready: writer.is_some(),
             completing_writer: writer == Some(buffered_parser::WriterReady::ChildCompletion),
-            completing_frame: platform == 2.,
+            priority_platform_task: platform == 2.,
             document_task_ready,
             load_ready,
         }
@@ -6223,13 +6223,14 @@ mod desktop {
                 immediate = Some(wake);
             // HTML #the-end, #completely-finish-loading and #update-the-rendering.
             // Coalesce a ready child's DOMContentLoaded, Window load and container
-            // load before rendering or taking another networking response. Each
-            // task still gets its own checkpoint. Never wait for a resource, and
-            // bound the preference even when a load handler creates more frames.
+            // load before rendering or taking another networking response.
+            // Include posted messages between traversables, so a popup can
+            // notify its opener before finishing the load. Each task has a
+            // separate checkpoint. Bound both preferences by time and count.
             } else if completion_service
                 .is_none_or(|(start, count)| count < 6 && start.elapsed() < RENDER_INTERVAL)
                 && let Some(work) = plans.iter().find_map(|plan| {
-                    if plan.completing_frame {
+                    if plan.priority_platform_task {
                         Some(Wake::Platform(plan.index))
                     } else if plan.completing_writer {
                         Some(Wake::ResidentParser(plan.index))
@@ -12959,6 +12960,7 @@ mod desktop {
             service_worker_reply: state.service_workers.top_navigation_reply.take(),
             document_aborted: false,
             new_window: false,
+            replace_submission: false,
             client,
             referrer,
             referrer_policy,
@@ -13288,8 +13290,12 @@ mod desktop {
             .get("sourceSandbox")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or_default() as u16;
-        let initiator =
+        let mut initiator =
             navigation_initiator(page, action, policy, context, Sandbox::from_bits(flags));
+        if let Some(source) = &mut initiator {
+            source.replace_submission =
+                value.get("replace").and_then(serde_json::Value::as_bool) == Some(true);
+        }
         Ok(Some(FormSubmission {
             initiator,
             action: action.to_string(),
@@ -23169,6 +23175,73 @@ document.body.appendChild(injected);
                 )
                 .await;
             }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn frame_history_uses_completely_loaded_time_and_keeps_the_target() {
+            // HTML #navigate-an-iframe-or-frame, #plan-to-navigate,
+            // #completely-finish-loading and #location-object-navigate.
+            let server = crate::http::referer_server::Server::start(|path| {
+                let code = match path {
+                    "/attribute" => "frameElement.src='/end'",
+                    "/assign" => "location.assign('/end')",
+                    "/get" => "document.forms[0].submit()",
+                    "/post" => "document.forms[0].method='post';document.forms[0].submit()",
+                    "/later" => "setTimeout(()=>frameElement.src='/end',0)",
+                    _ => "parent.postMessage(location.pathname+'|'+history.length,'*')",
+                };
+                (
+                    "text/html".into(),
+                    String::new(),
+                    format!(
+                        r#"<!doctype html>
+                <form action="/end"><input name="a" value="b"></form>
+                <script>onpageshow=()=>{{ {code} }};</script>"#
+                    )
+                    .into_bytes(),
+                )
+            })
+            .await;
+            for path in ["attribute", "assign", "get", "post", "later"] {
+                let html=r#"<!doctype html><output>waiting</output>
+                    <script>onmessage=e=>document.querySelector("output").textContent="message:"+e.data;</script>
+                    <iframe src="/PATH"></iframe>"#.replace("PATH",path);
+                let expected = if path == "later" { "/end|2" } else { "/end|1" };
+                check_frame_message_at(&html, expected, &format!("{}/parent", server.base)).await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn nested_frame_restore_survives_a_grandchild_load_message() {
+            // A message from a grandchild may reach the parent while
+            // its own container's load task is ready. Restore the first
+            // document with its original srcdoc after the child navigates.
+            let server=crate::http::referer_server::Server::start(|path|{
+                let html=if path=="/first" {
+                    r#"<!doctype html><script>onmessage=e=>parent.postMessage(e.data,"*");</script>
+                        <iframe srcdoc="<script>onload=()=>parent.postMessage(location.href,'*');</script>"></iframe>"#
+                } else {
+                    r#"<!doctype html><script>onload=()=>parent.postMessage(location.pathname,'*')</script>"#
+                };
+                ("text/html".into(), String::new(),html.as_bytes().to_vec())
+            }).await;
+            let html = r#"<!doctype html><output>waiting</output>
+                <script>
+                const frame=document.createElement("iframe"), log=[];
+                onmessage=e=>{
+                    log.push(e.data);
+                    if(log.length===1) frame.src="/second";
+                    else if(log.length===2) history.back();
+                    else document.querySelector("output").textContent="message:"+log.join("|");
+                };
+                frame.src="/first";document.body.append(frame);
+                </script>"#;
+            check_frame_message_at(
+                html,
+                "about:srcdoc|/second|about:srcdoc",
+                &format!("{}/outer", server.base),
+            )
+            .await;
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -54035,6 +54108,26 @@ mod tests {
                 "[log.join(),navigation.currentEntry.index,nav.currentEntry.index,__trust.takeHistoryUpdates()].join('|')"
             ),
             r#"true,AbortError,top,child,false,0|0|0|[{"delta":-2}]"#
+        );
+    }
+
+    #[test]
+    fn navigation_loading_time_follows_both_window_events() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r##"(()=>{
+                    const log=[];
+                    navigation.onnavigate=e=>log.push(e.navigationType);
+                    onload=()=>{log.push(document.readyState);location.hash="loaded"};
+                    onpageshow=()=>{log.push(document.readyState);location.hash="shown"};
+                    __trust.completeDocumentLoad();
+                    location.hash="later";
+                    return [...log,history.length,location.hash].join("|");
+                })()"##
+            ),
+            "complete|replace|complete|replace|push|2|#later"
         );
     }
 

@@ -4430,6 +4430,9 @@ impl App {
         body: Vec<u8>,
         initiator: Option<http::NavigationInitiator>,
     ) {
+        self.replace_nav = initiator
+            .as_ref()
+            .is_some_and(|source| source.replace_submission);
         if crate::media::is_youtube_video_url(&url) {
             self.start_fetch_opts(Link::Http(url), false, initiator);
             return;
@@ -4449,8 +4452,12 @@ impl App {
         let f = self.picker.font_size();
         let viewport = self.last_inner;
         let cell_px = (f.width, f.height);
-        let history =
-            self.prepare_navigation(crate::history::Mode::Push, Some(&url), initiator.as_ref());
+        let mode = if self.replace_nav {
+            crate::history::Mode::Replace
+        } else {
+            crate::history::Mode::Push
+        };
+        let history = self.prepare_navigation(mode, Some(&url), initiator.as_ref());
         let storage = self.web_storage.clone();
         let js_on = self.js_enabled;
         let task = tokio::spawn(async move {
@@ -10921,6 +10928,7 @@ impl App {
         let initiator = self.document_initiator();
         match body {
             None => {
+                self.replace_nav = false;
                 // HTML #submit-mutate-action: the query becomes the
                 // urlencoded entry list, even when that is empty.
                 let mut url = action;
@@ -10975,6 +10983,9 @@ impl App {
             }
             "dialog" => {}
             _ => {
+                self.replace_nav = initiator
+                    .as_ref()
+                    .is_some_and(|source| source.replace_submission);
                 action.set_query(submission.query());
                 self.start_fetch_opts(Link::Http(action), false, initiator);
             }
@@ -21208,6 +21219,46 @@ mod referrer_navigation_tests {
             forward: vec![],
         });
         app
+    }
+
+    #[tokio::test]
+    async fn terminal_page_form_history_matches_the_planned_get_or_post() {
+        let server = crate::http::referer_server::Server::start(|_| {
+            (
+                "text/html".into(),
+                String::new(),
+                b"<p>submitted</p>".to_vec(),
+            )
+        })
+        .await;
+        let page = url::Url::parse(&format!("{}/form", server.base)).unwrap();
+        for (method, replace) in [
+            ("get", true),
+            ("post", true),
+            ("get", false),
+            ("post", false),
+        ] {
+            let mut app = browsing(&page, ReferrerPolicy::default());
+            app.replace_nav = !replace;
+            let mut source =
+                crate::http::NavigationInitiator::document(&page, ReferrerPolicy::default());
+            source.replace_submission = replace;
+            app.submit_page_form(crate::js::FormSubmission {
+                action: format!("{}/action", server.base),
+                method: method.into(),
+                content_type: crate::js::FORM_URLENCODED.into(),
+                body: b"k=v".to_vec(),
+                initiator: Some(Box::new(source)),
+            });
+            assert_eq!(app.replace_nav, replace);
+            finish_fetch(&mut app).await;
+            assert_eq!(
+                app.browser.as_ref().unwrap().history.len(),
+                usize::from(!replace),
+                "{method}"
+            );
+            assert!(!app.replace_nav);
+        }
     }
 
     #[tokio::test]
