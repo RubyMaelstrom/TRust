@@ -9,7 +9,7 @@ use svgtypes::{PathParser, PathSegment as S};
 
 pub(super) const PRESENTATION: &str = "\0trust-svg-path-data";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Data {
     commands: Vec<u8>,
     values: Vec<f64>,
@@ -216,7 +216,10 @@ impl super::Dom {
             return Some(animated.to_owned());
         }
         let maps = self.cascaded_maps(id);
-        if maps.elem.get("d")? == PRESENTATION {
+        if maps.elem.get("d").is_none_or(|value| value == PRESENTATION)
+            && self.animations.value(id, "d").is_none()
+            && self.transitions.value(id, "d").is_none()
+        {
             return None;
         }
         let css = self.computed_value_resolved(id, "d")?;
@@ -519,5 +522,97 @@ mod normalized_tests {
         let list = path.normalized_segments();
         assert_eq!(list.iter().map(|s| s.kind).collect::<String>(), "MLCCL");
         assert!((list[3].values[4] - 105.).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod style_tests {
+    use crate::dom::{Dom, cssom};
+
+    #[test]
+    fn css_path_animations_interpolate_relative_coordinates_and_clamp_lengths() {
+        let mut dom = Dom::parse_document(
+            r#"<style>
+            @keyframes move {
+              from { d:path("M0 0h10");path-length:1em }
+              to { d:path("M 10 20 H 30");path-length:30px }
+            }
+            path {font-size:10px;animation:move 2s linear both}
+        </style><svg><path id="p" d="M0 0H8" /></svg>"#,
+        );
+        let p = dom.get_by_id("p").unwrap();
+        dom.update_css_animations(0.);
+        dom.update_css_animations(1.);
+        assert_eq!(
+            dom.computed_value_resolved(p, "d").as_deref(),
+            Some(r#"path("M 5 10 H 20")"#)
+        );
+        assert_eq!(
+            dom.computed_value_resolved(p, "path-length").as_deref(),
+            Some("20px")
+        );
+        assert!((dom.svg_geometry_path(p, (100., 50.)).total_length() - 15.).abs() < 0.01);
+        assert_eq!(dom.attr(p, "d"), Some("M0 0H8"));
+    }
+
+    #[test]
+    fn css_path_transition_updates_the_geometry_and_preserves_base_data() {
+        let mut dom = Dom::parse_document(
+            r#"<style>
+             path{transition:d 2s linear} .go {d:path('M0 0 h60')}
+             </style><svg><path id="p" d="M0 0 H20"/></svg>"#,
+        );
+        let id = dom.get_by_id("p").unwrap();
+        dom.set_viewport_px(400., 300.);
+        dom.update_css_transitions(0.);
+        dom.set_attr(id, "class", "go");
+        dom.update_css_transitions(1.);
+        dom.update_css_transitions(2.);
+        assert_eq!(
+            dom.computed_value_resolved(id, "d").as_deref(),
+            Some(r#"path("M 0 0 H 40")"#)
+        );
+        assert_eq!(dom.attr(id, "d"), Some("M0 0 H20"));
+        assert!((dom.svg_geometry_path(id, (100., 50.)).total_length() - 40.).abs() < 0.01);
+    }
+
+    #[test]
+    fn css_path_length_affects_dashes_without_changing_measured_geometry() {
+        let mut dom = Dom::parse_document(
+            r#"<svg id="s" width="100" height="20">
+          <path id="p" pathLength="10" d="M0 10 H100" stroke="red" stroke-width="6" stroke-dasharray="1 1" />
+        </svg>"#,
+        );
+        let p = dom.get_by_id("p").unwrap();
+        let s = dom.get_by_id("s").unwrap();
+        assert!(cssom::supports("path-length", "none"));
+        assert!(cssom::supports("path-length", "0"));
+        assert!(!cssom::supports("path-length", "-2px"));
+        assert!(!cssom::supports("path-length", "10%"));
+        let sample = |dom: &Dom, x: u32| {
+            let (url, _) = dom.svg_image_data(s, None).unwrap();
+            let image =
+                crate::img::decode_graphical(&crate::img::decode_data_url(&url).unwrap()).unwrap();
+            image.rgba[((10 * image.width + x) * 4 + 3) as usize]
+        };
+        assert_eq!(
+            dom.cssom_resolved_value(p, "path-length").as_deref(),
+            Some("10px")
+        );
+        let geometry = dom.svg_geometry_path(p, (100., 20.));
+        assert_eq!(geometry.total_length(), 100.);
+        assert!(geometry.contains_in_stroke(5., 10.));
+        assert!(!geometry.contains_in_stroke(15., 10.));
+        assert_eq!((sample(&dom, 5), sample(&dom, 15)), (255, 0));
+        dom.set_attr(p, "style", "path-length:5px");
+        assert_eq!(sample(&dom, 15), 255);
+        dom.set_attr(p, "style", "path-length:0");
+        assert_eq!(sample(&dom, 95), 255);
+        dom.set_attr(p, "style", "path-length:none");
+        assert_eq!(sample(&dom, 15), 0);
+        dom.set_attr(p, "style", "path-length:1000000000000px");
+        let geometry = dom.svg_geometry_path(p, (100., 20.));
+        assert!(geometry.contains_in_stroke(15., 10.));
+        assert_eq!(sample(&dom, 15), 255);
     }
 }

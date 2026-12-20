@@ -319,6 +319,11 @@ impl Dom {
     }
 
     pub(super) fn svg_animation_style(&self, id: NodeId, name: &str) -> Option<String> {
+        if name == "path-length"
+            && let Some(n) = self.svg_animated_value(id, "pathLength")
+        {
+            return Some(format!("{n}px"));
+        }
         let raw = self.svg_animated_value(id, name)?;
         values::property_value(self.tag_name(id)?, name, raw)
     }

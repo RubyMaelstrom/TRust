@@ -60,6 +60,9 @@ impl Animated {
     fn retained_bytes(&self) -> usize {
         match self {
             Self::Transform(v) => v.retained_bytes(),
+            Self::Value(_, values::Value::Path(path)) => {
+                path.retained_bytes() + std::mem::size_of::<values::Value>()
+            }
             Self::Value(..) => std::mem::size_of::<values::Value>(),
             _ => 0,
         }
@@ -90,7 +93,7 @@ pub(super) const PROPERTIES: [&str; 20] = [
 ];
 /// Additional transition endpoints, including discrete pairs when an
 /// author opts in (CSS Transitions 2 #transition-behavior-property).
-pub(super) const EXTENDED: [&str; 47] = [
+pub(super) const EXTENDED: [&str; 49] = [
     "color",
     "background-color",
     "border-top-color",
@@ -139,6 +142,8 @@ pub(super) const EXTENDED: [&str; 47] = [
     "stroke-opacity",
     "font-weight",
     "visibility",
+    "d",
+    "path-length",
     "overlay",
 ];
 /// Every transitioned property: `PROPERTIES`, then `EXTENDED`.

@@ -7,6 +7,7 @@
 //! #interpolation-of-filters, CSS Display 4 #visibility. CSSWG snapshot
 //! 81c27f686901 (2026-09-06).
 
+use super::super::svg_path::Data as PathData;
 use super::super::{Dom, NodeId, split_top_level_commas, split_top_level_ws};
 use crate::layout2::value::{Len, Node as Length, Vp};
 use color::{ColorSpaceTag as Space, DynamicColor, HueDirection};
@@ -14,6 +15,7 @@ use color::{ColorSpaceTag as Space, DynamicColor, HueDirection};
 /// The animation type of a supported property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::dom) enum Kind {
+    Path,
     /// CSS Viewport 1 #zoom-property: percentages compute to factors,
     /// not to clamped alpha values.
     Zoom,
@@ -24,16 +26,25 @@ pub(in crate::dom) enum Kind {
     /// SVG 2 `<paint>`: interpolable when both endpoints are colors.
     Paint,
     /// `box-shadow` (spread and `inset`) or `text-shadow`.
-    Shadow { spread: bool },
+    Shadow {
+        spread: bool,
+    },
     /// One `<length-percentage>`; keywords such as `auto` are discrete.
-    Length { negative: bool },
+    Length {
+        negative: bool,
+    },
     /// `letter-spacing`/`word-spacing`: `normal` computes to zero.
     Spacing,
     /// `background-position-x`/`-y`: a comma-separated list of one-axis
     /// positions, each an edge keyword with an optional offset.
-    Position { vertical: bool },
+    Position {
+        vertical: bool,
+    },
     /// A `<number>`, optionally clamped to [0, 1] or rounded to an integer.
-    Number { unit: bool, integer: bool },
+    Number {
+        unit: bool,
+        integer: bool,
+    },
     /// `font-weight` numbers, with the absolute keywords.
     FontWeight,
     /// CSS Display 4 #visibility.
@@ -66,6 +77,7 @@ impl Kind {
             | "-webkit-text-fill-color"
             | "-webkit-text-stroke-color"
             | "stop-color" => Self::Color,
+            "d" => Self::Path,
             "fill" | "stroke" => Self::Paint,
             "box-shadow" => Self::Shadow { spread: true },
             "text-shadow" => Self::Shadow { spread: false },
@@ -89,7 +101,8 @@ impl Kind {
             | "column-gap"
             | "row-gap"
             | "-webkit-text-stroke-width"
-            | "stroke-width" => Self::Length { negative: false },
+            | "stroke-width"
+            | "path-length" => Self::Length { negative: false },
             "margin-top"
             | "margin-right"
             | "margin-bottom"
@@ -636,6 +649,7 @@ fn mix_filter_list(
 /// A computed keyframe or underlying value, parsed for interpolation.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::dom) enum Value {
+    Path(std::sync::Arc<PathData>),
     ClipMargin(&'static str, Linear),
     Color(Color),
     Shadows(Vec<Shadow>),
@@ -657,6 +671,9 @@ impl Value {
             Kind::ClipMargin => {
                 let (edge, length) = crate::dom::clip_margin_parts(trimmed);
                 Linear::parse(dom, id, length, vp).map(|v| Self::ClipMargin(edge, v))
+            }
+            Kind::Path => {
+                PathData::from_css(trimmed, true).map(|p| Self::Path(std::sync::Arc::new(p)))
             }
             Kind::Color | Kind::Paint => Color::parse(dom, id, trimmed).map(Self::Color),
             Kind::Shadow { spread } => {
@@ -719,6 +736,7 @@ impl Value {
 
     pub(in crate::dom) fn css(&self, kind: Kind) -> String {
         match self {
+            Self::Path(path) => path.css(),
             Self::Color(color) => color.css(),
             Self::Shadows(shadows) if shadows.is_empty() => "none".into(),
             Self::Shadows(shadows) => {
@@ -916,6 +934,11 @@ fn mix_value_range(
                 b.clone()
             })
         }
+        (Value::Path(a), Value::Path(b)) => Value::Path(std::sync::Arc::new(a.combine(
+            b,
+            1. - f64::from(t),
+            f64::from(t),
+        )?)),
         (Value::Color(a), Value::Color(b)) => Value::Color(a.mix(*b, t, current)?),
         (Value::Shadows(a), Value::Shadows(b)) => {
             Value::Shadows(mix_shadow_list(a, b, t, current, clamp)?)
@@ -1042,6 +1065,9 @@ pub(super) fn compose(base: &Value, effect: &Value, operation: super::Compositio
         })
     };
     match (base, effect) {
+        (Value::Path(a), Value::Path(b)) => a
+            .combine(b, 1., 1.)
+            .map_or_else(|| base.clone(), |v| Value::Path(std::sync::Arc::new(v))),
         (Value::Number(a), Value::Number(b)) => Value::Number(a + b),
         (Value::ClipMargin(a, x), Value::ClipMargin(b, y)) if a == b => {
             Value::ClipMargin(a, linear(*x, *y))

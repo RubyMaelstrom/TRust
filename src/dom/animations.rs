@@ -519,6 +519,7 @@ impl CompositorStack {
 
     pub(crate) fn retained_bytes(&self) -> usize {
         let value = |value: &Value| match value {
+            Value::Path(path) => path.retained_bytes(),
             Value::Transform(transform) => transform.retained_bytes(),
             Value::Other(text) => text.capacity(),
             _ => 0,

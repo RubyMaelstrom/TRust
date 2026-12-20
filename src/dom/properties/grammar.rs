@@ -35,6 +35,8 @@ pub(in crate::dom) fn valid(property: &str, value: &str) -> Option<bool> {
         }
         "-webkit-text-stroke" => all(value, |p| any_order(p, &mut [&mut line_width, &mut color])),
         "accent-color" => lower == "auto" || all(value, color),
+        // SVG 2 #PathLengthProperty. No percentages.
+        "path-length" => lower == "none" || all(value, |p| component(p, Kind::Length, Some(0.))),
         "fill" | "stroke" => all(value, paint),
         "fill-rule" | "clip-rule" => one_of(&["nonzero", "evenodd"]),
         "stroke-width" | "stroke-dashoffset" => all(value, |p| {

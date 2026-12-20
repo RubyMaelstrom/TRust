@@ -16877,6 +16877,7 @@ impl Dom {
                 // them. The standalone raster resource has no document CSS,
                 // so materialize each direct cascade winner as inline style.
                 let mut paint = self.svg_resource_style(id);
+                self.svg_calibrate_stroke(id, &mut paint);
                 // A use instance resolves `currentcolor` from its host `use`
                 // in the renderer, which spells the keyword `currentColor`.
                 if keep_current_color {
@@ -16899,6 +16900,11 @@ impl Dom {
                     id,
                     &presented_attrs,
                     &mut |name, value| {
+                        if name == "startOffset"
+                            && let Some(scaled) = self.svg_calibrated_start_offset(id, value)
+                        {
+                            return Some(scaled);
+                        }
                         // SVG 2 #XLinkRefAttrs. The serializer removes
                         // duplicate local names later. Never start a fetch
                         // or embed an inline image for a losing attribute.
@@ -23103,6 +23109,7 @@ const PROPS: &[PropDef] = &[
     // These paint properties are consumed when an inline SVG is serialized
     // into the desktop image pipeline; they are not layout snapshot fields.
     prop("d", false, false),
+    prop("path-length", false, false),
     prop("fill", true, false),
     prop("fill-opacity", true, false),
     prop("fill-rule", true, false),
@@ -23473,6 +23480,7 @@ const PROPS: &[PropDef] = &[
 /// the additional visibility/pointer/transform clauses are cited below.
 fn cssom_initial_value(name: &str) -> Option<&'static str> {
     match name {
+        "d" | "path-length" => Some("none"),
         "text-decoration-line" => Some("none"),
         "text-decoration-style" => Some("solid"),
         "text-decoration-thickness" | "text-underline-offset" | "accent-color" => Some("auto"),
@@ -26529,6 +26537,22 @@ impl StyleView<'_> {
             "animate" | "animateMotion" | "animateTransform" | "animateColor" | "set"
         );
         for (name, value) in self.nodes.attrs_in_no_namespace(id) {
+            // SVG 2 #PathLengthProperty. A unitless attribute value
+            // becomes a CSS length in user units at presentation priority.
+            if name == "pathLength"
+                && matches!(
+                    tag,
+                    "path" | "circle" | "ellipse" | "rect" | "polygon" | "polyline" | "line"
+                )
+            {
+                if let Ok(length) = value.trim_ascii().parse::<svgtypes::Number>()
+                    && length.0.is_finite()
+                    && length.0 >= 0.
+                {
+                    declaration("path-length", &format!("{}px", length.0));
+                }
+                continue;
+            }
             // SVG 2 #TheDProperty. Keep the path in its original
             // attribute. Only a CSSOM read or an animation needs to
             // parse it here, the renderer already consumes path data.
@@ -30089,6 +30113,7 @@ fn length_percentage_minimum(name: &str) -> Option<f64> {
         | "scroll-padding-right"
         | "scroll-padding-bottom"
         | "scroll-padding-left"
+        | "path-length"
         | "shape-margin"
         | "perspective"
         | "column-width" => Some(0.0),

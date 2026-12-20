@@ -59,6 +59,18 @@ const ARC_LENGTH_ACCURACY: f64 = 1e-6;
 /// Distance (user units) within which a point counts as lying on a path.
 const ON_PATH_TOLERANCE: f64 = 1e-6;
 
+/// A subpixel dash interval can generate an unbounded stroke outline,
+/// including for a short path when the author length is very large.
+/// Stay within the software rasterizer's expansion limit and use a
+/// continuous stroke for both the calibrated image and its hit geometry.
+fn bounded_dashes(length: f64, pattern: &[f64]) -> bool {
+    const MAX_DASHES: f64 = 1_000_000.;
+    let period = pattern.iter().sum::<f64>();
+    period > 0.
+        && period.is_finite()
+        && length * (pattern.len() as f64 * 0.5) <= period * MAX_DASHES
+}
+
 /// Inherited properties that can change an element's geometry, stroke shape
 /// or text layout (SVG 2 property index and CSS Fonts/Text/Writing Modes). The
 /// SVG ancestors of a copied subtree contribute these, as presentation
@@ -373,6 +385,141 @@ impl TextMetrics {
                 .map(|(_, advance)| advance)
                 .sum(),
         )
+    }
+}
+
+/// SVG 2 #PathLengthProperty and #StrokeDashing. Convert author's
+/// non-percentage distances to measured user units. A normalized length
+/// never changes getTotalLength() or a percentage of the viewport.
+impl Dom {
+    fn svg_author_path_length(&self, id: NodeId) -> Option<f64> {
+        if !matches!(
+            self.tag_name(id)?,
+            "circle" | "ellipse" | "line" | "rect" | "path" | "polygon" | "polyline"
+        ) {
+            return None;
+        }
+        if let Some(value) = self.svg_animated_value(id, "pathLength") {
+            return value
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n >= 0.);
+        }
+        if !self.cascaded_maps(id).elem.contains_key("path-length")
+            && self.animations.value(id, "path-length").is_none()
+            && self.transitions.value(id, "path-length").is_none()
+        {
+            return None;
+        }
+        let value = self.computed_value_resolved(id, "path-length")?;
+        self.svg_length(id, &value, Axis::Other, (0., 0.))
+            .filter(|n| *n >= 0.)
+    }
+
+    fn path_user_length(&self, id: NodeId) -> f64 {
+        let outer = self
+            .svg_outermost(id)
+            .and_then(|root| self.svg_definite_viewport(root))
+            .unwrap_or((300., 150.));
+        self.svg_path_shape(id, outer, false).total_length()
+    }
+
+    /// Finite rendering backends have no positive infinity. In the
+    /// zero-length case any non-zero distance spans the entire path.
+    fn calibrated_distance(n: f64, measured: f64, author: f64) -> f64 {
+        if n == 0. || measured <= 0. {
+            return 0.;
+        }
+        if author == 0. {
+            return (measured + 1.).copysign(n);
+        }
+        (n * measured / author).clamp(-1e15, 1e15)
+    }
+
+    fn calibrated_dashes(
+        &self,
+        id: NodeId,
+        measure: impl FnOnce() -> f64,
+    ) -> Option<(Vec<f64>, f64)> {
+        let author = self.svg_author_path_length(id)?;
+        let raw = self.computed_value_resolved(id, "stroke-dasharray")?;
+        if raw.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        let measured = measure();
+        if !measured.is_finite() || measured <= 0. || measured == author {
+            return None;
+        }
+        let viewport = || {
+            let outer = self
+                .svg_outermost(id)
+                .and_then(|root| self.svg_definite_viewport(root))
+                .unwrap_or((300., 150.));
+            let [w, h, _] = self.svg_length_context(id, outer);
+            (w, h)
+        };
+        let length = |text: &str| {
+            if text.contains('%') {
+                self.svg_length(id, text, Axis::Other, viewport())
+            } else {
+                self.svg_length(id, text, Axis::Other, (0., 0.))
+                    .map(|n| Self::calibrated_distance(n, measured, author))
+            }
+        };
+        let mut pattern = Vec::new();
+        for part in super::split_top_level_commas(&raw) {
+            for value in super::split_top_level_ws(part) {
+                let dash = length(value)?;
+                if dash < 0. {
+                    return None;
+                }
+                pattern.push(dash);
+            }
+        }
+        if pattern.is_empty() || !pattern.iter().any(|&v| v > 0.) {
+            return None;
+        }
+        if !pattern.len().is_multiple_of(2) {
+            pattern.extend_from_within(..);
+        }
+        if !bounded_dashes(measured, &pattern) {
+            return Some((Vec::new(), 0.));
+        }
+        let offset = self
+            .computed_value_resolved(id, "stroke-dashoffset")
+            .as_deref()
+            .and_then(length)
+            .unwrap_or(0.);
+        Some((pattern, offset))
+    }
+
+    /// Apply calibration only at the boundary of the isolated image.
+    /// Geometry builds its path without this step and applies these
+    /// same dashes directly to its already measured stroke.
+    pub(super) fn svg_calibrate_stroke(&self, id: NodeId, style: &mut String) {
+        use std::fmt::Write;
+        if let Some((pattern, offset)) = self.calibrated_dashes(id, || self.path_user_length(id)) {
+            if pattern.is_empty() {
+                style.push_str("stroke-dasharray:none;");
+                return;
+            }
+            style.push_str("stroke-dasharray:");
+            for n in pattern {
+                let _ = write!(style, "{n} ");
+            }
+            let _ = write!(style, ";stroke-dashoffset:{offset};");
+        }
+    }
+
+    pub(super) fn svg_calibrated_start_offset(&self, id: NodeId, raw: &str) -> Option<String> {
+        if raw.contains('%') || self.tag_name(id) != Some("textPath") {
+            return None;
+        }
+        let href = self.svg_href(id)?;
+        let target = self.svg_resource_target(id, href, self.doc_url())?;
+        let author = self.svg_author_path_length(target)?;
+        let offset = self.svg_length(id, raw, Axis::X, (0., 0.))?;
+        Some(Self::calibrated_distance(offset, self.path_user_length(target), author).to_string())
     }
 }
 
@@ -750,6 +897,10 @@ impl Dom {
     /// The equivalent path of a geometry element (SVG 2 paths.html and
     /// shapes.html#ShapeElements), as usvg converts it for painting.
     pub(crate) fn svg_geometry_path(&self, id: NodeId, outer: (f64, f64)) -> GeometryPath {
+        self.svg_path_shape(id, outer, true)
+    }
+
+    fn svg_path_shape(&self, id: NodeId, outer: (f64, f64), include_stroke: bool) -> GeometryPath {
         let Some(tree) = self.svg_geometry_tree(id, Purpose::Path, outer) else {
             return GeometryPath::empty();
         };
@@ -777,7 +928,7 @@ impl Dom {
         let even_odd = path
             .fill()
             .is_some_and(|fill| fill.rule() == usvg::FillRule::EvenOdd);
-        let stroke = path.stroke().map(|stroke| {
+        let stroke = path.stroke().filter(|_| include_stroke).map(|stroke| {
             let cap = match stroke.linecap() {
                 usvg::LineCap::Butt => kurbo::Cap::Butt,
                 usvg::LineCap::Round => kurbo::Cap::Round,
@@ -793,10 +944,18 @@ impl Dom {
                 .with_join(join)
                 .with_miter_limit(f64::from(stroke.miterlimit().get()));
             if let Some(dashes) = stroke.dasharray() {
-                result = result.with_dashes(
-                    f64::from(stroke.dashoffset()),
-                    dashes.iter().map(|dash| f64::from(*dash)),
-                );
+                let length = bez.segments().map(|s| s.arclen(ARC_LENGTH_ACCURACY)).sum();
+                if let Some((pattern, offset)) = self.calibrated_dashes(id, || length) {
+                    result = result.with_dashes(offset, pattern);
+                } else {
+                    result = result.with_dashes(
+                        f64::from(stroke.dashoffset()),
+                        dashes.iter().map(|dash| f64::from(*dash)),
+                    );
+                    if !bounded_dashes(length, &result.dash_pattern) {
+                        result.dash_pattern.clear();
+                    }
+                }
             }
             result
         });
