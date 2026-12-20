@@ -103,6 +103,7 @@ struct Options {
     site_data: bool,
     popup_limit: u8,
     allow_autoplay: bool,
+    virtual_fullscreen: bool,
     /// Explicit user steps, in order, after the page settles.
     interactions: Vec<Interaction>,
     /// The quiet period after each click (default: `settle`).
@@ -124,6 +125,7 @@ usage: trust-headless [options] URL|FILE
   --js-diagnostics  print the last page-script outcome: JS errors, console
                   output, module skips, panic flag, and fetch count
   --focused       model a foreground window with keyboard focus
+  --virtual-fullscreen  model fullscreen on the headless viewport (still needs activation)
   --allow-popups  allow up to 16 additional headless windows during the dump
   --popup-limit N allow up to N additional headless windows (1 to 32)
   --allow-autoplay  allow silent media and Web Audio to start without a gesture
@@ -176,6 +178,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
     let mut click_settle = None;
 
     let mut allow_autoplay = false;
+    let mut virtual_fullscreen = false;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "-h" | "--help" => return Ok(None),
@@ -208,6 +211,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
                     })?;
             }
             "--allow-autoplay" => allow_autoplay = true,
+            "--virtual-fullscreen" => virtual_fullscreen = true,
             "--js-diagnostics" => js_diagnostics = true,
             "--site-data" => site_data = true,
             "--click" | "--tap" => {
@@ -281,6 +285,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
         popup_limit,
         interactions,
         allow_autoplay,
+        virtual_fullscreen,
         click_settle,
     }))
 }
@@ -391,23 +396,48 @@ fn try_run(options: Options) -> Result<bool, Box<dyn Error>> {
 const DEFAULT_POPUPS: u8 = 16;
 const MAX_POPUPS: u8 = 32;
 
+// Fullscreen #dom-element-requestfullscreen and #dom-document-exitfullscreen.
+// The virtual screen has the same size as the normal viewport and no
+// window chrome. Only acknowledge changes already authorized by the page
+// actor. This neither grants activation nor opens a native window.
+fn acknowledge_virtual_fullscreen(window: &mut BrowserController, enabled: bool) -> bool {
+    use trust::core::FullscreenChange;
+    if !enabled {
+        return false;
+    }
+    let mut changed = false;
+    while let Some(change) = window.take_fullscreen_change() {
+        match change {
+            FullscreenChange::Enter(request) | FullscreenChange::Exit(Some(request)) => {
+                window.handle_action(UserAction::FullscreenResult { request, ok: true });
+            }
+            FullscreenChange::Exit(None) => {}
+        }
+        changed = true;
+    }
+    changed
+}
+
 #[derive(Default)]
 struct SecondaryWindows {
+    virtual_fullscreen: bool,
     limit: u8,
     opened: u8,
     windows: Vec<BrowserController>,
 }
 
 impl SecondaryWindows {
-    fn new(limit: u8) -> Self {
+    fn new(limit: u8, virtual_fullscreen: bool) -> Self {
         Self {
             limit,
+            virtual_fullscreen,
             opened: 0,
             windows: Vec::new(),
         }
     }
 
     fn configure(&self, window: &mut BrowserController) {
+        window.set_fullscreen_available(self.virtual_fullscreen);
         window.set_new_traversables_available(true);
         window.set_popup_allowance(self.limit - self.opened);
     }
@@ -423,6 +453,7 @@ impl SecondaryWindows {
         }
         self.windows.retain_mut(|window| {
             let outcome = window.process_async_events();
+            busy |= acknowledge_virtual_fullscreen(window, self.virtual_fullscreen);
             while let Some(request) = window.take_new_traversable() {
                 requests.push(request);
             }
@@ -478,13 +509,16 @@ async fn settle_page(
     let mut settled = Settle::Timeout;
     loop {
         let outcome = controller.process_async_events();
+        let fullscreen_changed =
+            acknowledge_virtual_fullscreen(controller, options.virtual_fullscreen);
         let secondary_busy = options.popup_limit > 0
             && secondary.pump(controller, CssSize::new(options.width, options.height));
         let snapshot = controller.snapshot();
         let now = Instant::now();
         // CSS animation frames keep a live page changing forever; the
         // document is settled once anything else stops changing.
-        if secondary_busy
+        if fullscreen_changed
+            || secondary_busy
             || ((outcome.invalidated || snapshot.page_revision != revision)
                 && !controller.animation_frames_only())
         {
@@ -821,7 +855,8 @@ async fn navigate_and_settle(
         controller.handle_action(UserAction::Focus(true));
     }
     controller.set_allow_autoplay(options.allow_autoplay);
-    let mut secondary = SecondaryWindows::new(options.popup_limit);
+    controller.set_fullscreen_available(options.virtual_fullscreen);
+    let mut secondary = SecondaryWindows::new(options.popup_limit, options.virtual_fullscreen);
     if options.popup_limit > 0 {
         secondary.configure(controller);
     }
@@ -1691,6 +1726,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn virtual_fullscreen_requires_opt_in_and_a_gesture_and_completes_exit() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("fullscreen.html");
+        std::fs::write(
+            &path,
+            r#"<!doctype html><style>body{margin:0}button{width:200px;height:80px}</style>
+            <button>Start</button><output></output><script>
+            const o=document.querySelector('output'), b=document.querySelector('button');
+            const record=[document.fullscreenEnabled,navigator.userActivation.isActive];
+            b.requestFullscreen().catch(e=>record.push(e.name));
+            b.onclick=async()=>{
+                try{
+                    await b.requestFullscreen();
+                    record.push(document.fullscreenElement===b);
+                    await document.exitFullscreen();
+                    record.push(document.fullscreenElement===null);
+                }catch(e){record.push(e.name)}
+                o.textContent=record.join('|');
+            };
+            </script>"#,
+        )
+        .unwrap();
+        for enabled in [false, true] {
+            let mut args = vec![
+                url::Url::from_file_path(&path).unwrap().to_string(),
+                "--click".into(),
+                "34,22".into(),
+            ];
+            if enabled {
+                args.push("--virtual-fullscreen".into());
+            }
+            let options = super::parse_options(args.into_iter()).unwrap().unwrap();
+            let mut controller = BrowserController::new(
+                tokio::runtime::Handle::current(),
+                || {},
+                CssSize::new(options.width, options.height),
+            );
+            super::navigate_and_settle(&mut controller, &options)
+                .await
+                .unwrap();
+            let page = controller.current_page().unwrap().rendered_page().unwrap();
+            let value = lines_of_runs(&collect_runs(&page.layout.paint, None)).join(" ");
+            assert!(
+                value.contains(if enabled {
+                    "true|false|TypeError|true|true"
+                } else {
+                    "false|false|TypeError|TypeError"
+                }),
+                "{value}"
+            );
+            assert!(!controller.page_fullscreen());
+            controller.handle_action(UserAction::Kill);
+        }
+    }
+
+    #[tokio::test]
     async fn silent_autoplay_is_opt_in_and_does_not_grant_activation() {
         let fixture = tempfile::tempdir().unwrap();
         let path = fixture.path().join("media.html");
@@ -1773,6 +1864,7 @@ mod tests {
                 popup_limit: if allow_popups { 2 } else { 0 },
                 interactions: vec![],
                 allow_autoplay: false,
+                virtual_fullscreen: false,
                 click_settle: None,
             };
             let mut controller = BrowserController::new(
@@ -1780,7 +1872,8 @@ mod tests {
                 || {},
                 CssSize::new(options.width, options.height),
             );
-            let mut secondary = super::SecondaryWindows::new(options.popup_limit);
+            let mut secondary =
+                super::SecondaryWindows::new(options.popup_limit, options.virtual_fullscreen);
             if allow_popups {
                 secondary.configure(&mut controller);
             }
@@ -1856,6 +1949,7 @@ mod tests {
             site_data: false,
             popup_limit: 0,
             allow_autoplay: false,
+            virtual_fullscreen: false,
             interactions: vec![],
             click_settle: None,
         };
@@ -1933,6 +2027,7 @@ mod tests {
             site_data: false,
             popup_limit: 0,
             allow_autoplay: false,
+            virtual_fullscreen: false,
             interactions: Vec::new(),
             click_settle: None,
         };
@@ -2055,6 +2150,7 @@ mod tests {
             site_data: false,
             popup_limit: 0,
             allow_autoplay: false,
+            virtual_fullscreen: false,
             interactions: Vec::new(),
             click_settle: None,
         };

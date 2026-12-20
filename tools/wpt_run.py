@@ -481,6 +481,8 @@ def run_test(test, args, origin, results_dir, logs_dir):
         command[1:1] = ["--width", str(width), "--height", str(height)]
     if args.focused:
         command.insert(1, "--focused")
+    if args.virtual_fullscreen:
+        command.insert(1, "--virtual-fullscreen")
     if args.allow_autoplay:
         command.insert(1, "--allow-autoplay")
     if args.popup_limit is not None:
@@ -708,6 +710,8 @@ def main():
                         help="model a foreground window with keyboard focus in trust-headless")
     parser.add_argument("--viewport", type=parse_viewport, metavar="WIDTHxHEIGHT",
                         help="CSS viewport size, e.g. 800x600 (default: trust-headless default)")
+    parser.add_argument("--virtual-fullscreen", action="store_true",
+                        help="enable fullscreen on the headless viewport without granting activation")
     parser.add_argument("--allow-autoplay", action="store_true",
                         help="allow silent playback without changing user activation in media tests")
     popups = parser.add_mutually_exclusive_group()
@@ -829,6 +833,7 @@ def main():
     meta_info = {"wpt": str(root), "meta": str(meta) if meta else None, "binary": str(args.binary),
                  "paths": args.paths, "globals": sorted(globals_), "jobs": args.jobs,
                  "timeout_multiplier": args.timeout_multiplier, "viewport": args.viewport,
+                 "virtual_fullscreen": args.virtual_fullscreen,
                  "elapsed_seconds": round(time.monotonic() - started, 1)}
     (output / "run.json").write_text(json.dumps(meta_info, indent=2) + "\n")
     depth = [path.split("?", 1)[0].strip("/") for path in args.paths] if args.depth == 0 else args.depth
