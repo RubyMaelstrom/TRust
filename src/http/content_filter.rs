@@ -237,10 +237,16 @@ pub(super) fn blocked(request: &super::Request) -> bool {
     let Some(metadata) = request.fetch_metadata else {
         return false;
     };
-    if metadata.destination == "document"
-        || !enabled()
-        || !matches!(request.url.scheme(), "http" | "https")
-    {
+    if metadata.destination == "document" {
+        // Fetch #http-redirect-fetch uses the same request and client for
+        // the entire chain. Recheck the actual destination at each hop,
+        // including the first assignment into an auxiliary about:blank.
+        return request.web.new_window
+            && request
+                .origin_client()
+                .is_some_and(|client| popup(&request.url, client, &request.method));
+    }
+    if !enabled() || !matches!(request.url.scheme(), "http" | "https") {
         return false;
     }
     let kind = request_type(metadata.destination, request.web.beacon);
@@ -391,6 +397,35 @@ mod tests {
         assert!(!blocked("https://accounts.google.com/Login"));
         assert!(!blocked("https://publisher.test/checkout"));
         assert!(!blocked("about:blank"));
+    }
+
+    #[test]
+    fn content_filter_popup_policy_survives_only_the_opening_request() {
+        let page = url("https://publisher.test/");
+        let mut source = super::super::NavigationInitiator::document(&page, Default::default());
+        // noreferrer changes neither the policy nor its first-party context.
+        source.referrer = None;
+        let hop = url("https://go.test/article");
+        let target = url("https://offer.test/link?x=1&popunder=yes");
+        for method in ["GET", "POST"] {
+            for opening in [false, true] {
+                source.new_window = opening;
+                let body = (method == "POST").then(|| ("text/plain".into(), vec![]));
+                let mut request =
+                    super::super::navigation_request(page.clone(), body, Some(&source));
+                request.follow_redirect(hop.clone());
+                assert!(!blocked(&request));
+                request.follow_redirect(target.clone());
+                assert_eq!(blocked(&request), opening, "{method}");
+                request.follow_redirect(url(
+                    "https://ad.doubleclick.net/clk?ref=ad&destinationURL=shop",
+                ));
+                assert!(!blocked(&request));
+            }
+        }
+        assert!(!blocked(&super::super::navigation_request(
+            target, None, None
+        )));
     }
 
     #[tokio::test]

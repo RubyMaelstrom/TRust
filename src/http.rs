@@ -384,6 +384,9 @@ pub(crate) struct WebRequestOptions {
     /// Beacon #sendbeacon-method distinguishes a ping from an ordinary
     /// Fetch request with the same destination and keepalive flag.
     pub(crate) beacon: bool,
+    /// Initial page-requested window navigation, retained across HTTP
+    /// redirects. Independent of popup chrome and sandbox inheritance.
+    pub(crate) new_window: bool,
     pub priority: &'static str,
     pub reload_navigation: bool,
     pub history_navigation: bool,
@@ -446,6 +449,7 @@ impl Default for WebRequestOptions {
             request_policy: None,
             keepalive: false,
             beacon: false,
+            new_window: false,
             priority: "auto",
             reload_navigation: false,
             history_navigation: false,
@@ -2859,10 +2863,13 @@ pub(crate) async fn fetch_navigation_with_type(
         false,
         sandbox::Sandbox::NONE,
     )
-    .await
+    .await?
     .map(|(response, _)| response)
+    .ok_or_else(|| String::from("New window navigation blocked by ad filter"))
 }
 
+/// None cancels a blocked window opening. This is terminal even if the
+/// caller normally offers an HTTP fallback after a transport error.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_navigation_response(
     url: &Url,
@@ -2874,7 +2881,7 @@ pub(crate) async fn fetch_navigation_response(
     replaces_client_id: &str,
     stream: bool,
     popup_sandbox: sandbox::Sandbox,
-) -> Result<(Response, Option<BodyStream>), String> {
+) -> Result<Option<(Response, Option<BodyStream>)>, String> {
     let mut request = navigation_request(url.clone(), body, initiator);
     request.web.popup_sandbox = popup_sandbox;
     request.web.reload_navigation = navigation_type == NavigationType::Reload;
@@ -2909,7 +2916,7 @@ pub(crate) async fn fetch_navigation_response(
 async fn fetch_navigation_exchange(
     request: &Request,
     stream: bool,
-) -> Result<(Response, Option<BodyStream>), String> {
+) -> Result<Option<(Response, Option<BodyStream>)>, String> {
     let mut body = None;
     match fetch_with_timing_into(
         request,
@@ -2919,11 +2926,14 @@ async fn fetch_navigation_exchange(
     )
     .await
     {
-        Ok(details) => Ok((details.response, body)),
+        Ok(details) => Ok(Some((details.response, body))),
         // An enforced policy failure replaces the current document.
         // It cannot initiate an HTTPS-to-HTTP fallback.
         Err(error) => match error.blocked_navigation {
-            Some(url) => Ok((blocked_navigation_response(&url), None)),
+            Some(BlockedNavigation::Policy(url)) => {
+                Ok(Some((blocked_navigation_response(&url), None)))
+            }
+            Some(BlockedNavigation::FilteredWindow) => Ok(None),
             None => Err(error.message),
         },
     }
@@ -2972,11 +2982,17 @@ pub(crate) async fn fetch_with_metadata(
         .map_err(|error| error.message)
 }
 
+#[derive(Debug)]
+enum BlockedNavigation {
+    Policy(Box<Url>),
+    FilteredWindow,
+}
+
 /// Keep HTTP Fetch failures with opaque timing distinct from rejected Fetch
 /// preconditions. An HTTP cache miss records the failure without transport times.
 #[derive(Debug)]
 pub(crate) struct TimedFetchError {
-    blocked_navigation: Option<Box<Url>>,
+    blocked_navigation: Option<BlockedNavigation>,
     pub message: String,
     pub timing: Option<Box<FetchTiming>>,
 }
@@ -3828,6 +3844,13 @@ async fn fetch_redirecting_inner(
         if content_filter::blocked(&request) {
             // No network activity took place for this URL. As with a
             // failed fetch precondition, do not report transport timing.
+            if request.destination() == "document" {
+                return Err(TimedFetchError {
+                    blocked_navigation: Some(BlockedNavigation::FilteredWindow),
+                    message: String::from("New window navigation blocked by ad filter"),
+                    timing: None,
+                });
+            }
             return Err(String::from("Subresource blocked by ad filter").into());
         }
         if let Some(policy) = &request.fetch_policy
@@ -4017,7 +4040,7 @@ async fn fetch_redirecting_inner(
                 != opener::Value::UnsafeNone
         {
             return Err(TimedFetchError {
-                blocked_navigation: Some(Box::new(response.url)),
+                blocked_navigation: Some(BlockedNavigation::Policy(Box::new(response.url))),
                 ..TimedFetchError::network(
                     "Sandboxed response cannot set Cross-Origin-Opener-Policy".into(),
                     navigation_start,
@@ -11828,6 +11851,9 @@ pub struct NavigationInitiator {
     /// The target's page actor already ran HTML #abort-a-document-and-its-
     /// descendants before handing this navigation to its frontend.
     pub(crate) document_aborted: bool,
+    /// The page requested a new navigable (HTML #the-rules-for-choosing-a-navigable).
+    /// Direct user commands and later navigations in an opened tab omit this.
+    pub(crate) new_window: bool,
     /// The source Document's URL: Fetch Metadata's and SameSite's client.
     pub client: Url,
     /// Fetch #concept-request-referrer once "client" is resolved
@@ -11858,6 +11884,7 @@ impl NavigationInitiator {
             service_worker_context: None,
             service_worker_reply: None,
             document_aborted: false,
+            new_window: false,
             client: url.clone(),
             referrer: url.origin().is_tuple().then(|| url.clone()),
             referrer_policy: policy,
@@ -11885,6 +11912,7 @@ impl NavigationInitiator {
             service_worker_context: None,
             service_worker_reply: None,
             document_aborted: false,
+            new_window: false,
             referrer_policy: crate::referrer_policy::ReferrerPolicy::NoReferrer,
             policy_container: entry.referrer_policy,
             embedder_policy: Default::default(),
@@ -11897,6 +11925,7 @@ impl NavigationInitiator {
     pub(crate) fn apply(&self, request: &mut Request) {
         set_request_referrer(request, self.referrer.as_ref(), self.referrer_policy);
         set_navigation_metadata(request, Some(&self.client));
+        request.web.new_window = self.new_window;
     }
 }
 
@@ -14782,7 +14811,10 @@ mod tests {
             });
             let mut request = navigation_request(url.clone(), None, None);
             request.web.popup_sandbox = sandbox::Sandbox::attribute(popup.then_some(""));
-            let (response, stream) = fetch_navigation_exchange(&request, true).await.unwrap();
+            let (response, stream) = fetch_navigation_exchange(&request, true)
+                .await
+                .unwrap()
+                .unwrap();
             redirect.await.unwrap();
             assert_eq!(
                 destination.referer(&format!("/{i}")).is_none(),

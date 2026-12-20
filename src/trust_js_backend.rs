@@ -12773,8 +12773,9 @@ mod desktop {
         };
         // [URL, referrer policy, source settings context, target name,
         // noopener, foreground, form, submitter, auxiliary traversable,
-        // popup sandbox flags]. The auxiliary id is for a form submitted
-        // to a traversable of this group.
+        // popup sandbox flags, popup, left, top, width, height]. A form
+        // can name an auxiliary id in this group. An explicit user command
+        // to open a link in another tab puts "user" in that slot instead.
         let Ok(requests) = serde_json::from_str::<Vec<Vec<serde_json::Value>>>(&json) else {
             return Vec::new();
         };
@@ -12838,7 +12839,16 @@ mod desktop {
                 continue;
             }
             let sandbox = Sandbox::from_bits(number(9) as u16);
-            let initiator = navigation_initiator(page, &url, &policy, context, sandbox);
+            let mut initiator = navigation_initiator(page, &url, &policy, context, sandbox);
+            let mut submission = submission;
+            if request.get(8).and_then(serde_json::Value::as_str) != Some("user") {
+                if let Some(source) = initiator.as_mut() {
+                    source.new_window = true;
+                }
+                if let Some(source) = submission.as_mut().and_then(|s| s.initiator.as_mut()) {
+                    source.new_window = true;
+                }
+            }
             let cross_site_blob = initiator
                 .as_ref()
                 .and_then(|initiator| initiator.blob.as_ref())
@@ -12948,6 +12958,7 @@ mod desktop {
             service_worker_context: service_worker_host::fetch::for_context(state, context),
             service_worker_reply: state.service_workers.top_navigation_reply.take(),
             document_aborted: false,
+            new_window: false,
             client,
             referrer,
             referrer_policy,

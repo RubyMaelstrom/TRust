@@ -778,6 +778,9 @@ enum CoreEvent {
         generation: u64,
         icon: Option<crate::render::TabIcon>,
     },
+    FilteredWindow {
+        generation: u64,
+    },
     FetchFinished {
         generation: u64,
         result: Result<FetchedDocument, String>,
@@ -810,6 +813,7 @@ enum CoreEvent {
 }
 
 enum InteractiveFetch {
+    FilteredWindow,
     Document(FetchedDocument),
     Download(Box<crate::download::NavigationDownload>),
     GopherDownload(Box<crate::download::DownloadOffer>),
@@ -3088,6 +3092,9 @@ impl BrowserController {
                         changed = true;
                     }
                 }
+                CoreEvent::FilteredWindow { generation } => {
+                    changed |= self.finish_filtered_window(generation);
+                }
                 CoreEvent::FetchFinished { generation, result } => {
                     changed |= self.finish_fetch(generation, result);
                 }
@@ -3243,7 +3250,16 @@ impl BrowserController {
             self.status = String::from("Local file navigation blocked for this document.");
             return;
         }
-        let initiator = initiator.or_else(|| self.document_initiator());
+        let mut initiator = initiator.or_else(|| self.document_initiator());
+        // HTML #window-open-steps. A script can create an auxiliary window
+        // and assign its first URL later through the initial WindowProxy.
+        // Address-bar navigations never enter this page-directed path.
+        if self.navigation.initial_blank
+            && matches!(intent, NavigationIntent::New | NavigationIntent::Replace)
+            && let Some(source) = &mut initiator
+        {
+            source.new_window = true;
+        }
         self.begin_fetch_from(target, fallback, intent, initiator);
     }
 
@@ -4247,6 +4263,23 @@ impl BrowserController {
         if finished {
             self.pending = None;
             self.task = None;
+        }
+        true
+    }
+
+    // HTML #close-a-top-level-traversable. Ask the frontend to dismiss
+    // only an empty, page-created window. A late redirect from an obsolete
+    // fetch cannot close a tab whose user or opener has moved on.
+    fn finish_filtered_window(&mut self, generation: u64) -> bool {
+        let empty = self.current.is_none() || self.navigation.initial_blank;
+        if !self.finish_fetch(
+            generation,
+            Err(String::from("New window blocked by ad filter")),
+        ) {
+            return false;
+        }
+        if empty {
+            self.close_requested = true;
         }
         true
     }
@@ -5876,11 +5909,16 @@ impl BrowserController {
             self.status = String::from("Invalid form action.");
             return;
         };
-        let initiator = submission
+        let mut initiator = submission
             .initiator
             .take()
             .map(|initiator| *initiator)
             .or(fallback);
+        if self.navigation.initial_blank
+            && let Some(source) = &mut initiator
+        {
+            source.new_window = true;
+        }
         if submission.method.eq_ignore_ascii_case("post") {
             self.begin_post_body(action, submission.content_type, submission.body, initiator);
         } else if !submission.method.eq_ignore_ascii_case("dialog") {
@@ -6145,7 +6183,7 @@ async fn fetch_protocol_interactive(
             }
             (http::blob_navigation_response(url, initiator)?, None)
         } else {
-            http::fetch_navigation_response(
+            let Some(response) = http::fetch_navigation_response(
                 url,
                 post_body,
                 initiator,
@@ -6157,6 +6195,10 @@ async fn fetch_protocol_interactive(
                 popup_sandbox,
             )
             .await?
+            else {
+                return Ok(InteractiveFetch::FilteredWindow);
+            };
+            response
         };
         // Network responses were checked before each redirect. Check
         // locally generated responses too, before admitting any scripts.
@@ -6287,6 +6329,7 @@ async fn fetch_protocol_interactive(
 
 fn interactive_fetch_event(generation: u64, result: Result<InteractiveFetch, String>) -> CoreEvent {
     match result {
+        Ok(InteractiveFetch::FilteredWindow) => CoreEvent::FilteredWindow { generation },
         Ok(InteractiveFetch::Document(document)) => CoreEvent::FetchFinished {
             generation,
             result: Ok(document),
@@ -12526,6 +12569,42 @@ mod tests {
         assert!(
             matches!(&page.document, FetchedDocument::Internal(source) if source == b"# status")
         );
+    }
+
+    #[tokio::test]
+    async fn filtered_window_retires_only_the_matching_opening() {
+        let mut browser = BrowserController::new(
+            tokio::runtime::Handle::current(),
+            || {},
+            CssSize::new(800., 600.),
+        );
+        let pending = |generation| PendingNavigation {
+            generation,
+            target: Link::Http(url::Url::parse("https://publisher.test/story").unwrap()),
+            fallback_http: false,
+            intent: NavigationIntent::New,
+        };
+        browser.generation = 2;
+        browser.pending = Some(pending(2));
+        assert!(!browser.finish_filtered_window(1));
+        assert!(browser.pending.is_some() && !browser.take_close_request());
+        assert!(browser.finish_filtered_window(2));
+        assert!(browser.pending.is_none() && browser.take_close_request());
+        assert!(!browser.finish_filtered_window(2));
+        assert!(!browser.take_close_request());
+
+        // A committed document must survive even a matching failure.
+        browser.generation = 3;
+        browser.pending = Some(pending(3));
+        let url = url::Url::parse("about:blank").unwrap();
+        assert!(browser.finish_fetch(
+            3,
+            Ok(FetchedDocument::Http(Box::new(http::blank_response(&url))))
+        ));
+        browser.generation = 4;
+        browser.pending = Some(pending(4));
+        assert!(browser.finish_filtered_window(4));
+        assert!(!browser.take_close_request());
     }
 
     #[test]

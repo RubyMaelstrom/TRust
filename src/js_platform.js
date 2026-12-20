@@ -25000,7 +25000,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (newTab && newTraversablesSupported) {
             if (parsed[1] === "blob:" && blobURLAPI) blobURLAPI.hold(url);
             newTraversableRequests.push([url, hyperlinkReferrerPolicy(anchor),
-                trust.resourceClientContext(nodeIds.get(anchor)), "", true, !!newTab.foreground, -1, -1]);
+                trust.resourceClientContext(nodeIds.get(anchor)), "", true, !!newTab.foreground, -1, -1, "user"]);
             return null;
         }
         let destination;

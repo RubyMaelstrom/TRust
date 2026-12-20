@@ -443,6 +443,7 @@ async fn activated_hyperlinks_with_new_targets_request_new_traversables() {
     let requests: Vec<_> = opened(&events)
         .into_iter()
         .map(|request| {
+            assert!(request.initiator.as_ref().unwrap().new_window);
             (
                 request.url.as_str(),
                 request.name.as_str(),
@@ -1612,6 +1613,7 @@ async fn the_users_new_tab_preference_opens_any_hyperlink_without_an_opener() {
     let requests: Vec<_> = opened(&events)
         .into_iter()
         .map(|request| {
+            assert!(!request.initiator.as_ref().unwrap().new_window);
             (
                 request.url.as_str(),
                 request.name.as_str(),
