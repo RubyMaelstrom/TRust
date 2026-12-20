@@ -38,6 +38,27 @@ pub fn render_paint_with_picker(
     elapsed_seconds: f32,
     picker: Option<&mut super::picker::Dialog>,
 ) -> Result<OwnedRgbaFrame, String> {
+    render_interactive_paint(
+        page,
+        viewport,
+        store,
+        elapsed_seconds,
+        picker,
+        &Default::default(),
+    )
+}
+
+/// Capture the visible viewport. A fixed layer stays at its own screen
+/// position while the document and independent scrollports move below it.
+/// CSSOM View #dom-window-scrolly, CSS Position 3 #fixed-pos.
+pub fn render_interactive_paint(
+    page: &super::PagePaint,
+    viewport: CssSize,
+    store: ImageStore,
+    elapsed_seconds: f32,
+    picker: Option<&mut super::picker::Dialog>,
+    interaction: &crate::core::InteractionState,
+) -> Result<OwnedRgbaFrame, String> {
     for request in page
         .image_requests
         .iter()
@@ -49,22 +70,20 @@ pub fn render_paint_with_picker(
             store.insert(request.handle, image);
         }
     }
-    let physical = PhysicalSize::new(
-        viewport.width.ceil().max(1.) as u32,
-        viewport.height.ceil().max(1.) as u32,
+    let mut scene = super::compose_chromeless(
+        page,
+        viewport,
+        store,
+        interaction.scroll,
+        &interaction.nested_scroll,
+        elapsed_seconds,
     );
-    let mut scene = Scene {
-        viewport: ViewportMetrics::from_physical(physical, ScaleFactor::default()),
-        primitives: Vec::new(),
-        controls: Vec::new(),
-        content_viewport: super::CssRect::new(0., 0., viewport.width, viewport.height),
-        image_store: store,
-        canvas_images: Default::default(),
-        page_scroll_containers: Vec::new(),
-        page_size: CssSize::default(),
-    };
-    scene.append_page_at(page, CssPoint::default(), elapsed_seconds);
-    scene.append_browser_media(page, CssPoint::default(), 0.);
+    scene.append_browser_media_with_scroll_offsets(
+        page,
+        interaction.scroll,
+        0.,
+        &interaction.nested_scroll,
+    );
     if let Some(picker) = picker {
         picker.paint(&mut scene);
     }
@@ -936,6 +955,59 @@ mod tests {
             );
         }
         assert!(red_pixels > 0, "transformed descendant was over-clipped");
+    }
+
+    #[test]
+    fn interactive_snapshot_and_clicks_share_document_and_nested_offsets() {
+        let dom = crate::dom::Dom::parse_document(
+            r#"
+            <!doctype html><style>
+            body{margin:0;height:400px;background:black}
+            #s{position:absolute;top:130px;left:0;width:50px;height:48px;overflow:auto}
+            #s div{height:48px;background:red} #s #next{background:lime}
+            aside{position:fixed;top:0;left:60px;width:20px;height:18px;background:blue}
+            </style><div id=s><div></div><div id=next></div></div><aside></aside>"#,
+        );
+        let base = Url::parse("https://example.test/").unwrap();
+        let viewport = CssSize::new(80., 64.);
+        let layout = crate::layout2::lay_out_graphical(
+            &dom,
+            &base,
+            Viewport::new(80., 64.),
+            &[],
+            &ControlMap::new(),
+            &ImageSizes::new(),
+        );
+        let page = &layout.paint;
+        let container = page
+            .scroll_containers
+            .iter()
+            .find(|c| c.node == dom.get_by_id("s").unwrap())
+            .unwrap();
+        let state = crate::core::InteractionState {
+            scroll: CssPoint::new(0., 130.),
+            nested_scroll: [(
+                container.actor.unwrap_or(container.node),
+                CssPoint::new(0., 48.),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let scene = crate::render::chromeless_interactive_scene(page, viewport, &state);
+        let next = dom.get_by_id("next").unwrap();
+        assert!(
+            scene
+                .page_element_hits_at(CssPoint::new(10., 10.))
+                .iter()
+                .any(|hit| hit.node == next)
+        );
+        let frame =
+            render_interactive_paint(page, viewport, ImageStore::default(), 0., None, &state)
+                .unwrap();
+        let pixel = |x: usize, y: usize| &frame.pixels[(y * 80 + x) * 4..(y * 80 + x + 1) * 4];
+        assert_eq!(pixel(10, 10), [0, 255, 0, 255]);
+        assert_eq!(pixel(66, 10), [0, 0, 255, 255]);
+        assert_eq!(pixel(10, 56), [0, 0, 0, 255]);
     }
 
     #[test]

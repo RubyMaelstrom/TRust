@@ -4226,6 +4226,42 @@ pub fn page_activation_hit_at(
 /// Compose the same page coordinates used for rendered layout, without a
 /// native window or browser chrome.
 pub fn chromeless_scene(page: &PagePaint, viewport: CssSize, scroll: CssPoint) -> Scene {
+    compose_chromeless(
+        page,
+        viewport,
+        ImageStore::default(),
+        scroll,
+        &HashMap::new(),
+        0.,
+    )
+}
+
+/// Compose the controller's current viewport. Native input and a snapshot
+/// must apply the same scroll properties, including actor-only scroll updates
+/// delivered without a new display list (CSSOM View §5).
+pub fn chromeless_interactive_scene(
+    page: &PagePaint,
+    viewport: CssSize,
+    interaction: &crate::core::InteractionState,
+) -> Scene {
+    compose_chromeless(
+        page,
+        viewport,
+        ImageStore::default(),
+        interaction.scroll,
+        &interaction.nested_scroll,
+        0.,
+    )
+}
+
+fn compose_chromeless(
+    page: &PagePaint,
+    viewport: CssSize,
+    store: ImageStore,
+    scroll: CssPoint,
+    offsets: &HashMap<usize, CssPoint>,
+    elapsed_seconds: f32,
+) -> Scene {
     let physical = PhysicalSize::new(
         viewport.width.ceil().max(1.0) as u32,
         viewport.height.ceil().max(1.0) as u32,
@@ -4236,12 +4272,12 @@ pub fn chromeless_scene(page: &PagePaint, viewport: CssSize, scroll: CssPoint) -
         primitives: Vec::new(),
         controls: Vec::new(),
         content_viewport: CssRect::new(0.0, 0.0, viewport.width, viewport.height),
-        image_store: ImageStore::default(),
+        image_store: store,
         canvas_images: Default::default(),
         page_scroll_containers: Vec::new(),
         page_size: CssSize::default(),
     };
-    scene.append_page(page, scroll);
+    scene.append_page_with_scroll_offsets(page, scroll, elapsed_seconds, offsets);
     scene
 }
 

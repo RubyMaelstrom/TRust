@@ -577,10 +577,10 @@ fn replay_click(
         .current_page()
         .and_then(BrowserPage::rendered_page)
         .map(|rendered| {
-            trust::render::chromeless_scene(
+            trust::render::chromeless_interactive_scene(
                 &rendered.layout.paint,
                 viewport,
-                controller.interaction().scroll,
+                controller.interaction(),
             )
         });
     let hit = scene.as_ref().and_then(|scene| scene.page_hit_at(point));
@@ -729,10 +729,10 @@ async fn replay_drag(
             .current_page()
             .and_then(BrowserPage::rendered_page)
             .map(|page| {
-                trust::render::chromeless_scene(
+                trust::render::chromeless_interactive_scene(
                     &page.layout.paint,
                     viewport,
-                    c.interaction().scroll,
+                    c.interaction(),
                 )
             });
         let node = scene
@@ -1147,12 +1147,13 @@ async fn navigate_and_settle(
             .paint
             .timeline_seconds()
             .unwrap_or_else(|| origin.elapsed().as_secs_f32());
-        let frame = trust::render::headless::render_paint_with_picker(
+        let frame = trust::render::headless::render_interactive_paint(
             &layout.paint,
             CssSize::new(options.width, options.height),
             store,
             timeline,
             dialog.as_mut(),
+            controller.interaction(),
         )?;
         trust::render::headless::write_png(&frame, path)?;
         eprintln!("[snapshot] display list with {loaded} image(s) loaded, {failed} failed");
@@ -1176,14 +1177,26 @@ async fn navigate_and_settle(
 fn snapshot_image_sources(
     rendered: &trust::http::RenderedPage,
     viewport_height: f32,
+    scroll_y: f32,
     live: bool,
     settled: impl Fn(&str) -> bool,
 ) -> Vec<String> {
-    let near = viewport_height * 2.0;
-    let mut sources: Vec<String> = Vec::new();
+    // Match the translated viewport used for painting. Bound the
+    // look-ahead on both sides so a jump down a long page never waits
+    // for skipped lazy resources. Prefer the viewport at the batch limit.
+    let near_top = scroll_y - viewport_height;
+    let near_bottom = scroll_y + viewport_height * 2.;
+    let mut seen = HashSet::new();
+    let mut sources = Vec::new();
     for source in rendered
-        .eager_image_urls
+        .deferred_images
         .iter()
+        .filter(|image| {
+            image.fixed
+                || (image.rect.y < near_bottom && image.rect.y + image.rect.height >= near_top)
+        })
+        .map(|image| &image.source)
+        .chain(&rendered.eager_image_urls)
         .chain(
             rendered
                 .layout
@@ -1193,16 +1206,12 @@ fn snapshot_image_sources(
                 .filter(|request| !live || !rendered.lazy_image_handles.contains(&request.handle))
                 .map(|request| &request.source),
         )
-        .chain(
-            rendered
-                .deferred_images
-                .iter()
-                .filter(|image| image.fixed || image.rect.y < near)
-                .map(|image| &image.source),
-        )
     {
-        if !settled(source) && !sources.contains(source) && sources.len() < SNAPSHOT_IMAGE_LIMIT {
+        if !settled(source) && seen.insert(source.as_str()) {
             sources.push(source.clone());
+            if sources.len() == SNAPSHOT_IMAGE_LIMIT {
+                break;
+            }
         }
     }
     sources
@@ -1240,6 +1249,7 @@ async fn snapshot_with_images(
         let sources = snapshot_image_sources(
             rendered,
             options.height,
+            controller.interaction().scroll.y,
             controller.page_is_live(),
             |source| decoded.contains_key(source) || failed.contains(source),
         );
@@ -2362,7 +2372,7 @@ mod tests {
         )
         .unwrap();
         let names = |live| {
-            let mut names: Vec<_> = snapshot_image_sources(&rendered, 600.0, live, |_| false)
+            let mut names: Vec<_> = snapshot_image_sources(&rendered, 600.0, 0., live, |_| false)
                 .into_iter()
                 .map(|source| source.rsplit('/').next().unwrap().to_string())
                 .collect();
@@ -2374,7 +2384,10 @@ mod tests {
             names(false),
             ["eager.png", "far-css.png", "far.png", "near.png"]
         );
-        let settled = snapshot_image_sources(&rendered, 600.0, true, |source| {
+        let scrolled = snapshot_image_sources(&rendered, 600., 5000., true, |_| false);
+        assert!(scrolled.iter().any(|s| s.ends_with("far.png")));
+        assert!(!scrolled.iter().any(|s| s.ends_with("near.png")));
+        let settled = snapshot_image_sources(&rendered, 600.0, 0., true, |source| {
             source.ends_with("eager.png")
         });
         assert!(!settled.iter().any(|source| source.ends_with("eager.png")));
