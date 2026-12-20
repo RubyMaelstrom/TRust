@@ -50,6 +50,7 @@ struct Context {
     root: NodeId,
     viewport_source: Option<NodeId>,
     track_content_visibility: bool,
+    viewport: super::value::Vp,
 }
 
 #[derive(Clone, Debug)]
@@ -177,6 +178,7 @@ pub(super) struct ScrollTree {
     stickies: Vec<StickyLink>,
     nodes: FxHashMap<NodeId, NodeSpaces>,
     auto_clip_edges: Vec<(NodeId, CssRect)>,
+    shape_clips: FxHashMap<NodeId, (crate::render::PaintShape, Affine2d)>,
 }
 
 #[derive(Clone, Debug)]
@@ -218,6 +220,7 @@ impl ScrollTree {
             root: document_root,
             viewport_source: viewport_overflow_source_for(dom, document_root),
             track_content_visibility: dom.may_have_auto_content_visibility(),
+            viewport: vp,
         };
         tree.walk(dom, root, context, &constraints);
         for fragment in fixed {
@@ -343,6 +346,19 @@ impl ScrollTree {
         if is_box && fragment.node != NO_NODE {
             self.nodes
                 .insert(fragment.node, NodeSpaces { border, content });
+            if fragment.paint.has_clip_path
+                && let Some(value) = dom.computed_value_resolved(fragment.node, "clip-path")
+                && let Some(shape) = super::clip_path::ClipPath::for_fragment(
+                    dom,
+                    fragment.node,
+                    &value,
+                    fragment,
+                    context.viewport,
+                    dom.doc_url(),
+                )
+            {
+                self.shape_clips.insert(fragment.node, (shape, transform));
+            }
             if context.track_content_visibility && dom.auto_content_visibility(fragment.node) {
                 // CSS Containment 2 #relevant-to-the-user uses the
                 // paint containment box's overflow clip edge.
@@ -624,7 +640,38 @@ impl ScrollTree {
             }
         }
         if let Some(polygon) = polygon {
-            return overlap(polygon.bounds()?, target_bounds);
+            rect = overlap(polygon.bounds()?, target_bounds)?;
+        }
+        if !self.shape_clips.is_empty() {
+            // Intersection Observer #calculate-intersection-rect-algo
+            // applies each containing block's clip-path independently
+            // of overflow. A scroll margin cannot expand that path.
+            let mut cursor = target;
+            for _ in 0..self.nodes.len() {
+                let Some(space) = self.nodes.get(&cursor) else {
+                    break;
+                };
+                let ancestor = space.border.containing_block;
+                if ancestor == cursor || ancestor == NO_NODE || root == Some(ancestor) {
+                    break;
+                }
+                cursor = ancestor;
+                let Some((shape, transform)) = self.shape_clips.get(&ancestor) else {
+                    continue;
+                };
+                let placement = self.offset_at(dom, ancestor, scroll);
+                let window = if self.viewport_fixed(ancestor) {
+                    CssPoint::default()
+                } else {
+                    scroll
+                };
+                let matrix = Affine2d::translate(
+                    placement.x - origin.x - window.x,
+                    placement.y - origin.y - window.y,
+                )
+                .then(*transform);
+                rect = crate::render::observer_clip_bounds(shape, matrix, rect)?;
+            }
         }
         Some(rect)
     }
@@ -738,6 +785,13 @@ impl ScrollTree {
             + self.stickies.capacity() * std::mem::size_of::<StickyLink>()
             + self.nodes.capacity() * std::mem::size_of::<(NodeId, NodeSpaces)>()
             + self.auto_clip_edges.capacity() * std::mem::size_of::<(NodeId, CssRect)>()
+            + self.shape_clips.capacity()
+                * std::mem::size_of::<(NodeId, (crate::render::PaintShape, Affine2d))>()
+            + self
+                .shape_clips
+                .values()
+                .map(|(shape, _)| shape.retained_bytes())
+                .sum::<usize>()
     }
 }
 

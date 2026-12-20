@@ -1622,21 +1622,20 @@ fn build_sc(fragment: &Frag, builder: &mut Builder<'_>) {
     // CSS Masking 1 §5: clip the complete stacking context, including its
     // own background, scrolling contents, and hit regions. Keep zero-area
     // clips active; they are how closed drawers suppress all their paint.
-    let shape_clip = PaintStyle::of(fragment)
-        .and_then(|style| {
-            style.value(builder.dom, "clip-path").and_then(|value| {
-                super::clip_path::ClipPath::parse(
-                    &value,
-                    Units::used(builder.dom, style.node()),
-                    super::value::Vp {
-                        w: builder.viewport_w,
-                        h: builder.viewport_h,
-                    },
-                )
-                .and_then(|clip| clip.resolve(builder.dom, style.node(), Some(builder.base)))
-            })
-        })
-        .and_then(|inset| inset.shape_for(fragment));
+    let shape_clip = PaintStyle::of(fragment).and_then(|style| {
+        let value = style.value(builder.dom, "clip-path")?;
+        super::clip_path::ClipPath::for_fragment(
+            builder.dom,
+            style.node(),
+            &value,
+            fragment,
+            super::value::Vp {
+                w: builder.viewport_w,
+                h: builder.viewport_h,
+            },
+            Some(builder.base),
+        )
+    });
     if let Some(shape) = &shape_clip {
         builder
             .commands

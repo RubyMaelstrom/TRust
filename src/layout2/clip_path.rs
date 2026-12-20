@@ -388,6 +388,22 @@ impl ClipPath {
         Some(self)
     }
 
+    /// The actual clip used by graphical painting and observation of
+    /// clipped descendants. Resolve the reference box only once the
+    /// fragment's border, padding and used dimensions are known.
+    pub(super) fn for_fragment(
+        dom: &crate::dom::Dom,
+        node: crate::dom::NodeId,
+        value: &str,
+        fragment: &super::flow::Frag,
+        vp: Vp,
+        base: Option<&url::Url>,
+    ) -> Option<PaintShape> {
+        Self::parse(value, Units::used(dom, node), vp)?
+            .resolve(dom, node, base)?
+            .shape_for(fragment)
+    }
+
     pub(super) fn shape_for(&self, fragment: &super::flow::Frag) -> Option<PaintShape> {
         let border_box = CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h);
         let [t, r, b, l] = fragment.border;

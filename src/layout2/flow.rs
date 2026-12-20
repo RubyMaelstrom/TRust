@@ -268,6 +268,7 @@ pub(crate) struct PaintFlags {
     /// Forms a stacking context, painted atomically at level
     /// `z.unwrap_or(0)`.
     pub sc: bool,
+    pub has_clip_path: bool,
     pub z: Option<i32>,
     /// Exact group opacity retained from the typed box snapshot.
     pub opacity: f32,
@@ -316,6 +317,7 @@ impl Default for PaintFlags {
             skips_contents: false,
             positioned: false,
             sc: false,
+            has_clip_path: false,
             z: None,
             opacity: 1.0,
             filters: Default::default(),
@@ -353,6 +355,7 @@ pub(super) fn paint_flags(s: &BoxStyle, item: bool) -> PaintFlags {
         skips_contents: s.skips_contents,
         positioned: s.position.positioned(),
         sc: s.stacking_context(item),
+        has_clip_path: s.has_clip_path,
         z: s.z_index,
         opacity: s.opacity,
         filters: s.filters.clone(),

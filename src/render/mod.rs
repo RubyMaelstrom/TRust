@@ -23,6 +23,8 @@ pub mod filter_graph;
 mod frame_images;
 pub mod headless;
 mod hit_index;
+mod observer_clip;
+pub(crate) use observer_clip::observer_clip_bounds;
 pub(crate) mod matrix3d;
 pub(crate) mod media_controls;
 pub mod picker;
@@ -292,78 +294,57 @@ fn path_bounds(elements: &[PathElement]) -> Option<CssRect> {
     }))
 }
 
-/// The winding number of `elements` around `point`, flattening curves and
-/// closing every subpath (a fill closes open subpaths implicitly).
+/// SVG 2 #FillRuleProperty and CSS Masking 1 #clipping-paths. Split
+/// curves at their extrema for ray crossings. A two-element borrowed
+/// path lets kurbo evaluate each segment without an allocation. Close
+/// all open subpaths for filling, including the last.
 fn path_winding(elements: &[PathElement], point: CssPoint) -> i32 {
+    use ::vello_cpu::kurbo::{PathEl, Point, Shape};
+    let position = |p: CssPoint| Point::new(f64::from(p.x), f64::from(p.y));
+    let sample = position(point);
     let mut winding = 0;
-    let mut edge = |a: CssPoint, b: CssPoint| {
-        let side = (b.x - a.x) * (point.y - a.y) - (point.x - a.x) * (b.y - a.y);
-        if a.y <= point.y && b.y > point.y && side > 0.0 {
-            winding += 1;
-        } else if a.y > point.y && b.y <= point.y && side < 0.0 {
-            winding -= 1;
-        }
-    };
     let mut start = None;
-    let mut current = CssPoint::new(0.0, 0.0);
-    const STEPS: usize = 16;
+    let mut current = Point::ZERO;
+    let mut edge = |a, b| {
+        winding += [PathEl::MoveTo(a), b].as_slice().winding(sample);
+    };
     for element in elements {
         match *element {
             PathElement::MoveTo(p) => {
+                let p = position(p);
                 if let Some(first) = start.replace(p) {
-                    edge(current, first);
+                    edge(current, PathEl::LineTo(first));
                 }
                 current = p;
             }
             PathElement::LineTo(p) => {
                 start.get_or_insert(current);
-                edge(current, p);
+                let p = position(p);
+                edge(current, PathEl::LineTo(p));
                 current = p;
             }
-            PathElement::QuadTo(c, p) => {
+            PathElement::QuadTo(a, p) => {
                 start.get_or_insert(current);
-                let p0 = current;
-                for step in 1..=STEPS {
-                    let t = step as f32 / STEPS as f32;
-                    let u = 1.0 - t;
-                    let next = CssPoint::new(
-                        u * u * p0.x + 2.0 * u * t * c.x + t * t * p.x,
-                        u * u * p0.y + 2.0 * u * t * c.y + t * t * p.y,
-                    );
-                    edge(current, next);
-                    current = next;
-                }
+                let p = position(p);
+                edge(current, PathEl::QuadTo(position(a), p));
+                current = p;
             }
-            PathElement::CurveTo(c1, c2, p) => {
+            PathElement::CurveTo(a, b, p) => {
                 start.get_or_insert(current);
-                let p0 = current;
-                for step in 1..=STEPS {
-                    let t = step as f32 / STEPS as f32;
-                    let u = 1.0 - t;
-                    let next = CssPoint::new(
-                        u * u * u * p0.x
-                            + 3.0 * u * u * t * c1.x
-                            + 3.0 * u * t * t * c2.x
-                            + t * t * t * p.x,
-                        u * u * u * p0.y
-                            + 3.0 * u * u * t * c1.y
-                            + 3.0 * u * t * t * c2.y
-                            + t * t * t * p.y,
-                    );
-                    edge(current, next);
-                    current = next;
-                }
+                let p = position(p);
+                edge(current, PathEl::CurveTo(position(a), position(b), p));
+                current = p;
             }
             PathElement::Close => {
                 if let Some(first) = start.take() {
-                    edge(current, first);
+                    edge(current, PathEl::LineTo(first));
                     current = first;
                 }
             }
         }
     }
     if let Some(first) = start {
-        edge(current, first);
+        edge(current, PathEl::LineTo(first));
     }
     winding
 }
@@ -867,7 +848,7 @@ impl PagePaint {
 }
 
 impl PaintShape {
-    fn retained_bytes(&self) -> usize {
+    pub(crate) fn retained_bytes(&self) -> usize {
         match self {
             PaintShape::Polygon { points, .. } => {
                 points.capacity() * std::mem::size_of::<CssPoint>()
@@ -4818,24 +4799,7 @@ fn shape_contains(shape: &PaintShape, point: CssPoint) -> bool {
             }
             true
         }
-        PaintShape::Path(elements) => {
-            let mut min_x = f32::INFINITY;
-            let mut max_x = f32::NEG_INFINITY;
-            let mut min_y = f32::INFINITY;
-            let mut max_y = f32::NEG_INFINITY;
-            for point in elements.iter().flat_map(|element| match element {
-                PathElement::MoveTo(a) | PathElement::LineTo(a) => vec![*a],
-                PathElement::QuadTo(a, b) => vec![*a, *b],
-                PathElement::CurveTo(a, b, c) => vec![*a, *b, *c],
-                PathElement::Close => Vec::new(),
-            }) {
-                min_x = min_x.min(point.x);
-                max_x = max_x.max(point.x);
-                min_y = min_y.min(point.y);
-                max_y = max_y.max(point.y);
-            }
-            CssRect::new(min_x, min_y, max_x - min_x, max_y - min_y).contains(point)
-        }
+        PaintShape::Path(elements) => path_winding(elements, point) != 0,
         PaintShape::Geometry(geometry) => geometry.contains(point),
     }
 }
@@ -8703,6 +8667,23 @@ mod tests {
             scene.control_at(CssPoint::new(783.0, (start + end) / 2.0)),
             Some(ControlId::VerticalRail)
         );
+    }
+
+    #[test]
+    fn path_clip_hit_testing_closes_curved_subpaths_and_checks_the_actual_outline() {
+        let point = CssPoint::new;
+        let shape = PaintShape::Path(vec![
+            PathElement::MoveTo(point(0., 0.)),
+            PathElement::QuadTo(point(50., 100.), point(100., 0.)),
+            PathElement::MoveTo(point(200., 0.)),
+            PathElement::CurveTo(point(200., 100.), point(300., 100.), point(300., 0.)),
+        ]);
+        assert!(shape_contains(&shape, point(50., 49.99)));
+        assert!(!shape_contains(&shape, point(50., 50.01)));
+        assert!(!shape_contains(&shape, point(1., 25.)));
+        assert!(!shape_contains(&shape, point(150., 1.)));
+        assert!(shape_contains(&shape, point(250., 74.99)));
+        assert!(!shape_contains(&shape, point(250., 75.01)));
     }
 
     #[test]

@@ -84001,6 +84001,34 @@ mod tests {
     }
 
     #[test]
+    fn intersection_observer_clip_path_restricts_dilated_scrollports_and_curved_edges() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+          document.body.innerHTML='<div id=p style="position:absolute;top:20px;left:20px;width:100px;height:100px;overflow:hidden;clip-path:inset(10%)">'+
+            '<div style="height:100px"></div><div id=t style="width:50px;height:50px"></div></div>';
+          const t=document.getElementById("t"),parentBox=t.parentElement,log=[];
+          const sample=()=>{
+             const o=new IntersectionObserver(()=>{},{scrollMargin:"20px"});
+             o.observe(t);__trust.updateIntersections();
+             const e=o.takeRecords()[0];o.disconnect();
+             log.push([e.intersectionRect.width.toFixed(1),e.intersectionRect.height.toFixed(1)].join("/"));
+          };
+          sample();
+          parentBox.style.overflow="visible";
+          t.style.cssText="position:absolute;top:0;left:0;width:10px;height:10px";
+          parentBox.style.clipPath="circle(50px at 50px 50px)"; sample();
+          t.style.width="100px";sample();
+          parentBox.style.clipPath="inset(2px 10px)";sample();
+          parentBox.style.clipPath="none";sample();
+          return log.join("|");
+        })()"#,
+        );
+        assert_eq!(result, "0.0/0.0|0.0/0.0|60.0/10.0|80.0/8.0|100.0/10.0");
+    }
+
+    #[test]
     fn intersection_observer_document_root_uses_the_owning_scroll_and_viewport() {
         let mut engine = platform_engine_with_body();
         let actual = string_value(

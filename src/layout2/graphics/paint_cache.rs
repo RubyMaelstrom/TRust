@@ -1289,6 +1289,7 @@ fn paint_flags_eq(a: &super::super::flow::PaintFlags, b: &super::super::flow::Pa
         skips_contents,
         positioned,
         sc,
+        has_clip_path,
         z,
         opacity,
         filters,
@@ -1312,6 +1313,7 @@ fn paint_flags_eq(a: &super::super::flow::PaintFlags, b: &super::super::flow::Pa
         && *skips_contents == b.skips_contents
         && *positioned == b.positioned
         && *sc == b.sc
+        && *has_clip_path == b.has_clip_path
         && *z == b.z
         && opacity.to_bits() == b.opacity.to_bits()
         && arc_eq(filters, &b.filters)
@@ -1994,6 +1996,7 @@ mod tests {
         vary!(paint.skips_contents = true);
         vary!(paint.positioned = true);
         vary!(paint.sc = true);
+        vary!(paint.has_clip_path = true);
         vary!(paint.z = Some(1));
         vary!(paint.opacity = 0.5);
         vary!(paint.backdrop = true);
