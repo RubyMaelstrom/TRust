@@ -39653,6 +39653,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         listAppend(state.queuedEntries, entry);
         return 1;
     }
+    // A registration can become due while an animation-frame callback
+    // is running. Complete this step even if no new paint was requested.
+    // Skip geometry entirely for a clean frame with nothing due.
+    trust.completeCleanIntersections = function (localOnly = false) {
+        if (!localOnly && childWindowTrusts.size)
+            return updateDocumentObservers("completeCleanIntersections");
+        if (ioInitialUpdatePending || lazyLoadUpdatePending ||
+            (ioCheckAt !== null && currentTime() >= ioCheckAt))
+            return trust.updateIntersections(true);
+        return 0;
+    };
     trust.updateIntersections = function (localOnly = false) {
         if (!localOnly) return updateDocumentObservers("updateIntersections");
         ioInitialUpdatePending = false;

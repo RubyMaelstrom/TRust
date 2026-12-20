@@ -12147,8 +12147,8 @@ mod desktop {
         let mut render_handled = false;
         // CSS Animations 1 #animations: a frame that only changed paint-only
         // animation-origin values repaints the retained fragments
-        // (`layout2::repaint_graphical`); forms, resources, accessibility and
-        // observer state cannot have changed without a DOM mutation.
+        // (`layout2::repaint_graphical`). Paint effects can still change
+        // an intersection's visibility without a DOM mutation.
         if render_now
             && page.render_pending
             && animation_frame
@@ -12208,6 +12208,11 @@ mod desktop {
         }
         if render_handled {
             page.render_pending = false;
+            let _ = trust_number(page, "updateIntersections");
+        } else if render_now && !page.render_pending {
+            // HTML #update-the-rendering: the intersection step follows
+            // animation callbacks even on a frame with no layout damage.
+            let _ = trust_number(page, "completeCleanIntersections");
         }
         if render_now && page.render_pending && !render_handled {
             if let Some(trace) = page.task_trace.as_mut() {
@@ -20637,6 +20642,58 @@ mod desktop {
             assert_eq!(submission.action, "https://example.com/verify");
             assert_eq!(submission.method, "get");
             assert_eq!(submission.body, b"solution=42&token=abc");
+        }
+
+        #[test]
+        fn intersection_observer_delay_expires_on_an_undamaged_frame() {
+            let html = r#"<!doctype html><div id=marker style="position:absolute;top:0;width:20px;height:20px"></div>
+              <script>
+                const observer=new IntersectionObserver(()=>{}, {delay:10000});
+                observer.observe(document.querySelector('div'));
+              </script>"#;
+            let interrupt = Arc::new(trust_js::RuntimeInterrupt::default());
+            let (host_tx, mut host_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut page = load_page(
+                html,
+                PageEnv::bare(DEFAULT_URL),
+                host_tx,
+                &mut host_rx,
+                interrupt,
+            )
+            .unwrap_or_else(|outcome| panic!("fixture load failed: {outcome:?}"));
+            let (_, rendered, _) = render_with_observers(&mut page);
+            page.last_render = Some(rendered);
+            let (events, _receiver) = tokio::sync::mpsc::channel(16);
+            let first=evaluate_task(&mut page,
+                "const first=observer.takeRecords()[0];marker.style.top='-100px';first.isIntersecting",
+                "move observed marker").expect("initial observation");
+            assert!(first.truthy());
+            checkpoint(&mut page, "style change");
+            assert!(finish_task_maybe_render(
+                &mut page, &events, false, true, false
+            ));
+            let queued = evaluate_task(
+                &mut page,
+                "requestAnimationFrame(()=>{});observer.takeRecords().length",
+                "await delay",
+            )
+            .expect("pending observation");
+            assert_eq!(queued.as_num_opt(), Some(0.));
+            assert!(!page.render_pending);
+            let now = trust_number(&mut page, "now").unwrap();
+            run_frame_callbacks(&mut page, now + 10010., "clean rendering opportunity");
+            checkpoint(&mut page, "clean frame");
+            assert!(finish_task_maybe_render(
+                &mut page, &events, false, true, false
+            ));
+            let ready = evaluate_task(
+                &mut page,
+                "observer.takeRecords().map(e=>e.isIntersecting).join()",
+                "record after clean frame",
+            )
+            .expect("deferred intersection");
+            assert_eq!(test_value_string(&mut page.engine, &ready), "false");
+            assert!(page.outcome.errors.is_empty(), "{:?}", page.outcome.errors);
         }
 
         #[test]
