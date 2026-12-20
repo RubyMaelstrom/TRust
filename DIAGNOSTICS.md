@@ -1172,9 +1172,15 @@ crashtests are not run. Only testharness.js tests are supported.
 The browser checks page requests and redirect destinations against the local
 EasyList and EasyPrivacy snapshots and built-in rules. A blocked request fails
 before service worker interception, cache lookup, preflight or transfer.
-Explicit popup rules apply when a page asks for a new window. Blocking the
-window preserves the gesture for another action. Direct navigation and
-named windows that already exist are unaffected. A small user stylesheet hides
+Explicit popup rules apply when a page asks for a new window. Rejecting
+its URL before creation preserves the gesture for another action. TRust
+also checks the first address assigned to a new blank window and each
+redirect in its opening request. If a later check blocks that request,
+TRust asks the frontend to dismiss the empty window. The original gesture
+has already been used. User commands to open links in new tabs, direct
+address entry and later navigation in a loaded window remain available.
+
+A small user stylesheet hides
 matching ad containers on HTTP and HTTPS pages without changing the document.
 It matches classes, IDs, attribute conditions and their combinations on
 one element. It also handles rules for a direct child image of a matching
@@ -1216,6 +1222,7 @@ headless processes.
 python3 tools/check_content_filter.py --pairs 3
 python3 tools/check_content_filter.py --scripts --pairs 9
 python3 tools/check_content_filter.py --links --pairs 9
+python3 tools/check_content_filter.py --windows
 ```
 
 The printed time runs from the click to the program’s `playing` event.
@@ -1234,6 +1241,12 @@ that the surrounding text, a nested image and an ordinary link stay
 visible. A click replaces the sponsored items with regular content. No
 link is followed. The timer measures computed display reads for 3,000
 unrelated links on the same page, including the cost of JavaScript.
+
+The fourth command checks five paths to a sponsored destination. They
+include an initially blank window, both opener modes, chained redirects
+and a form POST that redirects to a GET. The address entered by the
+user and an ordinary article redirect must both succeed. Once the first
+navigation commits, later requests in the window use the usual policy.
 
 ### HTML functionality audit
 

@@ -7,6 +7,7 @@ No live ad service or user profile is involved.
 Each pair alternates which run has filtering enabled.
 Use --scripts to measure a chain of parser-blocking scripts.
 Use --links to check link and image rules alongside ordinary article links.
+Use --windows to check new-window destinations across redirects and assignments.
 """
 
 import argparse
@@ -138,6 +139,33 @@ get("reuse").onclick = () => {
 </script>"""
 
 
+# A direct visit and a popup can have the same URL. Only the latter uses
+# the new-window rules. Check both opener modes and a POST followed by GET.
+WINDOW_ADDRESS = "/offer?id=address&popunder=yes"
+WINDOW_PAGE = b"""<!doctype html><meta charset="utf-8">
+<title>Local window check</title>
+<style>body{margin:16px}button{width:160px;height:48px}</style>
+<button>Open windows</button><output></output>
+<form method="post" action="/post" target="_blank"><input name="story" value="1"></form>
+<script>
+document.querySelector("button").onclick=()=>{
+    const direct=open("/offer?id=direct&popunder=yes", "direct");
+    const redirect=open("/departure", "redirect");
+    open("/trip", "_blank", "noopener");
+    const blank=open("", "newborn");
+    if (blank) blank.location.href="/offer?id=assigned&popunder=yes";
+    const reader=open("/read", "reader");
+    document.querySelector("form").submit();
+    document.querySelector("output").textContent =
+        "Windows " + [!!direct, !!redirect, !!blank, !!reader].join();
+    setTimeout(() => {
+        document.querySelector("output").textContent +=
+            " Closed " + [redirect.closed, blank.closed, reader.closed].join();
+    }, 1600);
+};
+</script>"""
+
+
 class Page(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -180,6 +208,31 @@ class Page(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'")
         self.end_headers()
         self.wfile.write(data)
+
+
+class Windows(Page):
+    redirects = {
+        "/departure": "/via",
+        "/via": "/offer?id=redirect&popunder=yes",
+        "/trip": "/offer?id=noopener&popunder=yes",
+        "/read": "/article",
+        "/post": "/offer?id=post&popunder=yes",
+    }
+
+    def do_GET(self):
+        with self.server.lock:
+            self.server.seen[(self.command, self.path)] += 1
+        if self.path in self.redirects:
+            self.send_response(303 if self.command == "POST" else 302)
+            self.send_header("Location", self.redirects[self.path])
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+        else:
+            self.respond(WINDOW_PAGE if self.path == WINDOW_ADDRESS else b"<!doctype html>", "text/html")
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.do_GET()
 
 
 class Scripts(Page):
@@ -227,15 +280,18 @@ def visit(binary, enabled, handler):
             env["TRUST_CONTENT_BLOCKING"] = "off"
         args = [str(binary), "--focused", "--js-diagnostics", "--timeout", "20", "--settle", "0.45"]
         host = "127.0.0.1"
-        if handler in (Page, Links):
+        if handler in (Page, Links, Windows):
             env["TRUST_PAINT_VERIFY"] = "1"
             # EasyList exempts bare localhost and 127.0.0.1 from generic
             # hiding. A named loopback site exercises the ordinary policy.
             host = "player-check.localhost"
-            args.extend(["--click", "75,40", "--click-settle", "3" if handler is Page else "0.4"])
+            args.extend(["--click", "75,40", "--click-settle", "0.4" if handler is Links else "3"])
             if handler is Page:
                 args.extend(["--allow-autoplay", "--popup-limit", "1"])
-        args.append(f"http://{host}:{server.server_port}/")
+            elif handler is Windows:
+                args.extend(["--popup-limit", "8"])
+        path = WINDOW_ADDRESS if handler is Windows else "/"
+        args.append(f"http://{host}:{server.server_port}{path}")
         thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         try:
@@ -299,6 +355,24 @@ def run_links(binary, enabled):
     return elapsed
 
 
+def run_windows(binary, enabled):
+    proc, seen = visit(binary, enabled, Windows)
+    expected = Counter(("GET", path) for path in
+                       (WINDOW_ADDRESS, "/departure", "/via", "/trip", "/read", "/article"))
+    expected["POST", "/post"] += 1
+    ids = ("direct", "redirect", "noopener", "assigned", "post")
+    if not enabled:
+        expected.update(("GET", f"/offer?id={key}&popunder=yes") for key in ids)
+    direct = "false" if enabled else "true"
+    closed = "true,true,false" if enabled else "false,false,false"
+    if f"Windows {direct},true,true,true Closed {closed}" not in proc.stdout or seen != expected:
+        raise SystemExit(f"Window check failed with filtering={enabled}, requests={dict(seen)}\n"
+                         f"{proc.stdout}\n{proc.stderr}")
+    mode = "default" if enabled else "off"
+    print(f"{mode:>7}  {0 if enabled else len(ids)} ad destinations reached, "
+          "direct page and article opened", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/trust-headless")
@@ -306,10 +380,16 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--scripts", action="store_true", help="compare parser script time")
     group.add_argument("--links", action="store_true", help="check links and slot reuse")
+    group.add_argument("--windows", action="store_true", help="check window redirects and assignments")
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
     timings = {True: [], False: []}
+    if args.windows:
+        for index in range(args.pairs):
+            for enabled in ((False, True) if index % 2 else (True, False)):
+                run_windows(args.binary.resolve(), enabled)
+        return
     measure, label = run, "click to program playback"
     if args.scripts:
         measure, label = run_scripts, "script time"
