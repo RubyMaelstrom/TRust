@@ -10216,17 +10216,19 @@ impl App {
         if self.request_input_picker(form, field, false) {
             return;
         }
-        let Some((kind, name, value, live_node)) = self
+        let Some((kind, name, value, live_node, read_only)) = self
             .browser
             .as_ref()
             .and_then(|g| g.doc.forms.get(form))
             .and_then(|f| f.fields.get(field))
+            .filter(|f| !f.disabled)
             .map(|f| {
                 (
                     f.kind.clone(),
                     f.name.clone(),
                     f.editing_value().to_string(),
                     f.live_node,
+                    f.read_only,
                 )
             })
         else {
@@ -10236,6 +10238,10 @@ impl App {
             FieldKind::Range(_) => self.start_range_adjustment(form, field),
             FieldKind::Text | FieldKind::Number | FieldKind::Password | FieldKind::Textarea => {
                 self.dispatch_page_focus(live_node);
+                if read_only {
+                    self.status = String::from("This field is read-only.");
+                    return;
+                }
                 self.input = value;
                 self.cursor = self.input.chars().count();
                 self.select_anchor = None;
@@ -10270,7 +10276,9 @@ impl App {
                 }
                 if let Some(g) = &mut self.browser {
                     for (i, f) in g.doc.forms[form].fields.iter_mut().enumerate() {
-                        if f.kind == FieldKind::Radio && f.name == name {
+                        if f.kind == FieldKind::Radio
+                            && (i == field || !name.is_empty() && f.name == name)
+                        {
                             f.checked = i == field;
                         }
                     }
@@ -10312,12 +10320,7 @@ impl App {
                 if let Some(g) = &mut self.browser
                     && let Some(form) = g.doc.forms.get_mut(form)
                 {
-                    for field in &mut form.fields {
-                        field.value = field.default_value.clone();
-                        field.checked = field.default_checked;
-                        // The static reparse restores authored selectedness.
-                        field.select = None;
-                    }
+                    form.reset_static();
                 }
                 self.refresh_forms();
             }
@@ -19910,6 +19913,69 @@ mod tests {
         app.browser_follow_link(new);
         assert!(app.prompt.is_none());
         assert_eq!(app.mode, super::Mode::Session);
+    }
+
+    #[test]
+    fn static_form_reset_drops_files_drafts_and_user_state_only_for_its_owner() {
+        use crate::doc::FieldKind;
+        let html = br#"<form>
+            <input name=locked readonly value=locked>
+            <input name=disabled disabled type=checkbox>
+            <input type=radio><input type=radio>
+            <input name=pick type=radio value=lose checked>
+            <input name=pick type=radio value=win checked>
+            <select name=s multiple><option selected>A</option><option selected>B</option></select>
+            <input name=n type=number value=4><input name=file type=file>
+            <input type=reset>
+            </form><form><input name=a value=original></form>
+            <input name=outside value=original><input type=reset>"#;
+        let mut app = super::App::new(None, 23);
+        app.js_enabled = false;
+        app.last_inner = (60, 20);
+        let url = url::Url::parse("https://example.test/").unwrap();
+        app.navigate_to(crate::http::parse(
+            &url,
+            "text/html",
+            html,
+            60,
+            20,
+            &Default::default(),
+        ));
+        app.form_interact(0, 0);
+        assert_ne!(app.mode, super::Mode::Search);
+        app.form_interact(0, 1);
+        app.form_interact(0, 2);
+        app.form_interact(0, 3);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chosen.txt");
+        std::fs::write(&path, "data").unwrap();
+        {
+            let forms = &mut app.browser.as_mut().unwrap().doc.forms;
+            let fields = &mut forms[0].fields;
+            assert!(!fields[1].checked);
+            assert!(fields[2].checked && fields[3].checked);
+            fields[6].select.as_mut().unwrap().pick(1).unwrap();
+            fields[7].set_editing_value("-".into());
+            let FieldKind::File(file) = &mut fields[8].kind else {
+                panic!("file")
+            };
+            file.files
+                .push(crate::file_select::SelectedFile::from_path(&path, String::new()).unwrap());
+            assert!(forms[0].encode(None).contains("file=chosen.txt"));
+            forms[1].fields[0].set_editing_value("keep".into());
+            forms[2].fields[0].set_editing_value("outside".into());
+        }
+        app.form_interact(0, 9);
+        app.form_interact(2, 1);
+        let forms = &app.browser.as_ref().unwrap().doc.forms;
+        assert_eq!(
+            forms[0].encode(None),
+            "locked=locked&pick=win&s=A&s=B&n=4&file="
+        );
+        assert_eq!(forms[0].fields[7].editing_value(), "4");
+        assert!(forms[0].fields.iter().all(|field| !field.user_edited));
+        assert_eq!(forms[1].encode(None), "a=keep");
+        assert_eq!(forms[2].encode(None), "outside=outside");
     }
 
     #[test]

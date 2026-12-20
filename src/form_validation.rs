@@ -66,6 +66,11 @@ pub fn first_invalid_control(
 
 /// Give the arena control `node` the static model's state.
 fn apply_field_state(dom: &mut Dom, node: usize, field: &crate::doc::Field) {
+    // HTML #attr-fe-maxlength and #attr-fe-minlength require a user
+    // edit. Reconstructing an unchanged default must not create one.
+    if field.user_edited {
+        dom.set_user_edited(node, true);
+    }
     match &field.kind {
         FieldKind::Checkbox | FieldKind::Radio => {
             dom.set_checkedness(node, field.checked, Some(true));
@@ -164,6 +169,27 @@ fn validation_message(dom: &Dom, node: usize, flags: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_form_length_constraints_apply_only_after_a_user_edit() {
+        let url = url::Url::parse("https://example.test/").unwrap();
+        let html = br#"<form><input name=x minlength=3 value=a>
+            <textarea wrap=hard cols=1 name=y maxlength=3>long</textarea></form>"#;
+        let mut forms =
+            crate::http::parse(&url, "text/html", html, 80, 0, &Default::default()).forms;
+        let first =
+            |forms: &[Form]| first_invalid_control(&url, "text/html", html, forms, 0).map(|x| x.0);
+        assert_eq!(first(&forms), None);
+        forms[0].fields[0].set_editing_value("ab".into());
+        assert_eq!(first(&forms), Some(0));
+        forms[0].fields[0].set_editing_value("abc".into());
+        forms[0].fields[1].set_editing_value("🙂x".into());
+        assert_eq!(first(&forms), None);
+        forms[0].fields[1].set_editing_value("🙂🙂".into());
+        assert_eq!(first(&forms), Some(1));
+        forms[0].reset_static();
+        assert_eq!(first(&forms), None);
+    }
 
     #[test]
     fn static_forms_report_their_first_invalid_control() {

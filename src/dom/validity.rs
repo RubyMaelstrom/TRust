@@ -764,6 +764,14 @@ impl MediaState {
 }
 
 impl Dom {
+    pub(crate) fn is_submit_button(&self, id: NodeId) -> bool {
+        self.style_view().is_submit_button(id)
+    }
+
+    pub(crate) fn has_datalist_ancestor(&self, id: NodeId) -> bool {
+        self.style_view().has_datalist_ancestor(id)
+    }
+
     /// HTML #get-an-elements-computed-heading-level, shared with :heading().
     pub(crate) fn heading_level(&self, id: NodeId) -> Option<u32> {
         self.style_view().heading_level(id, self.tag_name(id)?)

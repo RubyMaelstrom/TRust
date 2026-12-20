@@ -5285,9 +5285,12 @@ impl DesktopWindow {
         else {
             return;
         };
-        if control.number.as_ref().is_some_and(|n| !n.mutable) {
+        if control.disabled
+            || control.number.as_ref().is_some_and(|n| !n.mutable)
+            || control.read_only && value != control.editing_value()
+        {
             if let Some(editor) = self.tab.form_editor.as_mut() {
-                editor.set_text(&control.value);
+                editor.set_text(control.editing_value());
             }
             return;
         }
@@ -7765,6 +7768,7 @@ impl DesktopWindow {
             .as_ref()
             .and_then(|page| page.document.forms.get(form))
             .and_then(|form| form.fields.get(field))
+            .filter(|control| !control.disabled)
             .cloned()
         else {
             return;
@@ -7839,7 +7843,26 @@ impl DesktopWindow {
                     }));
                 }
             }
-            FieldKind::Reset => self.reset_form(form),
+            FieldKind::Reset => {
+                // The button actually activated is the click target. Its
+                // listener can cancel the reset or change the form owner.
+                if let Some(node) = control.live_node
+                    && self.tab.browser.page_is_live()
+                {
+                    self.dispatch(UserAction::Activate(Link::JsClick {
+                        node,
+                        href: String::new(),
+                    }));
+                } else if let Some(target) = self
+                    .tab
+                    .page_layout
+                    .as_mut()
+                    .and_then(|page| page.document.forms.get_mut(form))
+                {
+                    target.reset_static();
+                    self.relayout_cached_page();
+                }
+            }
             // HTML #file-upload-state-(type=file): the page's activation
             // behavior shows the picker, which needs this click's transient
             // activation.
@@ -8423,52 +8446,6 @@ impl DesktopWindow {
         }
     }
 
-    fn reset_form(&mut self, form: usize) {
-        if let Some(actor) = self
-            .tab
-            .page_layout
-            .as_ref()
-            .and_then(|page| page.document.forms.get(form))
-            .and_then(|form| {
-                form.fields
-                    .iter()
-                    .find(|field| field.kind == FieldKind::Reset)
-            })
-            .and_then(|field| field.live_node)
-        {
-            self.dispatch(UserAction::Activate(Link::JsClick {
-                node: actor,
-                href: String::new(),
-            }));
-            return;
-        }
-        let Some(page) = &mut self.tab.page_layout else {
-            return;
-        };
-        let Some(current) = page.document.forms.get(form).cloned() else {
-            return;
-        };
-        let mut default = current.clone();
-        for field in &mut default.fields {
-            field.value.clone_from(&field.default_value);
-            field.checked = field.default_checked;
-            // The static reparse restores authored selectedness.
-            field.select = None;
-        }
-        page.document.forms[form] = default.clone();
-        for (before, after) in current.fields.iter().zip(&default.fields) {
-            if before.value != after.value || before.checked != after.checked {
-                self.dispatch(UserAction::SetFormValue {
-                    actor: after.live_node,
-                    value: after.value.clone(),
-                    checked: matches!(after.kind, FieldKind::Checkbox | FieldKind::Radio)
-                        .then_some(after.checked),
-                });
-            }
-        }
-        self.relayout_cached_page();
-    }
-
     fn toggle_check(&mut self, form: usize, field: usize, checked: bool) {
         let value = self
             .tab
@@ -8501,7 +8478,10 @@ impl DesktopWindow {
             .map(|form| &mut form.fields)
         {
             for candidate in fields.iter_mut() {
-                if candidate.kind == FieldKind::Radio && candidate.name == target.name {
+                if candidate.kind == FieldKind::Radio
+                    && !target.name.is_empty()
+                    && candidate.name == target.name
+                {
                     candidate.checked = false;
                 }
             }
@@ -12008,6 +11988,7 @@ mod tests {
             value: label.to_lowercase(),
             disabled,
             selected,
+            initially_selected: selected,
             group: group.map(str::to_owned),
             live_node: None,
         }

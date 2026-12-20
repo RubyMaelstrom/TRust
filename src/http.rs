@@ -13020,6 +13020,7 @@ pub fn extract_forms_arena(
                         number.editing = b.number.as_ref().and_then(|n| n.editing.clone());
                     }
                     a.checked = b.checked;
+                    a.user_edited = b.user_edited;
                     // A static control's chosen files (`set js off`).
                     if let (FieldKind::File(new), FieldKind::File(old)) = (&mut a.kind, &b.kind)
                         && !old.files.is_empty()
@@ -13132,8 +13133,9 @@ fn walk_forms_arena(
                 // without a form owner, not the widget. Keep an input button's
                 // value, CSS box and click target in the presentation model.
                 // The resident DOM retains its real type and activation rules.
-                if current.is_none() && field.kind == FieldKind::Submit {
+                if current.is_none() && matches!(field.kind, FieldKind::Submit | FieldKind::Reset) {
                     field.kind = FieldKind::Button;
+                    field.submit = None;
                 }
                 // Bind to the form owner, or to the lazily-created
                 // implicit form for an editable control with no form owner: a
@@ -13211,6 +13213,9 @@ fn walk_forms_arena(
                     default_checked: false,
                     checkbox_appearance: Default::default(),
                     label: contenteditable_placeholder(dom, child),
+                    user_edited: false,
+                    read_only: false,
+                    entry: None,
                     kind: FieldKind::Textarea,
                     number: None,
                     selection: None,
@@ -13376,12 +13381,14 @@ fn select_control_from_arena(dom: &crate::dom::Dom, id: usize) -> crate::doc::Se
         .map(|option| {
             let (label, value) = dom.option_label_value(option);
             let group = dom.option_group_label(option, id);
+            let selected = dom.option_selectedness(option);
             crate::doc::SelectOption {
                 label,
                 value,
                 group,
                 disabled: dom.option_is_disabled(option),
-                selected: dom.option_selectedness(option),
+                selected,
+                initially_selected: selected,
                 live_node: live_node(dom, option),
             }
         })
@@ -13392,6 +13399,36 @@ fn select_control_from_arena(dom: &crate::dom::Dom, id: usize) -> crate::doc::Se
         disabled: dom.actually_disabled(id, "select"),
         options,
     }
+}
+
+/// HTML #constructing-the-entry-list. Preserve non-default submission
+/// behavior for controls edited after the source DOM has been dropped.
+fn field_entry(dom: &crate::dom::Dom, id: usize, tag: &str) -> Option<Box<crate::doc::FieldEntry>> {
+    let hard_wrap = if tag == "textarea" {
+        dom.textarea_hard_width(id)
+    } else {
+        None
+    };
+    let dirname = dom
+        .attr(id, "dirname")
+        .filter(|name| !name.is_empty() && dom.auto_directionality_control(id))
+        .map(|name| {
+            let auto = dom
+                .attr(id, "dir")
+                .is_some_and(|dir| dir.eq_ignore_ascii_case("auto"));
+            crate::doc::DirectionEntry {
+                name: name.to_owned(),
+                fixed_rtl: (!auto).then(|| dom.html_directionality_rtl(id)),
+            }
+        });
+    let in_datalist = dom.has_datalist_ancestor(id);
+    (hard_wrap.is_some() || dirname.is_some() || in_datalist).then(|| {
+        Box::new(crate::doc::FieldEntry {
+            hard_wrap,
+            dirname,
+            in_datalist,
+        })
+    })
 }
 
 fn field_from_arena(
@@ -13408,7 +13445,12 @@ fn field_from_arena(
         dom.attr(id, "value").unwrap_or("").to_string()
     };
     let checked = tag == "input" && dom.checkedness(id);
-    let default_checked = dom.attr(id, "checked").is_some();
+    let live_node = live_node(dom, id);
+    let default_checked = if live_node.is_some() {
+        dom.attr(id, "checked").is_some()
+    } else {
+        checked
+    };
     let mut label = String::new();
     let mut submit = None;
     let kind = match tag {
@@ -13480,45 +13522,52 @@ fn field_from_arena(
             }
         }
         "button" => {
-            let ty = dom.attr(id, "type").unwrap_or("").to_ascii_lowercase();
+            // HTML #attr-button-type. Only some Auto-state buttons
+            // submit. The same check governs :default and validation.
+            let (kind, fallback) = if dom.is_submit_button(id) {
+                submit = Some(Box::new(submit_button_from_arena(
+                    dom,
+                    id,
+                    false,
+                    document_url,
+                )));
+                (FieldKind::Submit, "Submit")
+            } else if dom
+                .attr(id, "type")
+                .is_some_and(|ty| ty.eq_ignore_ascii_case("reset"))
+            {
+                (FieldKind::Reset, "Reset")
+            } else {
+                (FieldKind::Button, "Button")
+            };
             let text = dom.text_content(id).trim().to_string();
             label = if !text.is_empty() {
                 text
             } else if !value.is_empty() {
                 value.clone()
             } else {
-                match ty.as_str() {
-                    "reset" => String::from("Reset"),
-                    "button" => String::from("Button"),
-                    _ => String::from("Submit"),
-                }
+                fallback.to_owned()
             };
-            // HTML #attr-button-type: the missing and invalid value default
-            // is the Submit Button state.
-            match ty.as_str() {
-                "reset" => FieldKind::Reset,
-                "button" => FieldKind::Button,
-                _ => {
-                    submit = Some(Box::new(submit_button_from_arena(
-                        dom,
-                        id,
-                        false,
-                        document_url,
-                    )));
-                    FieldKind::Submit
-                }
-            }
+            kind
         }
         "textarea" => {
-            // HTML #concept-textarea-api-value: the control's raw value.
+            // Reset restores child Text only. Keep the editor's API value
+            // independent from any wrapping needed at submission.
             let value = dom.textarea_api_value(id);
-            let default_value = dom.text_content(id);
+            let default_value =
+                if dom.textarea_dirty(id) || dom.attr(id, "data-trust-textarea-value").is_some() {
+                    crate::form_encoding::textarea_api_value(dom.textarea_default_value(id).into())
+                        .into_owned()
+                } else {
+                    value.clone()
+                };
             // HTML §4.10.11.3: the hint belongs to the textarea's placeholder
             // attribute. Keep it in the presentation field while the value is
             // empty so the graphical control paints the authored hint.
             label = dom.attr(id, "placeholder").unwrap_or("").to_string();
             return Some(Field {
                 name,
+                entry: field_entry(dom, id, tag),
                 default_value,
                 value,
                 checked: false,
@@ -13526,9 +13575,11 @@ fn field_from_arena(
                 checkbox_appearance: Default::default(),
                 label,
                 kind: FieldKind::Textarea,
+                read_only: dom.attr(id, "readonly").is_some(),
+                user_edited: false,
                 number: None,
                 selection: dom.control_selection(id),
-                live_node: live_node(dom, id),
+                live_node,
                 submit: None,
                 email: None,
                 picker: None,
@@ -13549,6 +13600,7 @@ fn field_from_arena(
             let value = select.value().to_owned();
             return Some(Field {
                 name,
+                entry: field_entry(dom, id, tag),
                 default_value: value.clone(),
                 value,
                 checked: false,
@@ -13556,9 +13608,11 @@ fn field_from_arena(
                 checkbox_appearance: Default::default(),
                 label,
                 kind: FieldKind::Select(options),
+                read_only: false,
+                user_edited: false,
                 number: None,
                 selection: None,
-                live_node: live_node(dom, id),
+                live_node,
                 submit: None,
                 disabled: select.disabled,
                 email: None,
@@ -13584,9 +13638,13 @@ fn field_from_arena(
     });
     Some(Field {
         name,
+        entry: field_entry(dom, id, tag),
         default_value: if let FieldKind::Range(range) = &kind {
             range.sanitize(dom.attr(id, "value").unwrap_or(""))
-        } else if tag == "input" {
+        } else if live_node.is_some()
+            && tag == "input"
+            && !matches!(kind, FieldKind::Checkbox | FieldKind::Radio)
+        {
             dom.attr(id, "value").unwrap_or("").to_string()
         } else {
             value.clone()
@@ -13615,9 +13673,11 @@ fn field_from_arena(
         },
         label,
         kind,
+        user_edited: false,
+        read_only: tag == "input" && dom.input_read_only(id),
         number,
         selection: dom.control_selection(id),
-        live_node: live_node(dom, id),
+        live_node,
         submit,
         picker: catalog.definition(dom, id),
         select: None,
@@ -27328,6 +27388,71 @@ customElements.define('lit-counter', LitCounter);
         );
         assert_eq!(owner.fields[1].value, "yes");
         assert_eq!(owner.fields[2].kind, FieldKind::Submit);
+    }
+
+    #[test]
+    fn static_form_entries_preserve_current_direction_wrapping_and_submitter_semantics() {
+        let base = Url::parse("https://example.test/").unwrap();
+        let dom = crate::dom::Dom::parse_document(
+            "<!doctype html><form dir=rtl>\
+            <input type=hidden name=_ChArSeT_ value=ignored>\
+            <input type=checkbox checked name=box>\
+            <input type=checkbox checked name=empty value=''>\
+            <input type=radio name=r checked value=''>\
+            <input type=radio name=on checked>\
+            <datalist><input name=omit value=bad></datalist>\
+            <textarea name=t cols=' +2x' wrap=HaRd dir=auto dirname=td>abc</textarea>\
+            <input name=q dirname=qd value=abc dir=' ltr '>\
+            <input type=tel name=tel dirname=phone value=123>\
+            <input type=number name=n dirname=no value=5>\
+            <input disabled name=no dirname=no>\
+            <input dirname=no>\
+            <button commandfor=d name=cmd>Command</button>\
+            <button command=--action type=unknown name=other>Other</button>\
+            <button commandfor=d type=submit name=ok value=y>Send</button></form>",
+        );
+        let (mut forms, _) = extract_forms_arena(&dom, &base, None);
+        let form = &mut forms[0];
+        let index = |name: &str| {
+            form.fields
+                .iter()
+                .position(|field| field.name == name)
+                .unwrap()
+        };
+        let send = index("ok");
+        let editor = index("t");
+        for name in ["cmd", "other"] {
+            let button = &form.fields[index(name)];
+            assert_eq!(button.kind, FieldKind::Button);
+            assert!(button.submit.is_none());
+        }
+        assert_eq!(form.fields[send].kind, FieldKind::Submit);
+        assert_eq!(form.fields[index("box")].default_value, "on");
+        assert_eq!(form.fields[index("empty")].default_value, "");
+        assert_eq!(
+            form.encode(None),
+            "_ChArSeT_=UTF-8&box=on&empty=&r=&on=on&t=ab%0D%0Ac&td=ltr&q=abc&qd=rtl&tel=123&phone=ltr&n=5"
+        );
+        form.fields[editor].set_editing_value("אab\r\ncd".into());
+        assert_eq!(
+            form.encode(Some(send)),
+            "_ChArSeT_=UTF-8&box=on&empty=&r=&on=on&t=%D7%90a%0D%0Ab%0D%0Acd&td=rtl&q=abc&qd=rtl&tel=123&phone=ltr&n=5&ok=y"
+        );
+        form.enctype = "text/plain".into();
+        let (_, plain) = form.entity_body(Some(send)).unwrap();
+        assert!(
+            String::from_utf8(plain)
+                .unwrap()
+                .contains("\r\nt=אa\r\nb\r\ncd\r\ntd=rtl\r\n")
+        );
+        form.enctype = "multipart/form-data".into();
+        let (_, multipart) = form.entity_body(None).unwrap();
+        let multipart = String::from_utf8(multipart).unwrap();
+        assert!(multipart.contains("name=\"t\"\r\n\r\nאa\r\nb\r\ncd\r\n--"));
+        assert!(multipart.contains("name=\"td\"\r\n\r\nrtl\r\n--"));
+        assert_eq!(form.fields[editor].value, "אab\r\ncd");
+        form.encoding = encoding_rs::WINDOWS_1252;
+        assert!(form.encode(None).starts_with("_ChArSeT_=windows-1252&"));
     }
 
     #[test]

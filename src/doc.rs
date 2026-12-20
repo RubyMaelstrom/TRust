@@ -192,6 +192,8 @@ pub struct SelectOption {
     pub disabled: bool,
     /// HTML #concept-option-selectedness.
     pub selected: bool,
+    /// Initial selectedness after the parser has settled the option list.
+    pub initially_selected: bool,
     /// The label of the optgroup holding the option (#the-optgroup-element).
     pub group: Option<String>,
     /// The option's node in the living page.
@@ -531,6 +533,23 @@ pub enum CheckboxAppearance {
     Switch,
 }
 
+/// Extra HTML entry-list state needed by a control without a live DOM.
+/// Kept off the ordinary field allocation. Auto direction follows the
+/// current editor value, including edits made after extraction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldEntry {
+    pub hard_wrap: Option<std::num::NonZeroU32>,
+    pub dirname: Option<DirectionEntry>,
+    pub in_datalist: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectionEntry {
+    pub name: String,
+    /// None indicates an explicit dir=auto on the control.
+    pub fixed_rtl: Option<bool>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
     pub name: String,
@@ -550,6 +569,11 @@ pub struct Field {
     /// Original DOM node id inside the living page actor, when this
     /// field came from a live JS render.
     pub live_node: Option<usize>,
+    /// Whether readonly applies to this control in its current state.
+    pub read_only: bool,
+    /// Whether the static editor has changed the value since reset.
+    pub user_edited: bool,
+    pub entry: Option<Box<FieldEntry>>,
     /// A submit button's form submission attributes.
     pub submit: Option<Box<SubmitButton>>,
     /// Input-specific constraints and shared datalist suggestions, if any.
@@ -572,6 +596,10 @@ impl Field {
     }
 
     pub fn set_editing_value(&mut self, value: String) {
+        if self.disabled || self.read_only {
+            return;
+        }
+        self.user_edited |= self.editing_value() != value;
         if let Some(email) = &mut self.email {
             self.value = crate::input::sanitize_address(
                 "email",
@@ -784,25 +812,68 @@ pub struct Form {
     pub encoding: &'static encoding_rs::Encoding,
 }
 
-/// HTML #convert-to-a-list-of-name-value-pairs: an entry name with its
-/// newlines normalized to CRLF.
-fn normalized_name(name: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
-    match name {
-        std::borrow::Cow::Borrowed(name) => crate::form_encoding::normalize_newlines(name),
-        std::borrow::Cow::Owned(name) => {
-            std::borrow::Cow::Owned(crate::form_encoding::normalize_newlines(&name).into_owned())
+/// HTML #convert-to-a-list-of-name-value-pairs: preserve an owned
+/// wrapped value when there are no line breaks to normalize.
+fn normalized_entry(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    match text {
+        Cow::Borrowed(s) => crate::form_encoding::normalize_newlines(s),
+        Cow::Owned(ref s) if s.contains(['\r', '\n']) => {
+            Cow::Owned(crate::form_encoding::normalize_newlines(s).into_owned())
         }
+        other => other,
     }
 }
 
 /// One entry of a static form's entry list (HTML #constructing-the-form-data-set).
 enum EntryValue<'a> {
-    Text(&'a str),
+    Text(std::borrow::Cow<'a, str>),
     /// A selected file, or `None` for the empty File an empty control submits.
     File(Option<&'a crate::file_select::SelectedFile>),
 }
 
+impl<'a> EntryValue<'a> {
+    fn into_text(self) -> std::borrow::Cow<'a, str> {
+        match self {
+            Self::Text(text) => text,
+            Self::File(file) => file.map_or("", |file| file.name.as_str()).into(),
+        }
+    }
+}
+
 impl Form {
+    /// HTML #concept-form-reset for a presentation with no page actor.
+    /// Extraction recorded the initial state after each input's value
+    /// sanitization, radio grouping and select selectedness setting.
+    pub fn reset_static(&mut self) {
+        for field in &mut self.fields {
+            field.user_edited = false;
+            field.value.clone_from(&field.default_value);
+            field.checked = field.default_checked;
+            if let Some(number) = &mut field.number {
+                number.editing = None;
+            }
+            if let Some(email) = &mut field.email {
+                email.display = crate::input::email_display(&field.value, email.multiple);
+            }
+            if let Some(select) = &mut field.select {
+                for option in &mut select.options {
+                    option.selected = option.initially_selected;
+                }
+            }
+            if let FieldKind::File(control) = &mut field.kind {
+                control.files.clear();
+                field.label = file_selection_summary(&[]);
+            }
+            if let Some(selection) = &mut field.selection {
+                let len =
+                    u32::try_from(crate::dom::engine_code_units(&field.value)).unwrap_or(u32::MAX);
+                selection.end = selection.end.min(len);
+                selection.start = selection.start.min(selection.end);
+            }
+        }
+    }
+
     /// HTML #form-submission-algorithm: the submitter's method, action,
     /// enctype, target and no-validate state (#concept-fs-method,
     /// #concept-fs-action, #concept-fs-enctype, #concept-fs-novalidate), a
@@ -855,17 +926,17 @@ impl Form {
     }
 
     /// HTML #constructing-the-form-data-set over the painted controls,
-    /// skipping disabled ones. The static model never holds datalist
-    /// controls; `submitter` is the index of the submit control that fired
+    /// skipping disabled controls and descendants of a datalist.
+    /// `submitter` is the index of the submit control that fired
     /// (`None` is `requestSubmit()` without a submitter).
     fn entry_list(
         &self,
         submitter: Option<usize>,
     ) -> Vec<(std::borrow::Cow<'_, str>, EntryValue<'_>)> {
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(self.fields.len());
         for (i, field) in self.fields.iter().enumerate() {
-            // HTML #constructing-the-form-data-set skips disabled controls.
-            if field.disabled {
+            let entry = field.entry.as_deref();
+            if field.disabled || entry.is_some_and(|e| e.in_datalist) {
                 continue;
             }
             // HTML #constructing-the-form-data-set: an Image Button
@@ -877,55 +948,77 @@ impl Form {
                     let (x, y) = if field.name.is_empty() {
                         (String::from("x"), String::from("y"))
                     } else {
-                        (format!("{}.x", field.name), format!("{}.y", field.name))
+                        let name = crate::dom::display_text(&field.name);
+                        (format!("{name}.x"), format!("{name}.y"))
                     };
-                    entries.push((x.into(), EntryValue::Text("0")));
-                    entries.push((y.into(), EntryValue::Text("0")));
+                    entries.push((x.into(), EntryValue::Text("0".into())));
+                    entries.push((y.into(), EntryValue::Text("0".into())));
                 }
                 continue;
             }
             if field.name.is_empty() {
                 continue;
             }
-            match &field.kind {
-                FieldKind::Submit => {
-                    if Some(i) == submitter {
-                        entries.push((field.name.as_str().into(), EntryValue::Text(&field.value)));
-                    }
-                }
-                FieldKind::Button | FieldKind::Reset => {}
+            let name = crate::dom::display_text(&field.name);
+            let value = match &field.kind {
+                FieldKind::Submit if Some(i) != submitter => continue,
+                FieldKind::Button | FieldKind::Reset => continue,
+                FieldKind::Checkbox | FieldKind::Radio if !field.checked => continue,
                 // An empty selection submits one empty File.
                 FieldKind::File(control) => {
                     if control.files.is_empty() {
-                        entries.push((field.name.as_str().into(), EntryValue::File(None)));
+                        entries.push((name, EntryValue::File(None)));
+                    } else {
+                        for file in &control.files {
+                            entries.push((name.clone(), EntryValue::File(Some(file))));
+                        }
                     }
-                    for file in &control.files {
-                        entries.push((field.name.as_str().into(), EntryValue::File(Some(file))));
-                    }
+                    continue;
                 }
-                // HTML #constructing-the-entry-list: each selected option
-                // of a select's list of options that is not disabled.
                 FieldKind::Select(_) if field.select.is_some() => {
                     let select = field.select.as_deref().expect("checked");
                     for (_, option) in select
                         .selected_options(&field.value)
                         .filter(|(_, option)| !option.disabled)
                     {
-                        entries.push((field.name.as_str().into(), EntryValue::Text(&option.value)));
+                        entries.push((
+                            name.clone(),
+                            EntryValue::Text(crate::dom::display_text(&option.value)),
+                        ));
+                    }
+                    continue;
+                }
+                FieldKind::Hidden if name.eq_ignore_ascii_case("_charset_") => {
+                    self.encoding.name().into()
+                }
+                FieldKind::Textarea => {
+                    let api = crate::form_encoding::textarea_api_value(field.value.as_str().into());
+                    let columns = entry.and_then(|e| e.hard_wrap);
+                    match api {
+                        std::borrow::Cow::Borrowed(api) => {
+                            crate::form_encoding::textarea_entry(api, columns)
+                        }
+                        std::borrow::Cow::Owned(api) => {
+                            crate::form_encoding::textarea_entry(&api, columns)
+                                .into_owned()
+                                .into()
+                        }
                     }
                 }
-                FieldKind::Checkbox | FieldKind::Radio => {
-                    if field.checked {
-                        // "on" is the HTML default for value-less boxes.
-                        let value = if field.value.is_empty() {
-                            "on"
-                        } else {
-                            &field.value
-                        };
-                        entries.push((field.name.as_str().into(), EntryValue::Text(value)));
-                    }
-                }
-                _ => entries.push((field.name.as_str().into(), EntryValue::Text(&field.value))),
+                // Checkbox/radio input_value supplies "on" only for an
+                // absent value attribute. An explicit empty value stays empty.
+                _ => crate::dom::display_text(&field.value),
+            };
+            entries.push((name, EntryValue::Text(value)));
+            if let Some(dir) = entry.and_then(|entry| entry.dirname.as_ref()) {
+                let rtl = dir.fixed_rtl.unwrap_or_else(|| {
+                    crate::dom::text_node_directionality(&field.value).unwrap_or(false)
+                });
+                let direction = if rtl { "rtl" } else { "ltr" };
+                entries.push((
+                    crate::dom::display_text(&dir.name),
+                    EntryValue::Text(direction.into()),
+                ));
             }
         }
         entries
@@ -938,26 +1031,11 @@ impl Form {
     /// the submit control that fired; `None` is the HTML `requestSubmit()`
     /// no-argument case, where no submit button contributes a name/value pair.
     pub fn encode(&self, submitter: Option<usize>) -> String {
-        let normalized: Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> = self
+        let normalized = self
             .entry_list(submitter)
             .into_iter()
-            .map(|(name, value)| {
-                let value = match value {
-                    EntryValue::Text(text) => text,
-                    EntryValue::File(file) => file.map_or("", |file| file.name.as_str()),
-                };
-                (
-                    normalized_name(name),
-                    crate::form_encoding::normalize_newlines(value),
-                )
-            })
-            .collect();
-        crate::form_encoding::urlencoded_serialize(
-            normalized
-                .iter()
-                .map(|(name, value)| (name.as_ref(), value.as_ref())),
-            self.encoding,
-        )
+            .map(|(name, value)| (normalized_entry(name), normalized_entry(value.into_text())));
+        crate::form_encoding::urlencoded_serialize(normalized, self.encoding)
     }
 
     /// HTML #submit-body: the entity body of a POST submission and its MIME
@@ -977,13 +1055,10 @@ impl Form {
             "text/plain" => {
                 let mut body = String::new();
                 for (name, value) in self.entry_list(submitter) {
-                    let value = match value {
-                        EntryValue::Text(text) => text,
-                        EntryValue::File(file) => file.map_or("", |file| file.name.as_str()),
-                    };
+                    let value = value.into_text();
                     body.push_str(&crate::form_encoding::normalize_newlines(&name));
                     body.push('=');
-                    body.push_str(&crate::form_encoding::normalize_newlines(value));
+                    body.push_str(&crate::form_encoding::normalize_newlines(&value));
                     body.push_str("\r\n");
                 }
                 let body = crate::form_encoding::encode_html(&body, self.encoding).into_owned();
@@ -1025,7 +1100,7 @@ impl Form {
                     body.extend_from_slice(&encoded(&name));
                     body.extend_from_slice(b"\"\r\n\r\n");
                     body.extend_from_slice(&encoded(&crate::form_encoding::normalize_newlines(
-                        text,
+                        &text,
                     )));
                 }
                 EntryValue::File(file) => {
@@ -1476,6 +1551,9 @@ mod tests {
             value: value.into(),
             checked: false,
             checkbox_appearance: CheckboxAppearance::Plain,
+            entry: None,
+            read_only: false,
+            user_edited: false,
             default_value: value.into(),
             default_checked: false,
             label: String::new(),
@@ -1503,6 +1581,7 @@ mod tests {
             value: value.into(),
             disabled,
             selected,
+            initially_selected: selected,
             group: None,
             live_node: None,
         };
@@ -1574,7 +1653,7 @@ mod tests {
             fields: vec![
                 field("session", "cafe123", FieldKind::Hidden),
                 field("msg", "hello there & good night", FieldKind::Text),
-                field("box", "", FieldKind::Checkbox),
+                field("box", "on", FieldKind::Checkbox),
                 field("pick", "b", FieldKind::Radio),
                 field("", "anonymous", FieldKind::Text), // nameless: skipped
                 field("go", "Send", FieldKind::Submit),

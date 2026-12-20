@@ -240,6 +240,13 @@ impl Environment {
                                 field.name.capacity()
                                     + field.value.capacity()
                                     + field.default_value.capacity()
+                                    + field.entry.as_deref().map_or(0, |entry| {
+                                        size_of::<crate::doc::FieldEntry>()
+                                            + entry
+                                                .dirname
+                                                .as_ref()
+                                                .map_or(0, |dir| dir.name.capacity())
+                                    })
                                     + field.label.capacity()
                                     + field.number.as_ref().map_or(0, |number| {
                                         [
