@@ -90602,6 +90602,28 @@ mod tests {
     }
 
     #[test]
+    fn custom_select_semantic_activation_rechecks_the_option_after_click() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            document.body.innerHTML='<style>select,::picker(select){appearance:base}</style>' +
+                '<select><option value=a>Pine<option value=b>Ocean</select>';
+            const select=document.querySelector("select"),option=select.options[1],log=[];
+            select.click();log.push(select.matches(':open'));
+            __trust.click(select.__id);log.push(select.matches(':open'));
+            option.addEventListener("click",e=>e.preventDefault(),{once:true});
+            __trust.click(option.__id);log.push(select.matches(':open'),select.value);
+            __trust.click(option.__id);log.push(select.matches(':open'),select.value);
+            log.join(' ');
+        "#
+            ),
+            "false true true a false b"
+        );
+    }
+
+    #[test]
     fn custom_select_touch_taps_use_cancelable_mouse_compatibility_events() {
         let mut engine = platform_engine_with_body();
         assert_eq!(

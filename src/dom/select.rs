@@ -603,6 +603,24 @@ impl Dom {
         select_option_text(self, option).1
     }
 
+    /// HTML #concept-optgroup-label, shared by the popup and HTML-AAM.
+    pub(crate) fn optgroup_label(&self, group: NodeId) -> String {
+        if let Some(legend) = self
+            .child_iter(group)
+            .find(|&id| self.tag_name(id).is_some())
+            .filter(|&id| self.tag_name(id) == Some("legend") && self.is_html_element(id))
+        {
+            return select_option_text(self, legend).0;
+        }
+        self.get_attribute_ns(group, None, "label")
+            .unwrap_or("")
+            .to_owned()
+    }
+
+    pub(crate) fn select_expanded(&self, select: NodeId) -> bool {
+        self.style_view().matches_open(select, "select")
+    }
+
     pub(crate) fn option_group_label(&self, option: NodeId, select: NodeId) -> Option<String> {
         let mut parent = self.node(option).parent;
         while let Some(node) = parent {
@@ -610,18 +628,7 @@ impl Dom {
                 break;
             }
             if self.tag_name(node) == Some("optgroup") && self.is_html_element(node) {
-                if let Some(legend) = self
-                    .child_iter(node)
-                    .find(|&id| self.tag_name(id).is_some())
-                    .filter(|&id| self.tag_name(id) == Some("legend") && self.is_html_element(id))
-                {
-                    return Some(select_option_text(self, legend).0);
-                }
-                return Some(
-                    self.get_attribute_ns(node, None, "label")
-                        .unwrap_or("")
-                        .to_owned(),
-                );
+                return Some(self.optgroup_label(node));
             }
             parent = self.node(node).parent;
         }

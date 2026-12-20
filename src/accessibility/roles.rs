@@ -224,14 +224,7 @@ impl Role {
             },
             "button" => Button,
             "textarea" => Textarea,
-            "select"
-                if dom.attr(id, "multiple").is_some()
-                    || dom.attr(id, "size").is_some_and(|s| {
-                        s.trim_ascii().parse::<usize>().is_ok_and(|size| size > 1)
-                    }) =>
-            {
-                ListBox
-            }
+            "select" if dom.attr(id, "multiple").is_some() || dom.select_size(id) > 1 => ListBox,
             "select" => Select,
             "option" => Option,
             "output" => Status,

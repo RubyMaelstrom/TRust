@@ -353,6 +353,7 @@ impl SemanticTree {
             let focusable = !actually_disabled
                 && (is_focused
                     || dom.has_tabindex(id)
+                    || (native == Role::Option && dom.element_can_focus(id))
                     || matches!(
                         native,
                         Role::Button
@@ -419,7 +420,10 @@ impl SemanticTree {
             let disabled = actually_disabled || next.disabled;
             let read_only = aria_bool(dom, id, "aria-readonly") == Some(true)
                 || (matches!(tag, "input" | "textarea") && dom.attr(id, "readonly").is_some());
-            let expanded = if role == Role::Summary {
+            // HTML-AAM #el-select-combobox, WAI-ARIA #combobox.
+            let expanded = if role == Role::Select && tag == "select" && dom.is_html_element(id) {
+                Some(dom.select_expanded(id))
+            } else if role == Role::Summary {
                 dom.node(id)
                     .parent
                     .map(|parent| dom.attr(parent, "open").is_some())
@@ -710,6 +714,10 @@ impl SemanticNode {
                 FieldKind::Number => Some(field.editing_value().to_owned()),
                 FieldKind::Range(_) | FieldKind::Hidden => None,
                 FieldKind::File(_) => Some(field.label.clone()),
+                FieldKind::Select(_) => field
+                    .select
+                    .as_deref()
+                    .map(|select| select.selected_labels(&field.value)),
                 _ => Some(field.value.clone()),
             };
         }
@@ -934,6 +942,50 @@ mod tests {
         assert!(modal_tree.nodes[0].children.contains(&dialog.id));
         assert_eq!(named(&modal_tree, "Inside").role, Role::Button);
         assert!(!modal_tree.nodes.iter().any(|n| n.name == "Visible"));
+    }
+
+    #[test]
+    fn custom_select_accessibility_uses_visible_labels_and_current_expansion() {
+        let mut dom = Dom::parse_document(
+            r#"<style>select, ::picker(select) {appearance:base-select}</style>
+        <select id=s aria-label=Color><button>Hidden</button>
+          <option label=Ocean value=blue>alternate</option>
+          <option id=second value=green>Pine</option>
+        </select>
+        <select multiple aria-label=Topics>
+          <optgroup label=Ignored><legend>Outdoors</legend>
+            <option selected value=01 label=Hiking>hike</option>
+            <option value=02 disabled>Travel</option><option selected value=03>Fishing</option>
+          </optgroup>
+        </select>"#,
+        );
+        let select = dom.get_by_id("s").unwrap();
+        let second = dom.get_by_id("second").unwrap();
+        let closed = render_tree(&dom, None);
+        let combo = named(&closed, "Color");
+        assert_eq!(combo.role, Role::Select);
+        assert_eq!(combo.value.as_deref(), Some("Ocean"));
+        assert_eq!(combo.expanded, Some(false));
+        assert!(
+            !closed
+                .nodes
+                .iter()
+                .any(|n| n.name == "Hidden" || n.name == "Pine")
+        );
+        assert_eq!(
+            named(&closed, "Topics").value.as_deref(),
+            Some("Hiking Fishing")
+        );
+        assert_eq!(named(&closed, "Outdoors").role, Role::Group);
+        assert!(named(&closed, "Travel").disabled);
+        assert_eq!(named(&closed, "Hiking").selected, Some(true));
+        dom.set_picker_open(select, true);
+        let open = render_tree(&dom, Some(second));
+        assert_eq!(named(&open, "Color").expanded, Some(true));
+        assert_eq!(named(&open, "Pine").role, Role::Option);
+        assert_eq!(named(&open, "Pine").selected, Some(false));
+        assert!(named(&open, "Pine").actions.contains(&Action::Focus));
+        assert_eq!(open.focus, named(&open, "Pine").id);
     }
 
     #[test]

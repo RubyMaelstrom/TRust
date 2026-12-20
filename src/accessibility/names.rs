@@ -136,11 +136,7 @@ impl<'a> Names<'a> {
         dom.select_options(node)
             .into_iter()
             .filter(|&id| dom.option_selectedness(id))
-            .map(|id| {
-                dom.attr(id, "label")
-                    .filter(|s| !s.is_empty())
-                    .map_or_else(|| dom.text_content(id), str::to_owned)
-            })
+            .map(|id| dom.option_label_value(id).0)
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -262,6 +258,19 @@ impl Walk<'_, '_> {
         let mut uses_placeholder = tag == "textarea";
         let mut image_button = false;
         match tag {
+            // HTML-AAM #att-label and HTML #concept-optgroup-label.
+            // Explicit ARIA naming has already been resolved above.
+            "optgroup" if dom.is_html_element(node) => {
+                let name = flat(&dom.optgroup_label(node));
+                if !name.is_empty() {
+                    return (name, Source::Caption);
+                }
+            }
+            "option" if dom.is_html_element(node) => {
+                if let Some(label) = self.attr(node, "label") {
+                    return (label, Source::Other);
+                }
+            }
             "fieldset" | "table" | "svg" => {
                 let child_tag = match tag {
                     "fieldset" => "legend",

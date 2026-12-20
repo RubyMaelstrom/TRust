@@ -10296,6 +10296,41 @@ impl DesktopWindow {
                 } else {
                     ((semantic - SemanticTree::DOM_BASE) as usize, 0)
                 };
+                // HTML custom option boxes take focus and activate
+                // through their own nodes. Resolving the hit up to its
+                // form field would activate the parent select again.
+                if matches!(request.action, AccessAction::Click | AccessAction::Focus)
+                    && self.tab.browser.page_is_live()
+                    && self.tab.page_layout.as_ref().is_some_and(|page| {
+                        page.document.semantics.nodes.iter().any(|entry| {
+                            entry.id == semantic
+                                && entry.role == SemanticRole::Option
+                                && !entry.disabled
+                        }) && page
+                            .document
+                            .forms
+                            .iter()
+                            .flat_map(|form| &form.fields)
+                            .filter_map(|field| field.select.as_deref())
+                            .any(|control| {
+                                control.custom_picker
+                                    && control
+                                        .options
+                                        .iter()
+                                        .any(|option| option.live_node == Some(node))
+                            })
+                    })
+                {
+                    if request.action == AccessAction::Focus {
+                        self.dispatch(UserAction::PageFocus { actor: Some(node) });
+                    } else {
+                        self.dispatch(UserAction::Activate(Link::JsClick {
+                            node,
+                            href: String::new(),
+                        }));
+                    }
+                    return;
+                }
                 let control = self
                     .tab
                     .page_layout
@@ -11395,6 +11430,12 @@ fn access_web_node(
         _ => {}
     }
     let mut text = semantic.value.as_deref();
+    let selected_labels = field.and_then(|control| {
+        control
+            .select
+            .as_deref()
+            .map(|select| select.selected_labels(&control.value))
+    });
     let mut number = semantic.numeric_value;
     let mut checked = semantic.checked;
     if let Some(field) = field {
@@ -11405,6 +11446,7 @@ fn access_web_node(
             FieldKind::Hidden => text = None,
             FieldKind::Password => text = Some(""),
             FieldKind::File(_) => text = Some(&field.label),
+            FieldKind::Select(_) => text = selected_labels.as_deref().or(text),
             _ => text = Some(&field.value),
         }
         if matches!(field.kind, FieldKind::Number | FieldKind::Range(_)) {

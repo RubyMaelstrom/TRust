@@ -7623,10 +7623,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // does not focus; the actor's trusted terminal click does.
         if (trusted && !nativePointerPosition && elementCanFocus(t)) focusElement(t, { preventScroll: true });
         if (isActuallyDisabled(t)) return false;
+        const semanticSelect = trusted && !nativePointerPosition &&
+            (htmlElementName(t) === "option" || htmlElementName(t) === "select");
         const ev = syntheticClickEvent(!!trusted);
         if (record) nativePointerPosition = null;
         const context = { record, handled: false };
         const allowed = dispatch(t, ev, false, false, context);
+        // The assistive/terminal command has no mouse sequence. Use
+        // the same path as an uncanceled Enter on this control.
+        if (semanticSelect && allowed && !context.handled && elementCanFocus(t))
+            context.handled = selectKeyDefault(t, {key:"Enter"});
         // The user's preference to follow a hyperlink in a new top-level
         // traversable (HTML #following-hyperlinks-2): Ctrl (or Meta) for a
         // tab in the background, with Shift (or Shift alone) one in front.

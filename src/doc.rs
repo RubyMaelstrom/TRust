@@ -236,6 +236,19 @@ impl SelectControl {
         self.selected_option().map_or("", |option| &option.value)
     }
 
+    /// HTML #concept-option-label. Assistive technology needs the
+    /// displayed labels, including multiple choices and static edits.
+    pub fn selected_labels(&self, value: &str) -> String {
+        let mut labels = String::new();
+        for (_, option) in self.selected_options(value) {
+            if !labels.is_empty() {
+                labels.push(' ');
+            }
+            labels.push_str(&option.label);
+        }
+        labels
+    }
+
     pub(crate) fn selected_options(
         &self,
         value: &str,
