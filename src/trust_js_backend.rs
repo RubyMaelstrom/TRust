@@ -242,6 +242,9 @@ impl TaskError {
 }
 
 struct TrustJsGeomCache {
+    /// Query styles can need these fragments before the final transition
+    /// sample. Reconcile scroll only against the eventual visible layout.
+    pending_scroll_reconciliation: bool,
     anchoring: crate::layout2::Anchoring,
     epoch: u64,
     presentation_epoch: u64,
@@ -276,6 +279,7 @@ struct TrustJsGeomCache {
 impl TrustJsGeomCache {
     fn empty() -> Self {
         Self {
+            pending_scroll_reconciliation: false,
             anchoring: crate::layout2::Anchoring::default(),
             epoch: u64::MAX,
             presentation_epoch: u64::MAX,
@@ -41303,7 +41307,7 @@ fn sync_css_transitions<'s>(ctx: &mut Ctx<'s>) {
 }
 
 fn sync_css_transitions_for<'s>(ctx: &mut Ctx<'s>, geometry_read: bool) {
-    let (dom, seconds, origin_ms, viewport, base) = {
+    let (handle, seconds, origin_ms, viewport, base) = {
         let state = ctx.host_mut::<HostState>().expect("DOM host");
         (
             state.dom.clone(),
@@ -41315,12 +41319,25 @@ fn sync_css_transitions_for<'s>(ctx: &mut Ctx<'s>, geometry_read: bool) {
             state.base.clone(),
         )
     };
-    let mut dom = dom.borrow_mut();
+    let mut dom = handle.borrow_mut();
     dom.set_document_timeline_origin(origin_ms);
     dom.sync_svg_presentations(seconds);
     // After a broad invalidation, compute the styles that the transition
     // update and box-tree construction are about to read, in parallel.
     dom.prepare_styles(viewport, &base);
+    if dom.starting_style_needs_layout() {
+        // The host geometry cache can reuse the settled fragments when
+        // the transition changes paint only. Do not advance the clock or
+        // expose scroll adjustments from a provisional layout.
+        drop(dom);
+        project_host_geometry(
+            ctx,
+            "starting-style-container",
+            None,
+            GeometrySample::ContainerInputs,
+        );
+        dom = handle.borrow_mut();
+    }
     // Web Animations 1 #document-timelines and #animation-frame-loop: CSSOM
     // flushes pending style changes at the last rendering update's time.
     // Reading layout cannot advance the animation timeline by itself.
@@ -41379,6 +41396,25 @@ fn ensure_host_geometry_for<'s>(
     geometry_read: bool,
 ) -> Rc<RefCell<TrustJsGeomCache>> {
     sync_css_transitions_for(ctx, geometry_read);
+    project_host_geometry(
+        ctx,
+        reason,
+        requested_box,
+        GeometrySample::Final { geometry_read },
+    )
+}
+
+enum GeometrySample {
+    ContainerInputs,
+    Final { geometry_read: bool },
+}
+
+fn project_host_geometry<'s>(
+    ctx: &mut Ctx<'s>,
+    reason: &'static str,
+    requested_box: Option<crate::dom::NodeId>,
+    sample: GeometrySample,
+) -> Rc<RefCell<TrustJsGeomCache>> {
     let top_key = top_hit_key(ctx);
     let (dom_handle, base, viewport, cache, images) = {
         let state = ctx
@@ -41496,6 +41532,12 @@ fn ensure_host_geometry_for<'s>(
             cached.complete_geometry = true;
         }
     }
+    let GeometrySample::Final { geometry_read } = sample else {
+        cached.pending_scroll_reconciliation |= rebuilt;
+        drop(cached);
+        return cache;
+    };
+    let rebuilt = std::mem::take(&mut cached.pending_scroll_reconciliation) || rebuilt;
     // A resize or layout mutation can leave a formerly valid offset past
     // the end of the current scrolling area. CSSOM View #scroll-an-element
     // and #dom-element-scrolltop use the current scrollport and area.
@@ -47502,6 +47544,49 @@ mod tests {
     }
 
     #[test]
+    fn starting_style_settles_containers_before_the_first_sample_and_reuses_layout() {
+        let _inputs = crate::layout2::stable_global_layout_inputs();
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const style=document.head.appendChild(document.createElement("style"));
+            style.textContent=".parent{container-type:inline-size;width:100px}"+
+                ".target{display:none;background:lime;transition:background-color 100s steps(2,start)}"+
+                "@container (width > 300px){@starting-style{.target{background-color:white}}}"+
+                "@container (width < 200px){@starting-style{.target{background-color:red}}}";
+            const parent=document.body.appendChild(document.createElement("div"));
+            parent.className="parent";
+            const child=parent.appendChild(document.createElement("div"));
+            child.className="target";
+            const css=getComputedStyle(child);
+            const out=[css.backgroundColor,child.getAnimations().length];
+            parent.style.width="400px";
+            child.style.display="block";
+            out.push(child.getAnimations().length,css.backgroundColor);
+            globalThis.entryTarget=child;
+            return out.join("|");
+        })()"#
+            ),
+            "rgb(0, 255, 0)|0|1|rgb(128, 255, 128)"
+        );
+        let before = crate::layout2::layout_pass_count();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            let value;
+            for(let i=0;i<12;++i) value=getComputedStyle(entryTarget).backgroundColor;
+            return value;
+        })()"#
+            ),
+            "rgb(128, 255, 128)"
+        );
+        assert_eq!(crate::layout2::layout_pass_count(), before);
+    }
+
+    #[test]
     fn web_animation_starting_style_sheet_round_trips_nested_declarations_and_edits() {
         let mut engine = platform_engine_with_body();
         assert_eq!(
@@ -47587,6 +47672,32 @@ mod tests {
             })()"#
             ),
             "2,5,scale,2,8"
+        );
+    }
+
+    #[test]
+    fn web_animation_filled_pseudo_is_retired_when_base_display_becomes_none() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const sheet=document.head.appendChild(document.createElement("style"));
+                sheet.textContent="@keyframes fade {to {opacity:0; display:none}}"+
+                    "main::before {content:'label';animation:fade 10s forwards}"+
+                    "main.hidden::before {display:none}";
+                const target=document.body.appendChild(document.createElement("main"));
+                const [anim]=document.getAnimations();
+                anim.finish();
+                const out=[document.getAnimations().length,getComputedStyle(target,"::before").opacity];
+                target.className="hidden";
+                out.push(document.getAnimations().length);
+                target.className="";
+                const [next]=document.getAnimations();
+                return out.concat(next!==anim,next.animationName,getComputedStyle(target,"::before").opacity).join();
+            })()"#
+            ),
+            "1,0,0,true,fade,1"
         );
     }
 

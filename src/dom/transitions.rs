@@ -2034,6 +2034,29 @@ impl Dom {
     pub(crate) fn css_transitions_active(&self) -> bool {
         !self.transitions.running.is_empty()
     }
+    /// CSS Conditional 5 #animated-containers and CSS Transitions 2
+    /// #defining-before-change-style. Only the first comparison has
+    /// access to the starting style. Settle query inputs before it,
+    /// including when the size and display change in the same script.
+    pub(crate) fn starting_style_needs_layout(&self) -> bool {
+        let state = &self.transitions;
+        let current_sheet = state.watch_epoch == Some(self.style_epoch);
+        if current_sheet
+            && (!state.has_starting_style
+                || state.epoch == Some(self.epoch)
+                    && state.style_stamp
+                        == (
+                            self.style_value_epoch,
+                            crate::font_system::page_font_epoch(),
+                        ))
+        {
+            return false;
+        }
+        let index = self.style_index();
+        (index.has_container_queries || index.has_container_units)
+            && (current_sheet || index.scopes.values().flatten().any(|rule| rule.starting))
+    }
+
     pub(crate) fn css_transition_work_pending(&self) -> bool {
         // An exposed transition wakes through its document timeline.
         // Held or finished effects alone must never request another turn.

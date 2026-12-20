@@ -1078,7 +1078,11 @@ function installWebAnimations(g, api) {
                 // CSS Transitions 1 #starting: complete transitions that
                 // reached their end before canceling running transitions
                 // on an element that has stopped generating boxes.
-                if ((a.css.kind===0 || a.css.displays) && playState(a)==="finished") styleFrame(a);
+                // CSS Animations 2 #owning-element-section. A filled
+                // effect is still in effect. Retiring its owner must
+                // remove its contribution as well as the declaration.
+                const ended=a.css.kind===0 || a.css.displays && a.css.progress===null;
+                if (ended && playState(a)==="finished") styleFrame(a);
                 else cancel(a);
                 a.css.owner=null;
                 a.css=null;
