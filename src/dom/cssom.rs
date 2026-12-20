@@ -1775,6 +1775,10 @@ const SERIALIZED_SHORTHANDS: &[&str] = &[
     "border-width",
     "border-style",
     "border-color",
+    "border-bottom",
+    "border-left",
+    "border-right",
+    "border-top",
     "border-radius",
     "margin",
     "padding",
@@ -3695,6 +3699,12 @@ mod tests {
 
     #[test]
     fn border_shorthand_serializes_only_what_it_can_represent() {
+        for side in ["border-top", "border-bottom", "border-left", "border-right"] {
+            for value in ["inherit", "solid", "1px solid rgb(255, 255, 255)"] {
+                let text = format!("{side}: {value};");
+                assert_eq!(serialize(&parse(&text), false), text);
+            }
+        }
         for expected in ["pink", "2px", "none", "solid", "2px solid"] {
             let block = parse(&format!("border: {expected}"));
             assert_eq!(get("border", &block), expected);
