@@ -305,6 +305,7 @@ pub(super) fn child_document(
     // creation URL. Local documents retain their settings origin separately;
     // absent a reserved navigation environment, their controller is null.
     let secure = owner.client().secure_context();
+    let inherit_address_space = matches!(url.scheme(), "about" | "data" | "javascript");
     let navigation = secure && matches!(url.scheme(), "http" | "https");
     let Ok(client) = profile
         .registry
@@ -317,6 +318,9 @@ pub(super) fn child_document(
         client.inherit_reporting(&owner.client());
     }
     client.set_local_file_access(local_file_access_for_context(state, context));
+    if inherit_address_space {
+        client.set_loopback_peer(owner.client().loopback_peer());
+    }
     if !navigation && client.origin().is_tuple() && client.origin() == owner.client().origin() {
         // SW #control-and-use-window-client: an initial local blank/srcdoc
         // (or same-origin blob Document) inherits its creator's controller.

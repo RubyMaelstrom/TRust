@@ -350,6 +350,7 @@ async fn http3_discovers_from_http2_authenticates_origin_and_reuses_session() {
     let first = site.fetch(&site.request).await.unwrap();
     assert_eq!(first.body, b"quic");
     let timing = first.timing.unwrap();
+    assert!(timing.loopback_peer);
     assert_eq!(timing.next_hop_protocol, "h3");
     assert!(!cold.connection_reused);
     assert_eq!(cold.connect_start, cold.secure_connection_start);

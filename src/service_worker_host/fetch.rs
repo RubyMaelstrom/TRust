@@ -162,6 +162,11 @@ impl Context {
             format!("{}:{}", c.id, c.controller().map_or(0, |w| w.id))
         })
     }
+    pub(crate) fn loopback_peer(&self) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|client| client.loopback_peer())
+    }
     pub(crate) fn document(&self) -> Option<sw::DocumentClient> {
         self.reserved.clone()
     }

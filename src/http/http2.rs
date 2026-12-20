@@ -143,6 +143,7 @@ struct Origin {
 }
 
 struct Session {
+    loopback_peer: bool,
     // Serialize only stream creation, NOT response processing. Keeping the
     // same SendRequest preserves its bounded pending-open queue and readiness.
     sender: AsyncMutex<client::SendRequest<Bytes>>,
@@ -252,7 +253,7 @@ impl Drop for DriverClosed {
     }
 }
 
-async fn handshake<T>(io: T) -> Result<Arc<Session>, String>
+async fn handshake<T>(io: T, loopback_peer: bool) -> Result<Arc<Session>, String>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -286,6 +287,7 @@ where
         let _ = connection.await;
     });
     Ok(Arc::new(Session {
+        loopback_peer,
         sender: AsyncMutex::new(sender),
         closed,
         clock,
@@ -325,6 +327,7 @@ pub(super) async fn acquire(key: &PoolKey, timing: &mut FetchTiming) -> Result<T
         .filter(|session| !session.closed.load(Ordering::Acquire))
     {
         timing.reused_connection(true);
+        timing.loopback_peer = session.loopback_peer;
         timing.next_hop_protocol = "h2";
         return Ok(Transport::Http2(Lease {
             origin: origin.clone(),
@@ -345,7 +348,7 @@ pub(super) async fn acquire(key: &PoolKey, timing: &mut FetchTiming) -> Result<T
         origin.http1_required.store(true, Ordering::Release);
         return Ok(Transport::Http1(io));
     }
-    let session = handshake(io).await?;
+    let session = handshake(io, timing.loopback_peer).await?;
     *current = Some(session.clone());
     Ok(Transport::Http2(Lease {
         origin: origin.clone(),
@@ -1198,6 +1201,7 @@ mod tests {
             assert_eq!(response.body, payload);
             let timing = response.timing.unwrap();
             assert_eq!(timing.connection_reused, reused);
+            assert!(timing.loopback_peer);
             assert_eq!(timing.next_hop_protocol, "h2");
             assert_eq!(timing.encoded_body_size, payload.len());
         }

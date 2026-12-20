@@ -67,6 +67,10 @@ pub(crate) enum HttpCacheState {
 pub struct FetchTiming {
     pub navigation_type: NavigationType,
     pub connection_reused: bool,
+    /// Local Network Access #integration-with-fetch. Internal transport
+    /// metadata for the document policy, never serialized into a timeline.
+    /// Do not retain the actual peer address.
+    pub(crate) loopback_peer: bool,
     pub(crate) http_cache_state: HttpCacheState,
     pub start_time: f64,
     pub redirect_start: f64,

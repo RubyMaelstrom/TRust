@@ -4129,6 +4129,14 @@ async fn fetch_redirecting_inner(
                 if mode == "navigate" {
                     client.client().set_document_origin(response.url.origin());
                     let environment = client.client();
+                    // Local Network Access #integration-with-html. Only
+                    // the final response establishes this document's scope.
+                    environment.set_loopback_peer(
+                        response
+                            .timing
+                            .as_ref()
+                            .is_some_and(|timing| timing.loopback_peer),
+                    );
                     environment.configure_reporting(
                         &response.url,
                         &response.headers,
@@ -4506,6 +4514,18 @@ pub(crate) type WsTransport = BufReader<Conn>;
 /// upgrades).
 pub(crate) async fn ws_dial(secure: bool, host: &str, port: u16) -> Result<WsTransport, String> {
     dial(if secure { "https" } else { "http" }, host, port).await
+}
+
+impl Conn {
+    fn loopback_peer(&self) -> bool {
+        let stream = match self {
+            Self::Plain(stream) => stream,
+            Self::Tls(stream) => stream.get_ref().0,
+        };
+        stream
+            .peer_addr()
+            .is_ok_and(|addr| addr.ip().to_canonical().is_loopback())
+    }
 }
 
 impl AsyncRead for Conn {
@@ -6252,6 +6272,7 @@ async fn dial_with_connector(
     };
     if let Some(timing) = timing {
         timing.connect_end = crate::performance::now_ms();
+        timing.loopback_peer = conn.loopback_peer();
         timing.next_hop_protocol = match &conn {
             Conn::Tls(stream) if stream.get_ref().1.alpn_protocol() == Some(b"h2") => "h2",
             _ => "http/1.1",
@@ -6477,6 +6498,7 @@ async fn fetch_once_into(
         {
             tried += 1;
             timing.reused_connection(url.scheme() == "https");
+            timing.loopback_peer = io.get_ref().loopback_peer();
             timing.first_interim_response_start = 0.0;
             timing.final_response_start = 0.0;
             if sink.is_some() {
@@ -11365,16 +11387,25 @@ fn data_frame_document(url: &Url) -> Option<String> {
 /// #integration-with-html). Use the document's creation URL for this one
 /// address-space check only. Never use an author-supplied base URL or
 /// confer access to local files, cookies or same-origin data.
-pub(crate) fn client_subresource_allowed(origin: &Url, creation: &Url, target: &Url) -> bool {
-    if origin.scheme() == "about"
-        && matches!(creation.scheme(), "http" | "https")
-        && matches!(target.scheme(), "http" | "https")
-        && loopback_url(creation)
-        && loopback_url(target)
-    {
-        return subresource_allowed(creation, target);
+pub(crate) fn client_subresource_allowed(
+    origin: &Url,
+    creation: &Url,
+    target: &Url,
+    loopback_peer: impl FnOnce() -> bool,
+) -> bool {
+    if subresource_allowed(origin, target) {
+        return true;
     }
-    subresource_allowed(origin, target)
+    // Run the extra check only for loopback destinations rejected by
+    // the URL-only policy. The connection belongs to this document, so
+    // another document served later at the same hostname gains nothing.
+    if !matches!(target.scheme(), "http" | "https") || !loopback_url(target) {
+        return false;
+    }
+    let reserved = origin.scheme() == "about"
+        && matches!(creation.scheme(), "http" | "https")
+        && loopback_url(creation);
+    (reserved || loopback_peer()) && !content_filter::blocked_host(target)
 }
 
 /// A public page must not pivot us into fetching subresources (scripts,
@@ -24482,6 +24513,71 @@ customElements.define('lit-counter', LitCounter);
             Err(_) => panic!("click produced no event within 10s"),
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_peer_stays_with_the_document_and_does_not_appear_in_timing() {
+        let site = referer_server::Server::start(|_| {
+            (
+                "text/html".into(),
+                String::new(),
+                b"<!doctype html>".to_vec(),
+            )
+        })
+        .await;
+        let address = Url::parse(&site.base).unwrap();
+        let result = fetch_navigation(&address, None, None, &Default::default(), false)
+            .await
+            .unwrap();
+        let response = result.timing.unwrap();
+        assert!(response.loopback_peer);
+        let document = result.service_client.unwrap();
+        let client = document.client();
+        assert!(client.loopback_peer());
+        client.set_document_origin(url::Origin::new_opaque());
+        assert!(
+            client.loopback_peer(),
+            "sandbox origin changes leave address space alone"
+        );
+        let resource = response.resource_data("a", "iframe");
+        let navigation = response.navigation_data("a");
+        for data in [resource, navigation] {
+            let mut keys = data.as_object().unwrap().keys();
+            assert!(!keys.any(|k| k.contains("peer") || k.contains("loopback")));
+        }
+        // No resolver or global hostname cache. Simulate two responses
+        // from the same URL served by different endpoints.
+        let creation = Url::parse("http://shop.example/frame").unwrap();
+        let opaque = Url::parse("about:blank").unwrap();
+        let local = Url::parse("http://reader.localhost/menu").unwrap();
+        for source in [&creation, &opaque] {
+            assert!(client_subresource_allowed(
+                source,
+                &creation,
+                &local,
+                || client.loopback_peer()
+            ));
+            assert!(!client_subresource_allowed(
+                source,
+                &creation,
+                &local,
+                || false
+            ));
+            assert!(!client_subresource_allowed(
+                source,
+                &creation,
+                &Url::parse("file:///local").unwrap(),
+                || true
+            ));
+            assert!(!client_subresource_allowed(
+                source,
+                &creation,
+                &Url::parse("https://ad.doubleclick.net/offer").unwrap(),
+                || true
+            ));
+        }
+        client.set_loopback_peer(false);
+        assert!(!client.loopback_peer());
     }
 
     #[test]

@@ -518,6 +518,9 @@ struct ClientState {
     // opaque origin (URL #concept-url-origin / Fetch #scheme-fetch).
     // Sandbox/data origins cannot acquire it from a file base URL.
     local_file_access: bool,
+    // The original response's local network classification is independent
+    // of URL mutations, controller changes and origin sandboxing.
+    loopback_peer: bool,
     // The native top-level navigation supplied its actual Fetch client.
     // Initial/reserved frame and worker contexts have no HTTP cache tier.
     http_cache_reload: Option<bool>,
@@ -959,6 +962,7 @@ impl Client {
                         .unwrap_or_else(|| source.initial_key.clone()),
                     source_state.secure,
                     source_state.local_file_access,
+                    source_state.loopback_peer,
                     source_state.http_cache_reload,
                     source_state.embedder_policy,
                     source_state.reporting.clone(),
@@ -975,6 +979,7 @@ impl Client {
                     key,
                     secure,
                     local_file_access,
+                    loopback_peer,
                     cache_reload,
                     embedder_policy,
                     reporting,
@@ -985,6 +990,7 @@ impl Client {
                     state.storage_key = Some(key);
                     state.secure = secure;
                     state.local_file_access = local_file_access;
+                    state.loopback_peer = loopback_peer;
                     state.http_cache_reload = cache_reload;
                     state.embedder_policy = embedder_policy;
                     state.reporting = reporting;
@@ -1415,6 +1421,18 @@ impl Client {
         self.state.lock().unwrap().http_cache_reload = Some(reload);
     }
 
+    pub(crate) fn loopback_peer(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.loopback_peer && !state.discarded
+    }
+
+    pub(crate) fn set_loopback_peer(&self, local: bool) {
+        let mut state = self.state.lock().unwrap();
+        if !state.discarded {
+            state.loopback_peer = local;
+        }
+    }
+
     pub(crate) fn local_file_access(&self) -> bool {
         let state = self.state.lock().unwrap();
         state.local_file_access && !state.discarded
@@ -1808,6 +1826,7 @@ impl Registry {
                 execution_ready: false,
                 secure,
                 local_file_access: false,
+                loopback_peer: false,
                 http_cache_reload: None,
                 kind: ClientKind::Window,
                 window: WindowState::default(),

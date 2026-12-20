@@ -205,6 +205,12 @@ impl Lease {
             timing.secure_connection_start = session.timing.secure_connection_start;
             timing.connect_end = session.timing.connect_end;
         }
+        timing.loopback_peer = session
+            .connection
+            .remote_address()
+            .ip()
+            .to_canonical()
+            .is_loopback();
         timing.next_hop_protocol = "h3";
         Self { origin, session }
     }

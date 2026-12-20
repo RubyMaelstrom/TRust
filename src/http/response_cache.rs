@@ -184,6 +184,7 @@ impl Entry {
 
 struct Payload {
     headers: Headers,
+    loopback_peer: bool,
     body: Arc<[u8]>,
     encoded_body_size: usize,
     freshness: Duration,
@@ -211,6 +212,7 @@ impl Payload {
     }
 
     fn response(&self, url: &Url, age: Duration, mut timing: FetchTiming) -> Response {
+        timing.loopback_peer = self.loopback_peer;
         timing.encoded_body_size = self.encoded_body_size;
         timing.decoded_body_size = self.body.len();
         let mut headers = self.headers.clone();
@@ -562,6 +564,7 @@ fn payload(headers: &Headers, body: &[u8], timing: &FetchTiming) -> Result<Paylo
     }
     ensure_date(&mut stored, date);
     Ok(Payload {
+        loopback_peer: timing.loopback_peer,
         headers: stored,
         body: Arc::from(body),
         encoded_body_size: timing.encoded_body_size,
@@ -1048,6 +1051,7 @@ mod tests {
             .await
             .unwrap();
             let client = document_response.service_client.unwrap();
+            assert!(client.client().loopback_peer());
             let mut request = Request::subresource(
                 base.join("asset.css").unwrap(),
                 &base,
@@ -1068,6 +1072,10 @@ mod tests {
             assert_eq!(response.body, expected.as_bytes());
             let timing = response.timing.unwrap();
             assert_eq!(timing.http_cache_state == HttpCacheState::Local, hit);
+            assert!(
+                timing.loopback_peer,
+                "the cached resource came from a local endpoint"
+            );
             let data = timing.resource_data(request.url.as_str(), "link");
             assert_eq!(data["encodedBodySize"], expected.len());
             assert_eq!(data["decodedBodySize"], expected.len());

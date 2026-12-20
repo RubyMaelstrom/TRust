@@ -27489,6 +27489,10 @@ fn prepare_uncounted_client_request(
                 .get(&context)
                 .unwrap_or(&state.base),
             &resolved,
+            || {
+                service_worker_host::client_for_context(state, context)
+                    .is_some_and(|client| client.loopback_peer())
+            },
         )
     {
         return None;
@@ -33226,7 +33230,6 @@ fn host_ws_open<'s>(
         // RFC6455 §4.1.8 uses the caller's settings origin, independently
         // of the creation URL used to parse the constructor's URL.
         let origin = request_origin_for_context(state, context, &client);
-        let sockets = state.websockets.as_mut()?;
         let resolved = client.join(&target).ok()?;
         if !matches!(resolved.scheme(), "ws" | "wss") || resolved.fragment().is_some() {
             return None;
@@ -33239,11 +33242,14 @@ fn host_ws_open<'s>(
                 "http"
             })
             .ok()?;
-        if !crate::http::client_subresource_allowed(&origin, &client, &http_equivalent)
-            || crate::http::content_filter::websocket(&resolved, &origin)
+        if !crate::http::client_subresource_allowed(&origin, &client, &http_equivalent, || {
+            service_worker_host::client_for_context(state, context)
+                .is_some_and(|client| client.loopback_peer())
+        }) || crate::http::content_filter::websocket(&resolved, &origin)
         {
             return None;
         }
+        let sockets = state.websockets.as_mut()?;
         let id = sockets.next_id;
         sockets.next_id += 1;
         let origin = origin.origin().ascii_serialization();
@@ -35524,7 +35530,12 @@ fn fetch_resolved_module(
     }
     let client = environment.client(page);
     if !matches!(resolved.scheme(), "http" | "https")
-        || !crate::http::client_subresource_allowed(client, page, &resolved)
+        || !crate::http::client_subresource_allowed(client, page, &resolved, || {
+            environment
+                .service_worker
+                .as_ref()
+                .is_some_and(|c| c.loopback_peer())
+        })
     {
         return None;
     }
