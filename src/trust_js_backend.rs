@@ -5607,7 +5607,7 @@ mod desktop {
         platform_ready: bool,
         idle_deadline: Option<f64>,
         resident_parser_ready: bool,
-        navigation_ready: bool,
+        document_task_ready: bool,
         load_ready: bool,
     }
 
@@ -5686,8 +5686,8 @@ mod desktop {
             && !resident_parser
             && pending_resources(page) == 0
             && !trust_bool(page, "loadTaskDelayed");
-        let navigation_ready = (timer_due || load_ready)
-            && (navigation_input || platform_ready && trust_bool(page, "hasReadyNavigation"))
+        let document_task_ready = (timer_due || load_ready)
+            && (navigation_input || platform_ready && trust_bool(page, "hasReadyDocumentTask"))
             && !(timer_due && trust_bool(page, "nextDeadlineIsAnimationFrame"));
         TurnPlan {
             index,
@@ -5699,7 +5699,7 @@ mod desktop {
             platform_ready,
             idle_deadline,
             resident_parser_ready,
-            navigation_ready,
+            document_task_ready,
             load_ready,
         }
     }
@@ -6041,7 +6041,7 @@ mod desktop {
         let mut input_burst_budget = INPUT_BURST_BUDGET;
         let mut interaction_burst_started: Option<Instant> = None;
         let mut background_service: Option<(Instant, usize)> = None;
-        let mut navigation_service: Option<(Instant, usize)> = None;
+        let mut document_task_service: Option<(Instant, usize)> = None;
         let mut task_gc_defer_until: Option<Instant> = None;
         // Whether anything happened since the actor last asked whether the
         // document has become inert (see `retire_if_inert`).
@@ -6131,17 +6131,17 @@ mod desktop {
                 .find(|plan| plan.load_ready)
                 .map(|plan| plan.index);
             // HTML #event-loop-processing-model and #javascript-protocol.
-            // Feed ready navigation tasks and their buffered response
-            // before the next competing timer or load task. A long task
+            // Give buffered navigation input and completed element
+            // responses a turn before a competing timer or load. A long task
             // can leave both runnable at once. Cap the preference by
             // elapsed time *and* turns, preserving the usual rotation
             // within each source and priority for input and rendering.
-            let navigation_turn = plans.iter().any(|plan| plan.navigation_ready)
-                && navigation_service.is_none_or(|(started, count)| {
+            let document_task_turn = plans.iter().any(|plan| plan.document_task_ready)
+                && document_task_service.is_none_or(|(started, count)| {
                     count < 16 && started.elapsed() < RENDER_INTERVAL * 2
                 });
             if !timer_due && load_index.is_none() {
-                navigation_service = None;
+                document_task_service = None;
             }
             // An idle period ends before any traversable's next timer.
             let idle = plans
@@ -6200,7 +6200,7 @@ mod desktop {
                 immediate = Some(wake);
             } else if let Some(index) = render_index {
                 immediate = Some(Wake::Render(index));
-            } else if (navigation_turn || (prefer_platform && (!timer_due || !prefer_timer)))
+            } else if (document_task_turn || (prefer_platform && (!timer_due || !prefer_timer)))
                 && let Some(work) = local_work.take()
             {
                 // A stream of ready networking tasks must leave turns for
@@ -6414,11 +6414,12 @@ mod desktop {
             // requestAnimationFrame stream can keep an interaction queued in the HTML task
             // scheduler forever.
             match &wake {
-                Wake::Platform(_) | Wake::ResidentParser(_) if navigation_turn => {
-                    let (_, count) = navigation_service.get_or_insert_with(|| (Instant::now(), 0));
+                Wake::Platform(_) | Wake::ResidentParser(_) if document_task_turn => {
+                    let (_, count) =
+                        document_task_service.get_or_insert_with(|| (Instant::now(), 0));
                     *count += 1;
                 }
-                Wake::Lifecycle(_) | Wake::Timer(_) => navigation_service = None,
+                Wake::Lifecycle(_) | Wake::Timer(_) => document_task_service = None,
                 _ => {}
             }
             let background_service_was_active = background_service.is_some();
@@ -18890,6 +18891,88 @@ mod desktop {
                 page_result(html, PageEnv::bare("https://example.test")).await,
                 "self,window,true,true"
             );
+        }
+
+        #[tokio::test]
+        async fn cached_responsive_images_cannot_starve_a_ready_timer() {
+            let server = crate::http::referer_server::Server::start(|_| {
+                ("image/png".into(), String::new(), crate::img::red_png())
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/start", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><output></output><script>
+            const first=new Image();
+            first.onload=()=>{
+                let load=0, timer=false;
+                const next=new Image();
+                const update=()=>{next.sizes=load%2 ? '200px' : '100px';};
+                next.onload=()=>{
+                    load++;
+                    if (load<64) update();
+                    else document.querySelector('output').textContent='done'+' '+timer;
+                };
+                next.sizes='200px';
+                next.srcset='/large 200w';
+                setTimeout(()=>{timer=true},0);
+            };
+            first.src='/large';
+            </script>"#;
+            assert_eq!(page_result(html, env).await, "true");
+        }
+
+        #[tokio::test]
+        async fn responsive_image_edits_reuse_available_pixels_and_recompute_density_in_a_task() {
+            let server = crate::http::referer_server::Server::start(|_| {
+                (
+                    "image/png".into(),
+                    "Cache-Control: no-store\r\n".into(),
+                    crate::img::red_png(),
+                )
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/start", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><button>hold</button><output></output><script>
+            (async()=>{
+                const image=new Image(), seen=[];
+                const change=edit=>new Promise((resolve,reject)=>{
+                    image.onerror=()=>reject(Error('load'));
+                    image.onload=()=>resolve();
+                    edit();
+                });
+                await change(()=>{
+                    image.sizes='200px';
+                    image.srcset='/small 100w, /large 200w';
+                });
+                const url=image.currentSrc, width=image.naturalWidth;
+                const ready=change(()=>{image.sizes='100px';});
+                queueMicrotask(()=>seen.push('microtask'));
+                await ready;
+                seen.push(image.complete,image.currentSrc===url,image.naturalWidth===Math.floor(width/2));
+                // The first selected update must become stale before its
+                // completion task can publish another event.
+                let loads=0;
+                image.addEventListener('load',()=>loads++);
+                await change(()=>{
+                    image.sizes='120px';
+                    queueMicrotask(()=>{image.sizes='200px';});
+                });
+                seen.push(loads,image.naturalWidth===width);
+                document.querySelector('output').textContent='done'+' '+seen.join(',');
+            })().catch(e=>document.querySelector('output').textContent='done'+' '+e);
+            </script>"#;
+            assert_eq!(
+                page_result(html, env).await,
+                "microtask,true,true,true,1,true"
+            );
+            let log = server.log.lock().unwrap();
+            assert_eq!(
+                log.iter().filter(|(path, _)| path == "/large").count(),
+                1,
+                "{log:?}"
+            );
+            assert!(!log.iter().any(|(path, _)| path == "/small"), "{log:?}");
         }
 
         #[tokio::test]

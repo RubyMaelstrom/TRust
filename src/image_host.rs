@@ -460,8 +460,9 @@ fn available<'s>(ctx: &mut Ctx<'s>, id: usize, synchronous: bool) -> Option<Valu
             state.device_pixel_ratio.get(),
         )?
     } else {
-        // HTML #img-environment-changes: reuse the entry for the
-        // newly selected source without a redundant resource request.
+        // HTML #img-environment-changes and #the-list-of-available-images.
+        // Selection already incorporated the viewport, DPR and available
+        // candidates. Reuse that decision, including a pending replacement.
         dom_ref.image_to_fetch(id)?.clone()
     };
     let cors = cors_mode(dom_ref.attr(id, "crossorigin"));

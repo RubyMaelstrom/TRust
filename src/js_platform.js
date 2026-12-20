@@ -22100,16 +22100,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const fetchImage = function () {
                 if (state.generation !== generation) return;
                 if (!lazy) { delayed = true; state.releaseDelay = release; elementLoadDelays++; }
-                if (environment || omitUnchanged) {
-                    const entry = imageNative("reuse", id);
-                    // Even cached responsive replacements complete in an
-                    // element task. The existing generation check drops
-                    // a stale result and releases its retained payload.
-                    if (entry) { finish(entry); return; }
-                }
-                let request;
                 const navigation = internalsOf(image).mediaDocument;
                 if (navigation) internalsFor(image).mediaDocument = null;
+                // HTML #the-list-of-available-images. Responsive sources
+                // are selected after the microtask boundary. At this point
+                // the host can validate the selected URL, policy, origin
+                // and request mode, including after a sizes/srcset edit.
+                // Keep the fetch completion on the networking task source
+                // (#img-load), or the DOM manipulation source for a cached
+                // environment change (#img-environment-changes).
+                if (!navigation && (environment || omitUnchanged ||
+                    contentAttribute(id,"srcset") !== null || imageInPicture(image))) {
+                    const entry = imageNative("reuse", id);
+                    if (entry) {
+                        if (environment) finish(entry);
+                        else __queue_network_task(function () { finish(entry, true); }, undefined, true);
+                        return;
+                    }
+                }
+                let request;
                 try {
                     request = navigation && navigation.url === source
                         ? imageNative("load", id, navigation.bytes)
@@ -46535,10 +46544,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // remains explicit; MessagePort's initially-disabled per-port queue is
     // handled beside its implementation.
     const networkTasks = [];
-    const __queue_network_task = function (fn, frame) {
+    const __queue_network_task = function (fn, frame, readyResponse = false) {
         if (typeof fn === "function") {
             frame = frame === undefined ? (trust.__activeFrame || null) : frame;
-            networkTasks.push({ fn: fn, frame: frame,
+            networkTasks.push({ fn, frame, readyResponse,
                 windowState: frame ? windowStateForFrame(frame) : topWindowState });
         }
     };
@@ -46562,14 +46571,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             domTasks.push(task);
         }
     };
-    // HTML #event-loop-processing-model. The navigation and DOM
-    // manipulation task sources share one FIFO. Only the head is
-    // eligible, including on the child's own Window.
+    // HTML #event-loop-processing-model. Prefer ready navigation work
+    // and completed element responses in a bounded burst. Only the head
+    // of each source is eligible, including in a child Window. Normal
+    // rotation between platform task sources continues within the burst.
     const queueNavigationTask = fn => __queue_dom_task(fn, undefined, undefined, true);
-    trust.hasReadyNavigation = function () {
+    trust.hasReadyDocumentTask = function () {
         if (domTasks.length && domTasks[0].navigation) return true;
+        if (networkTasks.length && networkTasks[0].readyResponse) return true;
         for (const child of childWindowTrusts) {
-            if (child && child.hasReadyNavigation()) return true;
+            if (child && child.hasReadyDocumentTask()) return true;
         }
         return false;
     };
