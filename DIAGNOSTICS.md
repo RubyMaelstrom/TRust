@@ -1167,6 +1167,39 @@ cross-origin HTTPS subresources fail. Testdriver (WebDriver) actions do not
 run, so such tests time out; they are flagged `testdriver`. Reftests and
 crashtests are not run. Only testharness.js tests are supported.
 
+### Content filtering
+
+The browser checks page requests and redirect destinations against the local
+EasyList and EasyPrivacy snapshots and built-in rules. A blocked request fails
+before service worker interception, cache lookup, preflight or transfer.
+Direct top-level navigation is still available. A small user stylesheet hides
+matching ad containers on HTTP and HTTPS pages without changing the document.
+It supports simple class and ID selectors, selected attribute matches and
+site exceptions. The browser does not run scriptlets from these lists.
+
+The build compiles the subscriptions in `assets/privacy`. The browser
+does not contact a list provider. See [the subscription notice](assets/privacy/NOTICE.txt)
+for the source revision, licenses and checksums.
+
+For a controlled comparison, set `TRUST_CONTENT_BLOCKING=off` on one new
+process. This disables request and display filtering for the entire process.
+Use `--new-instance` on the desktop so an existing process with different
+settings does not open the window. Normal browser origin and cookie checks
+still apply.
+
+The local replay serves an ad decision behind a redirect, a banner and
+the same silent one-second AV1 test pattern for both videos. It checks
+requests seen by the server, live reuse of the ad slot, and playback through
+the program’s end. It alternates the two modes in isolated headless processes.
+
+```sh
+python3 tools/check_content_filter.py --pairs 3
+```
+
+The printed time runs from the click to the program’s `playing` event.
+Skipping one second of simulated advertising is part of the difference.
+Interpret the number as a playback check on this fixture.
+
 ### HTML functionality audit
 
 Run the ten local fixtures in an isolated profile after a release build.

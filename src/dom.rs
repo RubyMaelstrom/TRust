@@ -68,6 +68,7 @@ mod editing;
 mod embedded;
 mod focus;
 mod form_owner;
+mod user_hiding;
 pub(crate) use form_owner::FormMembers;
 pub(crate) mod gauge;
 mod gc;
@@ -7937,11 +7938,15 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         }
         // CSS Cascade 5 #cascade-sort. The fast display path bypasses
         // computed_value but the same presentation origins apply.
-        if effects
-            && let Some(display) = self
-                .transition_value(id, "display")
-                .or_else(|| self.animation_value(id, "display"))
-        {
+        if effects && let Some(display) = self.transition_value(id, "display") {
+            return Some(display);
+        }
+        // CSS Cascade 5 #cascade-sort. A user-important display decision
+        // wins over author rules, including inline !important, and animations.
+        if self.hidden_by_user_filter(id) {
+            return Some("none".into());
+        }
+        if effects && let Some(display) = self.animation_value(id, "display") {
             return Some(display);
         }
         let ua_display = || {
@@ -13525,6 +13530,7 @@ impl Dom {
                 // Each content Document has an independent font environment,
                 // including when it declares no downloadable fonts at all.
                 font_faces.entry(id).or_default();
+                index.hiding.child(id);
             }
             // Evaluate the media attribute before sheet_cascade_text
             // filters disabled and currently non-matching sheets.
@@ -13698,6 +13704,7 @@ impl Dom {
         }) {
             return StyleIndex {
                 scopes: index.scopes,
+                hiding: index.hiding,
                 media_documents: index.media_documents,
                 font_sets: index.font_sets,
                 font_faces: index.font_faces,
@@ -27750,6 +27757,7 @@ struct SlotAssignments {
 #[derive(Default)]
 struct StyleIndex {
     has_focus_rules: bool,
+    hiding: user_hiding::Hiding,
     font_sets: FxHashMap<NodeId, std::sync::Arc<crate::text::FontSet>>,
     /// Parsed CSS @font-face descriptors, before script registrations or
     /// downloaded bytes. Font availability can change independently of the
@@ -28080,6 +28088,7 @@ impl StyleIndex {
     fn retained_memory(&self) -> (usize, bool) {
         let StyleIndex {
             has_focus_rules: _,
+            hiding,
             font_sets,
             font_faces,
             has_container_queries,
@@ -28130,6 +28139,7 @@ impl StyleIndex {
         let mut bytes = scopes
             .capacity()
             .saturating_mul(std::mem::size_of::<(NodeId, Vec<StyleRule>)>());
+        bytes += hiding.retained_bytes();
         bytes += rule_scope_documents.capacity() * std::mem::size_of::<(NodeId, NodeId)>();
         bytes += media_documents.capacity() * std::mem::size_of::<NodeId>();
         bytes += properties.capacity() * std::mem::size_of::<(NodeId, properties::Registry)>();
