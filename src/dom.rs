@@ -124,6 +124,7 @@ mod rule_index;
 pub(crate) mod shadow;
 mod sheet_cache;
 mod slotting;
+pub(crate) mod svg_animation;
 mod svg_dependencies;
 mod svg_external;
 mod svg_filter_privacy;
@@ -940,6 +941,7 @@ pub struct Dom {
     /// Document registrations and the computed-value dependency stack.
     properties: properties::State,
     transitions: transitions::State,
+    svg_animation: svg_animation::State,
     animations: animations::State,
     /// Lazily built visibility cascade, valid for one STYLE epoch.
     style_cache: RefCell<Option<(u64, std::rc::Rc<StyleIndex>)>>,
@@ -1542,6 +1544,7 @@ impl Dom {
             properties,
             transitions,
             animations,
+            svg_animation,
             style_cache,
             slot_assignments,
             parsed_sheets,
@@ -1819,6 +1822,7 @@ impl Dom {
         }
         bytes = bytes.saturating_add(transitions.retained_bytes());
         bytes = bytes.saturating_add(animations.retained_bytes());
+        bytes = bytes.saturating_add(svg_animation.retained_bytes());
         fixed_map!(cssom_sheets, (NodeId, cssom::Sheet));
         fixed_map!(cssom_sheet_versions, (NodeId, u64));
         for sheet in cssom_sheets.values() {
@@ -2272,6 +2276,7 @@ impl Dom {
             cssom_inline: FxHashMap::default(),
             properties: properties::State::default(),
             transitions: transitions::State::default(),
+            svg_animation: svg_animation::State::default(),
             animations: animations::State::default(),
             style_cache: RefCell::new(None),
             slot_assignments: RefCell::new(SlotAssignments::default()),
@@ -5076,6 +5081,11 @@ impl Dom {
         }
         if input_form_reference {
             self.form_reference_inputs.insert(id);
+        }
+        if let NodeData::Element { name, .. } = &self.nodes[id].data
+            && name.ns == ns!(svg)
+        {
+            self.svg_animation.register(id, &name.local);
         }
         self.details_created(id);
         if self.tag_name(id) == Some("link") {

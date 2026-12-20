@@ -106,6 +106,7 @@ impl Dom {
         visit(self.document());
         self.transitions.visit_gc_roots(&mut visit);
         self.animations.visit_gc_roots(&mut visit);
+        self.svg_animation.visit_gc_roots(self, &mut visit);
         for &(node, _, _) in &self.scroll_changes {
             visit(node);
         }
@@ -240,6 +241,7 @@ impl Dom {
             self.properties.remove_node(id);
             self.transitions.remove_node(id);
             self.animations.remove_node(id);
+            self.svg_animation.remove_node(id);
             macro_rules! cache_remove {
                 ($($field:ident),+ $(,)?) => {$(self.$field.get_mut().slots.remove(id);)+};
             }
@@ -502,6 +504,7 @@ impl Dom {
         self.properties.retain_nodes(&valid);
         self.transitions.retain_nodes(&valid);
         self.animations.retain_nodes(&valid);
+        self.svg_animation.retain_nodes(&valid);
         macro_rules! cache {
             ($($field:ident),+ $(,)?) => {$(
                 self.$field.get_mut().slots.retain(|id, _| valid(id));

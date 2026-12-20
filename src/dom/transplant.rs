@@ -180,6 +180,12 @@ impl Dom {
             if adopting {
                 node.owner_document = self.document_identity(node.owner_document);
             }
+            if let NodeData::Element { name, .. } = &node.data
+                && name.ns == ns!(svg)
+            {
+                into.svg_animation.register(id, &name.local);
+                self.svg_animation.remove_node(id);
+            }
             into.nodes.insert_moved(id, node);
             if self.form_reference_inputs.remove(&id) {
                 into.form_reference_inputs.insert(id);

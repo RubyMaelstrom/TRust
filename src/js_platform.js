@@ -5070,6 +5070,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // A handler content attribute present when its element was created
     // activated the handler then, ahead of any listener; without a record,
     // its source is still the element's (or the body's) content attribute.
+    function isSvgTimingHandler(element, name) {
+        return (name === "begin" || name === "end" || name === "repeat")
+            && elementIdentity(element) !== undefined && element instanceof SVGAnimationElement;
+    }
     function eventHandlerContentSource(target, name) {
         if (target === g) {
             if (!WINDOW_REFLECTING_BODY_HANDLERS.has(name)) return null;
@@ -5081,7 +5085,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return body_ === null || !__dom_script_policy(nodeIds.get(body), false, body_) ? null : {body: body_, element: null};
         }
         const id = elementIdentity(target);
-        if (id === undefined || (!EVENT_HANDLER_CONTENT_TYPES.has(name) &&
+        if (id === undefined || (!EVENT_HANDLER_CONTENT_TYPES.has(name) && !isSvgTimingHandler(target, name) &&
             !(WINDOW_REFLECTING_BODY_HANDLERS.has(name) && isElementOf(target, SVG_NS, "svg")))) return null;
         if (WINDOW_REFLECTING_BODY_HANDLERS.has(name) && reflectsWindowHandlers(target)) return null;
         const namespace = internalsFor(target).trustNS === undefined ? target.namespaceURI : internalsFor(target).trustNS;
@@ -5110,7 +5114,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // case-sensitive event types. DOM #concept-event-listener-invoke also
     // tries these type names on trusted animation/transition events when
     // this target has no listener of the modern type.
-    function eventHandlerType(name) {
+    function eventHandlerType(name, target = null) {
+        if (target && isSvgTimingHandler(target, name)) return name + "Event";
         switch (name) {
         case "webkitanimationend": return "webkitAnimationEnd";
         case "webkitanimationiteration": return "webkitAnimationIteration";
@@ -5128,7 +5133,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         default: return null;
         }
     }
-    function handlerNameForType(type) {
+    function handlerNameForType(type, target) {
+        if (type === "beginEvent" || type === "endEvent" || type === "repeatEvent")
+            return isSvgTimingHandler(target, type.slice(0, -5)) ? type.slice(0, -5) : null;
+        if (isSvgTimingHandler(target, type)) return null;
         if (type[0] !== "w" || !type.startsWith("webkit")) return type;
         const name = type.toLowerCase();
         return eventHandlerType(name) === type ? name : null;
@@ -5136,7 +5144,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #deactivate-an-event-handler.
     function deactivateEventHandler(target, name, record) {
         record.value = null;
-        if (record.listener) removeL(target, eventHandlerType(name), record.listener, false);
+        if (record.listener) removeL(target, eventHandlerType(name, target), record.listener, false);
         record.listener = null;
         record.implicit = false;
     }
@@ -5163,7 +5171,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const listener = function (event) { return eventHandlerProcessing(target, name, event); };
         record.listener = listener;
         record.frame = trust.__activeFrame || null;
-        addL(target, eventHandlerType(name), listener, false, record);
+        addL(target, eventHandlerType(name, target), listener, false, record);
     }
     // HTML #event-handler-attributes: the IDL attribute setter. Web IDL
     // [LegacyTreatNonObjectAsNull]: a non-object value is null.
@@ -5190,7 +5198,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // attributes.
         const mediaHandler = (name === "encrypted" || name === "waitingforkey")
             && (element.localName === "video" || element.localName === "audio");
-        if (!mediaHandler && !EVENT_HANDLER_CONTENT_TYPES.has(name) && !WINDOW_REFLECTING_BODY_HANDLERS.has(name)) return;
+        if (!mediaHandler && !isSvgTimingHandler(element, name) && !EVENT_HANDLER_CONTENT_TYPES.has(name) && !WINDOW_REFLECTING_BODY_HANDLERS.has(name)) return;
         const namespace = internalsFor(element).trustNS === undefined ? element.namespaceURI : internalsFor(element).trustNS;
         if (namespace !== HTML_NS && namespace !== SVG_NS && namespace !== MATHML_NS) return;
         if (WINDOW_REFLECTING_BODY_HANDLERS.has(name) && !EVENT_HANDLER_CONTENT_TYPES.has(name) &&
@@ -5438,9 +5446,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // DOM #concept-event-listener-inner-invoke. The listener pass is distinct
     // from eventPhase: the target and retargeted shadow hosts expose AT_TARGET
     // during both passes. Each invocation takes its own listener snapshot.
+    let svgTimingListeners = null;
     function invokeListeners(cur, ev, capture) {
         const eventSlots = internalsFor(ev);
         const type = eventSlots.eventType;
+        if (!capture && svgTimingListeners && svgTimingListeners.has(type)) {
+            const node = nodeIds.get(cur);
+            if (node !== undefined) {
+                let detail = eventSlots.svgTime ? eventSlots.svgTime.detail : 0;
+                if (type === "keydown" && eventSlots.eventMembers && eventSlots.eventMembers.key)
+                    detail = eventSlots.eventMembers.key.codePointAt(0);
+                __svg_time(node, "event", detail, type);
+            }
+        }
         const list = lsFor(cur, type);
         const legacy = !list.length && legacyAnimationType(type);
         if (legacy && messageApply(trustedEventHas, trustedEvents, [ev]) && !implicitEventHandler(cur, type)) {
@@ -5459,7 +5477,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // ordinary Array in source order without consulting Array species.
         const listeners = count > 1 ? messageApply(listenerListCopy, list, []) : null;
         if (!capture) {
-            const name = handlerNameForType(type);
+            const name = handlerNameForType(type, cur);
             const implicit = name && implicitEventHandler(cur, name);
             if (implicit) {
                 invokeEventListener(cur, ev, eventSlots,
@@ -5601,8 +5619,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const isActivationEvent = eventSlots.eventType === "click" && hasEventInterface(eventSlots, MouseEvent);
         let path = null; // Target first; h and c record shadow membership and a closed root, s a closed slot.
         if (forceBubble || eventSlots.eventBubbles || eventSlots.eventComposed || listenerAgent.captures > 0
-            || isActivationEvent || lsFor(target, eventSlots.eventType).length
-            || implicitEventHandler(target, eventSlots.eventType)) {
+            || isActivationEvent || (svgTimingListeners && svgTimingListeners.has(eventSlots.eventType))
+            || lsFor(target, eventSlots.eventType).length
+            || implicitEventHandler(target, handlerNameForType(eventSlots.eventType, target) || eventSlots.eventType)) {
             let n = target, t = targetOverride;
             const targetRoot = target instanceof Node ? rootOfNode(target) : null;
             let inShadow = targetRoot instanceof ShadowRoot;
@@ -5840,6 +5859,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         refreshEmbedded();
         trust.dispatchCssTransitionEvents(__dom_transition_events());
         trust.dispatchCssAnimationEvents(__dom_animation_events());
+        if (childWindowTrusts.size) updateDocumentObservers("updateSvgAnimations");
+        else trust.updateSvgAnimations();
     };
     trust.setDocumentReadiness = function (value) {
         const previous = realmRootFrame ? internalsFor(realmRootFrame).trustReadyState : trust.readyState;
@@ -6088,7 +6109,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 internalsFor(frameDocument(frame)).documentReadiness = "complete";
             }
             if (!stillCurrent()) return;
-            try { runInFrame(frame, function () { trust.fire(g, "load", false); }); } catch (e) {}
+            try { runInFrame(frame, function () {
+                svgDocumentLoad(document);
+                if (stillCurrent()) trust.fire(g, "load", false);
+            }); } catch (e) {}
             if (!stillCurrent()) return;
             // HTML #the-end: this Realm's Document is showing. (A scoped
             // frame sharing this Realm has no page lifecycle of its own.)
@@ -7292,6 +7316,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (cfg.resumedDocument && !documentStreamGeneration) return;
         const generation = documentStreamGeneration;
         trust.setDocumentReadiness("complete");
+        if (generation !== documentStreamGeneration) return;
+        svgDocumentLoad(g.document);
         if (generation !== documentStreamGeneration) return;
         trust.fire(g, "load", false);
         if (generation !== documentStreamGeneration) return;
@@ -22275,6 +22301,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // The SVG element interfaces (SVG 2, Filter Effects 1, CSS Masking 1)
     // by element local name, which is case-sensitive.
     const SVG_ELEMENT_INTERFACES = {
+        animate: "SVGAnimateElement", animateMotion: "SVGAnimateMotionElement", animateTransform: "SVGAnimateTransformElement",
+        set: "SVGSetElement", mpath: "SVGMPathElement",
         a: "SVGAElement", circle: "SVGCircleElement", clipPath: "SVGClipPathElement", defs: "SVGDefsElement",
         desc: "SVGDescElement", ellipse: "SVGEllipseElement", feBlend: "SVGFEBlendElement",
         feColorMatrix: "SVGFEColorMatrixElement", feComponentTransfer: "SVGFEComponentTransferElement",
@@ -30734,11 +30762,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (actual < count) throw new TypeError(`${operation} requires ${count} argument${count === 1 ? "" : "s"}`);
     }
     // Web IDL float and unsigned long conversions.
-    function svgFloat(value) {
-        const number = +value;
-        if (!Number.isFinite(number)) throw new TypeError("The value is not a finite floating-point number");
-        return Math.fround(number);
-    }
+    const svgFloat = idlFloat;
     function svgUnsignedLong(value) {
         const number = +value;
         if (!Number.isFinite(number)) return 0;
@@ -31252,16 +31276,115 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const __cn = "SVG" + __n + "Element";
         if (!g[__cn]) svgInterface(__cn, SVGElement);
     }
+    // SVG Animations #InterfaceSVGAnimationElement, #InterfaceTimeEvent
+    // and #InterfaceSVGSVGElement. The native timing model owns instance
+    // lists and presentation values. The realm owns event dispatch.
+    const svgAnimationTags = new Set(["animate","animateMotion","animateTransform","set"]);
+    const SVGAnimationElement = svgInterface("SVGAnimationElement", SVGElement);
+    for (const name of ["Animate","AnimateMotion","AnimateTransform","Set"])
+        svgInterface("SVG" + name + "Element", SVGAnimationElement);
+    svgInterface("SVGMPathElement", SVGElement);
+    function animationNode(element) { return svgElementId(element, svgAnimationTags); }
+    function animationInstance(element, kind, offset, argc) {
+        const id = animationNode(element);
+        svgArguments(1, argc, kind + "ElementAt");
+        __svg_time(id, kind, svgFloat(offset), null);
+    }
+    svgMembers(SVGAnimationElement, {
+        get targetElement() {
+            const id = __svg_time(animationNode(this), "target", 0, null);
+            return id === null ? null : wrap(id);
+        },
+        getStartTime() {
+            const start = __svg_time(animationNode(this), "start", 0, null);
+            if (start === null) throw new DOMException("No current interval", "InvalidStateError");
+            return Math.fround(start);
+        },
+        getCurrentTime() { return Math.fround(__svg_time(animationNode(this), "time", 0, null)); },
+        getSimpleDuration() {
+            const duration = __svg_time(animationNode(this), "duration", 0, null);
+            if (!Number.isFinite(duration))
+                throw new DOMException("The simple duration is indefinite", "NotSupportedError");
+            return Math.fround(duration);
+        },
+        beginElement() { __svg_time(animationNode(this), "begin", 0, null); },
+        endElement() { __svg_time(animationNode(this), "end", 0, null); },
+        beginElementAt(offset) { animationInstance(this, "begin", offset, arguments.length); },
+        endElementAt(offset) { animationInstance(this, "end", offset, arguments.length); },
+    });
+    for (const name of ["begin","end","repeat"]) {
+        Object.defineProperty(SVGAnimationElement.prototype, "on" + name, {
+            configurable:true, enumerable:true,
+            get() { animationNode(this); return getEventHandlerAttribute(this, name); },
+            set(value) { animationNode(this); setEventHandlerAttribute(this, name, value); },
+        });
+    }
+    svgMembers(SVGSVGElement, {
+        pauseAnimations() { __svg_time(svgElementId(this, SVG_SVG_ELEMENTS), "pause", 0, null); },
+        unpauseAnimations() { __svg_time(svgElementId(this, SVG_SVG_ELEMENTS), "unpause", 0, null); },
+        animationsPaused() { return __svg_time(svgElementId(this, SVG_SVG_ELEMENTS), "paused", 0, null); },
+        getCurrentTime() { return Math.fround(__svg_time(svgElementId(this, SVG_SVG_ELEMENTS), "time", 0, null)); },
+        setCurrentTime(seconds) {
+            const id = svgElementId(this, SVG_SVG_ELEMENTS);
+            svgArguments(1, arguments.length, "setCurrentTime");
+            __svg_time(id, "seek", svgFloat(seconds), null);
+        },
+    });
+    function timeEventRecord(event) {
+        const state = eventRecord(event);
+        if (!state.svgTime) throw new TypeError("Illegal invocation");
+        return state;
+    }
+    class TimeEvent extends Event {
+        constructor() { throw new TypeError("Illegal constructor"); }
+        get view() { return timeEventRecord(this).svgTime.view; }
+        get detail() { return timeEventRecord(this).svgTime.detail; }
+        initTimeEvent(type, view = null, detail = 0) {
+            const state = timeEventRecord(this);
+            svgArguments(1, arguments.length, "initTimeEvent");
+            type = idlDOMString(type);
+            if (view !== null) view = idlWindow(view);
+            detail = idlLong(detail);
+            if (state.eventDispatching) return;
+            initializeEventFlags(this, state, type, false, false);
+            state.svgTime = {view, detail};
+        }
+    }
+    Object.defineProperty(g, "TimeEvent", {value: TimeEvent, writable:true, configurable:true});
+    Object.defineProperty(TimeEvent.prototype, Symbol.toStringTag, {value:"TimeEvent", configurable:true});
+    const svgSetPrototypeOf = Object.setPrototypeOf;
+    function svgDeliver(json) {
+        if (!json) return 0;
+        const [loads, events, types] = JSON.parse(json);
+        if (types !== null) svgTimingListeners = types.length ? new Set(types) : null;
+        for (const id of loads) {
+            const node = wrap(id);
+            if (node && inNavigableTree(node)) dispatch(node, createTrustedEvent(Event, "load"), false);
+        }
+        for (const record of events) {
+            const node = wrap(record.node);
+            if (!node || !inNavigableTree(node)) continue;
+            const event = createTrustedEvent(Event, record.kind);
+            svgSetPrototypeOf(event, TimeEvent.prototype);
+            eventRecord(event).svgTime = {view:publicWindow, detail:record.detail};
+            dispatch(node, event, false);
+        }
+        return events.length + loads.length;
+    }
+    function svgDocumentLoad(document) {
+        svgDeliver(__svg_time(nodeIds.get(document), "load", 0, navigatorLanguages.join(",")));
+    }
+    trust.updateSvgAnimations = function() {
+        return svgDeliver(__svg_time(nodeIds.get(g.document), "tick", 0, null));
+    };
     // ---- SVG 2 DOM: basic data types and reflecting animated values ----
     // SVG 2 types.html#ReflectingDOM and #DOMInterfaces (local svgwg master),
     // Filter Effects 1 appendix "DOM interfaces" and CSS Masking 1
     // #dom-interfaces. Every animated value's baseVal reflects its content
     // attribute (the attribute's initial value when absent or invalid) and is
     // live: objects re-read the attribute when it changes and reserialize it
-    // when modified. SVG 2 makes animVal an alias of the same non-animated
-    // value; its objects are read only. TRust implements no SMIL animation
-    // (animate, set, animateMotion and animateTransform are inert), so there
-    // is never an animated value that differs.
+    // when modified. During a declarative animation, animVal exposes
+    // the sampled presentation value independently of its base value.
     const SVG_WS = "[ \\t\\n\\f\\r]*";
     const SVG_NUMBER_SOURCE = "[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:[eE][+-]?\\d+)?";
     const SVG_NUMBER_ONLY = new RegExp("^" + SVG_WS + "(" + SVG_NUMBER_SOURCE + ")" + SVG_WS + "$");
@@ -31981,7 +32104,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             svgSetAttr(state, value);
         },
-        get animVal() { return svgStringValue(svgAnimatedSlot(this)); },
+        get animVal() {
+            const state = svgAnimatedSlot(this);
+            return __svg_time(elementIdentity(state.element), "value", 0, state.attribute) ?? svgStringValue(state);
+        },
     });
     // types.html#InterfaceSVGAnimatedLength: baseVal reflects the attribute;
     // animVal is a distinct read-only SVGLength of the same value.

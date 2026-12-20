@@ -1,0 +1,72 @@
+//! SVG Animations Level 2 timing and animated-value access. This host
+//! operation is guarded on its node argument, including rendering updates
+//! in child documents. No script objects are retained by the clock.
+use super::{Ctx, HostState, Value, host_arg_node, host_dom};
+use crate::dom::svg_animation::Action;
+
+pub(super) fn call<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let Some(op) = args.get(1).and_then(Value::as_text) else {
+        return Ok(Value::Null);
+    };
+    let dom = host_dom(ctx);
+    let mut dom = dom.borrow_mut();
+    let Some(id) = host_arg_node(&dom, args, 0) else {
+        return Ok(Value::Null);
+    };
+    let document = dom.owner_document(id).unwrap_or(id);
+    let now = ctx
+        .host::<HostState>()
+        .map_or(0., |state| state.animation_sample);
+    let num = args
+        .get(2)
+        .and_then(Value::as_num_opt)
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.);
+    let text = args.get(3).and_then(Value::as_text);
+    let name = text.as_deref().unwrap_or("");
+    let answer = match &*op {
+        "load" | "tick" => {
+            let action = if &*op == "load" {
+                Action::Load(name)
+            } else {
+                Action::Tick
+            };
+            dom.svg_advance(document, now, action)
+                .map_or(Value::Null, |batch| ctx.string_from_engine_text(batch))
+        }
+        "paused" => Value::Bool(dom.svg_animation_paused(id)),
+        "time" => Value::Num(dom.svg_animation_time(id, now)),
+        "duration" => Value::Num(dom.svg_simple_duration(id)),
+        "target" => dom
+            .svg_animation_target(id)
+            .map_or(Value::Null, |target| Value::Num(target as f64)),
+        "start" => {
+            dom.svg_advance(document, now, Action::Read);
+            dom.svg_start_time(id, now).map_or(Value::Null, Value::Num)
+        }
+        "value" => {
+            dom.svg_advance(document, now, Action::Read);
+            dom.svg_animated_value(id, name)
+                .map_or(Value::Null, |v| ctx.string(v.to_owned()))
+        }
+        "event" => {
+            let key = if name == "keydown" {
+                char::from_u32(num as u32)
+            } else {
+                None
+            };
+            dom.svg_advance(document, now, Action::Event(id, name, num as u32, key));
+            Value::Null
+        }
+        "pause" | "unpause" | "seek" | "begin" | "end" => {
+            dom.svg_advance(document, now, Action::Control(id, &op, num));
+            Value::Null
+        }
+        _ => Value::Null,
+    };
+    Ok(answer)
+}

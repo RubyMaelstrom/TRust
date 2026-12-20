@@ -16,7 +16,9 @@
     check(make('feFuncR') instanceof SVGComponentTransferFunctionElement && make('symbol') instanceof SVGGraphicsElement, 'base interfaces');
     check(!(make('RECT') instanceof SVGRectElement) && make('RECT') instanceof SVGElement, 'local names are case-sensitive');
     check(make('metadata') instanceof SVGMetadataElement && make('clipPath') instanceof SVGClipPathElement, 'more interfaces');
-    check(typeof SVGAnimateElement === 'undefined' && make('animate').constructor === SVGElement, 'SMIL is not exposed');
+    check(make('animate') instanceof SVGAnimateElement && make('set') instanceof SVGSetElement &&
+        make('animateMotion') instanceof SVGAnimationElement && make('animateTransform') instanceof SVGAnimationElement &&
+        make('mpath') instanceof SVGMPathElement, 'SVG animation interfaces');
     check(thrown(() => Object.getOwnPropertyDescriptor(SVGRectElement.prototype, 'x').get.call(make('circle'))) === 'TypeError', 'brand check');
     check(thrown(() => new SVGLength()) === 'TypeError' && thrown(() => new SVGAnimatedLength()) === 'TypeError', 'no constructors');
 

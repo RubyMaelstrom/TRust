@@ -73,6 +73,7 @@ mod url_pattern;
 pub(crate) use service_worker_host::document as prepare_service_worker_document;
 pub(crate) use service_worker_host::fetch as service_worker_fetch;
 pub(crate) use service_worker_host::forget_http_cache_site;
+mod svg_animation;
 #[path = "svg_geometry_host.rs"]
 mod svg_geometry_host;
 #[path = "text_decoder_host.rs"]
@@ -6844,7 +6845,13 @@ mod desktop {
                 });
             }
         }
-        let next = page.dom.borrow().css_animation_next_change();
+        let next = {
+            let dom = page.dom.borrow();
+            dom.css_animation_next_change()
+                .into_iter()
+                .chain(dom.svg_animation_next_change())
+                .min_by(f64::total_cmp)
+        };
         if let Some(next) = next {
             let clock = page
                 .engine
@@ -8735,6 +8742,7 @@ mod desktop {
         if has_interaction
             || page.dom.borrow().css_transition_work_pending()
             || page.dom.borrow().css_animations_keep_alive()
+            || page.dom.borrow().svg_animation_next_change().is_some()
             || page.dom.borrow().hover_css_affects_rendering()
             || page.dom.borrow().focus_css_affects_rendering()
             || page.dom.borrow().may_have_auto_content_visibility()
@@ -24001,6 +24009,7 @@ host_functions! {
     ("__geometry_bind", 2, geometry_host::bind, []),
     ("__geometry_parse_matrix", 1, geometry_host::parse_matrix, []),
     ("__svg_geometry", 5, guarded_svg_geometry, [0]),
+    ("__svg_time", 4, guarded_svg_time, [0]),
     ("__dom_elements_from_point", 7, guarded_elements_from_point, [0, 5]),
     ("__dom_image_map", 5, guarded_image_map, [0]),
     ("__dom_download_link", 2, guarded_download_link, [0]),
@@ -25341,6 +25350,7 @@ node_access_guards! {
     guarded_content_visibility_update = content_visibility_host::update, [0, 6, 8], Invalidate;
     guarded_content_visibility_focus = content_visibility_host::focus, [0], Invalidate;
     guarded_svg_geometry = svg_geometry_host::call, [0], Invalidate;
+    guarded_svg_time = svg_animation::call, [0], Invalidate;
     guarded_scroll_get = host_scroll_get, [0], Invalidate;
     guarded_scroll_set = host_scroll_set, [0], Invalidate;
     guarded_set_hover = host_set_hover, [0], Invalidate;
@@ -61106,7 +61116,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 338, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 339, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -75835,6 +75845,77 @@ mod tests {
         engine.set_tier(tier);
         engine.set_tier_threshold(0);
         engine
+    }
+
+    #[test]
+    fn svg_animation_controls_events_and_animated_string_are_realm_objects() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = svg_fixture_engine(tier);
+            assert_eq!(
+                string_value(
+                    &mut engine,
+                    r##"(() => {
+                document.body.innerHTML='<svg id="root"><a id="link" href="original"><set id="change" attributeName="href" to="next" dur="1s" repeatCount="3" begin="indefinite"/></a></svg>';
+                const root=document.querySelector('svg'), a=document.querySelector('a'), set=document.querySelector('set');
+                const seen=[];
+                if(!(set instanceof SVGAnimationElement && set instanceof SVGSetElement && set instanceof SVGElement))return "brand";
+                if(set.targetElement!==a || set.getSimpleDuration()!==1) return "target";
+                try { set.getStartTime(); return "missing exception"; } catch(e){ if(e.name!=="InvalidStateError")return e.name; }
+                try { root.setCurrentTime(1e50);return "float"; } catch(e){if(!(e instanceof TypeError))return e.name;}
+                root.pauseAnimations();
+                __trust.completeDocumentLoad();
+                set.onbegin=e=>seen.push([e.type,e.isTrusted,e instanceof TimeEvent,e instanceof Event,e.detail,e.bubbles,e.cancelable,e.view===window].join());
+                set.onend=e=>seen.push(e.type);
+                set.addEventListener('repeatEvent',e=>seen.push('repeat'+e.detail));
+                set.beginElementAt(.5);
+                if(set.getStartTime()!==.5)return "start";
+                root.setCurrentTime(1);
+                __trust.updateSvgAnimations();
+                seen.push(a.href.baseVal,a.href.animVal,a.getAttribute('href'));
+                root.setCurrentTime(2);
+                __trust.updateSvgAnimations();
+                set.endElement();
+                __trust.updateSvgAnimations();
+                seen.push(a.href.animVal,root.getCurrentTime(),set.getCurrentTime());
+                return seen.join('|');
+            })()"##
+                ),
+                "beginEvent,true,true,true,0,false,false,true|original|next|original|endEvent|original|2|2",
+                "{tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn svg_time_events_use_real_event_names_and_follow_inserted_elements() {
+        let mut engine = svg_fixture_engine(Tier::Bytecode);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r##"(() => {
+            __trust.completeDocumentLoad();
+            const holder=document.createElement("div");
+            holder.innerHTML='<svg><a href="one"><set id="p" begin="click" attributeName="href" to="two" onbegin="seen.push(event.type)"/></a></svg>';
+            const a=holder.querySelector('a'),set=holder.querySelector('set');
+            set.setAttribute('onend', "seen.push(event.type)");
+            globalThis.seen=[];
+            if (a.href.animVal!=="one") return 'detached';
+            document.body.appendChild(holder);
+            __trust.updateSvgAnimations();
+            set.addEventListener("begin",()=>seen.push("bad"));
+            set.addEventListener("beginEvent",()=>seen.push(a.href.animVal));
+            a.dispatchEvent(new Event('click'));
+            __trust.updateSvgAnimations();
+            holder.querySelector('svg').setCurrentTime(1);
+            set.endElement();
+            __trust.updateSvgAnimations();
+            holder.remove();
+            seen.push(a.href.animVal);
+            return seen.join('|');
+        })()"##
+            ),
+            "beginEvent|two|endEvent|one"
+        );
     }
 
     #[test]
