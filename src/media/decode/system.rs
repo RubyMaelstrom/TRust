@@ -174,6 +174,9 @@ impl SystemVideo {
     fn new(library: &Arc<Library>, id: CodecId, track: &TrackInfo) -> Result<Self, Error> {
         let threads = u32::from(super::bundled::video_threads(track));
         let hardware = HARDWARE_FORMATS.contains(&id)
+            && !track
+                .video
+                .is_some_and(|v| crate::media::container::prefer_software_video(v.width, v.height))
             && hardware_eligible(&track.details)
             && library.hardware_decodes(id);
         let config = ffmpeg::VideoConfig {

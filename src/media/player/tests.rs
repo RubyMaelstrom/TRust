@@ -330,6 +330,12 @@ fn frames_and_ends_from_before_a_seek_do_not_stand_for_it() {
     let last = sink.buffer(110_000);
     assert_eq!(last.boundary, Some(110_000));
     assert_eq!(last.state, ReadyState::CurrentData);
+    // No transient waiting event while a known successor is still
+    // being decoded. A dropped packet cannot invent future data.
+    assert_eq!(last.readiness(true, 210_000), ReadyState::FutureData);
+    assert_eq!(last.readiness(true, 110_000), ReadyState::CurrentData);
+    assert_eq!(last.readiness(false, 210_000), ReadyState::CurrentData);
+    assert_eq!(last.boundary, Some(110_000));
     assert!(sink.push(frame(110_000), &generation, 1));
     assert_eq!(sink.buffer(110_000).state, ReadyState::FutureData);
     assert!(sink.buffer(110_000).boundary.is_none());

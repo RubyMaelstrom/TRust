@@ -451,6 +451,25 @@ impl FrameDurations {
     }
 }
 
+/// A packet remains in flight until the decoder has published its
+/// output. Receiving the message alone says nothing about whether its
+/// picture is ready, including when decoding takes a whole frame interval.
+struct Decoding<'a> {
+    count: &'a AtomicUsize,
+    sink: &'a VideoSink,
+}
+
+impl Drop for Decoding<'_> {
+    fn drop(&mut self) {
+        let queued = self.count.fetch_sub(1, Ordering::AcqRel) - 1;
+        // Refill at low water or when the batch runs dry. A paused
+        // video-only seek has no playback timer to finish its preroll.
+        if queued == VIDEO_PACKETS / 2 || queued == 0 {
+            self.sink.wake_control();
+        }
+    }
+}
+
 /// The video decode thread.
 #[allow(clippy::too_many_arguments)]
 fn video_thread(
@@ -478,15 +497,10 @@ fn video_thread(
                 need_keyframe = false;
             }
             VideoMessage::Packet(generation_of_packet, packet) => {
-                // HTML #seeking: reaching the target can require many
-                // packets without showing a frame. A paused, video-only
-                // player has no other wakeup while discarding preroll.
-                // Refill at low water, and when a short batch runs dry
-                // (including a channel also carrying flush messages).
-                let queued = in_flight.fetch_sub(1, Ordering::AcqRel) - 1;
-                if queued == VIDEO_PACKETS / 2 || queued == 0 {
-                    sink.wake_control();
-                }
+                let _decoding = Decoding {
+                    count: &in_flight,
+                    sink: &sink,
+                };
                 if generation_of_packet != current || generation.load(Ordering::Acquire) != current
                 {
                     continue;
@@ -602,6 +616,8 @@ struct VideoState {
     starved: bool,
     blocked: Option<Packet>,
     next_dts: Micros,
+    /// Latest presentation end submitted for this seek generation.
+    submitted_until: Micros,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -844,6 +860,7 @@ impl Control {
                         starved: false,
                         blocked: None,
                         next_dts: 0,
+                        submitted_until: 0,
                         threads,
                     });
                 }
@@ -1076,6 +1093,7 @@ impl Control {
             video.starved = false;
             video.blocked = None;
             video.next_dts = landed;
+            video.submitted_until = 0;
             video.sink.flush(Some(target));
             // The decode thread may be gone after a decode error, which
             // was reported already.
@@ -1403,6 +1421,7 @@ impl Control {
         };
         self.waiting_for_key = false;
         video.next_dts = packet.dts;
+        video.submitted_until = video.submitted_until.max(packet.end());
         self.end_seen = self.end_seen.max(packet.end());
         video.in_flight.fetch_add(1, Ordering::AcqRel);
         match video
@@ -1485,8 +1504,13 @@ impl Control {
         }
         let mut drained = self.audio.is_none() || self.audio_done;
         if let Some(video) = &self.video {
+            // Read before locking the sink. A zero count then guarantees
+            // that every completed picture is part of this observation.
+            let pending = video.in_flight.load(Ordering::Acquire) != 0
+                || video.pending.is_some()
+                || video.end_of_stream;
             let buffer = video.sink.buffer(now);
-            state = state.min(buffer.state);
+            state = state.min(buffer.readiness(pending, video.submitted_until));
             drained &= buffer.drained;
             boundary = buffer.boundary;
         }
@@ -1580,8 +1604,12 @@ impl Control {
                         && self.rate.0 > 0.
                     {
                         let delta = at.saturating_sub(self.shared.clock.now()) as f64;
-                        let us = (delta / self.rate.0).clamp(2_000., 100_000.) as u64;
-                        wait = Duration::from_micros(us);
+                        // Once the clock is held at a frame boundary the
+                        // decoder and the presenter wake us on new data.
+                        if delta > 0.0 {
+                            let us = (delta / self.rate.0).clamp(2_000., 100_000.) as u64;
+                            wait = Duration::from_micros(us);
+                        }
                     }
                     wait
                 } else {

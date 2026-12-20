@@ -361,6 +361,22 @@ pub struct DecodingInfo {
     pub power_efficient: bool,
 }
 
+/// For thumbnail-sized video the cost of device setup and copying
+/// surfaces back can exceed the entire software decode. Keep explicit
+/// FFmpeg device choices and all larger or unknown picture sizes.
+const SMALL_VIDEO_PIXELS: u64 = 320 * 240;
+
+pub(super) fn prefer_software_video(width: u32, height: u32) -> bool {
+    if !cfg!(target_os = "linux")
+        || !(1..=SMALL_VIDEO_PIXELS).contains(&(u64::from(width) * u64::from(height)))
+    {
+        return false;
+    }
+    static EXPLICIT_DEVICE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*EXPLICIT_DEVICE
+        .get_or_init(|| std::env::var("TRUST_HWDEC").is_ok_and(|v| !v.trim().is_empty()))
+}
+
 /// Decoded pixels per second software decoding (and presenting) keeps up
 /// with: 1080p at 60 frames per second, and 30 for AV1 and HEVC.
 const SOFTWARE_PIXEL_RATE: f64 = 1920.0 * 1080.0 * 60.0;
@@ -398,7 +414,8 @@ pub fn decoding_info(
             power_efficient: true,
         };
     };
-    let hardware = codec.as_ref().is_some_and(|codec| caps.hardware(codec));
+    let hardware = !prefer_software_video(width, height)
+        && codec.as_ref().is_some_and(|codec| caps.hardware(codec));
     let budget = match codec.map(|codec| codec.codec) {
         Some(Codec::Av1 | Codec::Hevc) => SOFTWARE_PIXEL_RATE_HEAVY,
         _ => SOFTWARE_PIXEL_RATE,
@@ -407,7 +424,11 @@ pub fn decoding_info(
     DecodingInfo {
         supported,
         smooth: hardware || rate <= budget,
-        power_efficient: hardware,
+        // Media Capabilities #media-capabilities-info explicitly
+        // includes inexpensive low-resolution software decoding.
+        power_efficient: hardware
+            || (u64::from(width) * u64::from(height) <= SMALL_VIDEO_PIXELS
+                && rate <= SMALL_VIDEO_PIXELS as f64 * 60.0),
     }
 }
 
@@ -590,6 +611,11 @@ mod tests {
                 power_efficient: false
             }
         );
+        // Low-resolution video can be efficient in software as well.
+        assert!(decoding_info(vp9, true, Some((320, 240, 30.)), &Free).power_efficient);
+        assert!(!decoding_info(vp9, true, Some((320, 240, 240.)), &Free).power_efficient);
+        assert!(!prefer_software_video(u32::MAX, u32::MAX));
+        assert!(!prefer_software_video(0, 0));
         // 4K60 is beyond software decoding.
         assert!(!decoding_info(vp9, true, Some((3840, 2160, 60.0)), &Free).smooth);
         assert!(

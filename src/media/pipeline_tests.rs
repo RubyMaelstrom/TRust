@@ -113,6 +113,26 @@ fn av1_matches_ffmpeg_in_every_container() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn small_video_starts_without_hardware_setup_or_frame_thread_delay() {
+    let mut source = demux::open(Box::new(MemorySource::new(fixture("av1.mp4"))), None).unwrap();
+    let video = source.tracks()[0].clone();
+    let size = video.video.unwrap();
+    if std::env::var("TRUST_HWDEC").is_ok_and(|v| !v.trim().is_empty()) {
+        return; // an explicit hardware device order
+    }
+    assert!(super::container::prefer_software_video(
+        size.width,
+        size.height
+    ));
+    let mut decoder = Registry::get().video_decoder(&video).unwrap();
+    assert!(!decoder.hardware());
+    let first = source.read(video.id).unwrap().unwrap();
+    let frames = decoder.decode(&first).unwrap();
+    assert_eq!(frame_hash(&frames[0]), AV1_FRAMES[0]);
+}
+
 #[test]
 fn tracks_describe_their_codecs() {
     let cases: [(&str, &[Codec]); 7] = [

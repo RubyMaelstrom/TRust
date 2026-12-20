@@ -140,21 +140,23 @@ impl Registry {
             .any(|module| module.supports(codec) && module.hardware_now(codec))
     }
 
-    /// Create a video decoder, falling back through the supporting modules:
-    /// those that decode the format in hardware first, as Firefox's
-    /// PDMFactory prefers a hardware decoder (FFmpeg VA-API) over a bundled
-    /// software one (dav1d), then the rest in order.
+    /// Create a video decoder, preferring hardware except for small
+    /// pictures where the device overhead dominates. Preserve module
+    /// preference within each group and fall back if creation fails.
     pub fn video_decoder(&self, track: &TrackInfo) -> Result<Box<dyn VideoDecoder>, Error> {
         let query = Self::query(track);
         let mut last = Error::Unsupported(format!("no decoder for {}", track.codec_string));
-        let supporting: Vec<&dyn DecoderModule> = self
+        let software_first = track
+            .video
+            .is_some_and(|v| super::container::prefer_software_video(v.width, v.height));
+        let mut supporting: Vec<&dyn DecoderModule> = self
             .modules()
             .filter(|module| module.supports(&query))
             .collect();
-        let (hardware, software): (Vec<_>, Vec<_>) = supporting
-            .into_iter()
-            .partition(|module| module.hardware(&query));
-        for module in hardware.into_iter().chain(software) {
+        if !software_first {
+            supporting.sort_by_key(|module| !module.hardware(&query));
+        }
+        for module in supporting {
             match module.video(track) {
                 Some(Ok(decoder)) => return Ok(decoder),
                 Some(Err(error)) => last = error,

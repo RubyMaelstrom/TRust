@@ -150,6 +150,23 @@ pub(super) struct VideoBuffer {
     pub boundary: Option<Micros>,
 }
 
+impl VideoBuffer {
+    /// HTML #ready-states. Do not report a network underflow for the
+    /// handoff of an already buffered successor to the decoder. Keep the
+    /// clock limit at the displayed picture until that handoff completes.
+    pub(super) fn readiness(&self, pending: bool, submitted_until: Micros) -> super::ReadyState {
+        use super::ReadyState::*;
+        if self.state == CurrentData
+            && pending
+            && self.boundary.is_some_and(|end| submitted_until > end)
+        {
+            FutureData
+        } else {
+            self.state
+        }
+    }
+}
+
 pub(crate) struct VideoSink {
     queue: Mutex<Queue>,
     changed: Condvar,
