@@ -11095,9 +11095,6 @@ impl App {
                     .expect("validated traversal");
             self.navigation.current = entry.navigation;
             g.doc.url = entry.url;
-            if !applied_in_page {
-                g.scroll = entry.scroll;
-            }
             g.selected = entry.pos.selected;
             g.sel_item = entry.pos.sel_item;
             g.sel_fixed = None;
@@ -11111,9 +11108,14 @@ impl App {
                     index: g.history.len(),
                     length: g.history.len() + 1 + g.forward.len(),
                     applied: self.page_history_updates,
+                    fallback_scroll: (
+                        0.,
+                        entry.scroll as f64 * f64::from(self.picker.font_size().height.max(1)),
+                    ),
                 });
             }
-            self.sync_page_scroll();
+            // HTML #restore-persisted-user-state. As on the desktop, let
+            // the actor decide after popstate and report any scroll.
             return;
         }
         if top.doc.is_none() {
@@ -16087,13 +16089,15 @@ mod tests {
         app.on_page_evt_inner(crate::js::PageEvt::HistoryTraverse { delta: -2 });
         let view = app.browser.as_ref().unwrap();
         assert_eq!(view.doc.url.to_string(), "https://example.com/1");
-        assert_eq!(view.scroll, 20);
+        assert_eq!(view.scroll, 30, "no scroll before popstate");
         assert_eq!((view.history.len(), view.forward.len()), (1, 2));
         assert!(app.live_page.is_some());
         assert!(matches!(
             rx.try_recv(),
-            Ok(crate::js::PageCmd::TraverseHistory { delta: -2, .. })
+            Ok(crate::js::PageCmd::TraverseHistory { delta: -2, fallback_scroll:(0.,y), .. })
+                if y==20.0*f64::from(app.picker.font_size().height.max(1))
         ));
+        assert!(rx.try_recv().is_err(), "no unconditional Scroll");
         app.on_page_evt_inner(crate::js::PageEvt::HistoryTraverse { delta: 2 });
         assert_eq!(
             app.browser.as_ref().unwrap().doc.url.to_string(),

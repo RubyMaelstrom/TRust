@@ -3339,17 +3339,20 @@ impl BrowserController {
             if applied_in_page {
                 return true;
             }
-            self.interaction.scroll = entry.scroll;
+            if self.live_page.is_none() {
+                self.interaction.scroll = entry.scroll;
+                return true;
+            }
+            // HTML #restore-persisted-user-state. A separate Scroll
+            // command would jump before popstate or override a canceled,
+            // deferred or manual restoration. The actor reports any move.
             self.send_user(crate::js::PageCmd::TraverseHistory {
                 url: address,
                 delta,
                 index: self.back.len(),
                 length: self.back.len() + 1 + self.forward.len(),
                 applied: self.history_updates_applied,
-            });
-            self.send_user(crate::js::PageCmd::Scroll {
-                x: f64::from(entry.scroll.x),
-                y: f64::from(entry.scroll.y),
+                fallback_scroll: (f64::from(entry.scroll.x), f64::from(entry.scroll.y)),
             });
             return true;
         }
@@ -7732,6 +7735,43 @@ mod tests {
         popup.close();
         main.close();
         (result, address)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parked_opener_navigates_the_popups_frame_with_its_own_referrer_policy() {
+        // HTML #snapshotting-source-snapshot-params. The navigating
+        // Window may be the default Realm, its own request policy still
+        // applies when the popup owns and schedules the frame.
+        for private in [false, true] {
+            let server=crate::http::referer_server::Server::start(move |path|{
+                let (policy,body)=match path {
+                    "/opener" => (private,r#"<!doctype html><script>
+                       const w=open("/popup");
+                       onmessage=e=>{
+                         const f=w.document.querySelector("iframe");
+                         if(e.source!==f.contentWindow) return;
+                         if(e.data==="inline") f.contentWindow.location.href="/target";
+                         if(e.data==="done") fetch("/observed/"+f.contentWindow.location.pathname.slice(1));
+                       };
+                    </script>"#),
+                    "/popup"=>(!private,r#"<!doctype html>
+                        <iframe srcdoc="<script>onload=()=>top.opener.postMessage('inline','*');</script>"></iframe>"#),
+                    "/target"=>(false,r#"<!doctype html>
+                        <script>onload=()=>top.opener.postMessage('done','*');</script>"#),
+                    _=>(false,""),
+                };
+                let fields=if policy {"Referrer-Policy: no-referrer\r\n"} else {""};
+                ("text/html".into(),fields.into(),body.as_bytes().to_vec())
+            }).await;
+            let (result, address) =
+                observe_popup_result(&server, "frame navigation requested by the opener").await;
+            assert_eq!(result, "/observed/target");
+            assert_eq!(address, format!("{}/popup", server.base));
+            assert_eq!(
+                server.referer("/target"),
+                Some((!private).then(|| format!("{}/opener", server.base)))
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12343,13 +12383,23 @@ mod tests {
         browser.live_page = Some(crate::js::PageHandle::from_test_sender(tx));
         browser.handle_page_event(crate::js::PageEvt::HistoryTraverse { delta: -2 });
         assert_eq!(browser.snapshot().address, "https://example.test/1");
-        assert_eq!(browser.interaction.scroll.y, 20.0);
+        assert_eq!(
+            browser.interaction.scroll.y, 30.0,
+            "the actor decides whether to scroll"
+        );
         assert!(browser.page_is_live() && browser.pending.is_none());
         assert_eq!((browser.back.len(), browser.forward.len()), (1, 2));
         assert!(matches!(
             rx.try_recv(),
-            Ok(crate::js::PageCmd::TraverseHistory { delta: -2, .. })
+            Ok(crate::js::PageCmd::TraverseHistory {
+                delta: -2,
+                fallback_scroll: (0., 20.),
+                ..
+            })
         ));
+        assert!(rx.try_recv().is_err(), "no unconditional Scroll");
+        browser.handle_page_event(crate::js::PageEvt::ViewportScrolled { x: 0., y: 20. });
+        assert_eq!(browser.interaction.scroll.y, 20.0);
         browser.handle_page_event(crate::js::PageEvt::HistoryTraverse { delta: i32::MIN });
         assert_eq!(browser.snapshot().address, "https://example.test/1");
         browser.handle_page_event(crate::js::PageEvt::HistoryTraverse { delta: 2 });

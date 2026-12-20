@@ -10859,6 +10859,7 @@ mod desktop {
                 index,
                 length,
                 applied,
+                fallback_scroll,
             } => {
                 prepare_interaction(page, interrupt);
                 let url = TrustValue::from_text(url);
@@ -10871,6 +10872,8 @@ mod desktop {
                         TrustValue::Num(index as f64),
                         TrustValue::Num(length as f64),
                         TrustValue::Num(applied as f64),
+                        TrustValue::Num(fallback_scroll.0),
+                        TrustValue::Num(fallback_scroll.1),
                     ],
                     "history traversal",
                 );
@@ -22207,6 +22210,7 @@ mod desktop {
                         index: 0,
                         length: 2,
                         applied: 2,
+                        fallback_scroll: (0., 0.),
                     })
                     .unwrap();
                 loop {
@@ -23174,6 +23178,74 @@ document.body.appendChild(injected);
                     "http://127.0.0.1:1/parent",
                 )
                 .await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn iframe_restored_scroll_precedes_load_and_suppresses_an_obsolete_fragment() {
+            let server = crate::http::referer_server::Server::start(|_| {
+                (
+                    "text/html".into(),
+                    String::new(),
+                    br#"<!doctype html><body style="height:2400px;margin:0">
+                <div style="height:600px"></div><div id="mark">target</div>"#
+                        .to_vec(),
+                )
+            })
+            .await;
+            for (mode, expected) in [("auto", "600|220|auto"), ("manual", "600|0|manual")] {
+                let html = r##"<!doctype html><output>waiting</output><script>
+                    const f=document.createElement("iframe"),log=[];
+                    let step=0;
+                    f.onload=()=>{
+                        const w=f.contentWindow;
+                        if(++step===1){
+                            log.push(w.scrollY);
+                            w.history.scrollRestoration="MODE";
+                            w.scrollTo(0,220);
+                            setTimeout(()=>f.src="/away",0);
+                        } else if(step===2) setTimeout(()=>history.back(),0);
+                        else{
+                            log.push(w.scrollY,w.history.scrollRestoration);
+                            document.querySelector("output").textContent="message:"+log.join("|");
+                        }
+                    };
+                    f.src="/first#mark";document.body.append(f);
+                </script>"##
+                    .replace("MODE", mode);
+                check_frame_message_at(&html, expected, &format!("{}/parent", server.base)).await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn iframe_equal_url_auto_replacement_checks_the_current_origin_and_fragment() {
+            let server = crate::http::referer_server::Server::start(|_| {
+                (
+                    "text/html".into(),
+                    String::new(),
+                    b"<!doctype html>".to_vec(),
+                )
+            })
+            .await;
+            for (sandbox, expected) in [("", "1|2|2|3|4"), ("allow-scripts", "1|2|3")] {
+                let html=r##"<!doctype html><output>waiting</output><script>
+                const f=document.createElement("iframe"),log=[];
+                if("FLAGS") f.sandbox="FLAGS";
+                f.onload=()=>{
+                    log.push(history.length);
+                    setTimeout(()=>{
+                        if(log.length===1)f.srcdoc="<p>one</p>";
+                        else if(log.length===2)f.srcdoc="<p>two</p>";
+                        else if(log.length===3&&!"FLAGS"){
+                            f.contentWindow.location.hash="fragment";
+                            log.push(history.length);
+                            f.srcdoc="<p>three</p>";
+                        } else document.querySelector("output").textContent="message:"+log.join("|");
+                    },0);
+                };
+                f.src="/other"; document.body.append(f);
+                </script>"##.replace("FLAGS",sandbox);
+                check_frame_message_at(&html, expected, &format!("{}/parent", server.base)).await;
             }
         }
 
@@ -28251,8 +28323,12 @@ fn prepare_navigation_fetch<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Option
     let context = {
         let state = ctx.host::<HostState>()?;
         if let Some(source) = source_context {
+            // The source can be an opener parked while its popup's
+            // iframe runs this task. The engine's default Window has no
+            // window_realms entry. Accept it only if its settings still
+            // belong to a live top-level Document in this group.
             if !state.window_request_urls.contains_key(&source)
-                || source != state.top_context && !state.window_realms.contains_key(&source)
+                || !state.window_realms.contains_key(&source) && !state.is_top_level_context(source)
             {
                 return None;
             }
@@ -54109,6 +54185,51 @@ mod tests {
             ),
             r#"true,AbortError,top,child,false,0|0|0|[{"delta":-2}]"#
         );
+    }
+
+    #[test]
+    fn history_scroll_after_popstate_before_hashchange_and_no_manual_overwrite() {
+        // HTML #update-document-for-history-step-application and
+        // #restore-persisted-user-state. The frontend knows only the scroll
+        // after all the synchronous pushes in a task, so pass stale values.
+        for (mode, want) in [
+            ("auto", "pop:440,hash:120"),
+            ("manual", "pop:440,hash:440"),
+            ("during", "pop:440,hash:440"),
+            ("replace", "pop:440,hash:440"),
+        ] {
+            let dom = Rc::new(RefCell::new(Dom::parse_document(
+                "<!doctype html><body style='margin:0;width:2000px;height:3000px'></body>",
+            )));
+            let mut engine =
+                configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+            assert_eq!(
+                string_value(
+                    &mut engine,
+                    &r##"(()=>{
+                const mode='MODE',log=[];
+                __trust.completeDocumentLoad();
+                history.pushState("a","","#a");
+                if(mode==="manual")history.scrollRestoration="manual";
+                scrollTo(40,120);
+                history.pushState("b","","#b");
+                scrollTo(90,440);
+                onpopstate=()=>{
+                    log.push("pop:"+scrollY);
+                    if(mode==="during")history.scrollRestoration="manual";
+                    if(mode==="replace")history.replaceState("new","","#replacement");
+                };
+                onhashchange=()=>log.push("hash:"+scrollY);
+                __trust.traverseHistory(location.href,-1,1,3,0,0,999);
+                for(let i=0;i<12&&log.length<2;++i)__trust.runPlatformTask();
+                return log.join();
+            })()"##
+                        .replace("MODE", mode)
+                ),
+                want,
+                "{mode}"
+            );
+        }
     }
 
     #[test]

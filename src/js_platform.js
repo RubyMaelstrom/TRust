@@ -6763,10 +6763,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         finishParsedFrameLoad(frame, Number(generation), mediaDocument);
         return true;
     };
-    function replaceFrameHistory(slot) {
+    function replaceFrameHistory(slot,url) {
         if (slot.trustInitialAboutBlank) return true;
-        const child = slot.contentRealmWindow && trustOf(slot.contentRealmWindow);
-        return child && child !== trust ? !child.isCompletelyLoaded() : slot.trustReadyState !== "complete";
+        const current = slot.contentRealmWindow;
+        const child = current && trustOf(current);
+        if (child && child !== trust ? !child.isCompletelyLoaded() : slot.trustReadyState !== "complete")
+            return true;
+        // #navigate resolves "auto" against the active document's
+        // URL and the initiator origin, not the old src attribute.
+        const state = current && windowMessageState(current);
+        return !!state && url===state.documentURL() && state.originKey===messageWindowState.originKey;
+    }
+    function frameAttributeReplaces(frame,slot) {
+        const url=frame.hasAttribute("srcdoc") ? "about:srcdoc" :
+            frameNavigationURLs.get(frame)?.parsed?.[0] || "about:blank";
+        return replaceFrameHistory(slot,url);
     }
     // "Process the iframe attributes". The initialInsertion / re-process cases
     // collapse into one idempotent function: the __loaded* de-dup makes a
@@ -6800,7 +6811,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #navigate-an-iframe-or-frame: snapshot the disposition before
         // starting the fetch. A pending load can complete before the response.
         const mode = locationNavigation ? navigationURL.mode :
-            (reservation?.replace ?? replaceFrameHistory(slot)) ? "replace" : "navigate";
+            (reservation?.replace ?? frameAttributeReplaces(frame,slot)) ? "replace" : "navigate";
         const restored = mode === "traverse" ? navigationURL.entry :
             mode === "reload" ? slot.historyOwner?.point?.entry : null;
         const srcdoc = locationNavigation ? restored?.srcdoc ?? null : frame.getAttribute("srcdoc");
@@ -7366,7 +7377,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         if (slot.trustNavigationQueued) {
             if (!locationRequest && changedName !== null)
-                slot.trustNavigationQueued.replace = replaceFrameHistory(slot);
+                slot.trustNavigationQueued.replace = frameAttributeReplaces(frame,slot);
             // A traversal can supersede an ordinary queued navigation.
             // Retain its completion even when reusing the pending task.
             if (locationRequest?.[8]?.traversal)
@@ -7381,7 +7392,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         reservation.traversal=locationRequest?.[8]?.traversal;
         // #navigate-an-iframe-or-frame decides now. A navigation
         // requested inside load/pageshow can run after both events.
-        if (!locationRequest) reservation.replace = replaceFrameHistory(slot);
+        if (!locationRequest) reservation.replace = frameAttributeReplaces(frame,slot);
         slot.trustNavigationQueued=reservation;
         (internalsFor(frame).trustPendingNavigationReservations ||=
             []).push(reservation);
@@ -35053,8 +35064,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // including when a child must first fetch its document. Queue deltas,
     // never speculative endpoints. Only the active change owns a load.
     let changingFrame=null, firstDelta=null, lastDelta=null;
-    function appendDelta(delta,source) {
-        const request={__proto__:null,delta,source,next:null,scheduled:false};
+    function appendDelta(delta,source,x,y) {
+        const request={__proto__:null,delta,source,x,y,next:null,scheduled:false};
         if (lastDelta) lastDelta.next=request;
         else firstDelta=request;
         lastDelta=request;
@@ -35080,7 +35091,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             queueNavigationTask(()=>{
                 shiftDelta();
                 if (boundary && sessionSteps[target-1]!==boundary) request.source?.reject("InvalidStateError");
-                else trust.traverseHistory(null,target-sessionPosition,undefined,undefined,undefined,request.source,true);
+                else traverseHistory(target-sessionPosition,request.source,true,request.x,request.y);
                 resumeTraversal();
             });
         }
@@ -35095,11 +35106,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         changingFrame=owner.pendingTraversal=step;
         return step;
     }
-    trust.traverseHistory = function (url, delta, index, length, applied, source=null, queued=false) {
+    trust.traverseFromNavigationAPI = (delta,source) => traverseHistory(delta,source,false);
+    trust.traverseHistory = function (url, delta, index, length, applied, x, y) {
         if (index !== undefined) trust.setSessionHistory(index, length, applied);
+        traverseHistory(delta,null,false,x,y,url);
+    };
+    function traverseHistory(delta,source,queued,x,y,url=null) {
         if (!queued && (changingFrame || firstDelta)) {
             if (!source) listAppend(trust.historyUpdates,{delta:-delta});
-            appendDelta(delta,source);
+            appendDelta(delta,source,x,y);
             return;
         }
         const destination = sessionPosition + delta;
@@ -35107,7 +35122,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (source) {source.reject("InvalidStateError");return;}
             if (queued) return;
             // A preexisting frontend entry predates this actor's ledger.
-            historyOwner.point.entry = {...historyOwner.point.entry, url, serialized:null};
+            historyOwner.point.entry = {__proto__:null,...historyOwner.point.entry, url, x, y, serialized:null};
             historyOwner.activate(historyOwner.point.entry);
             return;
         }
@@ -35165,6 +35180,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                                 return false;
                             }
                             only.previousEntry=only.point.entry;
+                            only.navigationAPI?.remember();
                             only.point=target;
                             ++sessionRevision;
                             sessionPosition=destination;
@@ -35185,6 +35201,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (owner.navigationAPI) owner.navigationAPI.remember();
                 const target=messageApply(mapGet,targets,[owner]);
                 if (target.entry.document!==owner.document) owner.previousEntry=owner.point.entry;
+                // Earlier entries in a restored Window may have only a
+                // frontend position. The actor's own sample is newer and
+                // includes scrolls between pushes in the same task.
+                if (owner===historyOwner && target.entry.x===undefined && x!==undefined) {
+                    target.entry.x=x;
+                    target.entry.y=y;
+                }
                 owner.point=target;
             }
             ++sessionRevision;
@@ -35214,7 +35237,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             reported=false;
             trust.historyUpdates.splice(updateIndex,0,{delta:-delta});
         }
-    };
+    }
+    // HTML #restore-scroll-position-data. Never undo a newer scroll.
+    function restoreScrollPosition(entry,generation) {
+        if (entry.x!==undefined && (generation===undefined || generation===viewportScrollGeneration))
+            windowScroll(entry.x,entry.y,false,2,"instant");
+    }
     function restoreHistoryEntry(entry,op=null) {
         const record = historyRecord(historyObject), old = record.location.href;
         record.state = record.deserialize(entry.serialized);
@@ -35223,10 +35251,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         historyBinding("url", record.context, entry.url);
         __dom_fragment_target(entry.url.includes('#') ? locState.hash.slice(1) : null, nodeIds.get(g.document));
         navigationController.committed(entry,"traverse",op);
-        if (op && op.phase==="none" && entry.mode!=="manual" && entry.x!==undefined &&
-            op.scrollGeneration===viewportScrollGeneration)
-            windowScroll(entry.x,entry.y,false,2);
         fireHistoryEvents(old,entry.url,record.state,true);
+        // HTML #update-document-for-history-step-application restores
+        // persisted state after popstate but before the hashchange task.
+        // A handler may replace the entry or change the restoration mode.
+        if ((!op || op.phase==="none") && historyOwner.point.entry===entry && entry.mode!=="manual")
+            restoreScrollPosition(entry,op?.scrollGeneration);
     }
     function fireHistoryEvents(old, url, state, traversing=false) {
         // HTML #update-document-for-history-step-application: popstate is
@@ -35683,9 +35713,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.jointSessionHistory = jointSessionHistory;
     // The pending same-document fragment scroll (see `navigateLoc`). `undefined`
     // (no signal) → null; a string (possibly `""` for the top) → that target.
+    let pendingRestoration=null;
     trust.takeScrollFragment = function () {
         const fragment = trust.scrollFragment;
         trust.scrollFragment = undefined;
+        if (pendingRestoration) {
+            const {entry,generation}=pendingRestoration;
+            pendingRestoration=null;
+            if (historyOwner.point.entry===entry) {
+                if (fragment!==undefined && fragment!==null)
+                    __dom_fragment_target(fragment,nodeIds.get(g.document));
+                if (entry.mode!=="manual") restoreScrollPosition(entry,generation);
+                return null;
+            }
+        }
         if (fragment === undefined || fragment === null) return null;
         const applied = trust.fragmentApplied;
         trust.fragmentApplied = false;
@@ -37682,6 +37723,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const restoring = mode === "traverse" || mode === "reload";
         if (restoring && active.url === locState.href && active.origin === windowMessageState(g).originKey) {
             owner.document = active.document;
+            if (mode==="traverse" && (active.mode==="manual" || active.x!==undefined))
+                pendingRestoration={__proto__:null,entry:active,generation:viewportScrollGeneration};
             if (mode==="reload" && request?.data) active.navState=request.data.navState;
             historyRecord(historyObject).state = historyRecord(historyObject).deserialize(active.serialized);
             navigationController.activate(previous || null,mode);
@@ -48531,7 +48574,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     source.reject("InvalidStateError");
                     return;
                 }
-                historyTop.traverseHistory(null,destination,undefined,undefined,undefined,source);
+                historyTop.traverseFromNavigationAPI(destination,source);
             });
             return result(tracker);
         }
@@ -48626,8 +48669,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             op.phase="scrolled";
             if (op.fields.navigationType==="traverse") {
                 const raw=h(op.committed).raw;
-                if (raw.mode!=="manual" && op.scrollGeneration===viewportScrollGeneration)
-                    windowScroll(raw.x||0,raw.y||0,false,2);
+                // HTML #process-scroll-behavior goes directly to scroll
+                // position data, independently of history.scrollRestoration.
+                restoreScrollPosition(raw,op.scrollGeneration);
                 return;
             }
             const parts=op.dest.parts;
@@ -48772,9 +48816,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             start({__proto__:null,type:"traverse",parts:__url_parse(raw.url,null),same:same(raw),
                 entry,state:raw.navState,canceled},normal);
         }
-        function remember() {
-            if (!historyOwner.point) return;
-            const raw=historyOwner.point.entry;
+        function remember(raw=historyOwner.point?.entry) {
+            if (!raw) return;
             raw.x=windowAttributes.scrollX;
             raw.y=windowAttributes.scrollY;
         }
@@ -48793,7 +48836,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (previous) {
                 const policy=historyBinding("policy",context);
                 previous.document.referrerPolicy=policy;
-                remember();
+                // A frame traversal can already have selected its next
+                // endpoint. Never overwrite the destination's position.
+                remember(previous);
             }
             let activation=null;
             if (from && origin===messageWindowState.originKey && !request?.crossOriginRedirect) {

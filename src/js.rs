@@ -500,14 +500,17 @@ pub enum PageCmd {
         url: String,
         replace: bool,
     },
-    /// Apply the destination position before firing popstate. A handler can
-    /// push another entry before the ordinary SessionHistory report arrives.
+    /// Apply the destination history index before firing popstate. A
+    /// handler can push another entry before the SessionHistory report.
+    /// The saved viewport, in CSS pixels, is only a fallback for entries
+    /// that predate this actor's own record of the scroll position.
     TraverseHistory {
         url: String,
         delta: i32,
         index: usize,
         length: usize,
         applied: u64,
+        fallback_scroll: (f64, f64),
     },
     /// The top-level traversable's session history, which the frontend owns:
     /// the current entry's `index` and the number of entries (`length`),
