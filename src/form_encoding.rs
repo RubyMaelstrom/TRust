@@ -109,8 +109,8 @@ fn encode_or_fail_each<T>(
 }
 
 /// URL #concept-urlencoded-serializer with an encoding.
-pub(crate) fn urlencoded_serialize<'a>(
-    pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+pub(crate) fn urlencoded_serialize(
+    pairs: impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<str>)>,
     encoding: &'static Encoding,
 ) -> String {
     let encoding = output_encoding(encoding);
@@ -119,9 +119,9 @@ pub(crate) fn urlencoded_serialize<'a>(
         if !output.is_empty() {
             output.push('&');
         }
-        output.push_str(&form_urlencode_after_encoding(encoding, name));
+        output.push_str(&form_urlencode_after_encoding(encoding, name.as_ref()));
         output.push('=');
-        output.push_str(&form_urlencode_after_encoding(encoding, value));
+        output.push_str(&form_urlencode_after_encoding(encoding, value.as_ref()));
     }
     output
 }
@@ -233,6 +233,62 @@ pub(crate) fn set_location_query(url: &mut url::Url, value: &str, encoding: &'st
     url.set_query(Some(&query));
 }
 
+/// HTML #concept-textarea-api-value, Infra #normalize-newlines. Keep
+/// the original allocation when the value already has LF line breaks.
+pub(crate) fn textarea_api_value(raw: Cow<'_, str>) -> Cow<'_, str> {
+    let Some(first) = raw.find('\r') else {
+        return raw;
+    };
+    let mut out = String::with_capacity(raw.len());
+    let mut start = 0;
+    for (i, _) in raw[first..].match_indices('\r') {
+        let index = first + i;
+        out.push_str(&raw[start..index]);
+        out.push('\n');
+        start = index + 1 + usize::from(raw.as_bytes().get(index + 1) == Some(&b'\n'));
+    }
+    out.push_str(&raw[start..]);
+    Cow::Owned(out)
+}
+
+/// HTML #textarea-wrapping-transformation and #append-an-entry.
+/// Wrap the API value at Unicode scalar boundaries, preserving authored
+/// line breaks and leaving the live editor value and selection untouched.
+/// Only the later form encoders convert LF to CRLF.
+pub(crate) fn textarea_entry(api: &str, columns: Option<std::num::NonZeroU32>) -> Cow<'_, str> {
+    let text = crate::dom::display_text(api);
+    let Some(width) = columns
+        .map(|n| n.get() as usize)
+        .filter(|&width| width < text.len())
+    else {
+        return text;
+    };
+    let mut out = String::new();
+    let mut start = 0;
+    let mut count = 0;
+    for (offset, c) in text.char_indices() {
+        if c == '\n' {
+            count = 0;
+            continue;
+        }
+        if count == width {
+            if start == 0 {
+                out.reserve(text.len());
+            }
+            out.push_str(&text[start..offset]);
+            out.push('\n');
+            start = offset;
+            count = 0;
+        }
+        count += 1;
+    }
+    if start == 0 {
+        return text;
+    }
+    out.push_str(&text[start..]);
+    Cow::Owned(out)
+}
+
 /// HTML #convert-to-a-list-of-name-value-pairs and the multipart algorithm:
 /// every CR not followed by LF and every LF not preceded by CR becomes CRLF.
 pub(crate) fn normalize_newlines(text: &str) -> Cow<'_, str> {
@@ -260,6 +316,32 @@ pub(crate) fn normalize_newlines(text: &str) -> Cow<'_, str> {
 mod tests {
     use super::*;
     use encoding_rs::{EUC_JP, ISO_2022_JP, REPLACEMENT, SHIFT_JIS, UTF_16LE, WINDOWS_1252};
+
+    #[test]
+    fn textarea_api_and_entry_preserve_boundaries_without_unnecessary_copies() {
+        use std::num::NonZeroU32;
+        let width = NonZeroU32::new(2);
+        let raw = "ab\r\n\r🌟xé\r\r\n\n";
+        let api = textarea_api_value(Cow::Borrowed(raw));
+        assert_eq!(api, "ab\n\n🌟xé\n\n\n");
+        assert_eq!(textarea_entry(&api, width), "ab\n\n🌟x\né\n\n\n");
+        for original in ["", "ab", "a\nb", "🌟é\n\nab", "\n\n", "ab\nab\n"] {
+            assert!(matches!(
+                textarea_api_value(original.into()),
+                Cow::Borrowed(_)
+            ));
+            assert!(matches!(textarea_entry(original, width), Cow::Borrowed(_)));
+        }
+        let big = "xyz🙂".repeat(32768);
+        assert!(matches!(
+            textarea_entry(&big, NonZeroU32::new(u32::MAX)),
+            Cow::Borrowed(_)
+        ));
+        let wrapped = textarea_entry(&big, width);
+        assert_eq!(wrapped.lines().count(), 65536);
+        assert!(matches!(textarea_entry(&wrapped, width), Cow::Borrowed(_)));
+        assert_eq!(wrapped.replace('\n', ""), big);
+    }
 
     #[test]
     fn html_error_mode_writes_numeric_character_references() {

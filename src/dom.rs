@@ -403,6 +403,22 @@ pub(crate) fn display_text(text: &str) -> Cow<'_, str> {
     trust_js::embed::engine_to_text(text)
 }
 
+/// UTF-16 length of engine text: a smuggled lone surrogate (U+10F800 to
+/// U+10FFFF, see `trust_js::embed::text_to_engine`) is one code unit, any other
+/// supplementary character two.
+pub(crate) fn engine_code_units(text: &str) -> usize {
+    if text.is_ascii() {
+        return text.len();
+    }
+    text.chars()
+        .map(|c| match c as u32 {
+            0x10F800.. => 1,
+            0x10000.. => 2,
+            _ => 1,
+        })
+        .sum()
+}
+
 fn presentation_text(text: String) -> String {
     match display_text(&text) {
         Cow::Borrowed(_) => text,
@@ -5631,6 +5647,11 @@ impl Dom {
         n.prev_sibling = None;
         n.next_sibling = None;
         if let Some(parent) = parent {
+            // DOM #concept-node-remove: the textarea children changed
+            // steps run even for a removal followed immediately by insertion.
+            if matches!(self.nodes[id].data, NodeData::Text(_) | NodeData::CData(_)) {
+                self.textarea_text_removed(parent);
+            }
             self.reset_separated_forms(id);
             if self.tag_name(parent) == Some("style") {
                 self.reset_cssom_sheet(parent);
@@ -5983,6 +6004,11 @@ impl Dom {
         }
         self.nodes[parent].first_child = document;
         self.nodes[parent].last_child = document;
+        // DOM #concept-node-replace-all removes the complete previous
+        // list first. The shortest intermediate API value is empty.
+        if had_children {
+            self.textarea_text_removed(parent);
+        }
         for child in detached_controls {
             self.reset_separated_forms(child);
             self.radio_tree_changed(child);
@@ -7029,6 +7055,10 @@ impl Dom {
     /// HTML #the-directionality of `id`: true for 'rtl'.
     pub(crate) fn html_directionality_rtl(&self, id: NodeId) -> bool {
         self.style_view().direction_rtl(id)
+    }
+
+    pub(crate) fn auto_directionality_control(&self, id: NodeId) -> bool {
+        self.style_view().auto_directionality_control(id)
     }
 
     /// HTML #dom-context-2d-filter: the SVG markup that defines the `filter`
@@ -15424,7 +15454,7 @@ impl Dom {
         match &mut self.nodes[id].data {
             NodeData::Document | NodeData::Doctype(_) => (),
             NodeData::Comment(_) => self.set_comment_text(id, text),
-            NodeData::CData(data) | NodeData::ProcessingInstruction { data, .. } => {
+            NodeData::ProcessingInstruction { data, .. } => {
                 if data != text {
                     *data = text.to_owned();
                     if self.is_prolog_pi(id) {
@@ -15434,8 +15464,8 @@ impl Dom {
                 }
             }
             // Idempotent writes are free: no dirty, no redraw.
-            NodeData::Text(t) if *t == text => (),
-            NodeData::Text(t) => {
+            NodeData::Text(t) | NodeData::CData(t) if *t == text => (),
+            NodeData::Text(t) | NodeData::CData(t) => {
                 let direction_changed =
                     text_node_directionality(t) != text_node_directionality(text);
                 *t = text.to_string();
@@ -19864,7 +19894,7 @@ impl<'a> StyleView<'a> {
     /// HTML #attr-dir: the state of `id`'s `dir` attribute; `None` is the
     /// Undefined state (absent or an invalid value).
     fn dir_state(&self, id: NodeId) -> Option<DirState> {
-        let value = self.attr(id, "dir")?.trim();
+        let value = self.attr(id, "dir")?;
         if value.eq_ignore_ascii_case("ltr") {
             Some(DirState::Ltr)
         } else if value.eq_ignore_ascii_case("rtl") {
@@ -19876,11 +19906,10 @@ impl<'a> StyleView<'a> {
         }
     }
 
-    /// HTML #auto-directionality: `Some(true)` for 'rtl', `Some(false)` for
-    /// 'ltr', `None` for null.
-    fn auto_directionality(&self, id: NodeId) -> Option<bool> {
+    /// HTML #auto-directionality-form-associated-elements.
+    fn auto_directionality_control(&self, id: NodeId) -> bool {
         let tag = self.tag_name(id).unwrap_or("");
-        let form_associated = tag == "textarea"
+        tag == "textarea"
             || (tag == "input"
                 && matches!(
                     self.input_type(id).as_str(),
@@ -19894,21 +19923,19 @@ impl<'a> StyleView<'a> {
                         | "submit"
                         | "reset"
                         | "button"
-                ));
+                ))
+    }
+
+    /// HTML #auto-directionality: `Some(true)` for 'rtl', `Some(false)` for
+    /// 'ltr', `None` for null.
+    fn auto_directionality(&self, id: NodeId) -> Option<bool> {
+        let tag = self.tag_name(id).unwrap_or("");
+        let form_associated = self.auto_directionality_control(id);
         if form_associated {
             let value = if tag == "input" {
                 self.input_value(id)
             } else {
-                self.state
-                    .input_values
-                    .get(&id)
-                    .map(|value| value.value.clone())
-                    .unwrap_or_else(|| {
-                        self.nodes
-                            .child_iter(id)
-                            .filter_map(|child| self.nodes.text(child))
-                            .collect()
-                    })
+                self.textarea_api_value(id)
             };
             // An R/AL character with no L before it is rtl; any other
             // non-empty value is ltr.

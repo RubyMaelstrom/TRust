@@ -51,19 +51,6 @@ pub(crate) struct EditableModel {
     pub(crate) points: Vec<usize>,
 }
 
-/// UTF-16 length of engine text: a smuggled lone surrogate (U+10F800 to
-/// U+10FFFF, see `trust_js::embed::text_to_engine`) is one code unit, any other
-/// supplementary character two.
-fn units(text: &str) -> usize {
-    text.chars()
-        .map(|c| match c as u32 {
-            0x10F800.. => 1,
-            0x10000.. => 2,
-            _ => 1,
-        })
-        .sum()
-}
-
 /// A boundary point's position in tree order, or its side of the host when
 /// it lies outside the host's subtree.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -238,7 +225,7 @@ impl Dom {
                       after: Point,
                       node: Option<NodeId>,
                       kind: Kind| {
-            let units = units(value);
+            let units = engine_code_units(value);
             if units == 0 {
                 return;
             }
@@ -283,7 +270,7 @@ impl Dom {
                                 Kind::Paragraph,
                             );
                         }
-                        let data_units = units(data);
+                        let data_units = engine_code_units(data);
                         append(
                             &mut text,
                             &mut length,

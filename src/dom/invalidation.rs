@@ -2599,7 +2599,7 @@ impl Dom {
         // change an automatic-direction ancestor's inherited direction.
         if text_only
             && changed.iter().any(|&node| {
-                matches!(&self.nodes[node].data, NodeData::Text(text) if text_node_directionality(text).is_some())
+                matches!(&self.nodes[node].data, NodeData::Text(text) | NodeData::CData(text) if text_node_directionality(text).is_some())
             })
         {
             self.invalidate_auto_direction_subtrees(parent);
@@ -2879,10 +2879,9 @@ impl Dom {
         let mut current = Some(parent);
         while let Some(node) = current {
             match self.attr(node, "dir") {
-                Some(value) if value.trim().eq_ignore_ascii_case("auto") => return Some(node),
+                Some(value) if value.eq_ignore_ascii_case("auto") => return Some(node),
                 Some(value)
-                    if value.trim().eq_ignore_ascii_case("ltr")
-                        || value.trim().eq_ignore_ascii_case("rtl") =>
+                    if value.eq_ignore_ascii_case("ltr") || value.eq_ignore_ascii_case("rtl") =>
                 {
                     return None;
                 }

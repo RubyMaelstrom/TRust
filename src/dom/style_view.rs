@@ -144,7 +144,7 @@ impl<'a> NodesRef<'a> {
     #[inline]
     pub(super) fn text(self, id: NodeId) -> Option<&'a str> {
         match &self.0[id].data {
-            NodeData::Text(text) => Some(text),
+            NodeData::Text(text) | NodeData::CData(text) => Some(text),
             _ => None,
         }
     }

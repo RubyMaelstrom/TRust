@@ -401,11 +401,16 @@ impl StyleView<'_> {
         if !self.user_edited(id) || !self.value_dirty(id, tag) {
             return;
         }
-        let length = value.encode_utf16().count();
-        if let Some(max) = non_negative_attribute(self.attr(id, "maxlength")) {
+        let max = non_negative_attribute(self.attr(id, "maxlength"));
+        let min = non_negative_attribute(self.attr(id, "minlength"));
+        if max.is_none() && min.is_none() {
+            return;
+        }
+        let length = super::engine_code_units(value);
+        if let Some(max) = max {
             flags.set(ValidityFlags::TOO_LONG, length > max);
         }
-        if let Some(min) = non_negative_attribute(self.attr(id, "minlength")) {
+        if let Some(min) = min {
             flags.set(ValidityFlags::TOO_SHORT, length > 0 && length < min);
         }
     }

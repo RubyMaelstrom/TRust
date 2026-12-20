@@ -9114,61 +9114,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return {name, value};
     }
-    // HTML #auto-directionality-form-associated-elements and
-    // #the-directionality, for dirname entries.
-    function isAutoDirectionalityControl(el) {
-        const name = htmlElementName(el);
-        if (name === "textarea") return true;
-        if (name !== "input") return false;
-        return ["hidden", "text", "search", "tel", "url", "email", "password", "submit", "reset", "button"]
-            .includes(inputTypeOf(el));
-    }
-    function textDirection(text) {
-        const direction = __dom_input(topDocumentId, "text-direction", text);
-        return direction === "rtl" || direction === "ltr" ? direction : null;
-    }
-    function containedTextDirection(element, canExcludeRoot) {
-        const skip = (el) => {
-            const name = htmlElementName(el);
-            return name === "bdi" || name === "script" || name === "style" || name === "textarea" ||
-                (name !== "" && knownDirection(messageApply(elementGetAttribute, el, ["dir"])) !== "");
-        };
-        if (canExcludeRoot && skip(element)) return null;
-        const walk = (node) => {
-            for (let child = node.firstChild; child; child = child.nextSibling) {
-                if (child.nodeType === 1) {
-                    if (skip(child)) continue;
-                    if (htmlElementName(child) === "slot" && Node.prototype.getRootNode.call(child) instanceof ShadowRoot)
-                        return elementDirectionality(Node.prototype.getRootNode.call(child).host);
-                    const found = walk(child);
-                    if (found) return found;
-                } else if (child.nodeType === 3) {
-                    const found = textDirection(child.data);
-                    if (found) return found;
-                }
-            }
-            return null;
-        };
-        return walk(element);
-    }
-    function autoDirectionality(el) {
-        if (isAutoDirectionalityControl(el)) {
-            const value = String(el.value);
-            const found = textDirection(value);
-            return found === "rtl" ? "rtl" : value !== "" ? "ltr" : null;
-        }
-        return containedTextDirection(el, false);
-    }
-    function elementDirectionality(el) {
-        const name = htmlElementName(el);
-        const dir = name ? knownDirection(messageApply(elementGetAttribute, el, ["dir"])) : "";
-        if (dir === "ltr" || dir === "rtl") return dir;
-        if (dir === "auto" || (dir === "" && name === "bdi")) return autoDirectionality(el) || "ltr";
-        if (name === "input" && inputTypeOf(el) === "tel") return "ltr";
-        const parent = rangeParent(el);
-        if (parent && parent.nodeType === 11 && parent instanceof ShadowRoot) return elementDirectionality(parent.host);
-        return parent && parent.nodeType === 1 ? elementDirectionality(parent) : "ltr";
-    }
     // HTML #constructing-the-form-data-set; null while the form is already
     // constructing one. The formdata event fires with the FormData.
     function constructEntryList(form, submitter = null, encoding = "UTF-8") {
@@ -9229,14 +9174,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     append(name, encoding);
                 } else {
                     // HTML #concept-fe-value.
-                    const value = tag === "textarea" ? __dom_input(elementIdentity(field), "raw-get", null)
+                    const value = tag === "textarea" ? __dom_input(elementIdentity(field), "textarea-entry", null)
                         : tag === "input" ? __dom_input(elementIdentity(field), "get", null)
                         : reflectedValue(field, "value");
                     append(name, value === null || value === undefined ? "" : String(value));
                 }
                 const dirname = reflectedValue(field, "dirname");
-                if (dirname && isAutoDirectionalityControl(field))
-                    append(dirname, elementDirectionality(field));
+                if (dirname) {
+                    // Read the same state as :dir(), including dirty values
+                    // and shadow ancestry. Script may have shadowed .value.
+                    const direction = __dom_input(elementIdentity(field), "entry-direction", null);
+                    if (direction !== null) append(dirname, direction);
+                }
             }
             const formData = fetchAPI.createFormData(entries.map((entry) => [entry.name, entry.value]));
             dispatch(form, createTrustedEvent(FormDataEvent, "formdata", {bubbles: true, formData}), false);
@@ -21030,11 +20979,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get type() { requireHTMLInterface(this,["textarea"]); return "textarea"; }
         get defaultValue() {
             requireHTMLInterface(this,["textarea"]);
-            let text = "";
-            for (let child = this.firstChild; child; child = child.nextSibling) {
-                if (child.nodeType === 3) text += child.data;
-            }
-            return text;
+            return __dom_input(elementIdentity(this), "textarea-default", null);
         }
         set defaultValue(v) { requireHTMLInterface(this,["textarea"]); this.textContent = domString(v); }
         get textLength() { requireHTMLInterface(this,["textarea"]); return textControlValue(this).length; }
@@ -21046,11 +20991,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             requireHTMLInterface(this,["textarea"]);
             const id = elementIdentity(this);
             valueLastChangedByUser.delete(this);
-            if (__dom_input(id, "raw-set", v === null ? "" : domString(v))) {
-                const length = textControlValue(this).length;
-                __dom_input(id, "selection-set", [length,length,0]);
+            if (__dom_input(id, "textarea-value-set", v === null ? "" : domString(v)))
                 queueControlSelectionChange(this);
-            }
         }
     }
     // Web IDL attributes are enumerable accessors on the interface prototype.

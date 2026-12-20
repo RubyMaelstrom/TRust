@@ -1,6 +1,8 @@
 //! HTML input value/dirty-value state belongs to the arena, not JS wrappers.
 use super::{Dom, NodeId, StyleView};
 use crate::input::{NumericInput, NumericType};
+use std::borrow::Cow;
+use std::num::NonZeroU32;
 
 const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 
@@ -524,6 +526,39 @@ impl Dom {
     pub fn textarea_api_value(&self, id: NodeId) -> String {
         self.style_view().textarea_api_value(id)
     }
+    pub(crate) fn textarea_default_value(&self, id: NodeId) -> String {
+        self.style_view().textarea_child_text(id).into_owned()
+    }
+
+    /// HTML #attr-textarea-wrap and #attr-textarea-cols. The reflected
+    /// attribute can retain an invalid spelling. Test the state instead.
+    pub(crate) fn textarea_hard_width(&self, id: NodeId) -> Option<NonZeroU32> {
+        self.attr(id, "wrap")?
+            .eq_ignore_ascii_case("hard")
+            .then(|| {
+                self.attr(id, "cols")
+                    .and_then(super::non_negative_integer)
+                    .and_then(NonZeroU32::new)
+                    .unwrap_or(NonZeroU32::new(20).unwrap())
+            })
+    }
+
+    pub(crate) fn textarea_entry(&self, id: NodeId) -> String {
+        let value = self.style_view().textarea_value(id);
+        crate::form_encoding::textarea_entry(&value, self.textarea_hard_width(id)).into_owned()
+    }
+
+    /// HTML #the-textarea-element and #textFieldSelection. The default
+    /// value is read lazily, but a selection that the removal shortened
+    /// cannot recover its old offsets if a later insertion grows the value.
+    pub(super) fn textarea_text_removed(&mut self, parent: NodeId) {
+        if !self.control_selections.is_empty()
+            && self.tag_name(parent) == Some("textarea")
+            && !self.textarea_dirty(parent)
+        {
+            self.clamp_control_selection(parent);
+        }
+    }
     pub fn textarea_dirty(&self, id: NodeId) -> bool {
         self.element_states
             .get(&id)
@@ -532,18 +567,56 @@ impl Dom {
     /// Set the textarea's raw value (marking it dirty), or with `None` reset
     /// it to the child text content (HTML #the-textarea-element reset).
     pub(crate) fn set_textarea_raw_value(&mut self, id: NodeId, value: Option<&str>) -> bool {
+        self.change_textarea_value(id, value.map(str::to_owned), false)
+    }
+
+    /// HTML #dom-textarea-value. Only the IDL setter moves a changed
+    /// selection to the end. Native edits, setRangeText and reset clamp
+    /// it first. Compare borrowed API strings before moving the new raw
+    /// value into the arena. There is no need to return its text to JS
+    /// just to obtain the cursor offset.
+    pub(crate) fn change_textarea_value(
+        &mut self,
+        id: NodeId,
+        value: Option<String>,
+        move_to_end: bool,
+    ) -> bool {
         if !self.is_valid(id) || self.tag_name(id) != Some("textarea") {
             return false;
         }
-        let before = self.textarea_api_value(id);
-        self.update_control_state(id, |state| state.raw_value = value.map(str::to_owned));
-        let changed = before != self.textarea_api_value(id);
+        let view = self.style_view();
+        let next = match value.as_deref() {
+            Some(text) => crate::form_encoding::textarea_api_value(Cow::Borrowed(text)),
+            None => crate::form_encoding::textarea_api_value(view.textarea_child_text(id)),
+        };
+        let changed = view.textarea_value(id) != next;
         if changed {
-            self.clamp_control_selection(id);
+            let length = (move_to_end || self.control_selections.contains_key(&id))
+                .then(|| super::engine_code_units(&next));
+            if let Some(length) = length {
+                self.selection_after_value_change(id, length, move_to_end);
+            }
+        }
+        self.update_control_state(id, |state| state.raw_value = value);
+        if changed {
             self.touch_input_value(id);
         }
         changed
     }
+
+    fn selection_after_value_change(&mut self, id: NodeId, length: usize, move_to_end: bool) {
+        let len = u32::try_from(length).unwrap_or(u32::MAX);
+        let selection = self.control_selections.entry(id).or_default();
+        if move_to_end {
+            selection.start = len;
+            selection.end = len;
+            selection.direction = 0;
+        } else {
+            selection.end = selection.end.min(len);
+            selection.start = selection.start.min(selection.end);
+        }
+    }
+
     pub(super) fn write_control_presentation(&self, id: NodeId, out: &mut String) {
         // A design-mode Document's flag rides on its document element.
         if let Some(parent) = self.nodes[id].parent
@@ -617,28 +690,32 @@ impl Dom {
             out.push_str(" data-trust-open=\"\"");
         }
     }
-    pub fn control_selection(&self, id: NodeId) -> Option<crate::doc::ControlSelection> {
-        let value = match self.tag_name(id) {
+    fn selection_bounds(&self, id: NodeId) -> Option<(crate::doc::ControlSelection, u32)> {
+        let length = match self.tag_name(id) {
             Some("input")
                 if matches!(
                     self.input_type(id).as_str(),
                     "text" | "search" | "url" | "tel" | "password"
                 ) =>
             {
-                self.input_value(id)
+                super::engine_code_units(&self.input_value(id))
             }
-            Some("textarea") => self.textarea_api_value(id),
+            Some("textarea") => super::engine_code_units(&self.style_view().textarea_value(id)),
             _ => return None,
         };
+        let length = u32::try_from(length).unwrap_or(u32::MAX);
         let mut selection = self
             .control_selections
             .get(&id)
             .copied()
             .unwrap_or_default();
-        let length = value.encode_utf16().count() as u32;
         selection.end = selection.end.min(length);
         selection.start = selection.start.min(selection.end);
-        Some(selection)
+        Some((selection, length))
+    }
+
+    pub fn control_selection(&self, id: NodeId) -> Option<crate::doc::ControlSelection> {
+        self.selection_bounds(id).map(|(selection, _)| selection)
     }
 
     pub(crate) fn set_control_selection(
@@ -646,18 +723,13 @@ impl Dom {
         id: NodeId,
         mut selection: crate::doc::ControlSelection,
     ) -> bool {
-        let Some(previous) = self.control_selection(id) else {
+        let Some((previous, length)) = self.selection_bounds(id) else {
             return false;
         };
         // HTML #set-the-selection-range clamps to the relevant value and
         // collapses a reversed range at its end. Selection is UI state, not a
         // DOM mutation or a reason to invalidate the layout fragment cache.
-        let value = if self.tag_name(id) == Some("input") {
-            self.input_value(id)
-        } else {
-            self.textarea_api_value(id)
-        };
-        selection.end = selection.end.min(value.encode_utf16().count() as u32);
+        selection.end = selection.end.min(length);
         selection.start = selection.start.min(selection.end);
         selection.direction = selection.direction.signum();
         self.control_selections.insert(id, selection);
@@ -731,8 +803,9 @@ impl Dom {
         if !self.is_valid(id) {
             return false;
         }
-        if !Self::input_value_mode(&self.input_type(id)) {
-            if self.input_type(id) != "file" {
+        let ty = self.input_type(id);
+        if !Self::input_value_mode(&ty) {
+            if ty != "file" {
                 self.set_attribute_ns(id, None, None, "value", value);
             }
             return false;
@@ -744,14 +817,19 @@ impl Dom {
         let bad_input = user
             && !value.is_empty()
             && ((sanitized.is_empty() && self.numeric_input(id).is_some())
-                || (self.input_type(id) == "email"
+                || (ty == "email"
                     && crate::input::bad_email_domain(
                         &sanitized,
                         self.attr(id, "multiple").is_some(),
                     )));
         let value_changed = self.input_value(id) != sanitized;
         let changed = value_changed || self.input_bad_input(id) != bad_input;
-        let end = sanitized.encode_utf16().count() as u32;
+        if value_changed
+            && matches!(ty.as_str(), "text" | "search" | "url" | "tel" | "password")
+            && (!user || self.control_selections.contains_key(&id))
+        {
+            self.selection_after_value_change(id, super::engine_code_units(&sanitized), !user);
+        }
         let editing = bad_input.then(|| value.to_string());
         let changed = changed || self.input_editing_value(id) != editing.as_deref();
         self.input_values.insert(
@@ -766,17 +844,6 @@ impl Dom {
         if changed {
             self.touch_input_value(id);
         }
-        if value_changed && !user {
-            self.set_control_selection(
-                id,
-                crate::doc::ControlSelection {
-                    start: end,
-                    end,
-                    direction: 0,
-                },
-            );
-        }
-        self.clamp_control_selection(id);
         changed
     }
     pub(crate) fn input_bad_input(&self, id: NodeId) -> bool {
@@ -790,23 +857,26 @@ impl Dom {
     /// time, and number states). Where it does not apply (e.g. File Upload)
     /// the attribute is ignored.
     pub fn input_mutable(&self, id: NodeId) -> bool {
-        !self.actually_disabled(id, "input")
-            && (self.attr(id, "readonly").is_none()
-                || !matches!(
-                    self.input_type(id).as_str(),
-                    "text"
-                        | "search"
-                        | "url"
-                        | "tel"
-                        | "email"
-                        | "password"
-                        | "date"
-                        | "month"
-                        | "week"
-                        | "time"
-                        | "datetime-local"
-                        | "number"
-                ))
+        !self.actually_disabled(id, "input") && !self.input_read_only(id)
+    }
+
+    pub(crate) fn input_read_only(&self, id: NodeId) -> bool {
+        self.attr(id, "readonly").is_some()
+            && matches!(
+                self.input_type(id).as_str(),
+                "text"
+                    | "search"
+                    | "url"
+                    | "tel"
+                    | "email"
+                    | "password"
+                    | "date"
+                    | "month"
+                    | "week"
+                    | "time"
+                    | "datetime-local"
+                    | "number"
+            )
     }
     pub fn input_spin_buttons(&self, id: NodeId) -> bool {
         self.tag_name(id) == Some("input")
@@ -817,8 +887,10 @@ impl Dom {
             })
     }
     pub(crate) fn reset_input_value(&mut self, id: NodeId) {
-        self.control_selections.remove(&id);
+        // HTML #the-input-element reset restores the default and
+        // sanitizes it. Clamp the existing range to the resulting value.
         if self.input_values.remove(&id).is_some() {
+            self.clamp_control_selection(id);
             self.touch_input_value(id);
         }
     }
@@ -1176,31 +1248,38 @@ impl<'a> StyleView<'a> {
             _ => 1,
         }
     }
-    pub(super) fn textarea_api_value(&self, id: NodeId) -> String {
-        let raw = if let Some(raw) = self
+    /// DOM #concept-child-text-content includes CDATASection children,
+    /// but excludes text inside descendant elements.
+    fn textarea_child_text(&self, id: NodeId) -> Cow<'a, str> {
+        let mut parts = self
+            .nodes
+            .child_iter(id)
+            .filter_map(|child| self.nodes.text(child));
+        let mut text = Cow::Borrowed(parts.next().unwrap_or(""));
+        for part in parts {
+            text.to_mut().push_str(part);
+        }
+        text
+    }
+
+    fn textarea_value(&self, id: NodeId) -> Cow<'a, str> {
+        let raw = self
             .state
             .element_states
             .get(&id)
             .and_then(|s| s.raw_value.as_deref())
-        {
-            raw.to_owned()
-        } else if let Some(raw) = (!self.state.render_live)
-            .then(|| self.attr(id, "data-trust-textarea-value"))
-            .flatten()
-        {
-            raw.to_owned()
-        } else {
-            let mut text = String::new();
-            let mut child = self.nodes.first_child_of(id);
-            while let Some(current) = child {
-                if let Some(data) = self.nodes.text(current) {
-                    text.push_str(data);
-                }
-                child = self.nodes.next_sibling(current);
-            }
-            text
-        };
-        raw.replace("\r\n", "\n").replace('\r', "\n")
+            .or_else(|| {
+                (!self.state.render_live)
+                    .then(|| self.attr(id, "data-trust-textarea-value"))
+                    .flatten()
+            })
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| self.textarea_child_text(id));
+        crate::form_encoding::textarea_api_value(raw)
+    }
+
+    pub(super) fn textarea_api_value(&self, id: NodeId) -> String {
+        self.textarea_value(id).into_owned()
     }
     pub(super) fn numeric_input(&self, id: NodeId) -> Option<NumericInput> {
         let kind = NumericType::from_type(&self.input_type(id))?;

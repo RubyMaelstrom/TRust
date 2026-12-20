@@ -38760,17 +38760,20 @@ fn host_input<'s>(
         }
         return Ok(Value::Undefined);
     }
-    // HTML #text-node-directionality of a string: the bidirectional class of
-    // its first strong character (for the auto directionality of a control's
-    // value and of contained text).
-    if op == "text-direction" {
-        drop(dom);
-        let text = host_arg_string(ctx, args, 2);
-        return Ok(match crate::dom::text_node_directionality(&text) {
-            Some(true) => ctx.string_from_engine_text(String::from("rtl")),
-            Some(false) => ctx.string_from_engine_text(String::from("ltr")),
-            None => Value::Null,
-        });
+    // HTML #constructing-the-entry-list: dirname only applies to
+    // auto-directionality form-associated controls.
+    if op == "entry-direction" {
+        let Some(id) =
+            host_arg_node(&dom, args, 0).filter(|&id| dom.auto_directionality_control(id))
+        else {
+            return Ok(Value::Null);
+        };
+        let dir = if dom.html_directionality_rtl(id) {
+            "rtl"
+        } else {
+            "ltr"
+        };
+        return Ok(ctx.string(dir.into()));
     }
     // HTML #constraints: constraint validation state and the validity
     // states (`dom::validity`), shared with the validity pseudo-classes, and
@@ -39102,18 +39105,26 @@ fn host_input<'s>(
             drop(dom);
             return Ok(host_ids_array(ctx, options));
         }
+        ("textarea-default", Some("textarea")) => {
+            return Ok(ctx.string_from_engine_text(dom.textarea_default_value(id)));
+        }
+        ("textarea-entry", Some("textarea")) => {
+            return Ok(ctx.string(dom.textarea_entry(id)));
+        }
         ("raw-get", Some("textarea")) => {
             return Ok(ctx.string_from_engine_text(dom.textarea_api_value(id)));
         }
         ("raw-dirty", Some("textarea")) => return Ok(Value::Bool(dom.textarea_dirty(id))),
-        ("raw-set", Some("textarea")) => {
+        ("raw-set" | "textarea-value-set", Some("textarea")) => {
             let value = match arg.kind() {
                 ValueKind::Null | ValueKind::Undefined => None,
                 _ => Some(host_arg_string(ctx, args, 2)),
             };
-            return Ok(Value::Bool(
-                dom.set_textarea_raw_value(id, value.as_deref()),
-            ));
+            return Ok(Value::Bool(dom.change_textarea_value(
+                id,
+                value,
+                op == "textarea-value-set",
+            )));
         }
         (_, Some("option" | "select")) => return Ok(Value::Null),
         _ => {}
@@ -51247,6 +51258,121 @@ mod tests {
             ),
             "3|bv|c|3|true|[object HTMLOptionsCollection]|0|a|select-one|c|true|false|1|4|dv|2|3|5||2|4||z|\
              2|select-multiple|true|false|1|3|d|1|-1|true"
+        );
+    }
+
+    #[test]
+    fn textarea_default_value_includes_cdata_and_clamps_at_each_mutation() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine, r#"(() => {
+            function check(v, reason) { if (!v) throw new Error(reason); }
+            const ns = "http://www.w3.org/1999/xhtml";
+            const xml = document.implementation.createDocument(ns, "html", null);
+            const t = xml.createElementNS(ns, "textarea");
+            const span = xml.createElementNS(ns, "span");
+            span.textContent = "excluded";
+            const data = xml.createCDATASection("\nbcdef");
+            t.append("a\r", span, xml.createComment("ignored"), data);
+            check(t.defaultValue === "a\r\nbcdef" && t.value === "a\nbcdef", "child text and split CRLF");
+            t.setSelectionRange(1, 7);
+            data.data = "\nx";
+            data.appendData("yz");
+            check(t.value === "a\nxyz" && t.selectionStart === 1 && t.selectionEnd === 3, "CDATA clamp");
+            const a = document.createElement("textarea");
+            function selected(start, end) {
+                check(a.selectionStart === start && a.selectionEnd === end,
+                    "expected " + start + "," + end + " got " + a.selectionStart + "," + a.selectionEnd);
+            }
+            a.textContent = "abcdef";
+            a.setSelectionRange(2, 5);
+            a.firstChild.remove();
+            a.append("abcdef");
+            selected(0, 0);
+            a.setSelectionRange(2, 5);
+            a.textContent = "abcdef";
+            selected(0, 0);
+            a.setSelectionRange(2, 5);
+            a.defaultValue = "longer text";
+            selected(0, 0);
+            a.setSelectionRange(2, 5);
+            a.firstChild.data = "a😀";
+            a.append("xyz");
+            selected(2, 3);
+            a.value = "a\r\nb";
+            a.setSelectionRange(1, 2, "backward");
+            a.defaultValue = "updated";
+            a.value = "a\nb";
+            selected(1, 2);
+            check(a.selectionDirection === "backward" && a.defaultValue === "updated", "dirty text");
+            for (const e of [a, document.createElement("input")]) {
+                e.value = "\ud800a\u{10f800}";
+                e.setSelectionRange(30, 40);
+                check(e.selectionStart === 4 && e.selectionEnd === 4 && e.value.length === 4,
+                    "DOMString length counts lone surrogates once");
+            }
+        })()"#, "textarea mutation and code units").unwrap();
+    }
+
+    #[test]
+    fn textarea_submission_wraps_only_the_entry_and_uses_live_directionality() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine, r#"(() => {
+            const f = document.body.appendChild(document.createElement("form"));
+            f.innerHTML = '<textarea name=t dirname=direction dir=auto wrap=HaRd cols=2>abc</textarea>' +
+                '<input type=checkbox checked name=a><input type=checkbox checked name=b value="">' +
+                '<input type=hidden name=_CHARSET_ value=old><button commandfor=t name=c>Command</button>';
+            const a = f.firstChild;
+            const check = (v, m) => { if (!v) throw new Error(m); };
+            const data = new FormData(f);
+            check(data.get("t") === "ab\nc" && a.value === "abc", "hard wrap and API");
+            check(Array.from(data.keys()).join() === "t,direction,a,b,_CHARSET_", "entry order");
+            check(data.get("a") === "on" && data.get("b") === "" && data.get("_CHARSET_") === "UTF-8", "defaults");
+            check(f.lastChild.type === "button" && !f.lastChild.willValidate, "auto command");
+            a.value = "א🙂x\r\nab\r\n\nabc";
+            a.setSelectionRange(1, 3);
+            check(a.matches(":dir(rtl)") && new FormData(f).get("direction") === "rtl", "dirty dir");
+            check(new FormData(f).get("t") === "א🙂\nx\nab\n\nab\nc", "wrap existing lines");
+            check(a.selectionStart === 1 && a.selectionEnd === 3 && a.textLength === 12, "selection preserved");
+            a.wrap = " hard";
+            check(new FormData(f).get("t") === a.value, "invalid wrap");
+            a.wrap = "hard";
+            a.value = "12345678901234567890x";
+            for (const bad of ["0", "-5", "n/a"]) {
+                a.setAttribute("cols", bad);
+                check(new FormData(f).get("t") === "12345678901234567890\nx", "default width");
+            }
+            a.cols = 1;
+            a.value = "\u{10f800}\ud800x";
+            check(new FormData(f).get("t") === "\u{10f800}\n\ufffd\nx", "scalar boundaries");
+            Object.defineProperty(a, "value", { get() { throw Error("shadow value getter"); } });
+            check(new FormData(f).get("direction") === "ltr", "intrinsic directionality");
+        })()"#, "textarea submission and direction").unwrap();
+    }
+
+    #[test]
+    fn input_reset_clamps_the_existing_selection_without_resetting_its_direction() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const f = document.body.appendChild(document.createElement("form"));
+            f.innerHTML = "<input value=abc>";
+            const i = f.firstChild;
+            i.value = "longer";
+            f.reset();
+            const result = [i.value, i.selectionStart, i.selectionEnd];
+            i.value = "abcdef";
+            i.setSelectionRange(1, 5, "backward");
+            f.reset();
+            result.push(i.selectionStart, i.selectionEnd, i.selectionDirection);
+            i.type = "radio";
+            i.type = "text";
+            result.push(i.selectionStart, i.selectionEnd);
+            return result.join();
+        })()"#
+            ),
+            "abc,3,3,1,3,backward,0,0"
         );
     }
 
