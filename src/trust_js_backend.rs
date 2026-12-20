@@ -75849,6 +75849,36 @@ mod tests {
     }
 
     #[test]
+    fn svg_animation_live_units_and_class_changes_do_not_write_attributes() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = svg_fixture_engine(tier);
+            assert_eq!(
+                string_value(
+                    &mut engine,
+                    r##"(() => {
+                document.body.innerHTML='<style>.front {fill: blue}</style><svg width="200" height="100"><rect class="base" width="10"><animate attributeName="width" from="100px" to="100%" dur="4s"/><set attributeName="class" to="front" begin="1s" dur="2s"/></rect></svg>';
+                const svg=document.querySelector('svg'), r=document.querySelector('rect');
+                svg.pauseAnimations();
+                __trust.completeDocumentLoad();
+                const width=r.width.animVal,cls=r.className;
+                const mo=new MutationObserver(()=>{});
+                mo.observe(r,{attributes:true});
+                svg.setCurrentTime(2);
+                const out=[width.unitType,width.value,width.valueAsString,r.width.baseVal.value,cls.animVal,
+                  cls.baseVal,r.getAttribute('class'),getComputedStyle(r).fill];
+                svg.setCurrentTime(3);
+                out.push(width.unitType,width.value,width.valueInSpecifiedUnits,r.getBBox().width,
+                   r.width.animVal===width,cls.animVal,getComputedStyle(r).fill,mo.takeRecords().length);
+                return out.join('|');
+            })()"##
+                ),
+                "5|150|150px|10|front|base|base|rgb(0, 0, 255)|2|175|87.5|175|true|base|rgb(0, 0, 0)|0",
+                "{tier:?}"
+            );
+        }
+    }
+
+    #[test]
     fn svg_animation_live_values_share_a_sample_without_attribute_mutations() {
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
             let mut engine = svg_fixture_engine(tier);
@@ -75992,10 +76022,13 @@ mod tests {
     }
 
     #[test]
-    fn svg_path_data_exposes_copies_of_base_commands_and_converts_before_mutating(){
-        for tier in [Tier::Interp,Tier::Bytecode,Tier::Jit] {
-            let mut engine=svg_fixture_engine(tier);
-            assert_eq!(string_value(&mut engine,r##"(() => {
+    fn svg_path_data_exposes_copies_of_base_commands_and_converts_before_mutating() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = svg_fixture_engine(tier);
+            assert_eq!(
+                string_value(
+                    &mut engine,
+                    r##"(() => {
                 const path=document.createElementNS('http://www.w3.org/2000/svg','path');
                 const log=[];
                 path.setPathData([{type:'M',values:[0,0]},{type:'h',values:[40]},
@@ -76013,7 +76046,11 @@ mod tests {
                 path.style.d='path("M 0 0 V 10")';
                 log.push(path.getPathData().length,path.getPathSegmentAtLength(8).type);
                 return log.join('|');
-            })()"##),"M 0 0 h 40 V 50 Z|0|MLLZ|M|h|V|Z|TypeError|TypeError|M 0 0 h 40 V 50 Z|30,80,40,80,60,60|2|H","{tier:?}");
+            })()"##
+                ),
+                "M 0 0 h 40 V 50 Z|0|MLLZ|M|h|V|Z|TypeError|TypeError|M 0 0 h 40 V 50 Z|30,80,40,80,60,60|2|H",
+                "{tier:?}"
+            );
         }
     }
 

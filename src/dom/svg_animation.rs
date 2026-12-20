@@ -96,7 +96,7 @@ struct Scene {
     sampled_at: Option<f64>,
     programs: values::Programs,
     effects: Vec<Contribution>,
-    values: FxHashMap<NodeId, FxHashMap<String, String>>,
+    values: values::Values,
 }
 
 fn animation(dom: &Dom, node: NodeId) -> bool {
@@ -277,8 +277,15 @@ impl Scene {
             )
             .collect();
         for &node in &changed {
-            let old = self.values.get(&node).and_then(|v| v.get("class"));
-            let new = values.get(&node).and_then(|v| v.get("class"));
+            let old = self
+                .values
+                .get(&node)
+                .and_then(|v| v.get("class"))
+                .map(|p| &p.text);
+            let new = values
+                .get(&node)
+                .and_then(|v| v.get("class"))
+                .map(|p| &p.text);
             if old != new {
                 dom.set_animated_class(document, node, new);
             }
@@ -356,7 +363,7 @@ impl Dom {
         }
     }
 
-    fn svg_presentation(&self, id: NodeId) -> Option<&FxHashMap<String, String>> {
+    fn svg_presentation(&self, id: NodeId) -> Option<&FxHashMap<String, values::Presentation>> {
         if self.svg_animation.animations.is_empty() {
             return None;
         }
@@ -426,7 +433,7 @@ impl Dom {
                     && *name != values::MOTION
                     && !(transform.is_some() && *name == "transform")
             })
-            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .map(|(name, value)| (name.as_str(), value.text.as_str()))
             .chain(path.as_deref().map(|path| ("d", path)))
             .chain(transform.as_deref().map(|value| ("transform", value)))
         {
@@ -511,7 +518,15 @@ impl Dom {
     }
 
     pub(crate) fn svg_animated_value(&self, node: NodeId, name: &str) -> Option<&str> {
-        self.svg_presentation(node)?.get(name).map(String::as_str)
+        self.svg_presentation(node)?
+            .get(name)
+            .map(|v| v.text.as_str())
+    }
+
+    pub(crate) fn svg_reflected_value(&self, node: NodeId, name: &str) -> Option<String> {
+        self.svg_presentation(node)?
+            .get(name)
+            .map(values::Presentation::reflected)
     }
 
     pub(crate) fn svg_event_subscriptions(&mut self, document: NodeId, now: f64) -> Option<String> {
@@ -640,15 +655,16 @@ impl State {
                         + scene.events.capacity() * size_of::<TimeEvent>()
                         + (scene.loads.capacity() + scene.known.capacity()) * size_of::<NodeId>()
                         + scene.effects.capacity() * size_of::<Contribution>()
-                        + scene.values.capacity() * size_of::<(NodeId, FxHashMap<String, String>)>()
+                        + scene.values.capacity()
+                            * size_of::<(NodeId, FxHashMap<String, values::Presentation>)>()
                         + scene
                             .values
                             .values()
                             .map(|properties| {
-                                properties.capacity() * size_of::<(String, String)>()
+                                properties.capacity() * size_of::<(String, values::Presentation)>()
                                     + properties
                                         .iter()
-                                        .map(|(k, v)| k.capacity() + v.capacity())
+                                        .map(|(k, v)| k.capacity() + v.text.capacity())
                                         .sum::<usize>()
                             })
                             .sum::<usize>()

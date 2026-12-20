@@ -16,7 +16,20 @@ use super::{Dom, NodeId, timing::Sample};
 use color::{ColorSpaceTag as Space, DynamicColor, HueDirection};
 use rustc_hash::FxHashMap;
 
-pub(super) type Values = FxHashMap<NodeId, FxHashMap<String, String>>;
+mod unit;
+use unit::Units;
+
+#[derive(PartialEq)]
+pub(super) struct Presentation {
+    pub(super) text: String,
+    units: Units,
+}
+impl Presentation {
+    pub(super) fn reflected(&self) -> String {
+        unit::reflect(&self.text, &self.units)
+    }
+}
+pub(super) type Values = FxHashMap<NodeId, FxHashMap<String, Presentation>>;
 const MAX_COMPONENTS: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -539,7 +552,7 @@ impl Keys {
     }
 }
 
-type Stack<'a> = FxHashMap<(NodeId, &'a str), (Kind, Value)>;
+type Stack<'a> = FxHashMap<(NodeId, &'a str), (Kind, Value, Units)>;
 
 /// Read the current sample without consulting a previous frame. The
 /// document's animation scene is detached while composing it. An
@@ -553,7 +566,7 @@ fn paint_at(
 ) -> Option<Value> {
     let inherits = matches!(name, "fill" | "stroke" | "color");
     while let Some(id) = node {
-        if let Some((_, value)) = stack.get(&(id, name)) {
+        if let Some((_, value, _)) = stack.get(&(id, name)) {
             return Some(value.clone());
         }
         let source = dom.cascaded(id, name);
@@ -577,6 +590,7 @@ fn paint_at(
 }
 
 pub(super) struct AttributeEffect {
+    units: Vec<Units>,
     name: String,
     kind: Kind,
     values: Vec<Value>,
@@ -771,6 +785,7 @@ impl AttributeEffect {
             sum,
             accumulate,
             space,
+            units: unit::compile(dom, node, target, name, kind),
             color_delta,
             base,
         })
@@ -782,9 +797,9 @@ impl AttributeEffect {
         target: NodeId,
         sample: Sample,
         stack: &Stack<'_>,
-    ) -> Option<Value> {
+    ) -> Option<(Value, Units)> {
         let name = self.name.as_str();
-        let lower = stack.get(&(target, name)).map(|(_, v)| v);
+        let lower = stack.get(&(target, name)).map(|(_, v, _)| v);
         let current = |v: &Value| {
             let resolved = if matches!(v, Value::Inherited) {
                 paint_at(dom, stack, target, dom.style_parent(target), name)?
@@ -841,7 +856,7 @@ impl AttributeEffect {
                     operation = format!("{previous} {operation}");
                 }
             }
-            return Some(Value::Text(operation));
+            return Some((Value::Text(operation), None));
         }
         if self.sum {
             let added = underlying().and_then(|base| base.add(&value, 1., self.space));
@@ -851,7 +866,8 @@ impl AttributeEffect {
                 value = added;
             }
         }
-        Some(value)
+        let unit = self.units.get(i + usize::from(t > 0.5)).cloned().flatten();
+        Some((value, unit))
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
@@ -860,6 +876,13 @@ impl AttributeEffect {
             + self.values.capacity() * size_of::<Value>()
             + self.values.iter().map(Value::retained_bytes).sum::<usize>()
             + self.keys.times.capacity() * size_of::<f64>()
+            + self.units.capacity() * size_of::<Units>()
+            + self
+                .units
+                .iter()
+                .flatten()
+                .map(|units| 2 * size_of::<usize>() + std::mem::size_of_val(units.as_ref()))
+                .sum::<usize>()
             + self.keys.splines.capacity() * size_of::<[f64; 4]>()
             + self.base.as_ref().map_or(0, Value::retained_bytes)
     }
@@ -944,10 +967,11 @@ pub(super) fn compose(
             }
             Program::Attribute(p) => {
                 let key = (effect.target, p.name.as_str());
-                let Some(value) = p.evaluate(dom, effect.target, effect.sample, &stack) else {
+                let Some((value, units)) = p.evaluate(dom, effect.target, effect.sample, &stack)
+                else {
                     continue;
                 };
-                stack.insert(key, (p.kind, value));
+                stack.insert(key, (p.kind, value, units));
                 &p.keys
             }
         };
@@ -969,18 +993,21 @@ pub(super) fn compose(
     for (target, matrix) in motions {
         let [a, b, c, d, e, f] = matrix.as_coeffs();
         if matrix.as_coeffs().iter().all(|n| n.is_finite()) {
-            values
-                .entry(target)
-                .or_default()
-                .insert(MOTION.into(), format!("matrix({a} {b} {c} {d} {e} {f})"));
+            values.entry(target).or_default().insert(
+                MOTION.into(),
+                Presentation {
+                    text: format!("matrix({a} {b} {c} {d} {e} {f})"),
+                    units: None,
+                },
+            );
         }
     }
-    for ((target, name), (kind, value)) in stack {
+    for ((target, name), (kind, value, units)) in stack {
         if let Some(text) = value.serialize(kind) {
             values
                 .entry(target)
                 .or_default()
-                .insert(name.to_owned(), text);
+                .insert(name.to_owned(), Presentation { text, units });
         }
     }
     values

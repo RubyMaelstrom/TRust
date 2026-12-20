@@ -65,8 +65,8 @@ pub(super) fn call<'s>(
         }
         "value" => {
             dom.svg_advance(document, now, Action::Read);
-            dom.svg_animated_value(id, name)
-                .map_or(Value::Null, |v| ctx.string(v.to_owned()))
+            dom.svg_reflected_value(id, name)
+                .map_or(Value::Null, |v| ctx.string(v))
         }
         "event" => {
             let key = if name == "keydown" {

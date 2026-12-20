@@ -723,3 +723,50 @@ fn path_inheritance_and_signed_view_box_offsets_apply_to_composed_values() {
     assert_eq!(dom.svg_animated_value(root, "viewBox"), Some("0 0 250 250"));
     assert_eq!(dom.svg_animated_value(p, "d"), Some("M 0 0 H 75"));
 }
+
+#[test]
+fn reflected_units_change_without_rescaling_the_paint_sample() {
+    let (mut dom, doc) = load(
+        r#"<svg id="svg" width="200" height="100">
+         <rect id="r" width="10" height="20"><animate attributeName="width" from="100" to="100%" dur="4s"/></rect>
+         <text id="t"><animate attributeName="dx" from="50px 10" to="100% 2in" dur="4s"/></text>
+         <marker id="m" orient="0deg"><animate attributeName="orient" from="0deg" to="200grad" dur="4s"/></marker>
+         </svg>"#,
+    );
+    let r = dom.get_by_id("r").unwrap();
+    let t = dom.get_by_id("t").unwrap();
+    let m = dom.get_by_id("m").unwrap();
+    seek(&mut dom, doc, 2.);
+    assert_eq!(dom.svg_reflected_value(r, "width").as_deref(), Some("150"));
+    assert_eq!(
+        dom.svg_reflected_value(t, "dx").as_deref(),
+        Some("125px 101")
+    );
+    assert_eq!(
+        dom.svg_reflected_value(m, "orient").as_deref(),
+        Some("90deg")
+    );
+    seek(&mut dom, doc, 3.);
+    assert_eq!(
+        dom.svg_reflected_value(r, "width").as_deref(),
+        Some("87.5%")
+    );
+    assert_eq!(dom.svg_animated_value(r, "width"), Some("175"));
+    assert_eq!(
+        dom.svg_animation_style(r, "width").as_deref(),
+        Some("175px")
+    );
+    assert_eq!(
+        dom.svg_reflected_value(m, "orient").as_deref(),
+        Some("150grad")
+    );
+    assert_eq!(dom.svg_animated_value(m, "orient"), Some("135"));
+    assert!(
+        dom.svg_reflected_value(t, "dx")
+            .unwrap()
+            .starts_with("81.25% 1.")
+    );
+    seek(&mut dom, doc, 4.);
+    assert!(dom.svg_reflected_value(t, "dx").is_none());
+    assert_eq!(dom.attr(r, "width"), Some("10"));
+}
