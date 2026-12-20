@@ -10276,6 +10276,78 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn custom_select_popup_scroll_is_independent_of_its_button() {
+        use crate::core::{CssPoint, CssSize};
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            select,::picker(select){appearance:base-select}
+            select{position:absolute;left:8px;top:920px;width:150px;height:40px;overflow:auto}
+            ::picker(select){border:0;max-height:80px;overscroll-behavior-y:contain}
+            option{height:40px}
+            </style>
+            <select id=s><option id=first>A<option>B<option>C<option>D<option id=last>E</select>"#,
+        );
+        let s = dom.get_by_id("s").unwrap();
+        let first = dom.get_by_id("first").unwrap();
+        let last = dom.get_by_id("last").unwrap();
+        dom.set_picker_open(s, true);
+        dom.set_select_anchor_shift(s, CssPoint::new(0., -900.));
+        let base = Url::parse("https://example.test/").unwrap();
+        let (forms, controls) = crate::http::extract_forms_arena(&dom, &base, None);
+        let vp = Viewport::new(480., 300.);
+        let layout =
+            measure_retained_layout(&dom, &base, vp, &forms, &controls, &ImageSizes::new());
+        let fragments = layout.fragments.expect("complete layout");
+        let offset = fragments
+            .select_popup_scroll(&dom, s, CssPoint::default(), Some(last))
+            .unwrap();
+        assert_eq!((offset.x, offset.y), (0., 120.));
+        assert_eq!(
+            fragments.select_popup_scroll(&dom, s, offset, Some(first)),
+            Some(CssPoint::default())
+        );
+        assert_eq!(
+            fragments.select_popup_scroll(&dom, s, CssPoint::new(100., 1000.), None),
+            Some(offset)
+        );
+        assert!(dom.set_select_popup_offset(s, offset, true));
+        assert_eq!(dom.scroll_metric(s, 0), Some(0.));
+        assert_eq!(fragments.scroll_placement(&dom, s).0, CssPoint::default());
+        assert_eq!(
+            fragments.scroll_placement(&dom, last),
+            (CssPoint::new(0., -120.), true)
+        );
+        let paint = lay_out_graphical(&dom, &base, vp, &forms, &controls, &ImageSizes::new()).paint;
+        let port = paint
+            .scroll_containers
+            .iter()
+            .find(|port| port.node == crate::render::picker_scroll_key(s))
+            .unwrap();
+        assert!(port.fixed && port.vertical);
+        assert_eq!(port.contain_overscroll, [false, true]);
+        assert!(port.ancestors.is_empty());
+        assert!(
+            paint
+                .scroll_containers
+                .iter()
+                .any(|p| p.node == s && p.offset == CssPoint::default())
+        );
+        assert_eq!(port.viewport.y, 60.);
+        assert_eq!(port.offset, offset);
+        let hits = crate::render::page_element_hits_at(
+            &paint,
+            CssSize::new(480., 300.),
+            CssPoint::new(0., 900.),
+            CssPoint::new(62., 120.),
+        );
+        assert!(hits.iter().any(|target| target.node == last), "{hits:?}");
+        dom.set_picker_open(s, false);
+        assert_eq!(dom.select_popup_offset(s), None);
+        dom.set_picker_open(s, true);
+        assert_eq!(dom.select_popup_offset(s), Some(CssPoint::default()));
+    }
+
+    #[test]
     fn custom_select_top_layer_survives_clipping_and_changes_sides() {
         for y in [10., 250.] {
             let mut dom = Dom::parse_document(&format!(

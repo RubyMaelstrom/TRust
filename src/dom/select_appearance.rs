@@ -42,13 +42,93 @@ impl Dom {
         self.selects
             .popovers
             .iter()
-            .find_map(|&(node, order)| (node == select).then_some(order))
+            .find(|entry| entry.select == select)
+            .map(|entry| entry.order)
+    }
+
+    pub(crate) fn select_popup_offset(&self, select: NodeId) -> Option<crate::core::CssPoint> {
+        self.selects
+            .popovers
+            .iter()
+            .find(|entry| entry.select == select)
+            .map(|entry| entry.offset)
+    }
+
+    pub(crate) fn set_select_popup_offset(
+        &mut self,
+        select: NodeId,
+        offset: crate::core::CssPoint,
+        record: bool,
+    ) -> bool {
+        let Some(popup) = self
+            .selects
+            .popovers
+            .iter_mut()
+            .find(|entry| entry.select == select)
+        else {
+            return false;
+        };
+        if popup.offset == offset || !offset.x.is_finite() || !offset.y.is_finite() {
+            return false;
+        }
+        popup.offset = offset;
+        self.scroll_epoch = self.scroll_epoch.wrapping_add(1);
+        if record {
+            self.scroll_changes.push((
+                crate::render::picker_scroll_key(select),
+                f64::from(offset.y),
+                f64::from(offset.x),
+            ));
+        }
+        true
+    }
+
+    pub(crate) fn set_select_anchor_shift(&mut self, select: NodeId, shift: crate::core::CssPoint) {
+        if let Some(popup) = self
+            .selects
+            .popovers
+            .iter_mut()
+            .find(|entry| entry.select == select)
+            && shift.x.is_finite()
+            && shift.y.is_finite()
+            && shift != popup.shift
+        {
+            popup.shift = shift;
+            self.layout_presentation_epoch = self.layout_presentation_epoch.wrapping_add(1);
+            self.invalidate_transition_layout(&[select]);
+            self.dirty_attributed = false;
+            self.mark_presentation_dirty();
+        }
+    }
+
+    pub(crate) fn select_anchor_shift(&self, select: NodeId) -> crate::core::CssPoint {
+        self.selects
+            .popovers
+            .iter()
+            .find(|entry| entry.select == select)
+            .map_or_else(Default::default, |entry| entry.shift)
     }
 
     pub(super) fn record_select_popover(&mut self, select: NodeId, open: bool) {
-        self.selects.popovers.retain(|&(node, _)| node != select);
+        if let Some(index) = self
+            .selects
+            .popovers
+            .iter()
+            .position(|entry| entry.select == select)
+        {
+            let old = self.selects.popovers.remove(index);
+            if old.offset != Default::default() {
+                self.scroll_epoch = self.scroll_epoch.wrapping_add(1);
+                self.scroll_changes
+                    .push((crate::render::picker_scroll_key(select), 0., 0.));
+            }
+        }
         if open && self.custom_select_picker(select) {
-            self.selects.popovers.push((select, self.top_layer.len()));
+            self.selects.popovers.push(super::select::Popover {
+                select,
+                order: self.top_layer.len(),
+                ..Default::default()
+            });
         }
     }
 
@@ -56,9 +136,9 @@ impl Dom {
         if !self.selects.popovers.is_empty()
             && let Some(index) = self.top_layer.iter().position(|&layer| layer == id)
         {
-            for (_, order) in &mut self.selects.popovers {
-                if *order > index {
-                    *order -= 1;
+            for entry in &mut self.selects.popovers {
+                if entry.order > index {
+                    entry.order -= 1;
                 }
             }
         }

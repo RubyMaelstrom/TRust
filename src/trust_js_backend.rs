@@ -11114,10 +11114,46 @@ mod desktop {
             }
             PageCmd::SetScroll { node, top, left } => {
                 prepare_interaction(page, interrupt);
+                let requested = (finite_or_zero(top), finite_or_zero(left));
+                if let Some(owner) = crate::render::picker_scroll_owner(node) {
+                    let requested =
+                        crate::core::CssPoint::new(requested.1 as f32, requested.0 as f32);
+                    let actual = if page.dom.borrow().select_popup_offset(owner).is_some() {
+                        page.engine.scope(|ctx| {
+                            let cache = ensure_host_geometry(ctx, "select-scroll", Some(owner));
+                            cache.borrow().fragments.as_ref().and_then(|layout| {
+                                layout.select_popup_scroll(
+                                    &page.dom.borrow(),
+                                    owner,
+                                    requested,
+                                    None,
+                                )
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    let position = actual.unwrap_or_default();
+                    page.dom
+                        .borrow_mut()
+                        .set_select_popup_offset(owner, position, false);
+                    if position != requested
+                        && events
+                            .blocking_send(PageEvt::Scrolled {
+                                node,
+                                top: f64::from(position.y),
+                                left: f64::from(position.x),
+                            })
+                            .is_err()
+                    {
+                        return false;
+                    }
+                    // No author-visible scroll event on the button.
+                    return finish_internal_task(page, events);
+                }
                 if !page.dom.borrow().is_valid(node) {
                     return events.blocking_send(PageEvt::Settled).is_ok();
                 }
-                let requested = (finite_or_zero(top), finite_or_zero(left));
                 let ordinary_element = !matches!(
                     page.dom.borrow().tag_name(node),
                     Some("textarea" | "iframe" | "frame")
@@ -11599,10 +11635,19 @@ mod desktop {
         use crate::core::CssPoint;
         let mut remaining = input.delta;
         for container in chain {
-            let node = container.node;
+            let owner = crate::render::picker_scroll_owner(container.node);
+            let node = owner.unwrap_or(container.node);
+            let picker = owner.is_some();
+            if picker && page.dom.borrow().select_popup_offset(node).is_none() {
+                // The menu closed during dispatch or a preceding wheel event.
+                return;
+            }
             remaining = page.engine.scope(|ctx| {
                 let position = || {
                     let dom = page.dom.borrow();
+                    if picker {
+                        return dom.select_popup_offset(node).unwrap_or_default();
+                    }
                     CssPoint::new(
                         dom.scroll_metric(node, 1).unwrap_or(0.) as f32,
                         dom.scroll_metric(node, 0).unwrap_or(0.) as f32,
@@ -11616,7 +11661,17 @@ mod desktop {
                     before.x + if container.axes[0] { remaining.x } else { 0. },
                     before.y + if container.axes[1] { remaining.y } else { 0. },
                 );
-                if requested != before {
+                if picker && requested != before {
+                    let cache = ensure_host_geometry(ctx, "select-wheel", Some(node));
+                    let actual = cache.borrow().fragments.as_ref().and_then(|layout| {
+                        layout.select_popup_scroll(&page.dom.borrow(), node, requested, None)
+                    });
+                    if let Some(actual) = actual {
+                        page.dom
+                            .borrow_mut()
+                            .set_select_popup_offset(node, actual, true);
+                    }
+                } else if requested != before {
                     let values = [
                         Value::Num(node as f64),
                         Value::Num(f64::from(requested.y)),
@@ -11625,7 +11680,7 @@ mod desktop {
                     let _ = host_scroll_set(ctx, Value::Undefined, &values);
                 }
                 let actual = position();
-                if actual != before {
+                if !picker && actual != before {
                     queue_element_scroll(ctx, node);
                 }
                 CssPoint::new(
@@ -15339,6 +15394,101 @@ mod desktop {
             })
             .await
             .expect("click scroll animation timed out");
+        }
+
+        #[tokio::test]
+        async fn custom_select_popup_native_wheel_respects_cancel_and_private_scroll() {
+            // Pointer Events 4 #wheel-events. The top-layer popup receives
+            // the default action only if dispatch did not cancel it.
+            let html = r#"<!doctype html><style>
+                body{margin:0} select,::picker(select){appearance:base-select}
+                select{position:absolute;left:10px;top:10px;width:210px;height:40px}
+                ::picker(select){max-height:90px;border:0}option{height:30px}
+                </style><select id=s><option>A<option>B<option>C<option>D<option>E<option>F</select>
+                <output></output><script>
+                const field=document.querySelector('select'), hits=[];
+                let count=0;
+                field.addEventListener("scroll",()=>count++);
+                document.addEventListener("wheel", e=>{
+                    hits.push(e.target.textContent);
+                    if(hits.length===1)e.preventDefault();
+                    if(hits.length===3) {
+                        e.preventDefault();
+                        requestAnimationFrame(()=>{
+                            document.querySelector("output").textContent="WHEEL:"+
+                                [hits.join(""),field.scrollTop,scrollY,count,field.value,field.matches(":open")].join(":");
+                        });
+                    }
+                },{passive:false});
+                </script>"#;
+            let node = Dom::parse_document(html).get_by_id("s").unwrap();
+            let mut env = PageEnv::bare(DEFAULT_URL);
+            env.terminal_presentation = false;
+            let (handle, mut events) = spawn_page(html.into(), env);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::Updated { .. }) => break,
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(PageEvt::Static { .. }) | None => panic!("select page retired"),
+                        _ => {}
+                    }
+                }
+                handle.try_send_user(PageCmd::Click(node)).unwrap();
+                let node = crate::render::picker_scroll_key(node);
+                handle
+                    .try_send_user(PageCmd::SetScroll {
+                        node,
+                        top: 30.,
+                        left: 0.,
+                    })
+                    .unwrap();
+                for _ in 0..3 {
+                    handle
+                        .try_send_user(PageCmd::Wheel(crate::js::WheelInput {
+                            target_hint: None,
+                            position: crate::core::CssPoint::new(50., 65.),
+                            delta: crate::core::CssPoint::new(0., 30.),
+                            metadata: Default::default(),
+                            at: Instant::now(),
+                            begins: true,
+                            ends: true,
+                            frontend_default: false,
+                            chain: vec![crate::js::WheelScrollport {
+                                node,
+                                axes: [false, true],
+                                contain_overscroll: [false; 2],
+                            }],
+                        }))
+                        .unwrap();
+                }
+                let mut positions = Vec::new();
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::Updated { html, outcome }) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            if html.contains(">WHEEL:") {
+                                assert!(
+                                    html.contains(">WHEEL:BBC:0:0:0:A:true</output>"),
+                                    "{positions:?} {html}"
+                                );
+                                break;
+                            }
+                        }
+                        Some(PageEvt::Scrolled {
+                            node: id,
+                            top,
+                            left,
+                        }) if id == node => positions.push((top, left)),
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(PageEvt::Static { .. }) | None => panic!("select page retired"),
+                        _ => {}
+                    }
+                }
+                assert_eq!(positions, [(60., 0.)]);
+            })
+            .await
+            .expect("picker wheel feedback timed out");
         }
 
         #[tokio::test]
@@ -38736,6 +38886,55 @@ fn host_input<'s>(
     let op = host_arg_string(ctx, args, 1);
     let arg = args.get(2).cloned().unwrap_or(Value::Undefined);
     let dom = host_dom(ctx);
+    if matches!(op.as_str(), "select-anchor" | "select-reveal") {
+        let Some(id) = host_arg_node(&dom.borrow(), args, 0) else {
+            return Ok(Value::Undefined);
+        };
+        let Some(offset) = dom.borrow().select_popup_offset(id) else {
+            return Ok(Value::Undefined);
+        };
+        let cache = ensure_host_geometry(ctx, "select-picker", None);
+        let cache = cache.borrow();
+        let Some(layout) = cache.fragments.as_ref() else {
+            return Ok(Value::Undefined);
+        };
+        let mut dom = dom.borrow_mut();
+        if op == "select-reveal" {
+            if let Some(option) = host_arg_node(&dom, args, 2)
+                && let Some(next) = layout.select_popup_scroll(&dom, id, offset, Some(option))
+            {
+                dom.set_select_popup_offset(id, next, true);
+            }
+        } else if let Some(untransformed) = layout.layout_border_box(&dom, id)
+            && let Some(placed) = cache.boxes.get(&id)
+        {
+            // CSS Anchor Position 1 #scroll and CSSOM View. Resolve
+            // scroll and transformed placement in the anchor's document,
+            // before positioning the fixed popup in its viewport.
+            let zoom = dom.document_zoom(id) as f32;
+            let viewport = crate::core::CssPoint::new(
+                args.get(2).and_then(Value::as_num_opt).unwrap_or(0.) as f32 * zoom,
+                args.get(3).and_then(Value::as_num_opt).unwrap_or(0.) as f32 * zoom,
+            );
+            let (mut shift, fixed) = layout.scroll_placement_at(&dom, id, viewport);
+            if !fixed
+                && dom
+                    .pseudo_layout_value(id, crate::dom::PseudoEl::SelectPicker, "position")
+                    .as_deref()
+                    == Some("fixed")
+            {
+                shift.x -= viewport.x;
+                shift.y -= viewport.y;
+            }
+            shift.x += (placed.left - untransformed.left) as f32;
+            shift.y += (placed.top - untransformed.top) as f32;
+            dom.set_select_anchor_shift(id, shift);
+            if let Some(position) = layout.select_popup_scroll(&dom, id, offset, None) {
+                dom.set_select_popup_offset(id, position, true);
+            }
+        }
+        return Ok(Value::Undefined);
+    }
     if op == "access-key-label" {
         let key = {
             let dom = dom.borrow();
@@ -41848,10 +42047,15 @@ fn resample_hit_test_scroll(cached: &mut TrustJsGeomCache, dom: &Dom) {
     }
     if let Some(paint) = cached.paint.as_mut() {
         for container in &mut paint.scroll_containers {
-            container.offset = crate::core::CssPoint::new(
-                dom.scroll_metric(container.node, 1).unwrap_or(0.) as f32,
-                dom.scroll_metric(container.node, 0).unwrap_or(0.) as f32,
-            );
+            container.offset =
+                if let Some(select) = crate::render::picker_scroll_owner(container.node) {
+                    dom.select_popup_offset(select).unwrap_or_default()
+                } else {
+                    crate::core::CssPoint::new(
+                        dom.scroll_metric(container.node, 1).unwrap_or(0.) as f32,
+                        dom.scroll_metric(container.node, 0).unwrap_or(0.) as f32,
+                    )
+                };
         }
     }
     cached.paint_scroll_epoch = dom.scroll_epoch();
@@ -90586,6 +90790,68 @@ mod tests {
         assert_eq!(
             string_value(&mut engine, "log.join(' | ') + __trust.takeErrors()"),
             "1:/top:true:3 | /top/a.txt+/top/c.txt+/top/sub | top/sub/b.txt"
+        );
+    }
+
+    #[test]
+    fn custom_select_popup_tracks_transformed_and_scrolled_anchors() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            document.body.innerHTML='<style>body{margin:0}select,::picker(select){appearance:base}'+
+                'div{position:absolute;top:18px;left:24px;width:230px;height:96px;overflow:auto;transform:translateX(14px)}'+
+                'select{width:200px;height:40px;display:flex;margin-top:360px;margin-bottom:360px}'+
+                '::picker(select){max-height:93px;border:0}option{height:31px}</style>'+
+                '<div><select><option>A<option>B<option>C<option>D<option>E<option>Z</select></div>';
+            const field=document.querySelector("select"), panel=field.parentElement, out=[];
+            const check=()=>{
+                const anchor=field.getBoundingClientRect(), option=field.options[0].getBoundingClientRect();
+                out.push(Math.round(option.left-anchor.left),Math.round(option.top-anchor.bottom),
+                    document.elementFromPoint(option.left+12,option.top+10)===field.options[0]);
+            };
+            panel.scrollTop=340;
+            __trust.click(field.__id);check();
+            panel.scrollTop=325;__trust.fixupFocus();check();
+            panel.style.transform='translate(32px,5px)';__trust.fixupFocus();check();
+            out.push(panel.scrollTop,scrollY);out.join(" ");
+        "#
+            ),
+            "0 0 true 0 0 true 0 0 true 325 0"
+        );
+    }
+
+    #[test]
+    fn custom_select_popup_reveals_keyboard_focus_in_a_scrolled_document() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            document.body.innerHTML='<style>body{height:3200px;margin:0}select,::picker(select){appearance:base-select}'+
+                'select{position:absolute;top:1200px;left:24px;width:220px;height:44px}'+
+                '::picker(select){max-height:90px;border:0}option{height:30px}</style>'+
+                '<select><option id=a>A<option>B<option>C<option>D<option>E<option selected id=z>Z</select>';
+            const select=document.querySelector("select"), first=select.options[0], last=select.options[5];
+            const key=k=>__trust.key(null,k,k,false,false,false,false,false,false);
+            const out=[];
+            scrollTo(0,1170);
+            select.focus({preventScroll:true});
+            const bottom=select.getBoundingClientRect().bottom;
+            key(" ");
+            const check=item=>{
+                const rect=item.getBoundingClientRect();
+                out.push(item===document.activeElement, rect.top>=bottom-.5 && rect.bottom<=bottom+90.5,
+                    document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2)===item);
+            };
+            check(last);key("Home");check(first);key("End");check(last);
+            out.push(select.scrollTop,scrollY,select.value);key("Enter");
+            out.push(!select.matches(":open"),select.scrollTop,scrollY);
+            out.join(" ");
+        "#
+            ),
+            "true true true true true true true true true 0 1170 Z true 0 1170"
         );
     }
 

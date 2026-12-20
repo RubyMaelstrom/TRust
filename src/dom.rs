@@ -2991,7 +2991,7 @@ impl Dom {
         // Clear it on removal, including remove-and-reinsert in one
         // script. A state-preserving move stays connected.
         for index in (0..self.selects.popovers.len()).rev() {
-            let select = self.selects.popovers[index].0;
+            let select = self.selects.popovers[index].select;
             if !self.is_dom_connected(select) {
                 self.set_picker_open(select, false);
                 if !self.top_layer_removed.contains(&select) {

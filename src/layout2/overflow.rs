@@ -217,20 +217,26 @@ pub(crate) fn scroll_reverse(dom: &Dom, node: NodeId) -> [bool; 2] {
 }
 
 fn scroll_reverse_uncached(dom: &Dom, node: NodeId) -> [bool; 2] {
-    let axes = super::flex::WritingAxes::new(|prop| dom.computed_value_resolved(node, prop));
+    reverse_axes(dom.effective_display(node).as_deref(), |prop| {
+        dom.computed_value_resolved(node, prop)
+    })
+}
+
+fn picker_reverse(dom: &Dom, node: NodeId) -> [bool; 2] {
+    let read = |name: &str| dom.pseudo_layout_value(node, crate::dom::PseudoEl::SelectPicker, name);
+    reverse_axes(read("display").as_deref(), read)
+}
+
+fn reverse_axes(display: Option<&str>, read: impl Fn(&str) -> Option<String>) -> [bool; 2] {
+    let axes = super::flex::WritingAxes::new(&read);
     let mut reverse = axes.reverse;
-    if matches!(
-        dom.effective_display(node).as_deref(),
-        Some("flex" | "inline-flex")
-    ) {
-        let direction = dom
-            .computed_value_resolved(node, "flex-direction")
-            .unwrap_or_default();
+    if matches!(display, Some("flex" | "inline-flex")) {
+        let direction = read("flex-direction").unwrap_or_default();
         let main = usize::from(axes.vertical ^ direction.starts_with("column"));
         if direction.ends_with("-reverse") {
             reverse[main] = !reverse[main];
         }
-        if dom.computed_value_resolved(node, "flex-wrap").as_deref() == Some("wrap-reverse") {
+        if read("flex-wrap").as_deref() == Some("wrap-reverse") {
             reverse[1 - main] = !reverse[1 - main];
         }
     }
@@ -249,8 +255,36 @@ pub(crate) fn clamp_scroll_axis(value: f64, range: f64, reverse: bool) -> f64 {
     }
 }
 
+/// One independent anonymous select popup. Never merge its extent
+/// into the select button's public CSSOM scrollWidth/scrollHeight.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PickerArea {
+    pub node: NodeId,
+    pub viewport: CssRect,
+    pub content: crate::core::CssSize,
+    pub axes: [bool; 2],
+    pub reverse: [bool; 2],
+}
+
+impl PickerArea {
+    pub fn clamp(&self, point: crate::core::CssPoint) -> crate::core::CssPoint {
+        let reverse = self.reverse;
+        let clamp = |axis: usize, value: f32, extent: f32| {
+            if self.axes[axis] {
+                clamp_scroll_axis(f64::from(value), f64::from(extent), reverse[axis]) as f32
+            } else {
+                0.
+            }
+        };
+        crate::core::CssPoint::new(
+            clamp(0, point.x, self.content.width - self.viewport.width),
+            clamp(1, point.y, self.content.height - self.viewport.height),
+        )
+    }
+}
 #[derive(Clone, Debug, Default)]
 pub(super) struct ScrollAreas {
+    pub pickers: Vec<PickerArea>,
     pub nodes: HashMap<NodeId, PxRect>,
     pub document: (f32, f32),
     /// Whether textareas report the extent of their whole value. CSSOM View
@@ -372,10 +406,11 @@ impl ScrollAreas {
             }
         }
         let mut area = end;
-        let reverse = if f.node == NO_NODE {
-            [false; 2]
-        } else {
+        let picker = f.select_popup();
+        let reverse = if f.node != NO_NODE {
             scroll_reverse(dom, f.node)
+        } else {
+            picker.map_or([false; 2], |node| picker_reverse(dom, node))
         };
         let mut flow_end = Edge::rect(
             content.x,
@@ -454,7 +489,7 @@ impl ScrollAreas {
                 escaping.push((fixed, edge));
             }
         }
-        if f.node != NO_NODE {
+        if f.node != NO_NODE || picker.is_some() {
             let (left, right) = if reverse[0] {
                 (area.2.min(x), end.0)
             } else {
@@ -473,10 +508,24 @@ impl ScrollAreas {
                 css_width: None,
                 css_height: None,
             };
-            merge_area(&mut self.nodes, f.node, rect);
+            if let Some(node) = picker {
+                self.pickers.push(PickerArea {
+                    node,
+                    viewport,
+                    content: crate::core::CssSize::new(rect.width as f32, rect.height as f32),
+                    axes: f.paint.overflow.map(Overflow::scrollable),
+                    reverse,
+                });
+            } else {
+                merge_area(&mut self.nodes, f.node, rect);
+            }
         }
         if !root && Some(f.node) != viewport_source {
-            let axes = overflow_axes(dom, f.node);
+            let axes = if picker.is_some() {
+                f.paint.overflow
+            } else {
+                overflow_axes(dom, f.node)
+            };
             // CSS Containment 2 #containment-layout, item 3. Visible
             // overflow becomes ink outside the containment box. Retain
             // the local scrolling area above for CSSOM View, just as for

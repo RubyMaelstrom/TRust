@@ -26,6 +26,17 @@ struct Content {
     disabled: bool,
 }
 
+/// CSS Position 4 #top-styling and CSS Overflow 3 #scrolling. Only a
+/// showing, author-styled dropdown needs this state. Its scroll offset is
+/// independent of the select element's CSSOM scroll position.
+#[derive(Clone, Default)]
+pub(super) struct Popover {
+    pub(super) select: NodeId,
+    pub(super) order: usize,
+    pub(super) offset: crate::core::CssPoint,
+    pub(super) shift: crate::core::CssPoint,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct State {
     // #option-cached-nearest-ancestor-select. An absent entry means null.
@@ -42,7 +53,7 @@ pub(super) struct State {
     // originating select, appears in the top layer. There is at most
     // one per document. Remember its position among real elements
     // without exposing synthetic nodes to DOM or script.
-    pub(super) popovers: Vec<(NodeId, usize)>,
+    pub(super) popovers: Vec<Popover>,
 }
 
 impl State {
@@ -81,7 +92,7 @@ impl State {
     }
 
     pub(super) fn remove(&mut self, id: NodeId) {
-        self.popovers.retain(|&(node, _)| node != id);
+        self.popovers.retain(|popup| popup.select != id);
         self.sources.remove(&id);
         self.forget_selection(id);
         self.owners.remove(&id);
@@ -92,7 +103,7 @@ impl State {
     }
 
     pub(super) fn retain(&mut self, valid: &impl Fn(NodeId) -> bool) {
-        self.popovers.retain(|&(node, _)| valid(node));
+        self.popovers.retain(|popup| valid(popup.select));
         self.owners
             .retain(|id, select| valid(*id) && valid(*select));
         self.single
@@ -109,7 +120,7 @@ impl State {
     }
 
     pub(super) fn move_node(&mut self, id: NodeId, into: &mut Self) {
-        self.popovers.retain(|&(node, _)| node != id);
+        self.popovers.retain(|popup| popup.select != id);
         if let Some(source) = self.sources.remove(&id) {
             into.sources.insert(id, source);
         }
@@ -131,7 +142,7 @@ impl State {
             + self.contents.capacity() * size_of::<(NodeId, Content)>()
             + self.counts.capacity() * size_of::<(NodeId, usize)>()
             + self.changes.capacity() * size_of::<(NodeId, bool)>()
-            + self.popovers.capacity() * size_of::<(NodeId, usize)>()
+            + self.popovers.capacity() * size_of::<Popover>()
     }
 }
 

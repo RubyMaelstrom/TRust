@@ -2617,6 +2617,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (active() && page.fixupFocus(true)) changed = true;
             return changed;
         }
+        // CSS Anchor Position 1 #scroll. An open custom picker follows
+        // the rendered button through nested and viewport scrolling.
+        if (internalsOf(g.document).topLayerState?.selectPicker) {
+            const picker = currentSelectPicker(g.document);
+            if (picker) refreshSelectAnchor(picker.select);
+        }
         const old = focusedArea;
         if (!old) return false;
         focusCheckedEpoch = __dom_epoch();
@@ -10033,6 +10039,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return picker;
     }
+    function refreshSelectAnchor(select) {
+        __dom_input(elementIdentity(select), "select-anchor", windowAttributes.scrollX, windowAttributes.scrollY);
+    }
     function openSelectPicker(select) {
         const id = elementIdentity(select), document = select.ownerDocument;
         if (__dom_input(id, "select-ui", null) !== "popup" || !documentFullyActive(document)
@@ -10048,9 +10057,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         picker.watcher = establishCloseWatcher(windowStateForNode(select), document,
             () => true, () => closeSelectPicker(select, true), () => state.selectPicker === picker);
         __dom_input(id, "picker-open", true);
+        refreshSelectAnchor(select);
         const focus = selectNavigationTarget(select, null, "current");
-        if (focus && currentSelectPicker(document) === picker)
+        if (focus && currentSelectPicker(document) === picker) {
             focusingSteps(focus, {preventScroll:true});
+            if (focusedArea === focus) __dom_input(id, "select-reveal", elementIdentity(focus));
+        }
     }
     function selectNavigationTarget(select, current, direction) {
         const id = __dom_input(elementIdentity(select), "select-" + direction,
@@ -10097,7 +10109,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!item) return true;
         focusingSteps(item, {preventScroll:true});
         if (focusedArea === item && optionNearestSelect(item) === select) {
-            if (!popup) {
+            if (popup) __dom_input(id, "select-reveal", elementIdentity(item));
+            else {
                 if (!multiple && !optionSelectedness(item))
                     trust.formPickOption(id, elementIdentity(item), false);
                 try { item.scrollIntoView({block:"nearest",inline:"nearest"}); } catch (_) {}

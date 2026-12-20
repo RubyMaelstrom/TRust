@@ -81,6 +81,18 @@ pub(crate) struct Frag {
 }
 
 impl Frag {
+    /// CSS Forms 1 #picker-pseudo. Only the anonymous popup root
+    /// establishes this scrollport, never a generated inline or a line.
+    pub(super) fn select_popup(&self) -> Option<NodeId> {
+        if self.node == NO_NODE
+            && matches!(self.kind, FragKind::Block)
+            && let Some((origin, PseudoEl::SelectPicker)) = self.paint.pseudo
+        {
+            return Some(origin);
+        }
+        None
+    }
+
     pub(super) fn content_box(&self) -> crate::render::CssRect {
         let [width, height] = self.content_size.unwrap_or([0.0; 2]);
         crate::render::CssRect::new(
@@ -5249,24 +5261,8 @@ impl Flow<'_> {
     fn clip_box(&self, f: &Frag, axes: Option<[super::overflow::Overflow; 2]>) -> Option<Clip> {
         // Anonymous/line frags never clip. (Guarded first: `tag_name` indexes
         // the arena, so it must not see `NO_NODE`.)
-        // A picker is an anonymous top-layer scrollport. Its own
-        // clipping survives promotion, its ancestors' clips do not.
-        if matches!(
-            f.paint.pseudo,
-            Some((_, crate::dom::PseudoEl::SelectPicker))
-        ) && f
-            .paint
-            .overflow
-            .iter()
-            .any(|axis| *axis != super::overflow::Overflow::Visible)
-        {
-            return Some(Clip {
-                x0: f.x + f.border[LEFT],
-                x1: f.x + f.w - f.border[RIGHT],
-                y0: f.y + f.border[TOP],
-                y1: f.y + f.h - f.border[BOTTOM],
-            });
-        }
+        // The select menu scrollport moves its contents at paint
+        // time. An additional hard clip in content space would move too.
         if f.node == NO_NODE {
             return None;
         }
@@ -5700,6 +5696,12 @@ impl Flow<'_> {
         anchor: CbRect,
         context: &InlineStyle,
     ) -> Frag {
+        let shift = self.dom.select_anchor_shift(select);
+        let anchor = CbRect {
+            x: anchor.x + shift.x,
+            y: anchor.y + shift.y,
+            ..anchor
+        };
         let which = crate::dom::PseudoEl::SelectPicker;
         let read = |name| self.dom.pseudo_layout_value(select, which, name);
         let mut picker = source.clone();

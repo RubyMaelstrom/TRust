@@ -564,6 +564,58 @@ impl LayoutFragments {
         self.scroll_areas(dom).nodes.get(&node).copied()
     }
 
+    /// The select popover occupies its own scrollport and has no
+    /// public element of its own. Route pointer feedback and keyboard
+    /// reveals through its measured extent, not the button's dimensions.
+    pub(crate) fn select_popup_scroll(
+        &self,
+        dom: &Dom,
+        select: NodeId,
+        mut position: crate::core::CssPoint,
+        reveal: Option<NodeId>,
+    ) -> Option<crate::core::CssPoint> {
+        let area = self
+            .scroll_areas(dom)
+            .pickers
+            .iter()
+            .find(|area| area.node == select)?;
+        if let Some(option) = reveal {
+            if dom.option_nearest_select(option) != Some(select) {
+                return None;
+            }
+            let bounds = self.layout_border_box(dom, option)?;
+            let port = area.viewport;
+            // CSSOM View #determine-the-scroll-into-view-position,
+            // nearest on both axes. A target spanning both edges stays.
+            let nearest = |offset: f32, start: f32, size: f32, extent: f32| {
+                let end = start + size;
+                let far = offset + extent;
+                if start < offset && end > far {
+                    offset
+                } else if start < offset {
+                    if size <= extent { start } else { end - extent }
+                } else if end > far {
+                    if size <= extent { end - extent } else { start }
+                } else {
+                    offset
+                }
+            };
+            position.x = nearest(
+                position.x,
+                bounds.left as f32 - port.x,
+                bounds.width as f32,
+                port.width,
+            );
+            position.y = nearest(
+                position.y,
+                bounds.top as f32 - port.y,
+                bounds.height as f32,
+                port.height,
+            );
+        }
+        Some(area.clamp(position))
+    }
+
     /// Reconcile an ordinary scrolling box with its current layout range.
     /// Textarea offsets use the control's own laid-out value.
     pub(crate) fn clamp_element_scroll(

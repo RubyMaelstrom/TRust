@@ -478,7 +478,7 @@ impl<'a> Builder<'a> {
         self.scroll_tree
             .chain(node, false)
             .filter(|link| link.axes.iter().any(|axis| *axis))
-            .map(|link| link.node)
+            .map(|link| link.scroll_key())
             .collect()
     }
 
@@ -821,7 +821,7 @@ impl<'a> Builder<'a> {
         // otherwise a custom element's host box is clipped but the image/text
         // painted by its shadow tree escapes the same scrollport.
         for link in self.scroll_tree.chain(node, include_node) {
-            let id = link.node;
+            let id = link.scroll_key();
             let container = self
                 .scroll_indices
                 .get(&id)
@@ -849,7 +849,8 @@ impl<'a> Builder<'a> {
                     self.overflow_clips
                         .get(&id)
                         .map(|clip| PaintShape::Rect(self.clip_rect(*clip)))
-                });
+                })
+                .or_else(|| link.picker_clip().map(PaintShape::Rect));
             if let Some(shape) = shape {
                 chain.push((
                     id,
@@ -915,6 +916,43 @@ impl<'a> Builder<'a> {
             return;
         }
         let node = fragment.node;
+        if let Some(owner) = fragment.select_popup()
+            && let Some(area) = self
+                .scrolling
+                .pickers
+                .iter()
+                .find(|area| area.node == owner)
+                .copied()
+            && area.axes.iter().any(|&axis| axis)
+        {
+            // CSS Position 4 #top-styling and CSS Overscroll 1
+            // #scroll-chain. The menu has no scrollable ancestors
+            // between it and the viewport, even inside an overflow box.
+            let key = crate::render::picker_scroll_key(owner);
+            let read = |name: &str| {
+                self.dom
+                    .pseudo_layout_value(owner, crate::dom::PseudoEl::SelectPicker, name)
+            };
+            let visible = !matches!(read("visibility").as_deref(), Some("hidden" | "collapse"));
+            self.scroll_indices
+                .insert(key, self.scroll_containers.len());
+            self.scroll_containers.push(ScrollContainer {
+                node: key,
+                actor: self
+                    .scroll_actor(owner)
+                    .map(crate::render::picker_scroll_key),
+                viewport: area.viewport,
+                content: area.content,
+                offset: area.clamp(self.dom.select_popup_offset(owner).unwrap_or_default()),
+                horizontal: visible && fragment.paint.overflow[0].user_scrollable(),
+                vertical: visible && fragment.paint.overflow[1].user_scrollable(),
+                reverse: area.reverse,
+                contain_overscroll: ["overscroll-behavior-x", "overscroll-behavior-y"]
+                    .map(|name| matches!(read(name).as_deref(), Some("none" | "contain"))),
+                fixed,
+                ..Default::default()
+            });
+        }
         if node != NO_NODE && self.scroll_tree.axes(node).into_iter().any(|axis| axis) {
             let tag = self.dom.tag_name(node);
             let nested_viewport = self.dom.is_child_viewport(node);
@@ -1086,8 +1124,8 @@ impl<'a> Builder<'a> {
         }
         self.scroll_tree
             .chain(owner, true)
-            .find(|link| self.scroll_indices.contains_key(&link.node))
-            .map(|link| link.node)
+            .find(|link| self.scroll_indices.contains_key(&link.scroll_key()))
+            .map(|link| link.scroll_key())
     }
 
     fn scroll_actor(&self, node: NodeId) -> Option<NodeId> {
@@ -1507,6 +1545,7 @@ fn paint_once(
             .iter_mut()
             .filter(|container| {
                 container.vertical
+                    && crate::render::picker_scroll_owner(container.node).is_none()
                     && container.textarea.is_none()
                     && container.viewport.width > 0.0
                     && container.viewport.height > 0.0

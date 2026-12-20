@@ -65,6 +65,9 @@ pub(super) struct ScrollLink {
     /// Inline overflow of the editor's single shaped line. Absent on
     /// other boxes. Its padding and the field surface stay stationary.
     pub input_range: Option<f32>,
+    /// A select menu has an independent scrollport. Whether its
+    /// containing block is the viewport is independent of its button.
+    picker_fixed: Option<bool>,
     clip_origin: CssPoint,
     /// Ancestor clipping is independent of the scrollport's size
     /// and of the padding area used as an explicit observer root.
@@ -74,6 +77,18 @@ pub(super) struct ScrollLink {
 }
 
 impl ScrollLink {
+    pub(super) fn scroll_key(&self) -> NodeId {
+        if self.picker_fixed.is_some() {
+            crate::render::picker_scroll_key(self.node)
+        } else {
+            self.node
+        }
+    }
+
+    pub(super) fn picker_clip(&self) -> Option<CssRect> {
+        self.picker_fixed.map(|_| self.clip)
+    }
+
     pub(super) fn input_area(&self) -> Option<(CssRect, crate::core::CssSize)> {
         let extra = self.input_range?;
         let [width, height] = self.size;
@@ -278,6 +293,7 @@ impl ScrollTree {
             viewport: port.viewport,
             size: [port.bounds.width, port.bounds.height],
             input_range: None,
+            picker_fixed: None,
             clip_origin: CssPoint::new(port.bounds.x, port.bounds.y),
             clip: port.clip,
             clip_axes: port.overflow.map(|value| value != Overflow::Visible),
@@ -359,6 +375,25 @@ impl ScrollTree {
                 },
                 transform,
             );
+        }
+        if let Some(node) = fragment.select_popup()
+            && overflow != [Overflow::Visible; 2]
+        {
+            let bounds = fragment.scroll_padding_box();
+            content = self.link(
+                border,
+                node,
+                Scrollport {
+                    bounds,
+                    clip: bounds,
+                    overflow,
+                    viewport: false,
+                },
+                transform,
+            );
+            if let Some(index) = content.chain {
+                self.links[index].picker_fixed = Some(border.viewport_fixed);
+            }
         }
         if is_box && fragment.node == NO_NODE && fragment.paint.split_inline != NO_NODE {
             self.nodes
@@ -612,12 +647,15 @@ impl ScrollTree {
         scroll: CssPoint,
         origin: CssPoint,
     ) -> Affine2d {
-        let placement = self.offset_at(dom, link.node, scroll);
-        let scroll = if self.viewport_fixed(link.node) {
-            CssPoint::default()
+        let (placement, fixed) = if let Some(fixed) = link.picker_fixed {
+            (CssPoint::default(), fixed)
         } else {
-            scroll
+            (
+                self.offset_at(dom, link.node, scroll),
+                self.viewport_fixed(link.node),
+            )
         };
+        let scroll = if fixed { CssPoint::default() } else { scroll };
         Affine2d::translate(
             placement.x - origin.x - scroll.x,
             placement.y - origin.y - scroll.y,
@@ -776,15 +814,22 @@ impl ScrollTree {
             if link.viewport {
                 break;
             }
-            let x = if link.axes[0] {
-                dom.scroll_metric(link.node, 1).unwrap_or(0.) as f32
+            let (x, y) = if link.picker_fixed.is_some() {
+                let p = dom.select_popup_offset(link.node).unwrap_or_default();
+                (p.x, p.y)
             } else {
-                0.
-            };
-            let y = if link.axes[1] {
-                dom.scroll_metric(link.node, 0).unwrap_or(0.) as f32
-            } else {
-                0.
+                (
+                    if link.axes[0] {
+                        dom.scroll_metric(link.node, 1).unwrap_or(0.) as f32
+                    } else {
+                        0.
+                    },
+                    if link.axes[1] {
+                        dom.scroll_metric(link.node, 0).unwrap_or(0.) as f32
+                    } else {
+                        0.
+                    },
+                )
             };
             let [a, b, c, d, _, _] = link.transform.0;
             // Translations are vectors, not points. No matrix inversion is

@@ -1511,6 +1511,22 @@ pub struct TouchScope {
     pub document_root: bool,
 }
 
+// The anonymous select popup has no DOM identity. Give its scrolling
+// property a private namespace so a button with overflow and its popup
+// can coexist. Arena indices fit in isize (Vec allocation limit). Only
+// scroll messages, clip chains and scroll containers carry tagged keys.
+// Event targets, DOM geometry and JS-visible IDs always keep real indices.
+const PICKER_SCROLL: usize = 1 << (usize::BITS - 1);
+
+pub(crate) fn picker_scroll_key(owner: usize) -> usize {
+    debug_assert!(owner < isize::MAX as usize);
+    owner | PICKER_SCROLL
+}
+
+pub(crate) fn picker_scroll_owner(key: usize) -> Option<usize> {
+    (key & PICKER_SCROLL != 0 && key != usize::MAX).then_some(key & !PICKER_SCROLL)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScrollContainer {
     pub node: usize,
