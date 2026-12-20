@@ -361,7 +361,15 @@ fn combine_rotations(
     }
     let quaternion = |[x, y, z]: [f64; 3], degrees: f32| {
         let (s, c) = (f64::from(degrees).to_radians() * 0.5).sin_cos();
-        [s * x, s * y, s * z, c]
+        // CSS Transforms 2 #decomposing-a-3d-matrix chooses the
+        // nonnegative square root for w. For a pure rotation we can
+        // choose this representative without constructing the matrix.
+        // Keep full turns in the common-axis numeric path above.
+        if progress.is_some() && c < 0. {
+            [-s * x, -s * y, -s * z, -c]
+        } else {
+            [s * x, s * y, s * z, c]
+        }
     };
     let a = quaternion(a, x);
     let b = quaternion(b, y);
@@ -440,6 +448,29 @@ mod tests {
         assert_eq!(mix("rotate", "none", "y 2turn", 0.25), "y 180deg");
         assert_eq!(mix("rotate", "none", "none", 0.5), "none");
         assert_eq!(mix("rotate", "100deg", "x 0deg", 0.5), "50deg");
+    }
+
+    #[test]
+    fn individual_transforms_interpolate_complete_turns_on_a_different_axis() {
+        let rotation = |value| parse("rotate", value);
+        let start = rotation("1 2 3 90deg")
+            .combine(rotation("2 4 6 270deg"), None, false)
+            .unwrap();
+        for (axis, expected) in [
+            ("y 100deg", "y 25deg"),
+            ("none", "0.267261 0.534522 0.801784 270deg"),
+        ] {
+            assert_eq!(
+                start
+                    .combine(rotation(axis), Some(0.25), false)
+                    .unwrap()
+                    .css(),
+                expected
+            );
+        }
+        let a = rotation("x 270deg").combine(rotation("y 100deg"), Some(0.5), false);
+        let b = rotation("x -90deg").combine(rotation("y 100deg"), Some(0.5), false);
+        assert_eq!(a, b);
     }
 
     #[test]
