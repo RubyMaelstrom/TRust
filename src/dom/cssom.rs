@@ -212,6 +212,7 @@ impl Dom {
         // Replacing this attribute invalidates a changed value or prior block.
         // Identical text can also gain an authoritative ordered declaration block.
         let first_block_with_same_text = same_text && !self.cssom_inline.contains_key(&id);
+        self.note_inline_transition(id, text, Some(&declarations));
         self.style_load.setting_inline = true;
         self.set_attribute_ns(id, None, None, "style", text);
         self.style_load.setting_inline = false;
@@ -1464,7 +1465,7 @@ pub(super) fn tests_get(property: &str, declarations: &[(String, String, bool)])
 }
 
 /// `parse` for a declaration block whose Document is in quirks mode.
-fn parse_in(text: &str, quirks: bool) -> Vec<(String, String, bool)> {
+pub(super) fn parse_in(text: &str, quirks: bool) -> Vec<(String, String, bool)> {
     let text = strip_css_comments(text);
     let mut result: Vec<(String, String, bool)> = vec![];
     for decl in split_top_level(&text, ';') {

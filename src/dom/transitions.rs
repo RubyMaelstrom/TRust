@@ -179,7 +179,27 @@ type ExtendedValues = Box<[Option<Animated>]>;
 
 /// One element's computed `EXTENDED` values (`None` where unwatched), as
 /// of the last style change event; equal snapshots share one allocation.
-type Snapshot = std::rc::Rc<[Option<Box<str>>]>;
+type Snapshot = std::rc::Rc<WatchedValues>;
+
+/// Keep the strings packed in property order. One named transition then
+/// needs one slot per distinct snapshot rather than a slot for every
+/// property we know how to animate.
+#[derive(Eq, PartialEq, Hash)]
+struct WatchedValues {
+    mask: u64,
+    slots: Box<[Option<Box<str>>]>,
+}
+
+impl WatchedValues {
+    fn get(&self, index: usize) -> Option<&str> {
+        let bit = 1_u64 << index;
+        if self.mask & bit == 0 {
+            return None;
+        }
+        let slot = (self.mask & (bit - 1)).count_ones() as usize;
+        self.slots[slot].as_deref()
+    }
+}
 
 pub(super) const LONGHANDS: [&str; 5] = [
     "transition-property",
@@ -1005,10 +1025,10 @@ impl State {
     pub(super) fn watched_overlay(&self, id: NodeId) -> bool {
         let target = (id, None);
         self.before_extended.contains_key(&target)
-            || self
-                .snapshots
-                .get(&target)
-                .is_some_and(|s| s[property_index("overlay").unwrap() - PROPERTIES.len()].is_some())
+            || self.snapshots.get(&target).is_some_and(|s| {
+                s.get(property_index("overlay").unwrap() - PROPERTIES.len())
+                    .is_some()
+            })
     }
 
     /// Inspect an exit while computing the after-change style with the
@@ -1035,7 +1055,7 @@ impl State {
             .and_then(|values| values[j].as_ref())
             .map(|v| matches!(v, Animated::Value(Kind::Display, values::Value::Other(v)) if v != "none"))
             .unwrap_or_else(|| self.snapshots.get(&target)
-                .is_some_and(|s| s[j].as_deref().is_some_and(|v| v != "none")));
+                .is_some_and(|s| s.get(j).is_some_and(|v| v != "none")));
         (from_visible || active)
             && declares_transition(dom, target)
             && parameters(dom, target)[property]
@@ -1157,8 +1177,14 @@ impl State {
                 .interned
                 .iter()
                 .map(|snapshot| {
-                    snapshot.len() * std::mem::size_of::<Option<Box<str>>>()
-                        + snapshot.iter().flatten().map(|v| v.len()).sum::<usize>()
+                    std::mem::size_of::<WatchedValues>()
+                        + snapshot.slots.len() * std::mem::size_of::<Option<Box<str>>>()
+                        + snapshot
+                            .slots
+                            .iter()
+                            .flatten()
+                            .map(|v| v.len())
+                            .sum::<usize>()
                 })
                 .sum::<usize>()
             + self.retired.capacity() * std::mem::size_of::<(NodeId, u64, f64)>()
@@ -1200,11 +1226,11 @@ impl State {
                 .sum::<usize>()
     }
     /// Share an equal snapshot (most elements repeat a few computed styles).
-    fn intern(&mut self, values: Vec<Option<Box<str>>>) -> Snapshot {
-        if let Some(existing) = self.interned.get(values.as_slice()) {
+    fn intern(&mut self, values: WatchedValues) -> Snapshot {
+        if let Some(existing) = self.interned.get(&values) {
             return existing.clone();
         }
-        let snapshot: Snapshot = values.into();
+        let snapshot = std::rc::Rc::new(values);
         self.interned.insert(snapshot.clone());
         snapshot
     }
@@ -1451,20 +1477,31 @@ fn sheet_watch(dom: &Dom) -> u64 {
 }
 
 /// `target`'s computed values of the watched `EXTENDED` properties.
-fn snapshot_values(dom: &Dom, target: StyleTarget, watch: u64) -> Vec<Option<Box<str>>> {
-    EXTENDED
-        .iter()
-        .enumerate()
-        .map(|(index, &name)| {
-            (watch & (1 << index) != 0)
-                .then(|| {
-                    target_value(dom, target, name)
-                        .or_else(|| cssom_initial_value(name).map(str::to_owned))
-                })
-                .flatten()
+fn snapshot_values(
+    dom: &Dom,
+    target: StyleTarget,
+    mask: u64,
+    saved: Option<&WatchedValues>,
+) -> WatchedValues {
+    let mut bits = mask;
+    let mut slots = Vec::with_capacity(bits.count_ones() as usize);
+    while bits != 0 {
+        let index = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let name = EXTENDED[index];
+        let value = if let Some(previous) = saved.filter(|s| s.mask & (1 << index) != 0) {
+            previous.get(index).map(Box::from)
+        } else {
+            target_value(dom, target, name)
                 .map(String::into_boxed_str)
-        })
-        .collect()
+                .or_else(|| cssom_initial_value(name).map(Box::from))
+        };
+        slots.push(value);
+    }
+    WatchedValues {
+        mask,
+        slots: slots.into_boxed_slice(),
+    }
 }
 
 /// Whether `id`'s style transitions any `EXTENDED` property: a matching
@@ -1562,6 +1599,77 @@ fn target_value(dom: &Dom, (id, pseudo): StyleTarget, name: &str) -> Option<Stri
 }
 
 impl Dom {
+    /// CSS Transitions 1 #starting and CSSOM #update-style-attribute-for.
+    /// An inline declaration can introduce transitions that no style
+    /// sheet names. Save the missing endpoints before replacing the old
+    /// declaration block. Keep earlier samples across multiple writes in
+    /// the same style change, without expanding the whole document’s mask.
+    pub(super) fn note_inline_transition(
+        &mut self,
+        id: NodeId,
+        text: &str,
+        declarations: Option<&cssom::Declarations>,
+    ) {
+        let target = (id, None);
+        if self.transitions.before.is_empty()
+            || !self.transitions.before.contains_key(&target)
+            || self.transitions.before_extended.contains_key(&target)
+        {
+            return;
+        }
+        let prior = self
+            .transitions
+            .snapshots
+            .get(&target)
+            .map_or(0, |s| s.mask);
+        let all = (1u64 << EXTENDED.len()) - 1;
+        if prior == all {
+            return;
+        }
+        let parsed;
+        let declarations = if let Some(declarations) = declarations {
+            declarations
+        } else {
+            if !(text
+                .as_bytes()
+                .windows(10)
+                .any(|s| s.eq_ignore_ascii_case(b"transition"))
+                || text.contains('\\'))
+            {
+                return;
+            }
+            parsed = cssom::parse_in(text, self.in_quirks_mode(id));
+            &parsed
+        };
+        let mut properties = None;
+        let mut timing = false;
+        for (name, value, _) in declarations {
+            match name.as_str() {
+                "transition-property" => properties = Some(value.as_str()),
+                "transition-duration" | "transition-delay" => timing = true,
+                _ => {}
+            }
+        }
+        let mask = match properties {
+            Some(list) => named_extended(list),
+            None if timing => all,
+            None => return,
+        };
+        if mask & !prior != 0 {
+            // As at the normal style checkpoint, an effect canceled
+            // just before this write cannot supply an old endpoint.
+            self.refresh_pending_animation_sample(self.transitions.now);
+            let previous = self
+                .transitions
+                .snapshots
+                .get(&target)
+                .map(std::rc::Rc::as_ref);
+            let fields = snapshot_values(self, target, prior | mask, previous);
+            let stored = self.transitions.intern(fields);
+            self.transitions.snapshots.insert(target, stored);
+        }
+    }
+
     /// Whether `id`'s `which` pseudo-element keeps transition endpoints:
     /// it is generated, and (for the markers and placeholders that every
     /// list item and placeholder text control generates) some rule styles
@@ -1650,17 +1758,6 @@ impl Dom {
             .as_ref()
             .is_some_and(extended_interest)
             .then(|| extended_endpoints(self, target, vp));
-        // An inline or script-set transition may name properties the sheets
-        // do not: watch them from now on.
-        if let Some(params) = &params {
-            for (j, p) in params[PROPERTIES.len()..].iter().enumerate() {
-                if p.as_ref()
-                    .is_some_and(|p| p.duration.max(0.) + p.delay > 0.)
-                {
-                    state.watch |= 1 << j;
-                }
-            }
-        }
         // #starting: the before-change values of a target that did not
         // transition `EXTENDED` properties come from its snapshot of the
         // previous style change event.
@@ -1670,10 +1767,10 @@ impl Dom {
             Some(
                 EXTENDED
                     .iter()
-                    .zip(snapshot.iter())
-                    .map(|(&name, value)| {
+                    .enumerate()
+                    .map(|(j, &name)| {
                         let kind = Kind::of(name);
-                        value.as_deref().map(|value| {
+                        snapshot.get(j).map(|value| {
                             Animated::Value(kind, values::Value::parse(self, id, kind, value, vp))
                         })
                     })
@@ -1685,7 +1782,7 @@ impl Dom {
         // values right away.
         if extended.is_none() {
             if state.watch != 0 {
-                let snapshot = state.intern(snapshot_values(self, target, state.watch));
+                let snapshot = state.intern(snapshot_values(self, target, state.watch, None));
                 state.snapshots.insert(target, snapshot);
             } else {
                 state.snapshots.remove(&target);
@@ -2042,7 +2139,7 @@ impl Dom {
             eprintln!("STYLEVERIFY transitions checked={checked} mismatches={mismatches}");
         }
         if state.watch_epoch != Some(self.style_epoch) {
-            state.watch |= sheet_watch(self);
+            state.watch = sheet_watch(self);
             state.watch_epoch = Some(self.style_epoch);
         }
         if full || !invalid.is_empty() || state.epoch != Some(self.epoch) {
@@ -2390,6 +2487,91 @@ mod tests {
     /// property's value as of the previous style change event, so a
     /// transition that only the after-change style declares starts from it;
     /// one that only the before-change style declares does not run.
+    #[test]
+    fn inline_transition_captures_unwatched_endpoints_without_expanding_other_targets() {
+        let (mut dom, id) = setup("scale:2; translate:10px; background-color:blue");
+        assert_eq!(dom.transitions.watch, 0);
+        let target = (id, None);
+        assert!(dom.transitions.snapshots.is_empty());
+        // An ordinary edit should not start recording transition snapshots.
+        dom.set_attr(id, "style", "color:red");
+        dom.update_css_transitions(1.);
+        assert!(dom.transitions.snapshots.is_empty());
+        dom.set_attr(id, "style", "scale:6; transition:scale 2s linear");
+        assert_eq!(dom.transitions.snapshots[&target].slots.len(), 1);
+        dom.set_attr(
+            id,
+            "style",
+            "scale:10; translate:50px; transition:scale 2s linear, translate 2s linear",
+        );
+        assert_eq!(dom.transitions.snapshots[&target].slots.len(), 2);
+        dom.update_css_transitions(2.);
+        dom.update_css_transitions(3.);
+        for (property, expected) in [("scale", "6"), ("translate", "30px")] {
+            assert_eq!(
+                dom.transitions.value(id, property).as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(dom.transitions.watch, 0);
+        assert!(dom.transitions.snapshots.is_empty());
+        dom.update_css_transitions(4.);
+        dom.set_attr(
+            id,
+            "style",
+            "display:none;transition:display 3s allow-discrete",
+        );
+        dom.update_css_transitions(5.);
+        assert!(dom.is_inert(id));
+        assert_eq!(dom.effective_display(id).as_deref(), Some("block"));
+        dom.update_css_transitions(8.);
+        assert_eq!(dom.effective_display(id).as_deref(), Some("none"));
+        assert!(dom.transitions.snapshots.is_empty());
+    }
+
+    #[test]
+    fn transition_snapshots_share_only_named_slots_and_keep_stylesheet_values() {
+        let mut dom = Dom::parse_document(&format!(
+            "<!doctype html><style>.entered{{transition:color 2s linear;color:red}}div{{color:blue}}</style>{}",
+            "<div></div>".repeat(128)
+        ));
+        dom.update_css_transitions(0.);
+        let divs = dom
+            .composed_descendants(dom.document())
+            .into_iter()
+            .filter(|&id| dom.tag_name(id) == Some("div"))
+            .collect::<Vec<_>>();
+        let snapshots = &dom.transitions.snapshots;
+        let first = &snapshots[&(divs[0], None)];
+        assert_eq!(first.slots.len(), 1);
+        assert!(
+            divs.iter()
+                .all(|&id| std::rc::Rc::ptr_eq(first, &snapshots[&(id, None)]))
+        );
+        // The class change precedes a new inline transition declaration.
+        // Its saved color must come from the previous style change.
+        dom.set_attr(divs[0], "class", "entered");
+        dom.set_attr(
+            divs[0],
+            "style",
+            "scale:2; transition:color 2s linear, scale 2s linear",
+        );
+        assert_eq!(dom.transitions.snapshots[&(divs[0], None)].slots.len(), 2);
+        dom.update_css_transitions(1.);
+        dom.update_css_transitions(2.);
+        assert_eq!(
+            dom.transitions.value(divs[0], "color").as_deref(),
+            Some("rgb(128, 0, 128)")
+        );
+        assert_eq!(dom.transitions.watch.count_ones(), 1);
+        assert!(
+            dom.transitions
+                .snapshots
+                .values()
+                .all(|v| v.slots.len() == 1)
+        );
+    }
+
     #[test]
     fn transitions_declared_only_in_the_after_change_style_start() {
         let mut dom = Dom::parse_document(

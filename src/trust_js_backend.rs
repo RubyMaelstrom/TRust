@@ -47470,6 +47470,31 @@ mod tests {
     }
 
     #[test]
+    fn web_animation_inline_transition_uses_the_previous_style_on_the_first_change() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const el=document.body.appendChild(document.createElement("div"));
+                el.style.scale="2";
+                const style=getComputedStyle(el);
+                const out=[style.scale];
+                el.style.transitionDuration="100s";
+                el.style.transitionDelay="-50s";
+                el.style.transitionTimingFunction="linear";
+                el.style.transitionProperty="scale";
+                el.style.scale="8";
+                out.push(style.scale);
+                const a=el.getAnimations()[0];
+                return out.concat(a.transitionProperty,a.effect.getKeyframes().map(f=>f.scale)).join();
+            })()"#
+            ),
+            "2,5,scale,2,8"
+        );
+    }
+
+    #[test]
     fn web_animation_display_exit_only_cancels_unfinished_transitions() {
         let mut engine = platform_engine_with_body();
         assert_eq!(

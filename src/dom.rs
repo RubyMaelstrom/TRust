@@ -6702,6 +6702,9 @@ impl Dom {
         // Renderer-side effects observe attributes by qualified name.
         let qualified = target.qualified_name();
         let name = qualified.as_ref();
+        if !self.style_load.setting_inline && name.eq_ignore_ascii_case("style") {
+            self.note_inline_transition(id, value, None);
+        }
         if name.eq_ignore_ascii_case("onwheel")
             && let Some(cancellation) = &self.wheel_cancellation
         {
