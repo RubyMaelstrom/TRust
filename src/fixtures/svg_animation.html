@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>TRust SVG animation check</title>
+<style>
+  body { margin:24px; color:#173647; background:#fff; font:16px/1.5 sans-serif }
+  h1 { margin:0 0 8px; font-size:22px; line-height:32px }
+  svg { display:block; max-width:100%; background:#f0f5f7 }
+  nav { margin:12px 0 }
+  button { width:108px; padding:7px 2px; border:1px solid #28556c; background:#fff; color:#173647 }
+  button:focus, button:hover { background:#dbecf3 }
+  output { display:block; font-family:monospace }
+  p { max-width:50ch }
+</style>
+<h1>SVG animation check</h1>
+<svg width="480" height="132" viewBox="0 0 480 132" aria-label="A square travels across three marked positions and changes color">
+  <path d="M32 25V94 M232 25V94 M432 25V94" fill="none" stroke="#829aa8" stroke-width="2"/>
+  <path d="M32 52H432" fill="none" stroke="#b2c9d3" stroke-width="6"/>
+  <rect id="box" x="16" y="36" width="32" height="32" rx="6" fill="#176b62">
+    <animate attributeName="x" from="16" to="416" dur="4s" fill="freeze"/>
+    <animate attributeName="fill" from="#176b62" to="#d45421" dur="4s" fill="freeze"/>
+  </rect>
+  <g fill="#173647" text-anchor="middle" font-size="14">
+    <text x="32" y="116">0 s</text>
+    <text x="232" y="116">2 s</text>
+    <text x="432" y="116">4 s</text>
+  </g>
+</svg>
+<nav aria-label="Timeline controls">
+  <button id="start">Start</button> <button id="middle">Midpoint</button>
+  <button id="end">End</button> <button id="play">Play</button>
+</nav>
+<output></output>
+<p>The square should move from left to right as it changes from green to orange.
+Its original x coordinate stays at 16. The animated value and the bounding box
+should agree at each stop.</p>
+<script>
+const root = document.querySelector("svg");
+const square = document.getElementById("box");
+const report = document.querySelector("output");
+let animation = 0;
+function show() {
+  report.textContent = "base=" + square.x.baseVal.value + " animated=" +
+    Math.round(square.x.animVal.value) + " bounds=" + Math.round(square.getBBox().x);
+}
+function inspect(seconds) {
+  cancelAnimationFrame(animation);
+  root.pauseAnimations();
+  root.setCurrentTime(seconds);
+  show();
+}
+function follow() {
+  if (root.getCurrentTime() >= 4) inspect(4);
+  else animation = requestAnimationFrame(follow);
+}
+document.getElementById("start").onclick = () => inspect(0);
+document.getElementById("middle").onclick = () => inspect(2);
+document.getElementById("end").onclick = () => inspect(4);
+document.getElementById("play").onclick = () => {
+  inspect(0);
+  root.unpauseAnimations();
+  follow();
+};
+root.pauseAnimations();
+addEventListener("load", () => inspect(2));
+</script>
+</html>

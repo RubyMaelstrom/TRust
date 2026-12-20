@@ -823,7 +823,8 @@ impl Dom {
         let fresh = self.computed_cache.borrow().0 == stamp;
         let stale =
             |node| scope == Scope::All || !fresh || !self.computed_cache.borrow().1.has_row(node);
-        let animated = self.animations.origin_elements();
+        let mut animated = self.animations.origin_elements();
+        self.extend_svg_animation_targets(&mut animated);
         let pruned = |node| animated.contains(&node);
         let stream = Stream::new(self.nodes.len(), MIN_RUN);
         let mut walk = Walk::new(self.document, &slots);

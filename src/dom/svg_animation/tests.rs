@@ -195,3 +195,155 @@ fn svg_animations_require_a_real_href_target_and_preserve_primary_href() {
         Some("two")
     );
 }
+
+fn seek(dom: &mut Dom, doc: NodeId, time: f64) {
+    let root = dom.get_by_id("svg").unwrap();
+    dom.svg_advance(doc, 0., Action::Control(root, "pause", 0.));
+    dom.svg_advance(doc, 0., Action::Control(root, "seek", time));
+}
+
+#[test]
+fn presentation_reaches_computed_style_and_geometry_without_dom_mutation() {
+    let (mut dom, doc) = load(
+        r#"<svg id="svg" width="200" height="160">
+        <rect id="r" x="0" y="8" width="20" height="30" fill="red">
+            <animate attributeName="x" dur="2s" from="0" to="50%"/>
+            <animate attributeName="width" values="20;60;40" dur="2s" fill="freeze"/>
+            <animate attributeName="fill" from="red" to="blue" dur="2s" fill="freeze"/>
+        </rect></svg>"#,
+    );
+    let id = dom.get_by_id("r").unwrap();
+    let bbox = |dom: &Dom| {
+        dom.svg_bbox(
+            id,
+            super::super::svg_geometry::BoundingBoxOptions::OBJECT,
+            (200., 160.),
+        )
+    };
+    let epoch = dom.epoch();
+    seek(&mut dom, doc, 1.);
+    assert_eq!(dom.svg_animated_value(id, "x"), Some("50"));
+    assert_eq!(dom.computed_value(id, "width").as_deref(), Some("60px"));
+    assert_eq!(
+        dom.computed_value(id, "fill").as_deref(),
+        Some("rgb(128, 0, 128)")
+    );
+    assert_eq!(
+        bbox(&dom),
+        [50., 8., 60., 30.],
+        "{}",
+        dom.svg_render_markup(dom.get_by_id("svg").unwrap(), None)
+            .unwrap()
+    );
+    seek(&mut dom, doc, 2.);
+    assert_eq!(bbox(&dom), [0., 8., 40., 30.]);
+    assert_eq!(dom.attr(id, "width"), Some("20"));
+    assert_eq!(dom.attr(id, "fill"), Some("red"));
+    assert_eq!(dom.epoch(), epoch);
+}
+
+#[test]
+fn value_lists_apply_timing_validation_and_cumulative_offsets() {
+    let (mut dom, doc) = load(
+        r#"<svg id="svg"><rect id="r" width="10" height="100">
+        <animate attributeName="width" values="0;30;20;" repeatCount="3" dur="2s" accumulate="sum" additive="sum" fill="freeze"/>
+        <animate attributeName="height" values="0;20;100" calcMode="paced" keyTimes="bad" dur="6s"/>
+        <animate attributeName="y" values="0;100" keyTimes="0;0.5" dur="10s"/>
+        <animate attributeName="x" values="0;100" keyTimes="0;1;" calcMode="spline" keySplines="0 0 1 1;" dur="6s"/>
+        <animate attributeName="opacity" values="0;0.3;0.7;1" keyTimes="0;0.5;0.5;0.9;" calcMode="discrete" dur="6s"/>
+    </rect></svg>"#,
+    );
+    let r = dom.get_by_id("r").unwrap();
+    seek(&mut dom, doc, 3.);
+    assert_eq!(dom.svg_animated_value(r, "width"), Some("60"));
+    assert_eq!(dom.svg_animated_value(r, "height"), Some("50"));
+    assert_eq!(dom.svg_animated_value(r, "y"), None);
+    assert!(
+        (dom.svg_animated_value(r, "x")
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+            - 50.)
+            .abs()
+            < 0.01
+    );
+    assert_eq!(dom.svg_animated_value(r, "opacity"), Some("0.7"));
+    seek(&mut dom, doc, 8.);
+    assert_eq!(dom.svg_animated_value(r, "width"), Some("70"));
+    assert_eq!(dom.svg_animated_value(r, "opacity"), None);
+}
+
+#[test]
+fn compounds_resample_underlying_values_and_keep_important_rules() {
+    let (mut dom, doc) = load(
+        r#"<svg id="svg" width="100" height="100">
+        <rect id="r" x="5" y="4" style="opacity:.25!important">
+            <animate id="a" attributeName="x" by="40" dur="4s" />
+            <animate attributeName="x" to="100" dur="4s" />
+            <animate attributeName="y" from="1" by="20" dur="4s" />
+            <animate attributeName="opacity" from="1" to="0" dur="4s"/>
+        </rect></svg>"#,
+    );
+    let id = dom.get_by_id("r").unwrap();
+    seek(&mut dom, doc, 2.);
+    assert_eq!(dom.svg_animated_value(id, "x"), Some("62.5"));
+    assert_eq!(dom.svg_animated_value(id, "y"), Some("11"));
+    assert_eq!(dom.svg_animated_value(id, "opacity"), None);
+    dom.set_attr(id, "x", "10");
+    dom.svg_advance(doc, 0., Action::Read);
+    assert_eq!(dom.svg_animated_value(id, "x"), Some("65"));
+    dom.detach(dom.get_by_id("a").unwrap());
+    dom.svg_advance(doc, 0., Action::Read);
+    assert_eq!(dom.svg_animated_value(id, "x"), Some("55"));
+}
+
+#[test]
+fn new_animations_wake_an_idle_document_until_their_begin_event() {
+    let (mut dom, doc) = load("<body></body>");
+    let body = dom
+        .descendants(doc)
+        .find(|&n| dom.tag_name(n) == Some("body"))
+        .unwrap();
+    for n in 1..=5 {
+        let node = dom.parse_fragment_into(
+            "div",
+            r#"<svg><a href="start"><set attributeName="href" to="end"/></a></svg>"#,
+        )[0];
+        dom.svg_advance(doc, n as f64, Action::Read);
+        dom.append(body, node);
+        assert_eq!(dom.svg_animation_next_change(), Some(0.));
+        assert_eq!(tick(&mut dom, doc, n as f64), [("beginEvent".into(), 0)]);
+        assert!(dom.svg_animation_next_change().is_none());
+        dom.detach(node);
+        assert!(tick(&mut dom, doc, n as f64).is_empty());
+        assert!(dom.svg_animation_next_change().is_none());
+    }
+}
+
+#[test]
+fn svg_animation_repaints_changed_pixels_then_restores_the_underlying_image() {
+    let (mut dom, doc) = load(
+        r#"<svg id="svg" width="100" height="40">
+        <rect width="20" height="40" fill="red">
+          <animate attributeName="x" from="0" to="80" dur="2s"/>
+          <set attributeName="fill" to="blue" begin="1s" dur="1s"/>
+        </rect>
+    </svg>"#,
+    );
+    let root = dom.get_by_id("svg").unwrap();
+    let sample = |dom: &mut Dom, time| {
+        seek(dom, doc, time);
+        let (url, _) = dom.svg_image_data(root, None).unwrap();
+        let image =
+            crate::img::decode_graphical(&crate::img::decode_data_url(&url).unwrap()).unwrap();
+        let pixel = |x: u32| {
+            let at = ((10 * image.width + x) * 4) as usize;
+            <[u8; 4]>::try_from(&image.rgba[at..at + 4]).unwrap()
+        };
+        (pixel(10), pixel(50))
+    };
+    let red = ([255, 0, 0, 255], [0; 4]);
+    assert_eq!(sample(&mut dom, 0.), red);
+    assert_eq!(sample(&mut dom, 1.), ([0; 4], [0, 0, 255, 255]));
+    assert_eq!(sample(&mut dom, 2.), red);
+}

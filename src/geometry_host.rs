@@ -308,6 +308,21 @@ fn construct<'s>(
     Ok(value)
 }
 
+/// A retained SVGAnimatedRect.animVal remains live between calls to
+/// the accessor which created it. Avoid the callback for ordinary CSSOM
+/// rectangles. Do not retain a Rust borrow across a realm call.
+fn sampled<'s>(
+    ctx: &mut Ctx<'s>,
+    value: &Value<'s>,
+    rect: Rectangle,
+) -> Result<Rectangle, Value<'s>> {
+    if rect.observed {
+        super::host_call_trust(ctx, "svgRectRead", std::slice::from_ref(value))?;
+        return Ok(record(ctx, value, false)?.1);
+    }
+    Ok(rect)
+}
+
 fn serialization_state<'s>(
     ctx: &mut Ctx<'s>,
     _: Value<'s>,
@@ -330,6 +345,7 @@ fn serialization_state<'s>(
     let Some(rectangle) = rectangle else {
         return Ok(Value::Null);
     };
+    let rectangle = sampled(ctx, value, rectangle)?;
     Ok(ctx.make_array(vec![
         Value::Bool(rectangle.mutable),
         Value::Num(rectangle.values[0]),
@@ -351,7 +367,7 @@ fn get<'s>(
         &this,
         matches!(captures[1].kind(), ValueKind::Bool(true)),
     )?;
-    Ok(Value::Num(rectangle.attribute(index)))
+    Ok(Value::Num(sampled(ctx, &this, rectangle)?.attribute(index)))
 }
 
 fn set<'s>(
@@ -414,6 +430,7 @@ fn snapshot<'s>(
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     let (_, rectangle) = record(ctx, args.first().unwrap_or(&Value::Undefined), false)?;
+    let rectangle = sampled(ctx, args.first().unwrap_or(&Value::Undefined), rectangle)?;
     Ok(ctx.make_array(
         (0..8)
             .map(|index| Value::Num(rectangle.attribute(index)))

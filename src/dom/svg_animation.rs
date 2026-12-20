@@ -15,6 +15,7 @@ use serde::Serialize;
 
 mod graph;
 mod timing;
+mod values;
 
 #[derive(Default)]
 struct Timeline {
@@ -87,6 +88,7 @@ struct Scene {
     listeners_changed: bool,
     next: Option<f64>,
     sampled_at: Option<f64>,
+    programs: values::Programs,
     effects: Vec<Contribution>,
     values: FxHashMap<NodeId, FxHashMap<String, String>>,
 }
@@ -201,6 +203,7 @@ impl Scene {
             .retain(|&node, _| dom.is_valid(node) && dom.owner_document(node) == Some(document));
         let was_listening = self.graph.listens();
         self.graph.rescan(dom, document, &ordered, &self.languages);
+        self.programs = values::compile(dom, &self.graph);
         self.listeners_changed |= was_listening || self.graph.listens();
         self.epoch = Some(dom.epoch());
     }
@@ -232,45 +235,27 @@ impl Scene {
             next: f64::INFINITY,
         };
         self.graph.sample(&mut frame);
-        let next = frame.next;
+        let mut next = frame.next;
         // SMIL §3.5. Stable sorting puts later document-order effects on
         // top for simultaneous starts. Frozen effects keep their priority.
         self.effects
             .sort_by(|a, b| a.sample.begin.total_cmp(&b.sample.begin));
-        let mut values = FxHashMap::default();
-        for effect in &self.effects {
-            if dom.tag_name(effect.node) != Some("set") {
-                continue;
-            }
-            let Some(name) = dom.get_attribute_ns(effect.node, None, "attributeName") else {
-                continue;
-            };
-            let Some(to) = dom.get_attribute_ns(effect.node, None, "to") else {
-                continue;
-            };
-            if (name == "href"
-                || name == "xlink:href"
-                    && dom.get_attribute_ns(effect.target, None, "href").is_none())
-                && matches!(
-                    dom.tag_name(effect.target),
-                    Some(
-                        "a" | "use"
-                            | "image"
-                            | "textPath"
-                            | "linearGradient"
-                            | "radialGradient"
-                            | "pattern"
-                            | "feImage"
-                    )
-                )
-            {
+        let values = values::compose(dom, &self.programs, &self.effects, now, &mut next);
+        let changed: Vec<_> = self
+            .values
+            .iter()
+            .filter_map(|(node, old)| {
+                (values.get(node) != Some(old) && dom.is_valid(*node)).then_some(*node)
+            })
+            .chain(
                 values
-                    .entry(effect.target)
-                    .or_insert_with(FxHashMap::default)
-                    .insert(String::from("href"), to.to_owned());
-            }
-        }
+                    .keys()
+                    .filter(|id| !self.values.contains_key(*id))
+                    .copied(),
+            )
+            .collect();
         self.values = values;
+        dom.invalidate_animation_layout(&changed);
         self.next = next.is_finite().then_some(next);
     }
 
@@ -288,13 +273,107 @@ impl Scene {
 }
 
 impl Dom {
+    /// CSS and geometry reads sample at the document timeline's current
+    /// time. A synchronous read does not advance any other document.
+    pub(crate) fn sync_svg_presentations(&mut self, now: f64) {
+        if self.svg_animation.animations.is_empty() {
+            return;
+        }
+        let dirty: Vec<_> = self
+            .svg_animation
+            .documents
+            .iter()
+            .filter_map(|(&document, scene)| {
+                (self.is_connected(document)
+                    && (scene.epoch != Some(self.epoch())
+                        || (scene.sampled_at != Some(now)
+                            && scene.next.is_some_and(|at| at <= now))))
+                .then_some(document)
+            })
+            .collect();
+        for doc in dirty {
+            self.svg_advance(doc, now, Action::Read);
+        }
+    }
+
+    pub(super) fn extend_svg_animation_targets(&self, nodes: &mut FxHashSet<NodeId>) {
+        for scene in self.svg_animation.documents.values() {
+            nodes.extend(scene.values.keys().copied());
+        }
+    }
+
+    fn svg_presentation(&self, id: NodeId) -> Option<&FxHashMap<String, String>> {
+        if self.svg_animation.animations.is_empty() {
+            return None;
+        }
+        self.svg_animation
+            .documents
+            .get(&self.owner_document(id)?)?
+            .values
+            .get(&id)
+    }
+
+    pub(super) fn has_svg_presentation(&self, id: NodeId) -> bool {
+        self.svg_presentation(id).is_some()
+    }
+
+    pub(super) fn svg_animation_style(&self, id: NodeId, name: &str) -> Option<String> {
+        let raw = self.svg_animated_value(id, name)?;
+        values::property_value(self.tag_name(id)?, name, raw)
+    }
+
+    /// Serialize only sampled SVG attributes into the isolated paint
+    /// document. Keep authored attributes intact for selectors, mutation
+    /// observers, serialization, cloneNode and SVGAnimated*.baseVal.
+    pub(super) fn svg_presentation_attrs<'a>(
+        &self,
+        id: NodeId,
+        attrs: &'a [super::Attribute],
+    ) -> std::borrow::Cow<'a, [super::Attribute]> {
+        use super::{Attribute, QualName, ns};
+        let Some(properties) = self.svg_presentation(id) else {
+            return std::borrow::Cow::Borrowed(attrs);
+        };
+        let mut presented = attrs.to_vec();
+        for (name, value) in properties {
+            // References are rewritten by the SVG dependency resolver.
+            if name == "href" {
+                continue;
+            }
+            if let Some(attr) = presented
+                .iter_mut()
+                .find(|a| a.name.ns.is_empty() && &*a.name.local == name)
+            {
+                attr.value = value.as_str().into();
+            } else {
+                presented.push(Attribute {
+                    name: QualName::new(None, ns!(), name.as_str().into()),
+                    value: value.as_str().into(),
+                });
+            }
+        }
+        std::borrow::Cow::Owned(presented)
+    }
+
     pub(crate) fn svg_animation_next_change(&self) -> Option<f64> {
         self.svg_animation
             .documents
             .iter()
             .filter(|(document, _)| self.is_connected(**document))
             .filter_map(|(_, scene)| {
-                if !scene.events.is_empty() || !scene.loads.is_empty() || scene.listeners_changed {
+                // A new timing element can be inserted by a microtask
+                // after the last frame sampled, with no other reason
+                // (timer, rAF, layout) to request another opportunity.
+                let changed = scene.epoch != Some(self.epoch())
+                    && scene.loaded
+                    && (!self.svg_animation.animations.is_empty()
+                        || !scene.values.is_empty()
+                        || self.svg_animation.roots.len() != scene.known.len());
+                if changed
+                    || !scene.events.is_empty()
+                    || !scene.loads.is_empty()
+                    || scene.listeners_changed
+                {
                     Some(0.)
                 } else {
                     scene.next
@@ -338,16 +417,20 @@ impl Dom {
     }
 
     pub(crate) fn svg_animated_value(&self, node: NodeId, name: &str) -> Option<&str> {
+        self.svg_presentation(node)?.get(name).map(String::as_str)
+    }
+
+    pub(crate) fn svg_event_subscriptions(&mut self, document: NodeId, now: f64) -> Option<String> {
         if self.svg_animation.animations.is_empty() {
             return None;
         }
-        self.svg_animation
-            .documents
-            .get(&self.owner_document(node)?)?
-            .values
-            .get(&node)?
-            .get(name)
-            .map(String::as_str)
+        self.svg_advance(document, now, Action::Read);
+        let scene = self.svg_animation.documents.get_mut(&document)?;
+        scene.listeners_changed = false;
+        scene
+            .graph
+            .listens()
+            .then(|| serde_json::to_string(&scene.graph.watches()).unwrap())
     }
 
     pub(crate) fn svg_advance(
@@ -447,6 +530,12 @@ impl State {
                     scene.languages.capacity()
                         + scene.clocks.capacity() * size_of::<(NodeId, Timeline)>()
                         + scene.graph.retained_bytes()
+                        + scene.programs.capacity() * size_of::<(NodeId, values::Program)>()
+                        + scene
+                            .programs
+                            .values()
+                            .map(values::Program::retained_bytes)
+                            .sum::<usize>()
                         + scene.events.capacity() * size_of::<TimeEvent>()
                         + (scene.loads.capacity() + scene.known.capacity()) * size_of::<NodeId>()
                         + scene.effects.capacity() * size_of::<Contribution>()

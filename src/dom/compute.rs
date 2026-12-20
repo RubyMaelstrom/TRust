@@ -305,11 +305,13 @@ impl StyleBackend for Dom {
     }
     #[inline]
     fn animation_value(&self, id: NodeId, name: &str) -> Option<String> {
-        self.animations.value(id, name)
+        self.animations
+            .value(id, name)
+            .or_else(|| self.svg_animation_style(id, name))
     }
     #[inline]
     fn animation_private_row(&self, id: NodeId) -> bool {
-        self.animations.private_row(id)
+        self.animations.private_row(id) || self.has_svg_presentation(id)
     }
     #[inline]
     fn pseudo_origin(&self, id: NodeId, which: PseudoEl, name: &str) -> Option<String> {

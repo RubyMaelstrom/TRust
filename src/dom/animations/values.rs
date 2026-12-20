@@ -223,7 +223,7 @@ impl Color {
 
 /// CSS Color 4 #serializing-sRGB-values (`rgb()`/`rgba()` with 0–255
 /// components) and #serializing-oklab-oklch.
-fn serialize_color(color: DynamicColor, legacy: bool) -> String {
+pub(in crate::dom) fn serialize_color(color: DynamicColor, legacy: bool) -> String {
     let alpha = color.components[3].clamp(0.0, 1.0);
     let alpha_text = || {
         let text = format!("{:.4}", alpha);

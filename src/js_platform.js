@@ -5447,6 +5447,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // from eventPhase: the target and retargeted shadow hosts expose AT_TARGET
     // during both passes. Each invocation takes its own listener snapshot.
     let svgTimingListeners = null;
+    let svgSubscriptionEpoch = -1;
+    function refreshSvgSubscriptions(target) {
+        const epoch = __dom_epoch();
+        if (epoch === svgSubscriptionEpoch) return;
+        const json = __svg_time(nodeIds.get(target), "subscriptions", 0, null);
+        svgTimingListeners = json ? new Set(JSON.parse(json)) : null;
+        svgSubscriptionEpoch = epoch;
+    }
     function invokeListeners(cur, ev, capture) {
         const eventSlots = internalsFor(ev);
         const type = eventSlots.eventType;
@@ -5617,6 +5625,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         eventSlots.eventTarget = targetOverride;
         const isActivationEvent = eventSlots.eventType === "click" && hasEventInterface(eventSlots, MouseEvent);
+        // Event-based SVG timing can bind to an ordinary HTML element,
+        // including one dispatched to before the document load event.
+        if (target instanceof Node) refreshSvgSubscriptions(target);
         let path = null; // Target first; h and c record shadow membership and a closed root, s a closed slot.
         if (forceBubble || eventSlots.eventBubbles || eventSlots.eventComposed || listenerAgent.captures > 0
             || isActivationEvent || (svgTimingListeners && svgTimingListeners.has(eventSlots.eventType))
@@ -30925,7 +30936,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return state;
     }
     function svgTransformListItems(state) {
-        const source = Reflect.apply(svgGetAttribute, state.element, [state.attribute]);
+        const source = svgAttr(state, state.readOnly);
         if (source !== state.source) {
             for (const item of state.items) svgTransformState(item).list = null;
             state.items = parseSVGTransformList(source).map(([type, numbers]) =>
@@ -31356,7 +31367,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function svgDeliver(json) {
         if (!json) return 0;
         const [loads, events, types] = JSON.parse(json);
-        if (types !== null) svgTimingListeners = types.length ? new Set(types) : null;
+        if (types !== null) {
+            svgTimingListeners = types.length ? new Set(types) : null;
+            svgSubscriptionEpoch = __dom_epoch();
+        }
         for (const id of loads) {
             const node = wrap(id);
             if (node && inNavigableTree(node)) dispatch(node, createTrustedEvent(Event, "load"), false);
@@ -31692,7 +31706,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return state;
     }
     function svgListSync(state) {
-        const source = Reflect.apply(svgGetAttribute, state.element, [state.attribute]);
+        const source = svgAttr(state, state.readOnly);
         if (source === state.source) return state.items;
         state.source = source;
         const values = state.kind.parse(source) || [];
@@ -31944,7 +31958,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return state;
     }
     function svgParValue(state) {
-        return svgParsePreserveAspectRatio(Reflect.apply(svgGetAttribute, state.element, ["preserveAspectRatio"])) || [6, 1];
+        const raw = state.readOnly ? __svg_time(elementIdentity(state.element), "value", 0, "preserveAspectRatio") : null;
+        return svgParsePreserveAspectRatio(raw ?? Reflect.apply(svgGetAttribute, state.element, ["preserveAspectRatio"])) || [6, 1];
     }
     function svgParSet(object, index, value, keywords) {
         const state = svgParState(object);
@@ -31980,7 +31995,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!state) throw new TypeError("Illegal invocation");
         return state;
     }
-    function svgAttr(state) {
+    // SVG 1.1 types #InterfaceSVGAnimatedLength and related animated
+    // interfaces. A held read-only animVal wrapper sees the most recent
+    // SMIL sample. Its baseVal still reflects the content attribute.
+    function svgAttr(state, animated = false) {
+        if (animated) {
+            const value = __svg_time(elementIdentity(state.element), "value", 0, state.attribute);
+            if (value !== null) return value;
+        }
         return reflectedValue(state.element, state.attribute);
     }
     function svgSetAttr(state, value) {
@@ -31993,8 +32015,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // <number-optional-number> one whose implicit second value is its first
     // (types.html#InterfaceSVGAnimatedNumber, #InterfaceSVGAnimatedInteger),
     // the initial value when absent or invalid.
-    function svgPairValues(state) {
-        const text = svgAttr(state);
+    function svgPairValues(state, animated = false) {
+        const text = svgAttr(state, animated);
         let values = null;
         if (text !== null && state.percent) {
             // pservers.html#StopElementOffsetAttribute: <number> | <percentage>.
@@ -32020,7 +32042,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             current[state.pair] = value;
             svgSetAttr(state, svgNumberString(current[0]) + " " + svgNumberString(current[1]));
         },
-        get animVal() { const state = svgAnimatedSlot(this); return Math.fround(svgPairValues(state)[state.pair || 0]); },
+        get animVal() { const state = svgAnimatedSlot(this); return Math.fround(svgPairValues(state, true)[state.pair || 0]); },
     });
     const SVGAnimatedInteger = svgAnimated("SVGAnimatedInteger", {
         get baseVal() { const state = svgAnimatedSlot(this); return svgPairValues(state)[state.pair || 0]; },
@@ -32032,27 +32054,27 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             current[state.pair] = value;
             svgSetAttr(state, current[0] + " " + current[1]);
         },
-        get animVal() { const state = svgAnimatedSlot(this); return svgPairValues(state)[state.pair || 0]; },
+        get animVal() { const state = svgAnimatedSlot(this); return svgPairValues(state, true)[state.pair || 0]; },
     });
-    function svgBooleanValue(state) {
-        const value = svgAttr(state);
+    function svgBooleanValue(state, animated = false) {
+        const value = svgAttr(state, animated);
         return value === "true" ? true : value === "false" ? false : state.initial;
     }
     const SVGAnimatedBoolean = svgAnimated("SVGAnimatedBoolean", {
         get baseVal() { return svgBooleanValue(svgAnimatedSlot(this)); },
         set baseVal(value) { svgSetAttr(svgAnimatedSlot(this), value ? "true" : "false"); },
-        get animVal() { return svgBooleanValue(svgAnimatedSlot(this)); },
+        get animVal() { return svgBooleanValue(svgAnimatedSlot(this), true); },
     });
     // types.html#InterfaceSVGAnimatedEnumeration: the numeric type value of
     // the keyword (the initial value's when absent or invalid).
-    function svgEnumValue(state) {
+    function svgEnumValue(state, animated = false) {
         if (state.orient) {
-            const value = svgAttr(state);
+            const value = svgAttr(state, animated);
             if (value === "auto") return 1;
             if (value === "auto-start-reverse") return 3;
             return 2;
         }
-        const value = svgAttr(state);
+        const value = svgAttr(state, animated);
         const number = value === null ? undefined : state.keywords[value];
         return number === undefined ? state.keywords[state.initial] : number;
     }
@@ -32072,7 +32094,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (value === 0 || keyword === undefined) throw new TypeError("Invalid enumeration value");
             svgSetAttr(state, keyword);
         },
-        get animVal() { return svgEnumValue(svgAnimatedSlot(this)); },
+        get animVal() { return svgEnumValue(svgAnimatedSlot(this), true); },
     });
     // types.html#InterfaceSVGAnimatedString, optionally also reflecting the
     // deprecated xlink:href; crossOrigin is limited to known values.
@@ -32111,10 +32133,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     });
     // types.html#InterfaceSVGAnimatedLength: baseVal reflects the attribute;
     // animVal is a distinct read-only SVGLength of the same value.
-    function svgLengthReflection(state) {
+    function svgLengthReflection(state, animated = false) {
         return {
             read() {
-                return svgParseLength(svgAttr(state)) || svgParseLength(svgInitial(state));
+                return svgParseLength(svgAttr(state, animated)) || svgParseLength(svgInitial(state));
             },
             write(value) { svgSetAttr(state, svgLengthString(value)); },
         };
@@ -32125,9 +32147,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     });
     // painting.html#__svg__SVGMarkerElement__orientAngle: the <angle> of
     // the orient attribute (0 for auto and auto-start-reverse).
-    function svgAngleReflection(state) {
+    function svgAngleReflection(state, animated = false) {
         return {
-            read() { return svgParseAngle(svgAttr(state)) || {type: 1, factor: 0, unit: ""}; },
+            read() { return svgParseAngle(svgAttr(state, animated)) || {type: 1, factor: 0, unit: ""}; },
             write(value) { svgSetAttr(state, svgNumberString(value.factor) + value.unit); },
         };
     }
@@ -32141,13 +32163,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const numbers = svgParseNumberList(text);
         return numbers && numbers.length === 4 && numbers[2] >= 0 && numbers[3] >= 0 ? numbers : null;
     }
-    function svgRectSync(state) {
-        const values = svgParseViewBox(svgAttr(state)) || [0, 0, 0, 0];
-        for (const key of ["baseVal", "animVal"]) {
-            const rect = state.objects[key];
-            if (rect) updateReflectedRect(rect, values[0], values[1], values[2], values[3], true);
-        }
+    function svgRectSample(rect, state, animated) {
+        const values = svgParseViewBox(svgAttr(state, animated)) || [0, 0, 0, 0];
+        updateReflectedRect(rect, values[0], values[1], values[2], values[3], true);
     }
+    function svgRectSync(state) {
+        if (state.objects.baseVal) svgRectSample(state.objects.baseVal, state, false);
+        if (state.objects.animVal) svgRectSample(state.objects.animVal, state, true);
+    }
+    trust.svgRectRead = function (rect) {
+        const reflection = internalsOf(rect).svgRectReflection;
+        if (reflection && reflection.readOnly) svgRectSample(rect, reflection.state, true);
+    };
     trust.svgRectWrite = function (rect, index, number) {
         const reflection = internalsOf(rect).svgRectReflection;
         if (!reflection) return;
@@ -32186,10 +32213,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         switch (state.kind) {
             case "length":
                 object = createSVGLengthObject(null, {element: state.element, direction: state.direction,
-                    readOnly, reflect: svgLengthReflection(state)});
+                    readOnly, reflect: svgLengthReflection(state, readOnly)});
                 break;
             case "angle":
-                object = createSVGAngleObject(null, {readOnly, reflect: svgAngleReflection(state)});
+                object = createSVGAngleObject(null, {readOnly, reflect: svgAngleReflection(state, readOnly)});
                 break;
             case "rect":
                 object = createDOMRect(0, 0, 0, 0);

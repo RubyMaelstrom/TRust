@@ -38,6 +38,9 @@ pub(super) fn call<'s>(
             dom.svg_advance(document, now, action)
                 .map_or(Value::Null, |batch| ctx.string_from_engine_text(batch))
         }
+        "subscriptions" => dom
+            .svg_event_subscriptions(document, now)
+            .map_or(Value::Null, |names| ctx.string_from_engine_text(names)),
         "paused" => Value::Bool(dom.svg_animation_paused(id)),
         "time" => Value::Num(dom.svg_animation_time(id, now)),
         "duration" => Value::Num(dom.svg_simple_duration(id)),

@@ -195,7 +195,7 @@ impl Purpose {
 }
 
 #[derive(Clone, Copy)]
-enum Axis {
+pub(super) enum Axis {
     X,
     Y,
     Other,
@@ -455,7 +455,7 @@ impl Dom {
     /// Resolve an SVG `<length>` or `<percentage>` to user units (SVG 2
     /// coords.html#Units). Percentages refer to the nearest viewport's user
     /// space: its width, its height, or its normalized diagonal.
-    fn svg_length(
+    pub(super) fn svg_length(
         &self,
         id: NodeId,
         value: &str,
@@ -504,13 +504,18 @@ impl Dom {
         axis: Axis,
         reference: (f64, f64),
     ) -> f64 {
-        self.attr(id, name)
+        self.svg_animated_value(id, name)
+            .or_else(|| self.attr(id, name))
             .and_then(|value| self.svg_length(id, value, axis, reference))
             .unwrap_or(default)
     }
 
     fn svg_view_box(&self, id: NodeId) -> Option<svgtypes::ViewBox> {
-        let view_box: svgtypes::ViewBox = self.attr(id, "viewBox")?.parse().ok()?;
+        let view_box: svgtypes::ViewBox = self
+            .svg_animated_value(id, "viewBox")
+            .or_else(|| self.attr(id, "viewBox"))?
+            .parse()
+            .ok()?;
         (view_box.w > 0.0 && view_box.h > 0.0).then_some(view_box)
     }
 
@@ -556,7 +561,8 @@ impl Dom {
             return Affine::IDENTITY;
         };
         let aspect: svgtypes::AspectRatio = self
-            .attr(svg, "preserveAspectRatio")
+            .svg_animated_value(svg, "preserveAspectRatio")
+            .or_else(|| self.attr(svg, "preserveAspectRatio"))
             .and_then(|value| value.parse().ok())
             .unwrap_or_default();
         view_box_transform(view_box, aspect, viewport)
@@ -1139,7 +1145,8 @@ impl Dom {
         };
         out.push('<');
         out.push_str(element);
-        for attr in attrs {
+        let presented = self.svg_presentation_attrs(id, attrs);
+        for attr in presented.iter() {
             let local: &str = &attr.name.local;
             if attr.name.ns == ns!(xml) && local == "space" {
                 write_attr(out, "xml:space", &attr.value);

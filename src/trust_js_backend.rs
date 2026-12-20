@@ -41182,6 +41182,7 @@ fn sync_css_transitions_for<'s>(ctx: &mut Ctx<'s>, geometry_read: bool) {
     };
     let mut dom = dom.borrow_mut();
     dom.set_document_timeline_origin(origin_ms);
+    dom.sync_svg_presentations(seconds);
     // After a broad invalidation, compute the styles that the transition
     // update and box-tree construction are about to read, in parallel.
     dom.prepare_styles(viewport, &base);
@@ -75848,6 +75849,36 @@ mod tests {
     }
 
     #[test]
+    fn svg_animation_live_values_share_a_sample_without_attribute_mutations() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = svg_fixture_engine(tier);
+            assert_eq!(
+                string_value(
+                    &mut engine,
+                    r##"(() => {
+                document.body.innerHTML='<svg width="200" height="100" viewBox="0 0 200 100"><animate attributeName="viewBox" from="0 0 200 100" to="0 0 100 50" dur="2s" fill="freeze"/><rect width="30" height="10"><animate attributeName="width" from="20" to="80" dur="2s"/><set attributeName="fill" to="red"/></rect><text rotate="0 0"><animate attributeName="rotate" from="0 20" to="40 60" dur="2s"/></text></svg>';
+                const svg=document.querySelector('svg'), rect=document.querySelector('rect'), text=document.querySelector('text');
+                svg.pauseAnimations();
+                __trust.completeDocumentLoad();
+                const box=svg.viewBox.animVal, len=rect.width.animVal, list=text.rotate.animVal;
+                const mo=new MutationObserver(()=>{});
+                mo.observe(svg,{attributes:true,subtree:true});
+                svg.setCurrentTime(1);
+                const out=[box.width,len.value,list.getItem(1).value,rect.width.baseVal.value,rect.getBBox().width,
+                    getComputedStyle(rect).fill, rect.getAttribute('width'),box===svg.viewBox.animVal];
+                try { len.value=21; out.push("writable"); } catch(e){out.push(e.name);}
+                svg.setCurrentTime(2);
+                out.push(box.height,len.value,rect.getBBox().width,mo.takeRecords().length);
+                return out.join('|');
+            })()"##
+                ),
+                "150|50|40|30|50|rgb(255, 0, 0)|30|true|NoModificationAllowedError|50|30|30|0",
+                "{tier:?}"
+            );
+        }
+    }
+
+    #[test]
     fn svg_animation_controls_events_and_animated_string_are_realm_objects() {
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
             let mut engine = svg_fixture_engine(tier);
@@ -75884,6 +75915,33 @@ mod tests {
                 "{tier:?}"
             );
         }
+    }
+
+    #[test]
+    fn svg_animation_registers_html_event_sources_before_load_and_after_edits() {
+        let mut engine = svg_fixture_engine(Tier::Bytecode);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r##"(() => {
+            document.body.innerHTML='<b id="source"></b><svg><a href="one"><set begin="source.go" attributeName="href" to="two" onbegin="seen.push(event.type)"/></a></svg>';
+            globalThis.seen=[];
+            const source=document.querySelector("b"),a=document.querySelector("a");
+            source.dispatchEvent(new Event("go"));
+            __trust.completeDocumentLoad();
+            seen.push(a.href.animVal);
+            const set=document.createElementNS("http://www.w3.org/2000/svg","set");
+            set.setAttribute("begin","source.run");
+            set.setAttribute("attributeName","href");
+            set.setAttribute("to","three");
+            a.appendChild(set);
+            source.dispatchEvent(new Event("run"));
+            seen.push(a.href.animVal);
+            return seen.join();
+        })()"##
+            ),
+            "beginEvent,two,three"
+        );
     }
 
     #[test]

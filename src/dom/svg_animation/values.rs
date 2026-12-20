@@ -1,0 +1,795 @@
+//! SVG Animations #ValueAttributes, #AdditionAttributes, #complexDistances.
+//! Parse a value program when the timing graph is rebuilt. Sampling never
+//! parses a key-time list, searches for elements or expands repeats.
+
+use super::super::{
+    animations::values::{Color, serialize_color},
+    svg_geometry::Axis,
+    transitions::Easing,
+};
+use super::{Dom, NodeId, timing::Sample};
+use color::{ColorSpaceTag as Space, DynamicColor, HueDirection};
+use rustc_hash::FxHashMap;
+
+pub(super) type Values = FxHashMap<NodeId, FxHashMap<String, String>>;
+const MAX_COMPONENTS: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Number,
+    Integer,
+    IntegerPair,
+    Pair,
+    List,
+    Length,
+    LengthList,
+    Opacity,
+    ViewBox,
+    Angle,
+    Color,
+    Discrete,
+}
+
+impl Kind {
+    fn attribute(tag: &str, name: &str) -> Option<Self> {
+        use Kind::*;
+        Some(match name {
+            "opacity" | "fill-opacity" | "stroke-opacity" | "stop-opacity" | "flood-opacity" => {
+                Opacity
+            }
+            "color" | "fill" | "stroke" | "stop-color" | "flood-color" | "lighting-color" => Color,
+            "dx" | "dy" | "x" | "y" if matches!(tag, "text" | "tspan" | "textPath") => LengthList,
+            "x" | "y" | "width" | "height" | "x1" | "x2" | "y1" | "y2" | "r" | "rx" | "ry"
+            | "cx" | "cy" | "fx" | "fy" | "fr" | "markerWidth" | "markerHeight" | "refX"
+            | "refY" | "textLength" | "startOffset" | "stroke-width" | "stroke-dashoffset"
+            | "font-size" | "letter-spacing" | "word-spacing" => Length,
+            "dx" | "dy" | "offset" | "pathLength" | "k1" | "k2" | "k3" | "k4" | "divisor"
+            | "bias" | "scale" | "azimuth" | "elevation" | "surfaceScale" | "diffuseConstant"
+            | "specularConstant" | "specularExponent" | "limitingConeAngle" | "pointsAtX"
+            | "pointsAtY" | "pointsAtZ" | "z" | "seed" | "amplitude" | "exponent" | "intercept"
+            | "slope" | "stroke-miterlimit" => Number,
+            "targetX" | "targetY" | "numOctaves" => Integer,
+            "order" => IntegerPair,
+            "stdDeviation" | "kernelUnitLength" | "radius" | "baseFrequency" => Pair,
+            "viewBox" => ViewBox,
+            "points" | "rotate" | "tableValues" | "kernelMatrix" => List,
+            "values" if tag == "feColorMatrix" => List,
+            "stroke-dasharray" => LengthList,
+            "orient" => Angle,
+            "href"
+                if matches!(
+                    tag,
+                    "a" | "use"
+                        | "image"
+                        | "textPath"
+                        | "linearGradient"
+                        | "radialGradient"
+                        | "pattern"
+                        | "feImage"
+                ) =>
+            {
+                Discrete
+            }
+            "target" if tag == "a" => Discrete,
+            "class"
+            | "visibility"
+            | "display"
+            | "preserveAspectRatio"
+            | "fill-rule"
+            | "clip-rule"
+            | "stroke-linecap"
+            | "stroke-linejoin"
+            | "vector-effect"
+            | "pointer-events"
+            | "text-anchor"
+            | "color-interpolation"
+            | "shape-rendering"
+            | "gradientUnits"
+            | "markerUnits"
+            | "maskUnits"
+            | "maskContentUnits"
+            | "clipPathUnits"
+            | "patternUnits"
+            | "patternContentUnits"
+            | "filterUnits"
+            | "primitiveUnits"
+            | "spreadMethod"
+            | "lengthAdjust"
+            | "method"
+            | "spacing"
+            | "side"
+            | "result"
+            | "preserveAlpha"
+            | "in"
+            | "in2"
+            | "edgeMode"
+            | "xChannelSelector"
+            | "yChannelSelector"
+            | "stitchTiles"
+            | "mode"
+            | "operator" => Discrete,
+            "type" if tag.starts_with("fe") => Discrete,
+            _ => return None,
+        })
+    }
+
+    fn parse(self, dom: &Dom, target: NodeId, name: &str, raw: &str) -> Option<Value> {
+        let s = raw.trim_ascii();
+        let number = |text: &str| {
+            text.parse::<svgtypes::Number>()
+                .ok()
+                .map(|v| v.0)
+                .filter(|v| v.is_finite())
+        };
+        let length = |text: &str| {
+            if let Some(n) = number(text) {
+                return Some(n);
+            }
+            let axis = match name {
+                "x" | "dx" | "width" | "x1" | "x2" | "cx" | "rx" | "fx" | "markerWidth"
+                | "refX" => Axis::X,
+                "y" | "dy" | "height" | "y1" | "y2" | "cy" | "ry" | "fy" | "markerHeight"
+                | "refY" => Axis::Y,
+                _ => Axis::Other,
+            };
+            let reference = if text.contains('%') {
+                let outer = dom
+                    .svg_outermost(target)
+                    .and_then(|root| dom.svg_definite_viewport(root))
+                    .unwrap_or((300., 150.));
+                let [w, h, _] = dom.svg_length_context(target, outer);
+                (w, h)
+            } else {
+                (0., 0.)
+            };
+            dom.svg_length(target, text, axis, reference)
+        };
+        let finite = |v: &[f64]| v.iter().all(|n| n.is_finite());
+        Some(match self {
+            Self::Number | Self::Integer | Self::Opacity => {
+                let n = if let Some(percent) = s
+                    .strip_suffix('%')
+                    .filter(|_| self == Self::Opacity || name == "offset")
+                {
+                    number(percent)? / 100.
+                } else {
+                    number(s)?
+                };
+                if self == Self::Integer && n.fract() != 0. {
+                    return None;
+                }
+                Value::Scalar(n)
+            }
+            Self::Length => Value::Scalar(length(s)?),
+            Self::Angle if matches!(s, "auto" | "auto-start-reverse") => Value::Text(s.to_owned()),
+            Self::Angle => Value::Scalar(s.parse::<svgtypes::Angle>().ok()?.to_degrees()),
+            Self::LengthList if s == "none" && name == "stroke-dasharray" => Value::Text(s.into()),
+            Self::LengthList => {
+                let list: Vec<_> = s
+                    .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                    .filter(|v| !v.is_empty())
+                    .take(MAX_COMPONENTS + 1)
+                    .map(length)
+                    .collect::<Option<_>>()?;
+                if list.is_empty() || list.len() > MAX_COMPONENTS {
+                    return None;
+                }
+                Value::List(list)
+            }
+            Self::IntegerPair | Self::Pair | Self::ViewBox | Self::List => {
+                let mut values = numbers(s)?;
+                match self {
+                    Self::IntegerPair | Self::Pair => {
+                        if values.len() == 1 {
+                            values.push(values[0]);
+                        }
+                        if values.len() != 2
+                            || self == Self::IntegerPair && values.iter().any(|n| n.fract() != 0.)
+                        {
+                            return None;
+                        }
+                    }
+                    Self::ViewBox if values.len() != 4 || values[2] < 0. || values[3] < 0. => {
+                        return None;
+                    }
+                    Self::List if name == "points" && !values.len().is_multiple_of(2) => {
+                        return None;
+                    }
+                    _ => {}
+                }
+                if !finite(&values) {
+                    return None;
+                }
+                Value::List(values)
+            }
+            Self::Color
+                if matches!(s, "none" | "context-fill" | "context-stroke")
+                    && matches!(name, "fill" | "stroke") =>
+            {
+                Value::Text(s.to_owned())
+            }
+            Self::Color => {
+                let color = Color::parse(dom, target, s)
+                    .or_else(|| Color::parse(dom, target, &dom.resolve_vars(target, s)))?;
+                match color {
+                    Color::Current => Value::Current,
+                    Color::Value { color, .. } => Value::Color(color),
+                }
+            }
+            Self::Discrete => {
+                if name == "display"
+                    && !matches!(
+                        s,
+                        "none"
+                            | "contents"
+                            | "inline"
+                            | "block"
+                            | "inline-block"
+                            | "list-item"
+                            | "table"
+                            | "inline-table"
+                            | "table-row"
+                            | "table-cell"
+                            | "table-row-group"
+                            | "table-header-group"
+                            | "table-column"
+                            | "table-column-group"
+                            | "table-footer-group"
+                            | "table-caption"
+                            | "flex"
+                            | "inline-flex"
+                            | "grid"
+                            | "inline-grid"
+                            | "flow-root"
+                    )
+                {
+                    return None;
+                }
+                if name == "preserveAlpha" && !matches!(s, "true" | "false") {
+                    return None;
+                }
+                if name == "visibility" && !matches!(s, "visible" | "hidden" | "collapse") {
+                    return None;
+                }
+                Value::Text(s.to_owned())
+            }
+        })
+    }
+}
+
+fn numbers(text: &str) -> Option<Vec<f64>> {
+    if text.ends_with(',') {
+        return None;
+    }
+    let v = svgtypes::NumberListParser::from(text)
+        .take(MAX_COMPONENTS + 1)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    (!v.is_empty() && v.len() <= MAX_COMPONENTS && v.iter().all(|n| n.is_finite())).then_some(v)
+}
+
+#[derive(Clone, Debug)]
+enum Value {
+    Scalar(f64),
+    Color(DynamicColor),
+    Current,
+    Text(String),
+    List(Vec<f64>),
+}
+
+impl Value {
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Text(s) => s.capacity(),
+            Self::List(v) => v.capacity() * std::mem::size_of::<f64>(),
+            _ => 0,
+        }
+    }
+
+    fn distance(&self, other: &Self) -> Option<f64> {
+        match (self, other) {
+            (Self::Scalar(a), Self::Scalar(b)) => Some((a - b).abs()),
+            (Self::Color(a), Self::Color(b)) => {
+                let a = a.convert(Space::Srgb).components;
+                let b = b.convert(Space::Srgb).components;
+                Some(
+                    (0..3)
+                        .map(|i| f64::from(a[i] - b[i]).powi(2))
+                        .sum::<f64>()
+                        .sqrt(),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    fn add(&self, other: &Self, scale: f64) -> Option<Self> {
+        Some(match (self, other) {
+            (Self::Scalar(a), Self::Scalar(b)) => Self::Scalar(a + b * scale),
+            (Self::List(a), Self::List(b)) if a.len() == b.len() => {
+                Self::List(a.iter().zip(b).map(|(v, w)| v + w * scale).collect())
+            }
+            (Self::Color(a), Self::Color(b)) => {
+                let mut a = a.convert(Space::Srgb);
+                let b = b.convert(Space::Srgb);
+                for i in 0..3 {
+                    a.components[i] += b.components[i] * scale as f32;
+                }
+                Self::Color(a)
+            }
+            _ => return None,
+        })
+    }
+
+    fn interpolate(&self, other: &Self, t: f64, space: Space) -> Self {
+        let lerp = |a: f64, b: f64| a * (1. - t) + b * t;
+        match (self, other) {
+            (Self::Scalar(a), Self::Scalar(b)) => Self::Scalar(lerp(*a, *b)),
+            (Self::List(a), Self::List(b)) if a.len() == b.len() => {
+                Self::List(a.iter().zip(b).map(|(&a, &b)| lerp(a, b)).collect())
+            }
+            (Self::Color(a), Self::Color(b)) => Self::Color(
+                a.interpolate(*b, space, HueDirection::Shorter)
+                    .eval(t as f32),
+            ),
+            _ => {
+                if t < 0.5 {
+                    self.clone()
+                } else {
+                    other.clone()
+                }
+            }
+        }
+    }
+
+    fn serialize(&self, kind: Kind) -> Option<String> {
+        let atom = |n: f64| {
+            let n = match kind {
+                Kind::Integer | Kind::IntegerPair => (n + 0.5).floor(),
+                Kind::Opacity => n.clamp(0., 1.),
+                _ => n,
+            };
+            // Dividing two normalized segment lengths can move an
+            // exact integral result one floating-point step away.
+            let n = if (n - n.round()).abs() <= f64::EPSILON * 4. * n.abs() {
+                n.round()
+            } else {
+                n
+            };
+            n.is_finite().then(|| {
+                if n == 0. {
+                    String::from("0")
+                } else {
+                    n.to_string()
+                }
+            })
+        };
+        match self {
+            Self::Scalar(v) => atom(*v),
+            Self::Color(c) => Some(serialize_color(c.convert(Space::Srgb), true)),
+            Self::Current => Some(String::from("currentcolor")),
+            Self::Text(s) => Some(s.clone()),
+            Self::List(v) => {
+                let mut out = String::new();
+                for &x in v {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(&atom(x)?);
+                }
+                Some(out)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    Linear,
+    Paced,
+    Discrete,
+    Spline,
+}
+
+/// Keys are normalized to one simple duration. Equal key times are
+/// significant. At a discontinuity, the last matching key wins.
+struct Keys {
+    times: Vec<f64>,
+    splines: Vec<Easing>,
+    discrete: bool,
+}
+
+fn split(text: &str) -> Option<Vec<&str>> {
+    let mut parts: Vec<_> = text
+        .split(';')
+        .take(MAX_COMPONENTS + 1)
+        .map(str::trim_ascii)
+        .collect();
+    if parts.len() > MAX_COMPONENTS {
+        return None;
+    }
+    if parts.last() == Some(&"") {
+        parts.pop();
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+impl Keys {
+    fn new(
+        dom: &Dom,
+        node: NodeId,
+        mode: Mode,
+        count: usize,
+        indefinite: bool,
+        distances: Option<&[f64]>,
+    ) -> Option<Self> {
+        if count == 0 {
+            return None;
+        }
+        let get = |name| dom.get_attribute_ns(node, None, name);
+        let discrete = mode == Mode::Discrete;
+        let mut times = Vec::new();
+        if mode == Mode::Paced {
+            if let Some(ds) = distances {
+                let distance: f64 = ds.iter().sum();
+                if distance > 0. && distance.is_finite() {
+                    let mut sum = 0.;
+                    times.push(0.);
+                    for &d in ds {
+                        sum += d;
+                        times.push(sum / distance);
+                    }
+                }
+            }
+        } else if !indefinite && let Some(list) = get("keyTimes") {
+            times = split(list)?
+                .into_iter()
+                .map(|part| {
+                    let n = part.parse::<svgtypes::Number>().ok()?.0;
+                    (0.0..=1.0).contains(&n).then_some(n)
+                })
+                .collect::<Option<_>>()?;
+            if times.len() != count
+                || times[0] != 0.
+                || (!discrete && count > 1 && times.last() != Some(&1.))
+                || times.windows(2).any(|a| a[0] > a[1])
+            {
+                return None;
+            }
+        }
+        let mut splines = Vec::new();
+        if mode == Mode::Spline && !indefinite && count > 1 {
+            for tuple in split(get("keySplines")?)? {
+                let points = numbers(tuple)?;
+                let [a, b, c, d] = points.as_slice() else {
+                    return None;
+                };
+                if points.iter().any(|v| !(0.0..=1.0).contains(v)) {
+                    return None;
+                }
+                splines.push(Easing::Bezier(*a as f32, *b as f32, *c as f32, *d as f32));
+            }
+            if splines.len() != count - 1 {
+                return None;
+            }
+        }
+        if times.is_empty() {
+            let divisor = if discrete {
+                count
+            } else {
+                count.saturating_sub(1).max(1)
+            };
+            times.extend((0..count).map(|i| i as f64 / divisor as f64));
+        }
+        Some(Self {
+            times,
+            splines,
+            discrete,
+        })
+    }
+
+    fn segment(&self, progress: f64) -> (usize, f64) {
+        let index = self
+            .times
+            .partition_point(|&at| at <= progress)
+            .saturating_sub(1);
+        if self.discrete || index + 1 == self.times.len() {
+            return (index, 0.);
+        }
+        let start = self.times[index];
+        let t = ((progress - start) / (self.times[index + 1] - start)).clamp(0., 1.);
+        (
+            index,
+            self.splines
+                .get(index)
+                .map_or(t, |s| f64::from(s.sample(t as f32))),
+        )
+    }
+}
+
+pub(super) struct Program {
+    name: String,
+    kind: Kind,
+    values: Vec<Value>,
+    keys: Keys,
+    to_only: bool,
+    sum: bool,
+    accumulate: bool,
+    space: Space,
+    base: Option<Value>,
+}
+
+impl Program {
+    pub(super) fn parse(dom: &Dom, node: NodeId, target: NodeId, simple: f64) -> Option<Self> {
+        let attr = |name| dom.get_attribute_ns(node, None, name);
+        let tag = dom.tag_name(node)?;
+        if !matches!(tag, "set" | "animate") {
+            return None;
+        }
+        let raw = attr("attributeName")?;
+        // SVG 2 linking #XLinkRefAttrs. The primary href wins. An
+        // unbound or invalid QName is not an alias for this property.
+        let name = if raw == "xlink:href" && dom.get_attribute_ns(target, None, "href").is_none() {
+            "href"
+        } else {
+            raw
+        };
+        let kind = Kind::attribute(dom.tag_name(target)?, name)?;
+        let parse = |text: &str| kind.parse(dom, target, name, text);
+        let set = tag == "set";
+        let mut to_only = false;
+        let mut sum = !set && attr("additive").is_some_and(|s| s.trim_ascii() == "sum");
+        let values = if set {
+            vec![parse(attr("to")?)?]
+        } else if let Some(list) = attr("values") {
+            split(list)?
+                .into_iter()
+                .map(parse)
+                .collect::<Option<Vec<_>>>()?
+        } else if let Some(to) = attr("to") {
+            let right = parse(to)?;
+            if let Some(from) = attr("from") {
+                vec![parse(from)?, right]
+            } else {
+                // A to-animation samples the result below it on the
+                // stack as the first endpoint, overriding additive.
+                to_only = true;
+                sum = false;
+                vec![right]
+            }
+        } else {
+            let by = parse(attr("by")?)?;
+            if let Some(from) = attr("from") {
+                let left = parse(from)?;
+                let right = left.add(&by, 1.)?;
+                vec![left, right]
+            } else {
+                // A by animation always adds to the underlying value.
+                sum = true;
+                vec![by.add(&by, -1.)?, by]
+            }
+        };
+        let mut mode = if set || kind == Kind::Discrete {
+            Mode::Discrete
+        } else {
+            match attr("calcMode").map(str::trim_ascii) {
+                None | Some("linear") => Mode::Linear,
+                Some("discrete") => Mode::Discrete,
+                Some("paced") => Mode::Paced,
+                Some("spline") => Mode::Spline,
+                _ => return None,
+            }
+        };
+        let accumulate =
+            !set && !to_only && attr("accumulate").is_some_and(|s| s.trim_ascii() == "sum");
+        let base = if to_only || sum {
+            let css = dom.cascaded(target, name);
+            let source = css
+                .as_deref()
+                .or_else(|| dom.get_attribute_ns(target, None, name));
+            let fallback = match name {
+                "opacity" | "fill-opacity" | "stroke-opacity" | "stop-opacity"
+                | "flood-opacity" | "stroke-width" | "divisor" | "kernelUnitLength" => "1",
+                "order" => "3",
+                "visibility" => "visible",
+                "display" => "inline",
+                "preserveAlpha" => "false",
+                "fill" | "color" | "stop-color" | "flood-color" => "black",
+                "stroke" => "none",
+                _ if kind == Kind::Discrete => "",
+                _ => "0",
+            };
+            let used = || {
+                dom.computed_value_resolved(target, name)
+                    .and_then(|s| parse(&s))
+            };
+            source
+                .and_then(parse)
+                .or_else(used)
+                .or_else(|| parse(fallback))
+        } else {
+            None
+        };
+        if values
+            .iter()
+            .chain(&base)
+            .any(|v| matches!(v, Value::Text(_)))
+        {
+            mode = Mode::Discrete;
+            sum = false;
+        }
+        let distances = if mode == Mode::Paced && !to_only {
+            values
+                .windows(2)
+                .map(|pair| pair[0].distance(&pair[1]))
+                .collect::<Option<Vec<f64>>>()
+        } else {
+            None
+        };
+        let count = values.len() + usize::from(to_only);
+        let keys = Keys::new(
+            dom,
+            node,
+            mode,
+            count,
+            !simple.is_finite(),
+            distances.as_deref(),
+        )?;
+        let space = if kind == Kind::Color
+            && dom
+                .computed_value(node, "color-interpolation")
+                .is_some_and(|s| s.eq_ignore_ascii_case("linearRGB"))
+        {
+            Space::LinearSrgb
+        } else {
+            Space::Srgb
+        };
+        Some(Self {
+            name: name.to_owned(),
+            kind,
+            values,
+            keys,
+            to_only,
+            sum,
+            accumulate,
+            space,
+            base,
+        })
+    }
+
+    fn evaluate(
+        &self,
+        dom: &Dom,
+        target: NodeId,
+        sample: Sample,
+        lower: Option<&Value>,
+    ) -> Option<Value> {
+        let current = |v: &Value| {
+            if matches!(v, Value::Current) {
+                let Color::Value { color, .. } =
+                    Color::parse(dom, target, &dom.svg_used_color(target))?
+                else {
+                    return None;
+                };
+                Some(Value::Color(color))
+            } else {
+                Some(v.clone())
+            }
+        };
+        let underlying = || lower.or(self.base.as_ref()).and_then(current);
+        let endpoint = |index: usize| {
+            if self.to_only && index == 0 {
+                return underlying();
+            }
+            current(&self.values[index - usize::from(self.to_only)])
+        };
+        let (i, t) = self.keys.segment(sample.progress);
+        let mut value = endpoint(i)?;
+        if t > 0. {
+            value = value.interpolate(&endpoint(i + 1)?, t, self.space);
+        }
+        if self.accumulate
+            && sample.iteration > 0.
+            && let Some(added) = value.add(&current(self.values.last()?)?, sample.iteration)
+        {
+            value = added;
+        }
+        if self.sum
+            && let Some(added) = underlying().and_then(|v| v.add(&value, 1.))
+        {
+            value = added;
+        }
+        Some(value)
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.name.capacity()
+            + self.values.capacity() * size_of::<Value>()
+            + self.values.iter().map(Value::retained_bytes).sum::<usize>()
+            + self.keys.times.capacity() * size_of::<f64>()
+            + self.keys.splines.capacity() * size_of::<Easing>()
+            + self.base.as_ref().map_or(0, Value::retained_bytes)
+    }
+}
+
+pub(super) type Programs = FxHashMap<NodeId, Program>;
+
+pub(super) fn compile(dom: &Dom, graph: &super::Graph) -> Programs {
+    let mut declarations = FxHashMap::default();
+    let mut programs = Programs::default();
+    for (node, target, simple) in graph.targets() {
+        let Some(program) = Program::parse(dom, node, target, simple) else {
+            continue;
+        };
+        if declarations
+            .entry(target)
+            .or_insert_with(|| dom.important_properties((target, None)))
+            .contains(&program.name)
+        {
+            continue;
+        }
+        programs.insert(node, program);
+    }
+    programs
+}
+
+pub(super) fn compose(
+    dom: &Dom,
+    programs: &Programs,
+    effects: &[super::Contribution],
+    now: f64,
+    next: &mut f64,
+) -> Values {
+    if effects.is_empty() || programs.is_empty() {
+        return Values::default();
+    }
+    let mut stack = FxHashMap::default();
+    for effect in effects {
+        let Some(p) = programs.get(&effect.node) else {
+            continue;
+        };
+        let key = (effect.target, p.name.as_str());
+        let lower = stack.get(&key).map(|(_, value)| value);
+        let Some(value) = p.evaluate(dom, effect.target, effect.sample, lower) else {
+            continue;
+        };
+        stack.insert(key, (p.kind, value));
+        if effect.sample.running && !effect.paused && p.keys.times.len() > 1 {
+            if p.keys.discrete {
+                let i = p
+                    .keys
+                    .times
+                    .partition_point(|&t| t <= effect.sample.progress);
+                if let Some(&key) = p.keys.times.get(i) {
+                    let at = now + (key - effect.sample.progress) * effect.duration;
+                    if at > now {
+                        *next = next.min(at);
+                    }
+                }
+            } else {
+                *next = next.min(now);
+            }
+        }
+    }
+    let mut values = Values::default();
+    for ((target, name), (kind, value)) in stack {
+        if let Some(text) = value.serialize(kind) {
+            values
+                .entry(target)
+                .or_default()
+                .insert(name.to_owned(), text);
+        }
+    }
+    values
+}
+
+pub(super) fn property_value(target: &str, name: &str, raw: &str) -> Option<String> {
+    match Kind::attribute(target, name)? {
+        Kind::Length => Some(format!("{raw}px")),
+        Kind::LengthList if !matches!(name, "stroke-dasharray") && raw.parse::<f64>().is_ok() => {
+            Some(format!("{raw}px"))
+        }
+        _ => Some(raw.into()),
+    }
+}

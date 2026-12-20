@@ -16882,9 +16882,10 @@ impl Dom {
                 {
                     serialized_attrs.push_str(&format!(" lang=\"{}\"", escape_attr(language)));
                 }
+                let presented_attrs = self.svg_presentation_attrs(id, attrs);
                 self.write_attrs_with_extra_style(
                     id,
-                    attrs,
+                    &presented_attrs,
                     &mut |name, value| {
                         // SVG 2 #XLinkRefAttrs. The serializer removes
                         // duplicate local names later. Never start a fetch
@@ -16960,7 +16961,10 @@ impl Dom {
     fn svg_resource_style(&self, id: NodeId) -> String {
         let mut out = String::new();
         for &property in SVG_PRESENTATION_PROPERTIES {
-            let Some(raw) = self.cascaded(id, property) else {
+            let Some(raw) = self
+                .svg_animation_style(id, property)
+                .or_else(|| self.cascaded(id, property))
+            else {
                 continue;
             };
             let value = self.resolve_vars(id, &raw);
@@ -18090,9 +18094,11 @@ impl Dom {
     /// their serialized ancestors and therefore bake only direct winners.
     fn baked_element_style(&self, id: NodeId, materialize_inherited: bool) -> String {
         let mut bake = String::new();
+        let animated = self.has_svg_presentation(id);
         for definition in PROPS.iter().filter(|definition| definition.baked) {
             let prop = definition.name;
             let value = if (materialize_inherited && definition.inherited)
+                || (animated && self.svg_animated_value(id, prop).is_some())
                 || (prop == "appearance" && self.cascaded(id, prop).is_some())
             {
                 self.computed_value_resolved(id, prop)

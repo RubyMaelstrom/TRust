@@ -1147,7 +1147,7 @@ impl Dom {
 
     /// CSS Cascade 5 #cascade-origin: important author (and inline)
     /// declarations outrank the animation origin.
-    fn important_properties(&self, target: StyleTarget) -> FxHashSet<String> {
+    pub(super) fn important_properties(&self, target: StyleTarget) -> FxHashSet<String> {
         let (id, pseudo) = target;
         let mut out = FxHashSet::default();
         if pseudo.is_none()
@@ -2302,10 +2302,15 @@ impl Dom {
             self.animations.layout_pending = true;
         }
         self.record_sampled_paint_changes(&paint);
+        self.invalidate_animation_layout(&layout);
+    }
+
+    /// Shared invalidation for animation-origin presentation values.
+    pub(super) fn invalidate_animation_layout(&mut self, layout: &[NodeId]) {
         if !layout.is_empty() {
             {
                 let mut computed = self.computed_cache.borrow_mut();
-                let mut stack = layout.clone();
+                let mut stack = layout.to_vec();
                 while let Some(node) = stack.pop() {
                     computed.1.clear_node(node);
                     self.font_cache.borrow_mut().invalidate(node);
@@ -2321,7 +2326,7 @@ impl Dom {
             // As for transitions: a presentation revision, never a DOM
             // mutation that live collections or observers could see.
             self.layout_presentation_epoch = self.layout_presentation_epoch.wrapping_add(1);
-            self.invalidate_transition_layout(&layout);
+            self.invalidate_transition_layout(layout);
             self.hidden_cache.get_mut().slots.clear();
             self.unattributed_geometry_change();
             self.dirty_attributed = false;

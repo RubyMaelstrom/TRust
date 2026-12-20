@@ -142,6 +142,8 @@ pub(super) fn target(dom: &Dom, node: NodeId) -> Option<NodeId> {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Contribution {
+    pub duration: f64,
+    pub paused: bool,
     pub node: NodeId,
     pub target: NodeId,
     pub sample: Sample,
@@ -266,6 +268,12 @@ impl Graph {
         self.rebuild = true;
     }
 
+    pub(super) fn targets(&self) -> impl Iterator<Item = (NodeId, NodeId, f64)> + '_ {
+        self.items
+            .iter()
+            .filter_map(|item| Some((item.node, item.target?, item.timing.simple)))
+    }
+
     pub(super) fn listens(&self) -> bool {
         !self.watches.is_empty()
     }
@@ -316,12 +324,15 @@ impl Graph {
         let mut changed = false;
         for group in watches.chunk_by(|a, b| a.index == b.index) {
             let item = &mut self.items[group[0].index];
-            let Some(time) = clocks.get(&item.root).and_then(|clock| clock.time(now)) else {
-                continue;
-            };
-            let active = timing::position(&item.intervals, time)
-                .latest
-                .is_some_and(|i| time < i.end);
+            // An event can be dispatched as soon as a parsed element
+            // has joined the tree. Retain its instance until document
+            // begin, just as for a pre-load beginElement() call.
+            let clock_time = clocks.get(&item.root).and_then(|clock| clock.time(now));
+            let time = clock_time.unwrap_or(0.);
+            let active = clock_time.is_some()
+                && timing::position(&item.intervals, time)
+                    .latest
+                    .is_some_and(|i| time < i.end);
             let begin = group.iter().any(|w| !w.end && matches(w));
             let end = group.iter().any(|w| w.end && matches(w));
             if let Some(end) = item.timing.accepts(active, begin, end) {
@@ -442,6 +453,8 @@ impl Graph {
                 && let Some(sample) = pos.latest.and_then(|i| item.timing.sample(i, now))
             {
                 frame.effects.push(Contribution {
+                    duration: item.timing.simple,
+                    paused: clock.paused,
                     target,
                     node: item.node,
                     sample,
