@@ -8342,7 +8342,7 @@ impl CompleteNavigationPlan {
                 return None;
             }
         }
-        if crate::js::needs_live_dom(&dom) || crate::js::has_media_elements(&dom) {
+        if crate::js::needs_live_dom(&dom, true) {
             return None;
         }
         Some(crate::js::external_resources_in(&dom))
@@ -8636,10 +8636,7 @@ async fn execute_js_with_presentation(
                 policy.initialize(&mut probe, &response.url);
             }
             probe.attach_external_sheets(&sheets);
-            crate::js::needs_live_dom(&probe)
-                // HTML #media-elements: a graphical frontend plays media
-                // inline, which only the page actor's media elements do.
-                || (!terminal_presentation && crate::js::has_media_elements(&probe))
+            crate::js::needs_live_dom(&probe, !terminal_presentation)
         };
         // HTML #the-iframe-element: each nested document runs its own
         // scripts (webring widgets, counters) even when the parent has none.

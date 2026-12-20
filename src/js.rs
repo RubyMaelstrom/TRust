@@ -2096,7 +2096,7 @@ fn phase(label: &str) {
 
 /// HTML activation behavior is independent of author scripts. Both initial
 /// loading paths must retain the canonical page actor for native controls.
-pub(crate) fn needs_live_dom(dom: &Dom) -> bool {
+pub(crate) fn needs_live_dom(dom: &Dom, inline_media: bool) -> bool {
     dom.hover_css_affects_rendering()
         || dom.focus_css_affects_rendering()
         // CSS Animations 1 #animations: the page actor samples the animation
@@ -2105,39 +2105,51 @@ pub(crate) fn needs_live_dom(dom: &Dom) -> bool {
         // CSS Containment 2 #update-content-relevancy-for-a-document: auto
         // depends on rendering opportunities even without author scripts.
         || dom.may_have_auto_content_visibility()
-        || clickable_set_for_dom(dom, &std::collections::HashSet::new()).1
-        || element_requires_actor(dom)
-}
-
-/// Whether the document has `audio` or `video` elements, whose players
-/// only a page actor runs.
-pub(crate) fn has_media_elements(dom: &Dom) -> bool {
-    dom.composed_descendants(dom.document())
-        .into_iter()
-        .any(|node| matches!(dom.tag_name(node), Some("video" | "audio")))
-}
-
-/// SVG 2 #processingURL-fetch and HTML #cors-settings-attribute. A
-/// scriptless page still needs the element loader for CORS responses.
-/// An element also chooses its own requests' referrer policy via a
-/// `referrerpolicy` attribute (HTML #referrer-policy-attributes) or a
-/// `noreferrer` hyperlink or form (#link-type-noreferrer). The page actor
-/// owns those elements' image requests and navigations, so the canonical DOM
-/// applies them. Check HTML access keys in this same walk. Scriptless
-/// pages can still have keyboard-activated links or focus targets.
-fn element_requires_actor(dom: &Dom) -> bool {
-    dom.composed_descendants(dom.document())
-        .into_iter()
-        .any(|node| {
-            hyperlink_chooses_referrer(dom, node)
-                || (matches!(
-                    dom.tag_name(node),
-                    Some("img" | "image" | "iframe" | "link" | "script")
-                ) && dom.attr(node, "referrerpolicy").is_some())
+        || any_interactive_element(dom, |node, name| {
+            // HTML #media-elements, #referrer-policy-attributes and
+            // #cors-settings-attribute. A scriptless document can still
+            // require an element loader or an inline player.
+            (inline_media && matches!(name, "audio" | "video"))
+                || (matches!(name, "img" | "image" | "iframe" | "link" | "script")
+                    && dom.attr(node, "referrerpolicy").is_some())
                 || (dom.is_image_element(node) && dom.attr(node, "crossorigin").is_some())
-                || (dom.tag_name(node) == Some("form") && has_noreferrer(dom, node))
-                || dom.assigned_access_key(node).is_some()
+                || (name == "form" && has_noreferrer(dom, node))
         })
+}
+
+/// Deciding whether to keep a realm needs only one matching element.
+/// Avoid constructing click targets, removing their ancestors, and
+/// collecting two more full descendant lists just to ask if any exist.
+/// No listeners are registered during admission. During retirement we
+/// check them first. An inline handler itself already keeps the page live.
+fn any_interactive_element(dom: &Dom, extra: impl Fn(usize, &str) -> bool) -> bool {
+    let mut found = false;
+    dom.visit_shadow_including_subtree(dom.document(), |node| {
+        if let Some(name) = dom.tag_name(node) {
+            found = native_input_target(dom, node)
+                || dom.has_tabindex(node)
+                || (!matches!(name, "html" | "body") && click_candidate(dom, node))
+                || (matches!(name, "a" | "area")
+                    && (hyperlink_chooses_referrer(dom, node) || javascript_link(dom, node)))
+                || extra(node, name);
+        }
+        !found
+    });
+    found
+}
+
+pub(crate) fn has_interaction(dom: &Dom, listeners: &std::collections::HashSet<usize>) -> bool {
+    !listeners.is_empty() || any_interactive_element(dom, |_, _| false)
+}
+
+fn native_input_target(dom: &Dom, node: usize) -> bool {
+    matches!(
+        dom.tag_name(node),
+        Some("form" | "input" | "button" | "select" | "textarea" | "object" | "embed")
+    ) || dom.is_contenteditable_host(node)
+        || dom.hidden_until_found(node)
+        || dom.has_native_input_handler(node)
+        || dom.assigned_access_key(node).is_some()
 }
 
 /// An `a` or `area` whose hyperlink referrer policy (HTML
@@ -2175,6 +2187,95 @@ fn javascript_link(dom: &Dom, node: usize) -> bool {
 }
 
 #[test]
+fn live_dom_probe_matches_interaction_extraction_without_creating_hit_targets() {
+    let mut listeners = std::collections::HashSet::new();
+    for html in [
+        "<p>Plain text</p>",
+        "<a href=/page>Ordinary hyperlink</a>",
+        "<a href=/page accesskey=p>Command</a>",
+        "<a href=/page referrerpolicy=no-referrer>Private</a>",
+        "<body onclick='run()'><div style='cursor:pointer'>Action</div>",
+        "<div role=button><button>Nested</button></div>",
+        "<div tabindex=-1><div tabindex=0>Nested</div></div>",
+        "<main hidden=until-found>Disclosure</main>",
+        "<div contenteditable=plaintext-only></div>",
+        "<details><p>Fallback summary</p></details>",
+        "<template><input></template>",
+        "<a href='java&#10;script:void 0'>Action</a>",
+        "<div><template shadowrootmode=closed><a href=/help accesskey=h>Help</a></template></div>",
+        "<svg><a href='javascript:0'><text>Go</text></a></svg>",
+        "<html role=button><body role=button>Read</body>",
+    ] {
+        let dom = Dom::parse_document(html);
+        listeners.clear();
+        for supplied_listener in [false, true] {
+            if supplied_listener {
+                listeners.insert(dom.document());
+            }
+            assert_eq!(
+                has_interaction(&dom, &listeners),
+                clickable_set_for_dom(&dom, &listeners).1,
+                "{html} listener={supplied_listener}"
+            );
+        }
+    }
+    let media = Dom::parse_document("<video src='clip.webm'></video>");
+    assert!(needs_live_dom(&media, true));
+    assert!(!needs_live_dom(&media, false));
+    for html in [
+        "<a href=/page accesskey=p>Command</a>",
+        "<div><template shadowrootmode=closed><a href=/help accesskey=h>Help</a></template></div>",
+    ] {
+        let dom = Dom::parse_document(html);
+        assert!(has_interaction(&dom, &Default::default()), "{html}");
+        assert!(needs_live_dom(&dom, false), "{html}");
+    }
+}
+
+#[test]
+#[ignore = "release measurement of document interaction detection"]
+fn live_dom_interaction_probe_bench() {
+    use std::hint::black_box;
+    let empty = Default::default();
+    let group =
+        "<section><h2>Heading</h2><a href=/chapter>Read</a><p>Text</p></section>".repeat(1000);
+    for (name, html) in [
+        ("plain", group.clone()),
+        ("first", format!("<button>Open</button>{group}")),
+        ("last", format!("{group}<input>")),
+        (
+            "nested",
+            "<div role=button><button>Go</button></div>".repeat(1000),
+        ),
+    ] {
+        let dom = Dom::parse_document(&html);
+        let old = || clickable_set_for_dom(black_box(&dom), &empty).1;
+        let new = || has_interaction(black_box(&dom), &empty);
+        assert_eq!(old(), new());
+        let elapsed = |probe: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            for _ in 0..10 {
+                black_box(probe());
+            }
+            start.elapsed().as_nanos() / 10
+        };
+        let mut times = [[0; 9]; 2];
+        for i in 0..9 {
+            for j in [i % 2, 1 - i % 2] {
+                times[j][i] = if j == 0 { elapsed(&old) } else { elapsed(&new) };
+            }
+        }
+        for row in &mut times {
+            row.sort_unstable();
+        }
+        eprintln!(
+            "{name} interaction detection in ns, full {}, probe {}",
+            times[0][4], times[1][4]
+        );
+    }
+}
+
+#[test]
 fn javascript_url_links_keep_a_page_actor_without_other_active_content() {
     for href in [
         "javascript:1",
@@ -2202,6 +2303,7 @@ fn javascript_url_links_keep_a_page_actor_without_other_active_content() {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn clickable_set_for_dom(
     dom: &Dom,
     listeners: &std::collections::HashSet<usize>,
@@ -2232,6 +2334,24 @@ fn listening_walk(dom: &Dom, listeners: &std::collections::HashSet<usize>) -> Ve
     walk
 }
 
+fn click_candidate(dom: &Dom, node: usize) -> bool {
+    match dom.tag_name(node) {
+        None => false,
+        Some("button") => true,
+        // HTML #the-a-element: keep the original image click target and
+        // derive ismap coordinates only for an uncancelled activation.
+        Some("img") if dom.attr(node, "ismap").is_some() => true,
+        Some("a" | "area")
+            if dom.attr(node, "download").is_some() && dom.attr(node, "href").is_some() =>
+        {
+            true
+        }
+        Some("summary") if dom.is_details_summary(node) => true,
+        Some("details") if dom.has_default_summary(node) => true,
+        Some(_) => dom.attr(node, "onclick").is_some() || dom.attr(node, "role") == Some("button"),
+    }
+}
+
 fn clickable_set_in(
     dom: &Dom,
     walk: &[(usize, bool)],
@@ -2243,23 +2363,7 @@ fn clickable_set_in(
     let mut candidates: FxHashSet<usize> = walk
         .iter()
         .map(|&(node, _)| node)
-        .filter(|&node| match dom.tag_name(node) {
-            None => false,
-            Some("button") => true,
-            // HTML #the-a-element: keep the original image click target and
-            // derive ismap coordinates only for an uncancelled activation.
-            Some("img") if dom.attr(node, "ismap").is_some() => true,
-            Some("a" | "area")
-                if dom.attr(node, "download").is_some() && dom.attr(node, "href").is_some() =>
-            {
-                true
-            }
-            Some("summary") if dom.is_details_summary(node) => true,
-            Some("details") if dom.has_default_summary(node) => true,
-            Some(_) => {
-                dom.attr(node, "onclick").is_some() || dom.attr(node, "role") == Some("button")
-            }
-        })
+        .filter(|&node| click_candidate(dom, node))
         .collect();
     // A hyperlink with its own referrer policy is followed by the page actor,
     // which applies it (HTML #following-hyperlinks-2).
@@ -2324,14 +2428,7 @@ fn clickable_set_in(
     // or redirecting the hit to the listener's target.
     let has_any = !clickable.is_empty()
         || !listeners.is_empty()
-        || walk.iter().any(|&(node, _)| {
-            matches!(
-                dom.tag_name(node),
-                Some("form" | "input" | "button" | "select" | "textarea" | "object" | "embed")
-            ) || dom.is_contenteditable_host(node)
-                || dom.hidden_until_found(node)
-                || dom.has_native_input_handler(node)
-        });
+        || walk.iter().any(|&(node, _)| native_input_target(dom, node));
     (clickable, has_any)
 }
 

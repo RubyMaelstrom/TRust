@@ -34235,11 +34235,14 @@ mod tests {
             <image crossorigin="anonymous" x="4" href="/red" width="4" height="4"/>
             </svg>"#,
         );
-        assert!(crate::js::needs_live_dom(&dom));
-        assert!(crate::js::needs_live_dom(&Dom::parse_document(
-            r#"<svg>
+        assert!(crate::js::needs_live_dom(&dom, false));
+        assert!(crate::js::needs_live_dom(
+            &Dom::parse_document(
+                r#"<svg>
             <image href="/a" referrerpolicy="no-referrer"/></svg>"#
-        )));
+            ),
+            false
+        ));
         let paint = |dom: &Dom| {
             let layout = crate::layout2::lay_out_graphical(
                 dom,

@@ -150,7 +150,7 @@ mod tests {
             "<input accesskey=f>",
         ] {
             assert!(
-                crate::js::needs_live_dom(&Dom::parse_document(source)),
+                crate::js::needs_live_dom(&Dom::parse_document(source), false),
                 "{source}"
             );
         }

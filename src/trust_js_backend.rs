@@ -7377,8 +7377,7 @@ mod desktop {
                     .is_none_or(|client| client.client().controller().is_none())
                 && !env.frames_need_live_dom
                 && !env.resume_static
-                && !crate::js::needs_live_dom(&dom)
-                && (env.terminal_presentation || !crate::js::has_media_elements(&dom))
+                && !crate::js::needs_live_dom(&dom, !env.terminal_presentation)
         }
     }
 
@@ -8760,7 +8759,7 @@ mod desktop {
             return None;
         }
         let listeners = listener_ids(page, "clickables");
-        if crate::js::clickable_set_for_dom(&page.dom.borrow(), &listeners).1 {
+        if crate::js::has_interaction(&page.dom.borrow(), &listeners) {
             return None;
         }
         let (shell, mut rendered, has_interaction) = render_for_frontend(page);
@@ -15458,7 +15457,7 @@ mod desktop {
         #[test]
         fn inline_wheel_handler_requires_a_live_dom() {
             let html = r#"<main onwheel="return false"><p>Wheel</p></main>"#;
-            assert!(crate::js::needs_live_dom(&Dom::parse_document(html)));
+            assert!(crate::js::needs_live_dom(&Dom::parse_document(html), false));
         }
 
         #[tokio::test]
