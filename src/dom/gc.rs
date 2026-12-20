@@ -107,8 +107,8 @@ impl Dom {
         self.transitions.visit_gc_roots(&mut visit);
         self.animations.visit_gc_roots(&mut visit);
         self.svg_animation.visit_gc_roots(self, &mut visit);
-        for &(node, _, _) in &self.scroll_changes {
-            visit(node);
+        for &(key, _, _) in &self.scroll_changes {
+            visit(crate::render::scroll_owner(key));
         }
         // DOM #signal-slot-list holds its slots until their slotchange event.
         self.visit_slot_signal_roots(&mut visit);
@@ -147,7 +147,7 @@ impl Dom {
         debug_assert!(
             self.scroll_changes
                 .iter()
-                .all(|(id, _, _)| !dead.contains(id))
+                .all(|(key, _, _)| !dead.contains(&crate::render::scroll_owner(*key)))
         );
         debug_assert!(self.fragment_targets.values().all(|id| !dead.contains(id)));
         self.forget_nodes(&removed, &dead, false);
@@ -472,7 +472,8 @@ impl Dom {
         self.focused_areas
             .retain(|&doc, node| valid(doc) && valid(*node));
         Self::retain_dirty_targets(&mut self.dirty_nodes, &mut self.detached_dirty_from, valid);
-        self.scroll_changes.retain(|(id, _, _)| valid(*id));
+        self.scroll_changes
+            .retain(|(key, _, _)| valid(crate::render::scroll_owner(*key)));
         self.created_images.retain(|(id, _)| valid(*id));
         self.import_requests
             .get_mut()
@@ -685,6 +686,30 @@ mod tests {
         let replacement = dom.create_element("aside");
         assert!(replacement > sibling);
         assert!(!dom.is_valid(child));
+    }
+
+    #[test]
+    fn custom_select_popup_scroll_feedback_traces_its_owner() {
+        use crate::core::CssPoint;
+        let mut dom = Dom::parse_document(
+            "<style>select,::picker(select){appearance:base}</style><select id=s><option>first<option>second</select>",
+        );
+        let s = dom.get_by_id("s").unwrap();
+        let key = crate::render::picker_scroll_key(s);
+        dom.set_picker_open(s, true);
+        assert!(dom.set_select_popup_offset(s, CssPoint::new(0., 14.), true));
+        assert!(dom.set_select_popup_offset(s, CssPoint::new(0., 22.), false));
+        let other = dom.create_element("div");
+        let mut owners = Vec::new();
+        dom.visit_gc_roots(|id| owners.push(id));
+        assert!(owners.contains(&s) && !owners.contains(&key));
+        let live = mark(&dom, &[]);
+        let removed = dom.sweep_gc_nodes(&|id| live.contains(&id));
+        assert!(removed.contains(&other));
+        assert_eq!(dom.take_scroll_changes(), [(key, 22., 0.)]);
+        assert_eq!(dom.scroll_metric(s, 0), Some(0.));
+        dom.set_picker_open(s, false);
+        assert_eq!(dom.take_scroll_changes(), [(key, 0., 0.)]);
     }
 
     #[test]

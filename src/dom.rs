@@ -1074,7 +1074,7 @@ pub struct Dom {
     /// Per-element inner-scroll state (CSSOM View `element.scrollTop`, Phase 3).
     /// Keyed by node; absent = never scrolled / not a measured scroll box.
     scroll_state: FxHashMap<NodeId, ScrollBox>,
-    /// Page-initiated scroll writes `(node, top, left)` (px) since the last
+    /// Page-initiated scroll writes `(scroll key, top, left)` (px) since the last
     /// drain — delivered to the app as `PageEvt::Scrolled` so a pure scroll (no
     /// DOM mutation) re-windows a region WITHOUT a full re-parse/relayout.
     scroll_changes: Vec<(NodeId, f64, f64)>,
@@ -4658,20 +4658,25 @@ impl Dom {
                 self.mark_presentation_dirty();
             }
         }
-        if record && changed {
-            self.scroll_changes.push((id, top, left));
-        } else if changed
-            && let Some(pending) = self
-                .scroll_changes
-                .iter_mut()
-                .rfind(|change| change.0 == id)
+        if changed {
+            self.on_scroll_offset_change(id, top, left, record);
+        }
+        changed
+    }
+
+    fn on_scroll_offset_change(&mut self, key: usize, top: f64, left: f64, record: bool) {
+        if record {
+            self.scroll_changes.push((key, top, left));
+        } else if let Some(pending) = self
+            .scroll_changes
+            .iter_mut()
+            .rfind(|change| change.0 == key)
         {
             // A frontend scroll can arrive while a script or layout-driven
             // change awaits delivery. The pending update must not restore
             // the superseded offset after that frontend moves to this one.
-            *pending = (id, top, left);
+            *pending = (key, top, left);
         }
-        changed
     }
 
     /// Geometry resolved a textarea's current offset against the value it

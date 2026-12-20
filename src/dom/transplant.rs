@@ -78,7 +78,7 @@ impl Dom {
             into.created_images_generation = into.created_images_generation.wrapping_add(1);
         }
         self.scroll_changes.retain(|&change| {
-            let moving = departed.contains(&change.0);
+            let moving = departed.contains(&crate::render::scroll_owner(change.0));
             if moving {
                 into.scroll_changes.push(change);
             }

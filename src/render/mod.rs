@@ -1523,8 +1523,14 @@ pub(crate) fn picker_scroll_key(owner: usize) -> usize {
     owner | PICKER_SCROLL
 }
 
+/// Arena ownership for ordinary and anonymous scroll properties.
+/// Trace and transfer the originating element, never a compositor key.
+pub(crate) fn scroll_owner(key: usize) -> usize {
+    key & !PICKER_SCROLL
+}
+
 pub(crate) fn picker_scroll_owner(key: usize) -> Option<usize> {
-    (key & PICKER_SCROLL != 0 && key != usize::MAX).then_some(key & !PICKER_SCROLL)
+    (key & PICKER_SCROLL != 0 && key != usize::MAX).then_some(scroll_owner(key))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

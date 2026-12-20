@@ -73,13 +73,12 @@ impl Dom {
         }
         popup.offset = offset;
         self.scroll_epoch = self.scroll_epoch.wrapping_add(1);
-        if record {
-            self.scroll_changes.push((
-                crate::render::picker_scroll_key(select),
-                f64::from(offset.y),
-                f64::from(offset.x),
-            ));
-        }
+        self.on_scroll_offset_change(
+            crate::render::picker_scroll_key(select),
+            f64::from(offset.y),
+            f64::from(offset.x),
+            record,
+        );
         true
     }
 
