@@ -19,12 +19,22 @@ use super::*;
 /// `&str` slices: never `&Node`, `&Attribute` or `&StrTendril`. `SharedView`'s
 /// safety argument depends on that, so keep new accessors in the same shape.
 #[derive(Clone, Copy)]
-pub(super) struct NodesRef<'a>(&'a arena::DenseIdMap<Node>);
+pub(super) struct NodesRef<'a>(
+    &'a arena::DenseIdMap<Node>,
+    Option<&'a FxHashMap<NodeId, (NodeId, String)>>,
+);
 
 impl<'a> NodesRef<'a> {
     #[inline]
     pub(super) fn new(nodes: &'a arena::DenseIdMap<Node>) -> Self {
-        Self(nodes)
+        Self(nodes, None)
+    }
+
+    /// Only styling and selector matching see an animated SVG class.
+    /// Ordinary attribute reads use new() and the original arena.
+    #[inline]
+    fn animated_class(self, id: NodeId) -> Option<&'a str> {
+        self.1?.get(&id).map(|(_, v)| v.as_str())
     }
 
     #[inline]
@@ -150,6 +160,11 @@ impl<'a> NodesRef<'a> {
     /// The renderer's historical ASCII case-insensitive attribute lookup.
     #[inline]
     pub(super) fn attr(self, id: NodeId, name: &str) -> Option<&'a str> {
+        if name == "class"
+            && let Some(value) = self.animated_class(id)
+        {
+            return Some(value);
+        }
         let NodeData::Element {
             name: element,
             attrs,
@@ -186,6 +201,11 @@ impl<'a> NodesRef<'a> {
 
     #[inline]
     pub(super) fn null_attr(self, id: NodeId, local: &str) -> Option<&'a str> {
+        if local == "class"
+            && let Some(value) = self.animated_class(id)
+        {
+            return Some(value);
+        }
         self.attrs_in_no_namespace(id)
             .find_map(|(name, value)| (name == local).then_some(value))
     }
@@ -228,9 +248,14 @@ impl<'a> NodesRef<'a> {
             NodeData::Element { attrs, .. } => attrs.as_slice(),
             _ => &[],
         };
+        let animated = self.animated_class(id);
         attrs
             .iter()
+            .filter(move |a| {
+                animated.is_none() || !a.name.ns.is_empty() || &*a.name.local != "class"
+            })
             .map(|a| (a.name.ns.as_ref(), a.name.local.as_ref(), a.value.as_ref()))
+            .chain(animated.map(|class| ("", "class", class)))
     }
 
     /// Every attribute's local name, in source order.
@@ -240,7 +265,10 @@ impl<'a> NodesRef<'a> {
             NodeData::Element { attrs, .. } => attrs.as_slice(),
             _ => &[],
         };
-        attrs.iter().map(|attribute| attribute.name.local.as_ref())
+        attrs
+            .iter()
+            .map(|attribute| attribute.name.local.as_ref())
+            .chain(self.animated_class(id).map(|_| "class"))
     }
 
     #[inline]
@@ -319,7 +347,10 @@ impl Dom {
     pub(super) fn style_view(&self) -> StyleView<'_> {
         StyleView {
             hypothetical_visited: None,
-            nodes: NodesRef(&self.nodes),
+            nodes: NodesRef(
+                &self.nodes,
+                (!self.svg_animation.classes.is_empty()).then_some(&self.svg_animation.classes),
+            ),
             state: ViewState {
                 document: self.document,
                 document_links: &self.ce_registries.document_links,

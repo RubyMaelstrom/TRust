@@ -7820,6 +7820,14 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         {
             return Some("none".to_string());
         }
+        // CSS Cascade 5 #cascade-sort. The fast display path bypasses
+        // computed_value but the same presentation origins apply.
+        if let Some(display) = self
+            .transition_value(id, "display")
+            .or_else(|| self.animation_value(id, "display"))
+        {
+            return Some(display);
+        }
         let Some(v) = self.cascaded(id, "display") else {
             return self.ua_hidden_display(id);
         };
@@ -17047,6 +17055,14 @@ impl Dom {
             out.push(':');
             out.push_str(&value);
             out.push(';');
+        }
+        for name in ["display", "visibility"] {
+            if let Some(value) = self.svg_animated_value(id, name) {
+                out.push_str(name);
+                out.push(':');
+                out.push_str(value);
+                out.push(';');
+            }
         }
         if let Some(transform) = self.svg_motion_transform(id) {
             out.push_str("transform:");

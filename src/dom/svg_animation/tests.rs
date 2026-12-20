@@ -584,3 +584,74 @@ fn mixed_lengths_retain_the_one_definite_viewport_axis_before_layout() {
     dom.set_attr(root, "height", "500");
     assert_eq!(dom.svg_initial_size(w), (300., 500.));
 }
+
+#[test]
+fn class_presentation_changes_selector_dependencies_without_attribute_writes() {
+    let (mut dom, doc) = load(
+        r#"<style>
+        .base {fill: red}
+        .changed {fill: blue}
+        g.changed rect {stroke: green}
+        .changed + rect {fill: orange}
+        g[class~=changed] circle {fill: pink}
+        svg:has(.changed) > ellipse {fill: lime}
+    </style><svg id="svg" width="200" height="100">
+        <g class="base" id="g"><rect id="a" width="10" height="10"/><circle id="c"/>
+            <set attributeName="class" to="changed other" begin="1s" dur="2s"/>
+        </g><rect id="b"/><ellipse id="e"/>
+    </svg>"#,
+    );
+    let id = |dom: &Dom, name| dom.get_by_id(name).unwrap();
+    let color = |dom: &Dom, name, prop| dom.cssom_resolved_value(id(dom, name), prop).unwrap();
+    let g = id(&dom, "g");
+    let epoch = dom.epoch();
+    assert_eq!(color(&dom, "a", "fill"), "rgb(255, 0, 0)");
+    assert_eq!(color(&dom, "a", "stroke"), "none");
+    assert_eq!(color(&dom, "b", "fill"), "rgb(0, 0, 0)");
+    assert_eq!(color(&dom, "c", "fill"), "rgb(255, 0, 0)");
+    assert_eq!(color(&dom, "e", "fill"), "rgb(0, 0, 0)");
+    seek(&mut dom, doc, 1.);
+    assert_eq!(dom.epoch(), epoch);
+    assert_eq!(dom.attr(g, "class"), Some("base"));
+    assert_eq!(dom.svg_animated_value(g, "class"), Some("changed other"));
+    assert_eq!(color(&dom, "a", "fill"), "rgb(0, 0, 255)");
+    assert_eq!(color(&dom, "a", "stroke"), "rgb(0, 128, 0)");
+    assert_eq!(color(&dom, "b", "fill"), "rgb(255, 165, 0)");
+    assert_eq!(color(&dom, "c", "fill"), "rgb(255, 192, 203)");
+    assert_eq!(color(&dom, "e", "fill"), "rgb(0, 255, 0)");
+    dom.set_attr(g, "class", "absent");
+    dom.svg_advance(doc, 0., Action::Read);
+    assert_eq!(color(&dom, "b", "fill"), "rgb(255, 165, 0)");
+    seek(&mut dom, doc, 3.);
+    assert_eq!(dom.attr(g, "class"), Some("absent"));
+    assert_eq!(color(&dom, "a", "fill"), "rgb(0, 0, 0)");
+    assert_eq!(color(&dom, "a", "stroke"), "none");
+    assert_eq!(color(&dom, "b", "fill"), "rgb(0, 0, 0)");
+    assert_eq!(color(&dom, "e", "fill"), "rgb(0, 0, 0)");
+}
+
+#[test]
+fn animated_display_reaches_fast_style_reads_and_the_raster_resource() {
+    let (mut dom, doc) = load(
+        r#"<svg id="svg" width="30" height="20">
+        <rect id="r" style="display:none" width="10" height="10" fill="red">
+           <set attributeName="display" to="block" begin="1s" dur="1s"/>
+        </rect>
+    </svg>"#,
+    );
+    let r = dom.get_by_id("r").unwrap();
+    assert_eq!(dom.effective_display(r).as_deref(), Some("none"));
+    seek(&mut dom, doc, 1.);
+    assert_eq!(dom.effective_display(r).as_deref(), Some("block"));
+    assert_eq!(
+        dom.cssom_resolved_value(r, "display").as_deref(),
+        Some("block")
+    );
+    let (url, _) = dom
+        .svg_image_data(dom.get_by_id("svg").unwrap(), None)
+        .unwrap();
+    let image = crate::img::decode_graphical(&crate::img::decode_data_url(&url).unwrap()).unwrap();
+    assert_eq!(image.rgba[3], 255);
+    seek(&mut dom, doc, 2.);
+    assert_eq!(dom.effective_display(r).as_deref(), Some("none"));
+}

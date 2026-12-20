@@ -765,6 +765,7 @@ impl Dependencies {
             if let Some(old) = old_class {
                 let old: FxHashSet<_> = old.split_ascii_whitespace().collect();
                 let new: FxHashSet<_> = dom
+                    .style_view()
                     .attr(node, "class")
                     .unwrap_or("")
                     .split_ascii_whitespace()

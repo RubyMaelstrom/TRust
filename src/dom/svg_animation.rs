@@ -5,8 +5,9 @@
 //! paused or completed timeline. Timing is independent of target validity.
 //!
 //! SMIL Animation §3.5 keeps presentation values distinct from attributes.
-//! A sampled effect must never become an attribute mutation, a selector
-//! input or the underlying value of the next sample.
+//! A sample is never an attribute mutation or the underlying value of
+//! the next sample. SVG 2 #ClassAttribute explicitly makes the class
+//! list available to styling. Publish it to the matcher separately.
 
 use super::{Dom, NodeId};
 use graph::{Contribution, Frame, Graph};
@@ -107,6 +108,9 @@ pub(super) struct State {
     /// even when they use SVG icons.
     roots: FxHashSet<NodeId>,
     animations: FxHashSet<NodeId>,
+    // Keyed by target, with the owner document to avoid clearing an
+    // adopted element's new presentation from its old timeline.
+    pub(super) classes: FxHashMap<NodeId, (NodeId, String)>,
     documents: FxHashMap<NodeId, Scene>,
 }
 
@@ -126,12 +130,14 @@ impl State {
     pub(super) fn remove_node(&mut self, node: NodeId) {
         self.roots.remove(&node);
         self.animations.remove(&node);
+        self.classes.remove(&node);
         self.documents.remove(&node);
     }
 
     pub(super) fn retain_nodes(&mut self, valid: &impl Fn(NodeId) -> bool) {
         self.roots.retain(|&n| valid(n));
         self.animations.retain(|&n| valid(n));
+        self.classes.retain(|&n, (doc, _)| valid(n) && valid(*doc));
         self.documents.retain(|&n, _| valid(n));
     }
 
@@ -261,6 +267,13 @@ impl Scene {
                     .copied(),
             )
             .collect();
+        for &node in &changed {
+            let old = self.values.get(&node).and_then(|v| v.get("class"));
+            let new = values.get(&node).and_then(|v| v.get("class"));
+            if old != new {
+                dom.set_animated_class(document, node, new);
+            }
+        }
         self.values = values;
         dom.invalidate_animation_layout(&changed);
         self.next = next.is_finite().then_some(next);
@@ -280,6 +293,31 @@ impl Scene {
 }
 
 impl Dom {
+    /// SVG 2 #ClassAttribute, Selectors 4 #class-html. Expire exactly
+    /// the selector and style dependencies a class change could affect.
+    /// The base attribute, DOM revision and mutation records stay intact.
+    fn set_animated_class(&mut self, document: NodeId, id: NodeId, new: Option<&String>) {
+        let classes = &mut self.svg_animation.classes;
+        if new.is_none()
+            && classes
+                .get(&id)
+                .is_some_and(|(owner, _)| *owner != document)
+        {
+            return;
+        }
+        let previous = match new {
+            Some(value) => classes.insert(id, (document, value.clone())),
+            None => classes.remove(&id),
+        };
+        let old = previous
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| self.attr(id, "class").unwrap_or_default().to_owned());
+        self.class_cache.get_mut().invalidate(id);
+        let impact = self.invalidate_attribute_selectors(id, "class", Some(&old));
+        self.invalidate_attribute_style_values(id, "class", impact);
+        self.paint_journal.note(id);
+    }
+
     /// CSS and geometry reads sample at the document timeline's current
     /// time. A synchronous read does not advance any other document.
     pub(crate) fn sync_svg_presentations(&mut self, now: f64) {
@@ -569,6 +607,12 @@ impl State {
     pub(super) fn retained_bytes(&self) -> usize {
         use std::mem::size_of;
         (self.roots.capacity() + self.animations.capacity()) * size_of::<NodeId>()
+            + self.classes.capacity() * size_of::<(NodeId, (NodeId, String))>()
+            + self
+                .classes
+                .values()
+                .map(|(_, value)| value.capacity())
+                .sum::<usize>()
             + self.documents.capacity() * size_of::<(NodeId, Scene)>()
             + self
                 .documents

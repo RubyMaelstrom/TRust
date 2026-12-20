@@ -269,7 +269,7 @@ impl KeyIndex {
             return true;
         }
         if !self.by_class.is_empty()
-            && let Some(classes) = dom.attr(node, "class")
+            && let Some(classes) = dom.style_view().attr(node, "class")
         {
             for class in classes.split_ascii_whitespace() {
                 if let Some(indices) = self.by_class.get(class)
@@ -1016,7 +1016,7 @@ fn has_subject_key(dom: &Dom, node: NodeId, key: &rule_index::Key<Box<str>>) -> 
         Key::Id(value) => dom
             .attr(node, "id")
             .is_some_and(|id| id.eq_ignore_ascii_case(value)),
-        Key::Class(value) => dom.attr(node, "class").is_some_and(|classes| {
+        Key::Class(value) => dom.style_view().attr(node, "class").is_some_and(|classes| {
             classes
                 .split_ascii_whitespace()
                 .any(|class| class.eq_ignore_ascii_case(value))
@@ -1024,7 +1024,7 @@ fn has_subject_key(dom: &Dom, node: NodeId, key: &rule_index::Key<Box<str>>) -> 
         Key::Tag(value) => dom
             .tag_name(node)
             .is_some_and(|tag| tag.eq_ignore_ascii_case(value)),
-        Key::Attribute(name) => dom.attr(node, name).is_some(),
+        Key::Attribute(name) => dom.style_view().attr(node, name).is_some(),
     }
 }
 
