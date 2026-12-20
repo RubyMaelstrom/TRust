@@ -720,7 +720,12 @@ function installWebAnimations(g, api) {
             if (a.css && (old==="paused")!==(playState(a)==="paused")) a.css.playOverride=true;
         }
         get currentTime() { return currentTime(animationOf(this)); }
-        set currentTime(value) { seek(animationOf(this),optionalTime(value)); }
+        set currentTime(value) {
+            // CSS Transitions 2 §Requirements on pending style changes.
+            // A seek is a write. Keep it in the pending style change
+            // until a state read or rendering update needs the result.
+            seek(brand(this,"animationState"),optionalTime(value));
+        }
         get playbackRate() { return animationOf(this).rate; }
         set playbackRate(value) {
             const a = animationOf(this), rate = number(value);

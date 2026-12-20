@@ -47403,6 +47403,33 @@ mod tests {
     }
 
     #[test]
+    fn web_animation_transition_seeks_do_not_split_a_pending_style_change() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const box=document.body;
+                box.style.cssText="left:0px;top:0px;transition:left 100s linear,top 100s linear";
+                void getComputedStyle(box).left;
+                box.style.top=box.style.left="100px";
+                const [left,top]=box.getAnimations();
+                left.effect.setKeyframes([]);
+                top.effect.setKeyframes({left:["0px","300px"],top:["0px","100px"]});
+                void getComputedStyle(box).left;
+                left.currentTime=25000;
+                box.style.left="0px";
+                top.currentTime=60000;
+                const [old,next]=box.getAnimations();
+                return [old===top,left.playState,next.transitionProperty,
+                    next.effect.getKeyframes()[0].left,next.effect.getComputedTiming().activeDuration].join();
+            })()"#,
+            ),
+            "true,idle,left,180px,25000"
+        );
+    }
+
+    #[test]
     fn web_animation_transition_replacement_orders_cancellation_across_fractional_frames() {
         let mut engine = platform_engine_with_body();
         assert_eq!(
