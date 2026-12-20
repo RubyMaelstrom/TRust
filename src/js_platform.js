@@ -64361,12 +64361,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             return createDOMRectReadOnly(x,y,width,height);
         },
-        // Use the selected request's density, even with a replaced or
-        // overridden HTMLImageElement.prototype.naturalWidth getter.
-        paintedImage(id, source) {
-            const state = imageState(wrap(id));
-            return state && state.url === source && state.current || null;
-        },
         paintElement(id, documentId) {
             // Paint Timing #exposed-for-paint-timing: connected, in this
             // active Document, and outside a shadow tree. Keep arena identity
@@ -65067,23 +65061,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         owner.elementCount = owner.elementDropped = 0;
         // Element Timing #sec-report-element-timing: one rendering update,
         // in the destination Document's realm, images followed by text.
-        const stringSlice = String.prototype.slice;
         host.recordElementTiming = function (rows, at, documentId) {
             const renderTime = floor(at * 10) / 10 - owner.timeOrigin;
             for (let i=0;i<rows.length;i++) {
-                const row = rows[i], node = row[0], id = row[1], identifier = row[2], source = row[3];
+                const row = rows[i], node = row[0], id = row[1], identifier = row[2], url = row[3];
                 const loaded = row[4], width = row[5], height = row[6];
-                const image = source !== '';
-                const current = image ? adapter.paintedImage(node,source) : null;
-                const naturalWidth = current ? floor(current[9] ?? current[0] / current[4]) : width;
-                const naturalHeight = current ? floor(current[10] ?? current[1] / current[4]) : height;
-                const url = apply(stringSlice,source,[0,5]) === 'data:' ? apply(stringSlice,source,[0,100]) : source;
+                const image = url !== '';
                 const loadedAt = loaded ? floor(loaded * 10) / 10 - owner.timeOrigin : 0;
                 const loadTime = loadedAt > 0 ? loadedAt : 0;
                 const entry = create(PerformanceElementTiming.prototype);
                 write(entry,{kind:'element',name:image ? 'image-paint' : 'text-paint',renderTime,
                     startTime:renderTime || loadTime,duration:0,navigationId:owner.navigationId,
-                    loadTime,id,identifier,url,naturalWidth,naturalHeight,
+                    loadTime,id,identifier,url,naturalWidth:width,naturalHeight:height,
                     intersectionRect:adapter.paintRect(node,image,row[7],row[8],row[9],row[10]),
                     node,document:documentId,expose:adapter.paintElement});
                 notifyEntry(owner,entry);

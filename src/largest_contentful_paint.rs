@@ -23,6 +23,9 @@ use std::collections::HashMap;
 struct ImageData {
     width: u32,
     height: u32,
+    // Element Timing uses the density-corrected size of the accepted
+    // request. LCP discounts upscaling using its physical pixel count.
+    natural: (u32, u32),
     bytes: usize,
     loaded_at: f64,
     request_key: String,
@@ -170,6 +173,10 @@ fn eligible_image(dom: &Dom, node: usize, source: &str, base: &url::Url) -> bool
     if matches!(dom.tag_name(node), Some("img" | "image" | "video")) {
         return true;
     }
+    is_background(dom, node, source, base)
+}
+
+fn is_background(dom: &Dom, node: usize, source: &str, base: &url::Url) -> bool {
     dom.computed_value_resolved(node, "background-image")
         .is_some_and(|value| {
             crate::dom::css_image_urls(&value, dom.device_pixel_ratio())
@@ -289,7 +296,7 @@ impl FirstPaint {
         command: &DisplayCommand,
         transform: Affine2d,
         sources: &HashMap<ImageHandle, Cow<'_, str>>,
-        image_data: &mut impl FnMut(usize, &str) -> Option<ImageData>,
+        image_data: &mut impl FnMut(usize, ImageHandle, &str) -> Option<ImageData>,
     ) {
         let belongs = |node| dom.is_valid(node) && dom.owner_document(node) == Some(self.document);
         let intersects = |rect| {
@@ -365,7 +372,7 @@ impl FirstPaint {
                         .and_then(crate::media::player::surface)
                         .is_some_and(|surface| surface.current().is_some()),
                     _ => sources.get(handle).is_some_and(|source| {
-                        image_data(*node, source)
+                        image_data(*node, *handle, source)
                             .is_some_and(|data| data.width > 0 && data.height > 0)
                     }),
                 };
@@ -537,7 +544,7 @@ fn collect(
     scroll: CssPoint,
     elapsed: f32,
     base: &url::Url,
-    image_data: impl FnMut(usize, &str) -> Option<ImageData>,
+    image_data: impl FnMut(usize, ImageHandle, &str) -> Option<ImageData>,
 ) -> Vec<Candidate> {
     collect_paints(
         dom,
@@ -560,7 +567,7 @@ fn collect_paints(
     elapsed: f32,
     base: &url::Url,
     batch: &mut PaintBatch,
-    mut image_data: impl FnMut(usize, &str) -> Option<ImageData>,
+    mut image_data: impl FnMut(usize, ImageHandle, &str) -> Option<ImageData>,
 ) -> Vec<Candidate> {
     let viewport_rect = CssRect::new(0., 0., viewport.width, viewport.height);
     // The normal frontend composition resolves scroll, fixed/sticky offsets,
@@ -751,7 +758,8 @@ fn collect_paints(
                             continue;
                         };
                         let source = source.to_string();
-                        let Some(data) = image_data(image, &source) else {
+                        let handle = ImageHandle::for_source(&source);
+                        let Some(data) = image_data(image, handle, &source) else {
                             continue;
                         };
                         let Some(matrix) = dom.svg_ctm(image, true, outer) else {
@@ -777,7 +785,6 @@ fn collect_paints(
                         else {
                             continue;
                         };
-                        let handle = ImageHandle::for_source(&source);
                         sources.insert(handle, Cow::Owned(source));
                         svg_image_data.insert((image, handle), data);
                         if let Some(&index) = image_indices.get(&(image, handle)) {
@@ -826,7 +833,7 @@ fn collect_paints(
         let source = sources[&handle].as_ref();
         let Some(image) = svg_image_data
             .remove(&(node, handle))
-            .or_else(|| image_data(node, source))
+            .or_else(|| image_data(node, handle, source))
         else {
             continue;
         };
@@ -836,7 +843,7 @@ fn collect_paints(
             node,
             document: dom.owner_document(node).unwrap_or(dom.document()),
             visible,
-            natural: (image.width, image.height),
+            natural: image.natural,
             size,
             width,
             height,
@@ -1035,7 +1042,7 @@ pub(super) fn report(engine: &mut trust_js::Engine, paint: &crate::render::PageP
         ((now - paint.timeline_origin_ms.unwrap_or(now)) / 1000.) as f32,
         &state.base,
         &mut batch,
-        |node, source| {
+        |node, handle, source| {
             let (width, height) = images.get(source).copied().or_else(|| {
                 source
                     .starts_with("data:")
@@ -1054,41 +1061,51 @@ pub(super) fn report(engine: &mut trust_js::Engine, paint: &crate::render::PageP
                         .get(token)
                         .map(|payload| (*token, payload))
                 })
-                .filter(|(_, payload)| payload.source_handle == ImageHandle::for_source(source))
+                .filter(|(_, payload)| payload.source_handle == handle)
             {
                 return Some(ImageData {
                     width,
                     height,
+                    natural: payload.natural,
                     bytes: payload.len(),
                     loaded_at: payload.loaded_at,
-                    request_key: format!("{:x}:{token}", ImageHandle::for_source(source).0),
+                    request_key: format!("{:x}:{token}", handle.0),
                 });
+            }
+            // Paint Timing #sec-recording-paint-timing and HTML #img-load.
+            // A decoded resource can reach layout before the element task
+            // accepts it. In a live image element only the installed request
+            // above can produce an image record. A CSS background on the
+            // same element is a separate request.
+            if dom.uses_live_image_requests()
+                && dom.is_image_element(node)
+                && !is_background(&dom, node, source, &state.base)
+            {
+                return None;
             }
             if source.starts_with("data:") {
                 let bytes = crate::img::decode_data_url(source)?;
                 return Some(ImageData {
                     width,
                     height,
+                    natural: (width, height),
                     bytes: bytes.len(),
                     loaded_at: now,
-                    request_key: format!("{:x}", ImageHandle::for_source(source).0),
+                    request_key: format!("{:x}", handle.0),
                 });
             }
             let response = store.as_ref()?.ready_for_paint_timing(source)?;
             Some(ImageData {
                 width,
                 height,
+                natural: (width, height),
                 bytes: response.body.len(),
                 loaded_at: response
                     .timing
                     .as_ref()
                     .filter(|timing| timing.response_end > 0.)
                     .map_or(now, |timing| timing.response_end),
-                request_key: format!(
-                    "{:x}:{:p}",
-                    ImageHandle::for_source(source).0,
-                    Arc::as_ptr(&response)
-                ),
+                request_key: format!("{:x}:{:p}", handle.0, Arc::as_ptr(&response)),
             })
         },
     );
@@ -1153,6 +1170,7 @@ mod tests {
         let mut image = ImageData {
             width: 100,
             height: 50,
+            natural: (100, 50),
             bytes: 1000,
             loaded_at: 1.,
             request_key: "test".into(),
@@ -1191,7 +1209,7 @@ mod tests {
             CssPoint::default(),
             0.,
             &base,
-            |_, _| None,
+            |_, _, _| None,
         );
         assert_eq!(candidates.len(), 1, "{candidates:?}");
         assert_eq!(candidates[0].id, "p");
@@ -1224,7 +1242,7 @@ mod tests {
                 CssPoint::default(),
                 0.,
                 &base,
-                |_, _| None
+                |_, _, _| None
             )
             .is_empty()
         );
@@ -1235,10 +1253,11 @@ mod tests {
             CssPoint::default(),
             0.,
             &base,
-            |_, _| {
+            |_, _, _| {
                 Some(ImageData {
                     width: 100,
                     height: 50,
+                    natural: (100, 50),
                     bytes: 1000,
                     loaded_at: 42.,
                     request_key: "test".into(),
@@ -1274,7 +1293,7 @@ mod tests {
             CssPoint::default(),
             0.,
             &base,
-            |_, _| None,
+            |_, _, _| None,
         );
         let ids: Vec<_> = candidates
             .iter()
@@ -1306,10 +1325,11 @@ mod tests {
             CssPoint::default(),
             0.,
             &base,
-            |_, _| {
+            |_, _, _| {
                 Some(ImageData {
                     width: 100,
                     height: 50,
+                    natural: (100, 50),
                     bytes: 500,
                     loaded_at: 42.,
                     request_key: "svg-image".into(),

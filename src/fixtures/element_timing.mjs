@@ -48,9 +48,9 @@
     }
     check(errors===4,'brand checks');
     const image=document.createElement('img');document.body.append(image);
-    record([[image.__id,'image','Photo',data,origin+20,32,24,0,0,1,1]]);
+    record([[image.__id,'image','Photo',data.slice(0,100),origin+20,32,24,0,0,1,1]]);
     const [photo]=observer.takeRecords();
-    check(photo.name==='image-paint' && photo.element===image && photo.url===data.slice(0,100),'URL limit');
+    check(photo.name==='image-paint' && photo.element===image && photo.url===data.slice(0,100),'reported URL');
     check(Math.abs(photo.loadTime-20)<0.11 && photo.naturalWidth===32 && photo.naturalHeight===24, 'image fields');
     node.remove();
     check(get.call(entry)===null,'removed');

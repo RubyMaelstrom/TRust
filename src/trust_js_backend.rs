@@ -18921,6 +18921,26 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn element_timing_data_image_waits_for_acceptance_and_keeps_request_density() {
+            let html = r#"<!doctype html><output></output><script>
+            const observer=new PerformanceObserver(list=>entries.push(...list.getEntries()));
+            const entries=[];
+            observer.observe({type:'element'});
+            onload=()=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(()=>{
+                entries.push(...observer.takeRecords());
+                const result=entries.map(e=>[e.identifier,e.naturalWidth,e.naturalHeight,e.url.length].join(':')).sort();
+                document.querySelector('output').textContent='done'+' '+result.join();
+            },25)));
+            </script>
+            <img elementtiming="one" width=50 height=50 src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='26'%20height='12'%3E%3Crect%20width='26'%20height='12'/%3E%3C/svg%3E">
+            <img elementtiming="two" width=50 height=50 srcset="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='26'%20height='12'%3E%3Crect%20width='26'%20height='12'/%3E%3C/svg%3E 2x">"#;
+            assert_eq!(
+                page_result(html, PageEnv::bare("https://example.test")).await,
+                "one:26:12:100,two:13:6:100"
+            );
+        }
+
+        #[tokio::test]
         async fn cached_responsive_images_cannot_starve_a_ready_timer() {
             let server = crate::http::referer_server::Server::start(|_| {
                 ("image/png".into(), String::new(), crate::img::red_png())

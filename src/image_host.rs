@@ -124,9 +124,35 @@ pub(super) struct LoadedImage {
 /// Bytes behind one element request record (see `LoadedImage`).
 pub(super) struct ImagePayload {
     image: Arc<FetchedImage>,
-    publish: Option<(AvailableKey, bool)>,
+    pending: Option<Box<PendingPresentation>>,
     pub(super) loaded_at: f64,
     pub(super) source_handle: crate::render::ImageHandle,
+    /// HTML #dom-img-naturalwidth, corrected by request density.
+    pub(super) natural: (u32, u32),
+}
+
+/// HTML #img-load: publish dimensions and the available-image entry
+/// together only when the element has accepted this request. Dropping a
+/// superseded response must not change document layout or paint history.
+struct PendingPresentation {
+    source: String,
+    pixels: (u32, u32),
+    key: AvailableKey,
+    clean: bool,
+}
+
+fn present(state: &HostState, node: usize, source: String, pixels: (u32, u32)) {
+    let previous = state.images.borrow_mut().insert(source, pixels);
+    let mut dom = state.dom.borrow_mut();
+    if previous != Some(pixels) {
+        state.geom_cache.borrow_mut().epoch = u64::MAX;
+        dom.image_changed(node);
+    } else {
+        // CSS Images 3 #default-sizing: another element completing the
+        // same decoded source does not change the natural dimensions
+        // already used by layout. Its bitmap still needs presentation.
+        dom.replaced_pixels_changed(node);
+    }
 }
 
 impl ImagePayload {
@@ -146,33 +172,39 @@ pub(super) fn result_value<'s>(ctx: &mut Ctx<'s>, result: Option<LoadedImage>) -
     // public sizing getters use the vector's density-corrected lengths.
     let natural = loaded.svg.map(|s| s.corrected(loaded.density));
     let source_handle = crate::render::ImageHandle::for_source(&loaded.source);
-    let previous = state
-        .images
-        .borrow_mut()
-        .insert(loaded.source, (loaded.width, loaded.height));
-    if previous != Some((loaded.width, loaded.height)) {
-        state.geom_cache.borrow_mut().epoch = u64::MAX;
-        state.dom.borrow_mut().image_changed(loaded.node_id);
-    } else {
-        // CSS Images 3 #default-sizing: another element completing the
-        // same decoded source does not change the natural dimensions
-        // already used by layout. Its bitmap still needs presentation.
-        state
-            .dom
-            .borrow_mut()
-            .replaced_pixels_changed(loaded.node_id);
-    }
-    let synchronous = loaded.publish.is_none();
     let node_id = loaded.node_id;
+    let pixels = (loaded.width, loaded.height);
+    let pending = if let Some(key) = loaded.publish {
+        Some(Box::new(PendingPresentation {
+            source: loaded.source,
+            pixels,
+            key,
+            clean: loaded.clean,
+        }))
+    } else {
+        // The synchronous available-image path has already accepted it.
+        present(state, node_id, loaded.source, pixels);
+        None
+    };
+    let synchronous = pending.is_none();
     let token = state.next_image_payload;
     state.next_image_payload += 1;
     state.image_payloads.insert(
         token,
         ImagePayload {
             image: loaded.image,
-            publish: loaded.publish.map(|key| (key, loaded.clean)),
+            pending,
             loaded_at: crate::performance::now_ms(),
             source_handle,
+            natural: natural.map_or_else(
+                || {
+                    (
+                        (f64::from(loaded.width) / loaded.density) as u32,
+                        (f64::from(loaded.height) / loaded.density) as u32,
+                    )
+                },
+                |(w, h)| (w as u32, h as u32),
+            ),
         },
     );
     // No Promise reaction can supersede a synchronous switch. Install
@@ -1033,9 +1065,12 @@ fn install_payload(state: &mut HostState, node: usize, token: Option<u64>) {
         state.dom.borrow_mut().set_current_svg_image(node, current);
     }
     if let Some(payload) = token.and_then(|token| state.image_payloads.get_mut(&token))
-        && let Some((key, clean)) = payload.publish.take()
+        && let Some(pending) = payload.pending.take()
     {
-        state.available_images.add(key, &payload.image, clean);
+        state
+            .available_images
+            .add(pending.key, &payload.image, pending.clean);
+        present(state, node, pending.source, pending.pixels);
     }
     let previous = match token {
         Some(token) => state.element_image_payloads.insert(node, token),
