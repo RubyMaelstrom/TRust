@@ -47523,6 +47523,41 @@ mod tests {
     }
 
     #[test]
+    fn scope_insert_rule_accepts_declarations_and_keeps_indices_and_owner_live() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine, r#"(() => {
+            const el = document.body.appendChild(document.createElement("main"));
+            const style = document.head.appendChild(document.createElement("style"));
+            style.textContent = "@scope (main) {} main { @media all {} }";
+            const sheet=style.sheet, group=sheet.cssRules[0], rule=sheet.cssRules[1];
+            function check(value, what) { if (!value) throw Error(what); }
+            const position = group.insertRule("color:green; z-index:1");
+            const decl = group.cssRules[0];
+            check(position===0 && decl instanceof CSSNestedDeclarations, "declaration rule");
+            check(decl.parentRule===group && decl.parentStyleSheet===sheet, "owner");
+            check(getComputedStyle(el).color==="rgb(0, 128, 0)", "applies to scope root");
+            decl.style.color = "lime";
+            check(getComputedStyle(el).color==="rgb(0, 255, 0)", "live declaration");
+            group.insertRule("color:blue", 1);
+            check(group.cssRules.length===2 && getComputedStyle(el).color==="rgb(0, 0, 255)", "order");
+            group.deleteRule(0);
+            check(!decl.parentRule && !decl.parentStyleSheet, "removed");
+            rule.insertRule("padding-top:7px",1);
+            rule.cssRules[0].insertRule("padding-right:8px");
+            check(getComputedStyle(el).paddingTop==="7px" && getComputedStyle(el).paddingRight==="8px", "nested declarations");
+            for (const [parent,text,index,kind] of [
+                [group, "unknown-property:b", 0, "SyntaxError"],
+                [group, "", 0, "SyntaxError"],
+                [sheet, "color:green", 0, "SyntaxError"],
+                [group, "bad", 10, "IndexSizeError"]
+            ]) {
+                let error; try {parent.insertRule(text,index);} catch (e) {error=e;}
+                check(error && error.name===kind, text);
+            }
+        })()"#, "CSS nested declaration insertion").unwrap();
+    }
+
+    #[test]
     fn css_scope_rule_exposes_live_start_end_and_scoped_declarations() {
         let mut engine = platform_engine_with_body();
         assert_eq!(
@@ -64280,6 +64315,71 @@ mod tests {
                 "{tier:?}"
             );
         }
+    }
+
+    #[test]
+    fn scoped_import_preserves_top_level_matching_and_independent_cssom_instances() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style id=owner>
+              @import "view.css" supports(display:grid) scope((.a) to (.limit)) layer(base) screen;
+              @import "view.css" scope(.b);
+            </style><main>
+              <div id=a class="x a">
+                <i id=inside class=x></i><aside class=limit><i class=x id=limited></i></aside>
+              </div>
+              <div id=b class="x b"><i id=other class=x></i></div>
+              <b class=x id=outside></b>
+              <section id=implicit><style>@import "implicit.css" scope;</style><b class=x id=local></b></section>
+            </main>"#,
+        );
+        dom.set_doc_url(url::Url::parse(DEFAULT_URL).ok());
+        let sheet = |file: &str, rules: &str| {
+            let url = format!("https://example.com/{file}");
+            crate::http::PageSheet {
+                link_href: None,
+                base: url.clone(),
+                url,
+                text: rules.into(),
+                cors_same_origin: true,
+                referrer_policy: None,
+            }
+        };
+        dom.attach_external_sheets(&[
+            sheet(
+                "view.css",
+                r#".x {z-index:1} main .x {padding-left:7px}
+                :scope > i {padding-right:8px} & > .x {margin-left:10px}"#,
+            ),
+            sheet(
+                "implicit.css",
+                ".x {margin-top:6px} :scope {margin-bottom:9px}",
+            ),
+        ]);
+        let mut engine = configured_engine(
+            HostState::new(Rc::new(RefCell::new(dom)), Rc::new(RealmClock::new())),
+            DEFAULT_URL,
+        );
+        eval(&mut engine, r#"(() => {
+            const assert = (v, msg) => {if (!v) throw Error(msg); };
+            const css = id => getComputedStyle(document.getElementById(id));
+            for (const id of ["a","inside","b","other"]) {
+                assert(css(id).zIndex === "1", "root or descendant " + id);
+                assert(css(id).paddingLeft === "7px", "ancestor outside scope " + id);
+            }
+            for (const id of ["limited","outside"]) assert(css(id).zIndex === "auto", "limit or outside " + id);
+            assert(css("inside").paddingRight === "8px" && css("inside").marginLeft === "10px", "scope and &");
+            assert(css("local").marginTop === "6px" && css("outside").marginTop !== "6px", "implicit");
+            assert(css("implicit").marginBottom === "9px", "owner parent");
+            const list = document.getElementById("owner").sheet.cssRules;
+            const first=list[0], second=list[1];
+            assert(first.layerName === "base" && first.supportsText === "display:grid" && first.media.mediaText === "screen", "modifiers");
+            assert(first.cssText.includes("scope((.a) to (.limit))") && !first.cssText.includes("\0"), "serialization");
+            assert(first.styleSheet !== second.styleSheet, "independent sheet instances");
+            first.styleSheet.cssRules[0].style.zIndex = "5";
+            assert(css("a").zIndex === "5" && css("other").zIndex === "1" && css("limited").zIndex === "auto", "independent edit");
+            first.media.mediaText = "print";
+            assert(css("inside").zIndex === "auto" && css("b").zIndex === "1", "media edit");
+        })()"#, "scoped import and CSSOM").unwrap();
     }
 
     #[test]

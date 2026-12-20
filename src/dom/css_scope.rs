@@ -14,6 +14,7 @@ pub(super) struct Scope {
     end: Arc<[Complex]>,
     outer: Option<Arc<Scope>>,
     implicit: bool,
+    pub(super) imported: bool,
     owner: Option<NodeId>,
 }
 
@@ -53,19 +54,22 @@ fn references_scope(selector: &str) -> bool {
             return Ok(false);
         }
         let mut colon = false;
+        let mut found = false;
+        // parse_nested_block requires complete consumption. Keep stepping
+        // over the remaining components when :scope is an early argument
+        // of :is(), :not() or another selector-list function.
         while let Ok(token) = p.next_including_whitespace() {
-            if matches!(token,cssparser::Token::Ident(name) if colon && name.eq_ignore_ascii_case("scope"))
-            {
-                return Ok(true);
+            if found {
+                continue;
             }
+            found = matches!(token, cssparser::Token::Ident(name)
+                if colon && name.eq_ignore_ascii_case("scope"));
             colon = matches!(token, cssparser::Token::Colon);
-            if matches!(token, cssparser::Token::Function(_))
-                && p.parse_nested_block(|p| scan(p, depth + 1))?
-            {
-                return Ok(true);
+            if matches!(token, cssparser::Token::Function(_)) {
+                found = p.parse_nested_block(|p| scan(p, depth + 1))?;
             }
         }
-        Ok(false)
+        Ok(found)
     }
     selector.contains(':') && scan(&mut cssparser::Parser::new(selector), 0).unwrap_or(false)
 }
@@ -98,7 +102,8 @@ impl Scope {
         outer: Option<&Arc<Self>>,
         parent_rule: Option<&str>,
     ) -> Option<Arc<Self>> {
-        let (start, end) = boundaries(prelude)?;
+        let imported = prelude.starts_with('\0');
+        let (start, end) = boundaries(prelude.strip_prefix('\0').unwrap_or(prelude))?;
         let parse = |part: &str| parse_resolved_complex(part, namespaces, false);
         let start = match start {
             Some(text) => parse_selector_list_without_pseudo_elements(text, |part| {
@@ -107,7 +112,7 @@ impl Scope {
                 }
                 let selector = if let Some(parent) = parent_rule {
                     expand_nesting(part, parent)
-                } else if outer.is_some() {
+                } else if !imported && outer.is_some_and(|scope| !scope.imported) {
                     relative(part)
                 } else {
                     replace_nesting_tokens(part, ":scope").0
@@ -127,6 +132,7 @@ impl Scope {
         };
         Some(Arc::new(Self {
             implicit: start.is_empty() || outer.is_some_and(|scope| scope.implicit),
+            imported,
             start: start.into(),
             end: end.into(),
             outer: outer.cloned(),
@@ -226,15 +232,33 @@ impl Scope {
         if self.start.is_empty() {
             return match owner.or(context.shadow_host) {
                 Some(root) => node == root,
-                None => view
-                    .nodes
-                    .parent(node)
-                    .is_some_and(|id| view.nodes.is_document(id)),
+                None => view.nodes.is_document(node),
             };
         }
         self.start
             .iter()
             .any(|sel| view.matches_complex_in(node, &sel.0, context))
+    }
+
+    /// Cascade 6 #scope-limits. A sheet with no owner node uses
+    /// its containing tree's root. An adopted document sheet therefore
+    /// has a virtual root above the document element (Selectors 4
+    /// #the-scope-pseudo). Stop there even for an embedded document.
+    fn parent(
+        &self,
+        view: &StyleView<'_>,
+        node: NodeId,
+        context: SelectorContext<'_>,
+        owner: Option<NodeId>,
+    ) -> Option<NodeId> {
+        if self.start.is_empty() && owner.is_none() && context.shadow_host.is_none() {
+            return if view.nodes.is_document(node) {
+                None
+            } else {
+                view.nodes.parent(node)
+            };
+        }
+        view.selector_parent_in(node, context)
     }
 
     /// Return the nearest matching root's distance. A nearer overlapping
@@ -285,7 +309,7 @@ impl Scope {
                     return Some(depth);
                 }
             }
-            node = view.selector_parent_in(id, context);
+            node = self.parent(view, id, context, self.owner);
             depth += 1;
         }
         None
@@ -349,7 +373,7 @@ impl Scope {
             {
                 result.push((depth, id));
             }
-            node = view.selector_parent_in(id, context);
+            node = self.parent(view, id, context, owner);
             depth += 1;
         }
         result
@@ -531,6 +555,73 @@ mod tests {
         assert_eq!(value(&dom, "a", "margin-left"), "8px");
         assert_eq!(value(&dom, "a", "width"), "150px");
         assert_eq!(value(&dom, "b", "width"), "200px");
+    }
+
+    #[test]
+    fn adopted_scope_anchors_at_the_document_and_never_above_it() {
+        let mut dom = Dom::parse_document(
+            "<!doctype html><html id=h><body id=b><i id=i></i><section class=limit><i id=out></i></section></body></html>",
+        );
+        dom.set_adopted_styles(
+            DOCUMENT,
+            "@scope to (.limit) {
+               z-index:10;
+               :scope {margin-top:7px}
+               html {padding-top:12px}
+               > html {padding-left:14px}
+               > body {padding-left:16px}
+               :scope > html > body {padding-bottom:18px}
+               @scope (body) { :scope > i {padding-top:20px} }
+               i {margin-left:8px}
+             }",
+        );
+        assert_eq!(value(&dom, "h", "padding-top"), "12px");
+        assert_eq!(value(&dom, "h", "padding-left"), "14px");
+        assert_ne!(value(&dom, "b", "padding-left"), "16px");
+        assert_eq!(value(&dom, "b", "padding-bottom"), "18px");
+        assert_eq!(value(&dom, "h", "z-index"), "auto");
+        assert_ne!(value(&dom, "h", "margin-top"), "7px");
+        assert_eq!(value(&dom, "i", "padding-top"), "20px");
+        assert_eq!(value(&dom, "i", "margin-left"), "8px");
+        assert_ne!(value(&dom, "out", "margin-left"), "8px");
+    }
+
+    #[test]
+    fn scope_is_recognized_anywhere_in_a_logical_function() {
+        for selector in [
+            ":is(:scope,.x)",
+            ":is(.x, :scope)",
+            ":where(:is(:scope,.x), .y) > span",
+            ":not(:scope:hover)",
+            ":is(:ScOpE,.a) > .b",
+            r":where(:\73 cope, .s)",
+        ] {
+            assert_eq!(relative(selector), selector);
+        }
+        for selector in [".x", ":is(.x,.y)", r#"[title=":scope"]"#, "> :scope"] {
+            assert_eq!(relative(selector), format!(":where(:scope) {selector}"));
+        }
+    }
+
+    #[test]
+    fn scope_shadow_host_and_children_use_proximity_inside_is() {
+        let mut dom = Dom::parse_document("<!doctype html><main class=host id=h></main>");
+        let host = dom.get_by_id("h").unwrap();
+        let root = dom.attach_shadow(host);
+        let child = dom.create_element("i");
+        dom.set_attribute_ns(child, None, None, "class", "a");
+        dom.append(root, child);
+        dom.set_adopted_styles(
+            root,
+            ":is(:scope, .a, .host){z-index:2}
+             @scope (:host) { :is(:scope,.a) {z-index:1} }",
+        );
+        assert_eq!(value(&dom, "h", "z-index"), "1", "shadow host");
+        assert_eq!(
+            dom.cssom_resolved_value(child, "z-index").as_deref(),
+            Some("1"),
+            "child"
+        );
     }
 
     #[test]

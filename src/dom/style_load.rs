@@ -540,7 +540,7 @@ impl Dom {
             let Ok(url) = url else {
                 continue;
             };
-            if !crate::http::import_supports_holds(&import.condition) {
+            if !import.condition.supports_hold() {
                 continue;
             }
             let url = url.to_string();

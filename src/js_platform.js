@@ -27198,10 +27198,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function singleCssRule(text, nested=false, quirks=false) {
         const chunks = splitCssRules(text), parsed = parseCss(text, quirks);
-        if (chunks.length !== 1 || parsed.length !== 1) throw new DOMException("Expected one valid CSS rule", "SyntaxError");
-        const j = parsed[0];
-        if (j.t === "style" && !cssOp("selector",j.sel,nested ? "nested" : "")) throw new DOMException("Invalid selector", "SyntaxError");
-        return buildRule(j);
+        const j = chunks.length === 1 && parsed.length === 1 ? parsed[0] : null;
+        if (j && (j.t !== "style" || cssOp("selector", j.sel, nested ? "nested" : "")))
+            return buildRule(j);
+        // CSSOM #insert-a-css-rule. A nested rule in a style or
+        // scope context also accepts a nonempty declaration block.
+        if (nested) {
+            const d = cssOp("parse", text, quirks ? "quirks" : "");
+            if (d.length) return buildRule({t:"declarations", d});
+        }
+        throw new DOMException("Expected one valid CSS rule", "SyntaxError");
     }
     function insertCssRule(owner, text, index) {
         const list = materializeCssRules(owner);
@@ -27209,7 +27215,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const nestedSelector=nestedInStyle(owner);
         const rule = singleCssRule(text,relativeRuleSelector(owner),sheetQuirks(owner instanceof CSSRule ? internalsFor(owner).sheet : owner));
         if (nestedSelector && !(rule instanceof CSSStyleRule || rule instanceof CSSConditionRule ||
-            rule instanceof CSSStartingStyleRule || rule instanceof CSSLayerBlockRule || internalsFor(rule).json.t==="scope"))
+            rule instanceof CSSNestedDeclarations || rule instanceof CSSStartingStyleRule || rule instanceof CSSLayerBlockRule || internalsFor(rule).json.t==="scope"))
             throw new DOMException("Rule is not allowed inside a style rule", "HierarchyRequestError");
         const nested = owner instanceof CSSRule;
         if (nested && (rule.type === 3 || rule.type === 10)) throw new DOMException("Rule is not allowed in a group", "HierarchyRequestError");
@@ -27436,28 +27442,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return code === 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) ? "\uFFFD" : String.fromCodePoint(code);
         });
     }
-    // CSS Cascade 5 #at-import: an @import prelude is a <url> or <string>,
-    // then `layer` or `layer(<layer-name>)`, then `supports(...)`, then a
-    // media query list.
-    // The native CSS tokenizer already extracted the decoded URL.
-    function importPreludeParts(href, rest) {
-        let layer = null, supports = null;
-        const named = rest.match(/^layer\(\s*([^)]*?)\s*\)/i);
-        if (named) { layer = named[1]; rest = rest.slice(named[0].length).trim(); }
-        else if (/^layer(?![\w\u0080-\uFFFF(-])/i.test(rest)) { layer = ""; rest = rest.slice(5).trim(); }
-        if (/^supports\(/i.test(rest)) {
-            let depth = 0, quote = null, end = -1;
-            for (let i = 8; i < rest.length; i++) {
-                const c = rest[i];
-                if (quote) { if (c === "\\") i++; else if (c === quote) quote = null; continue; }
-                if (c === '"' || c === "'") quote = c;
-                else if (c === "(") depth++;
-                else if (c === ")" && --depth === 0) { end = i; break; }
-            }
-            if (end > 0) { supports = rest.slice(9, end).trim(); rest = rest.slice(end + 1).trim(); }
-        }
-        return {href, layer, supports, media: rest};
-    }
     // CSSOM #the-cssimportrule-interface. The rule's associated CSS style
     // sheet is the sheet its @import fetched (CSS Cascade 4
     // #fetch-an-import): found by the import's URL, resolved against the
@@ -27466,9 +27450,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     class CSSImportRule extends CSSRule {
         constructor(j) {
             super(j);
-            const parts = importPreludeParts(j.href, j.q), slots = internalsFor(this);
-            slots.href = parts.href; slots.layer = parts.layer; slots.supports = parts.supports;
-            slots.media = mediaList(parts.media, () => cssChanged(this));
+            // CSS Cascade 6 #at-import. The stylesheet loader already
+            // parsed all modifiers, with CSS tokenization and block rules.
+            const slots = internalsFor(this);
+            slots.href = j.href;
+            slots.layer = j.layer;
+            slots.scope = j.scope;
+            slots.supports = j.supports;
+            slots.media = mediaList(j.q, () => cssChanged(this));
         }
         get type() { return 3; }
         get href() { return internalsFor(this).href; }
@@ -27480,15 +27469,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get supportsText() { return internalsFor(this).supports; }
     }
     // CSSOM #serialize-a-css-rule: "@import", the serialized URL, then the
-    // layer, supports() and media conditions as the rule declares them.
+    // layer, scope, supports() and media conditions as the rule declares them.
     // The cascade's (internal) serialization instead splices in the rules of
-    // the imported sheet under those conditions (CSS Cascade 5 #at-import),
+    // the imported sheet under those conditions (CSS Cascade 6 #at-import),
     // so CSSOM edits of an imported sheet reach the cascade.
     cssSerializers.set(CSSImportRule.prototype, function (internal = false) {
         const slots = internalsFor(this), media = slots.media.mediaText;
         if (internal) {
             const sheet = importRuleSheet(this);
             let css = sheet && !internalsFor(sheet).disabled ? sheetText.call(sheet) : "";
+            // As in ImportConditions::wrap, a private NUL distinguishes
+            // non-relative imported selectors from nested @scope rules.
+            if (slots.scope !== null) css = "@scope \0" + slots.scope + " { " + css + " }";
             if (slots.layer !== null) css = "@layer" + (slots.layer ? " " + slots.layer : "") + " { " + css + " }";
             if (slots.supports !== null) css = "@supports (" + slots.supports + ") { " + css + " }";
             if (media) css = "@media " + media + " { " + css + " }";
@@ -27496,6 +27488,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return "@import url(" + cssOp("string", slots.href) + ")" +
             (slots.layer === null ? "" : slots.layer ? " layer(" + slots.layer + ")" : " layer") +
+            (slots.scope === null ? "" : slots.scope ? " scope(" + slots.scope + ")" : " scope") +
             (slots.supports === null ? "" : " supports(" + slots.supports + ")") +
             (media ? " " + media : "") + ";";
     });

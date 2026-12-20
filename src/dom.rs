@@ -19230,10 +19230,10 @@ impl<'a> StyleView<'a> {
         {
             return context.shadow_host;
         }
-        if Some(parent) == context.scope
-            && !self.nodes.is_element(parent)
-            && !self.nodes.is_document(parent)
-        {
+        // A virtual root can be a fragment or the Document which
+        // adopted a stylesheet with an implicit scope. Ordinary Document
+        // queries still use their document element as the :scope anchor.
+        if Some(parent) == context.scope && !self.nodes.is_element(parent) {
             return Some(parent);
         }
         self.selector_parent(id)
@@ -21641,10 +21641,113 @@ pub fn css_url_prefix(text: &str) -> Option<(String, &str)> {
     Some((url, rest))
 }
 
+/// CSS Cascade 6 #at-import. The layer, scope and supports condition
+/// may occur in any order, each at most once, before the media list.
+/// Preserve the distinction between an omitted modifier and an
+/// anonymous layer or implicit scope. Loading and CSSOM use one parse.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ImportConditions {
+    pub(crate) layer: Option<String>,
+    pub(crate) scope: Option<String>,
+    pub(crate) supports: Option<String>,
+    pub(crate) media: String,
+}
+
+impl ImportConditions {
+    fn parse(text: &str) -> Option<Self> {
+        use cssparser::{Parser, Token};
+        fn contents<'i>(p: &mut Parser<'i>) -> Result<&'i str, cssparser::ParseError<()>> {
+            let start = p.position();
+            p.expect_no_error_token()?;
+            Ok(p.slice_from(start)
+                .trim_matches([' ', '\t', '\n', '\r', '\x0c']))
+        }
+        let text = strip_css_comments(text);
+        let mut p = Parser::new(&text);
+        let mut result = Self::default();
+        loop {
+            p.skip_whitespace();
+            let start = p.position();
+            let (name, argument) = match p.next() {
+                Ok(Token::Ident(word)) => (word.clone(), None),
+                Ok(Token::Function(word)) => {
+                    let name = word.clone();
+                    (name, Some(p.parse_nested_block(contents).ok()?))
+                }
+                Err(_) => break,
+                _ => {
+                    result.media = text[start.byte_index()..].trim_end().into();
+                    break;
+                }
+            };
+            let (slot, value) = if name.eq_ignore_ascii_case("layer") {
+                if argument.is_some_and(|layer| !valid_layer_name(layer)) {
+                    return None;
+                }
+                (&mut result.layer, argument.unwrap_or("").to_owned())
+            } else if name.eq_ignore_ascii_case("scope") {
+                let prelude = match argument {
+                    None => String::new(),
+                    // <scope-boundaries> is a required group (Values 4 #mult-req).
+                    Some("") => return None,
+                    Some(s) if valid_scope_prelude(s) => s.to_owned(),
+                    Some(s) => {
+                        // The single <scope-start> form omits its inner parens.
+                        let start = format!("({s})");
+                        if !valid_scope_prelude(&start) {
+                            return None;
+                        }
+                        start
+                    }
+                };
+                (&mut result.scope, prelude)
+            } else if name.eq_ignore_ascii_case("supports") && argument.is_some() {
+                (
+                    &mut result.supports,
+                    argument.filter(|value| !value.is_empty())?.to_owned(),
+                )
+            } else {
+                result.media = text[start.byte_index()..].trim_end().into();
+                break;
+            };
+            if slot.replace(value).is_some() {
+                return None;
+            }
+        }
+        Some(result)
+    }
+
+    pub(crate) fn supports_hold(&self) -> bool {
+        self.supports
+            .as_deref()
+            .is_none_or(import_supports_condition)
+    }
+
+    /// CSS Cascade 6 #at-import and #conditional-import. Keep imported
+    /// selectors non-relative. CSS Syntax 3 #input-preprocessing removes
+    /// NULs from author sheets, so the private marker survives only in
+    /// the internal cascade input, never in exposed CSSOM text.
+    pub(crate) fn wrap(&self, mut css: String) -> String {
+        if let Some(scope) = &self.scope {
+            css = format!("@scope \0{scope}{{{css}}}");
+        }
+        if let Some(layer) = &self.layer {
+            css = format!("@layer {layer}{{{css}}}");
+        }
+        if let Some(query) = &self.supports {
+            css = format!("@supports ({query}){{{css}}}");
+        }
+        if !self.media.is_empty() {
+            css = format!("@media {}{{{css}}}", self.media);
+        }
+        css
+    }
+}
+
 /// CSS Cascade 5 #at-import and CSSOM #dom-cssimportrule-href.
 /// Resolve escapes once using CSS Syntax's token values. Both the
 /// resource loader and the exposed rule use this same URL.
-pub(crate) fn import_prelude(text: &str) -> Option<(String, &str)> {
+pub(crate) fn import_prelude(text: &str) -> Option<(String, ImportConditions)> {
     let mut parser = cssparser::Parser::new(text);
     let url = match parser.try_parse(|p| p.expect_string_cloned()) {
         Ok(value) => value.to_string(),
@@ -21652,7 +21755,7 @@ pub(crate) fn import_prelude(text: &str) -> Option<(String, &str)> {
     };
     parser.skip_whitespace();
     let rest = &text[parser.position().byte_index()..];
-    Some((url, rest.trim_end_matches([' ', '\t', '\n', '\r', '\x0c'])))
+    Some((url, ImportConditions::parse(rest)?))
 }
 
 /// Discover image requests in a computed property, including nested functions and cursor lists.
@@ -29906,8 +30009,13 @@ fn parse_sheet(
                 };
                 // Names are registered globally by the ordinary sheet
                 // parser. Only selector matching acquires a new boundary.
+                let contents = if scope.imported {
+                    Cow::Borrowed(block)
+                } else {
+                    css_scope::sheet_body(block)
+                };
                 parse_sheet(
-                    &css_scope::sheet_body(block),
+                    &contents,
                     order,
                     out,
                     keyframes,
@@ -29918,7 +30026,7 @@ fn parse_sheet(
                     media,
                     layers,
                     layer,
-                    Some(namespaces),
+                    (!scope.imported).then_some(namespaces),
                     Some(&scope),
                 );
                 continue;
@@ -29962,10 +30070,17 @@ fn parse_sheet(
         let selector_text = rest[..brace].trim();
         let (block, after) = take_block(&rest[brace..]);
         rest = after;
-        let relative;
-        let selector_text = if scoping.is_some() {
-            relative = css_scope::relative_list(selector_text);
-            &relative
+        let resolved;
+        let selector_text = if let Some(scope) = scoping {
+            // Cascade 6 #at-import and Nesting 1 #nest-selector. Only
+            // actual @scope groups imply a descendant combinator. A
+            // top-level & in an imported sheet still behaves as :scope.
+            resolved = if scope.imported {
+                replace_nesting_tokens(selector_text, ":scope").0
+            } else {
+                css_scope::relative_list(selector_text)
+            };
+            &resolved
         } else {
             selector_text
         };
@@ -31467,11 +31582,10 @@ fn statement_at_rule_json(name: &str, prelude: &str) -> Option<String> {
         // @charset never appears in cssRules in real browsers — drop it.
         "import" => {
             let (href, conditions) = import_prelude(prelude)?;
-            Some(format!(
-                "{{\"t\":\"import\",\"href\":{},\"q\":{}}}",
-                json_string(&href),
-                json_string(conditions)
-            ))
+            Some(serde_json::json!({
+                "t": "import", "href": href, "q": conditions.media,
+                "layer": conditions.layer, "scope": conditions.scope, "supports": conditions.supports,
+            }).to_string())
         }
         "namespace" => Some(format!(
             "{{\"t\":\"namespace\",\"q\":{}}}",

@@ -9246,7 +9246,7 @@ pub(crate) fn splice_imports<'a>(
             // sheet up.
             let sheet = url
                 .filter(|url| !ancestry.iter().any(|seen| seen == url.as_str()))
-                .filter(|_| import_supports_holds(&import.condition))
+                .filter(|_| import.condition.supports_hold())
                 .and_then(|url| Some((url.to_string(), imported(url.as_str())?)));
             let content = match sheet {
                 Some((url, (text, sheet_base))) => {
@@ -9259,7 +9259,7 @@ pub(crate) fn splice_imports<'a>(
                 }
                 _ => String::new(),
             };
-            out.push_str(&wrap_import_condition(content, &import.condition));
+            out.push_str(&import.condition.wrap(content));
         }
         out.push_str(&css[cursor..]);
         Some(out)
@@ -9529,7 +9529,7 @@ pub(crate) struct CssImport {
     start: usize,
     end: usize,
     pub(crate) url: String,
-    pub(crate) condition: String,
+    pub(crate) condition: crate::dom::ImportConditions,
 }
 
 /// CSS Values 4 #relative-urls: a fetched style sheet's own URL, after
@@ -9770,7 +9770,7 @@ fn import_requests(
         .into_iter()
         .filter_map(|import| {
             let url = base.join(&import.url).ok()?;
-            import_supports_holds(&import.condition).then(|| ImportRequest {
+            import.condition.supports_hold().then(|| ImportRequest {
                 url,
                 encoding,
                 referrer: referrer.clone(),
@@ -9936,91 +9936,6 @@ async fn load_import(
     ))
 }
 
-/// The parts of an `@import` rule's conditions after its URL (CSS Cascade 5
-/// #at-import): `layer` or `layer(<layer-name>)` (`Some("")` for an
-/// anonymous layer), then `supports(...)`, then a media query list.
-pub(crate) fn import_condition_parts(condition: &str) -> (Option<String>, Option<String>, String) {
-    let mut rest = condition.trim();
-    let mut layer = None;
-    if rest
-        .get(..6)
-        .is_some_and(|word| word.eq_ignore_ascii_case("layer("))
-        && let Some(close) = rest.find(')')
-    {
-        layer = Some(rest[6..close].trim().to_string());
-        rest = rest[close + 1..].trim_start();
-    } else if rest
-        .get(..5)
-        .is_some_and(|word| word.eq_ignore_ascii_case("layer"))
-        && rest[5..]
-            .chars()
-            .next()
-            .is_none_or(|c| c.is_whitespace() || c == ';')
-    {
-        layer = Some(String::new());
-        rest = rest[5..].trim_start();
-    }
-    let mut supports = None;
-    if rest
-        .get(..9)
-        .is_some_and(|word| word.eq_ignore_ascii_case("supports("))
-    {
-        let mut depth = 0usize;
-        let mut quote = None;
-        for (index, c) in rest.char_indices().skip(8) {
-            if let Some(q) = quote {
-                if c == q {
-                    quote = None;
-                }
-                continue;
-            }
-            match c {
-                '\'' | '"' => quote = Some(c),
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        supports = Some(rest[9..index].trim().to_string());
-                        rest = rest[index + 1..].trim_start();
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    (layer, supports, rest.trim().to_string())
-}
-
-/// Whether an import's `supports()` condition, if any, is true (CSS Cascade
-/// 5 #conditional-import): a bare declaration is a `<supports-decl>`.
-pub(crate) fn import_supports_holds(condition: &str) -> bool {
-    match import_condition_parts(condition).1 {
-        Some(supports) => crate::dom::import_supports_condition(&supports),
-        None => true,
-    }
-}
-
-/// The rules of an imported sheet under its import's conditions: a cascade
-/// layer, then `@supports`, then `@media` (CSS Cascade 5 #at-import and
-/// #conditional-import: "as if the imported stylesheet were wrapped in
-/// @media and/or @supports blocks").
-fn wrap_import_condition(css: String, condition: &str) -> String {
-    let (layer, supports, media) = import_condition_parts(condition);
-    let mut css = match layer {
-        Some(name) if name.is_empty() => format!("@layer{{{css}}}"),
-        Some(name) => format!("@layer {name}{{{css}}}"),
-        None => css,
-    };
-    if let Some(query) = supports {
-        css = format!("@supports ({query}){{{css}}}");
-    }
-    if !media.is_empty() {
-        css = format!("@media {media}{{{css}}}");
-    }
-    css
-}
-
 /// The valid `@import` rules of a style sheet, in order (CSS Cascade 5
 /// #at-import): an `@import` must precede every other at-rule and style
 /// rule except `@charset` and `@layer` statements, so scanning stops at the
@@ -10062,7 +9977,7 @@ pub(crate) fn stylesheet_imports(css: &str) -> Vec<CssImport> {
                 start,
                 end,
                 url,
-                condition: condition.to_owned(),
+                condition,
             });
         }
     }
@@ -16671,9 +16586,12 @@ mod tests {
                 "file�.css"
             ]
         );
-        assert_eq!(imports[0].condition, "layer(a)");
-        assert_eq!(imports[1].condition, "print");
-        assert_eq!(imports[2].condition, r#"supports((--test: ";"))"#);
+        assert_eq!(imports[0].condition.layer.as_deref(), Some("a"));
+        assert_eq!(imports[1].condition.media, "print");
+        assert_eq!(
+            imports[2].condition.supports.as_deref(),
+            Some(r#"(--test: ";")"#)
+        );
         assert_eq!(
             &css[imports[4].start..imports[4].end],
             r#"@import "file\000000.css""#
@@ -16688,6 +16606,54 @@ mod tests {
     }
 
     #[test]
+    fn css_import_conditions_respect_blocks_order_scope_and_fetch_eligibility() {
+        for condition in [
+            "layer(views) scope(.item) supports(display: grid)",
+            "supports(display: grid) layer(views) scope((.item))",
+            "scope((.item)) s\\75 pports(display: grid) layer(views)",
+            "layer(views) supports(display: grid) scope(.item)",
+            "scope(.item) layer(views) supports(display: grid)",
+            "supports(display: grid) scope(.item) layer(views)",
+        ] {
+            let text = format!("@import 'view.css' {condition} screen, print;");
+            let imports = stylesheet_imports(&text);
+            assert_eq!(imports.len(), 1, "{condition}");
+            let parsed = &imports[0].condition;
+            assert_eq!(parsed.scope.as_deref(), Some("(.item)"));
+            assert_eq!(parsed.layer.as_deref(), Some("views"));
+            assert_eq!(parsed.supports.as_deref(), Some("display: grid"));
+            assert_eq!(parsed.media, "screen, print");
+            assert!(parsed.supports_hold());
+        }
+        let imports = stylesheet_imports(
+            r#"@import 'x' scope((:is(.a, [title=")"])) to (> .limit)) layer supports(display: unknown);
+            @import "x" scope;
+            @import "x" scope(to (.edge)) screen;"#,
+        );
+        assert_eq!(imports.len(), 3);
+        assert_eq!(
+            imports[0].condition.scope.as_deref(),
+            Some(r#"(:is(.a, [title=")"])) to (> .limit)"#)
+        );
+        assert!(!imports[0].condition.supports_hold());
+        assert_eq!(imports[1].condition.scope.as_deref(), Some(""));
+        assert_eq!(imports[2].condition.scope.as_deref(), Some("to (.edge)"));
+        for bad in [
+            "layer layer(x)",
+            "scope()",
+            "scope(.a,)",
+            "scope(.a::after)",
+            "scope scope(.a)",
+            "supports(a:b) supports(c:d)",
+        ] {
+            assert!(
+                stylesheet_imports(&format!("@import 'unused' {bad};")).is_empty(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn css_imports_are_found_in_order_and_urls_use_sheet_base() {
         let imports = stylesheet_imports(
             "/* lead */ @import url('../fonts/fonts.css');\
@@ -16696,7 +16662,7 @@ mod tests {
         assert_eq!(imports.len(), 2);
         assert_eq!(imports[0].url, "../fonts/fonts.css");
         assert_eq!(imports[1].url, "theme.css");
-        assert_eq!(imports[1].condition, "screen and (min-width: 30em)");
+        assert_eq!(imports[1].condition.media, "screen and (min-width: 30em)");
 
         let base = Url::parse("https://example.test/css/components/main.css").unwrap();
         assert_eq!(
