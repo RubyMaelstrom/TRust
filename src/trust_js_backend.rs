@@ -52,6 +52,7 @@ mod indexed_db_host;
 mod largest_contentful_paint;
 #[path = "live_range_host.rs"]
 mod live_range_host;
+mod long_tasks;
 #[path = "media_host.rs"]
 mod media_host;
 #[path = "message_port_host.rs"]
@@ -1659,6 +1660,7 @@ struct HostState {
     navigator_slots: Option<Handle>,
     screen_slots: Option<Handle>,
     performance_slots: Option<Handle>,
+    task_clock: long_tasks::Clock,
     element_slots: Option<Handle>,
     /// Platform-private, same-Agent WeakMaps created by the first bootstrap and shared by every
     /// later Realm (see `host_platform_slots`). `controls` maps each Window or worker global to its
@@ -2002,6 +2004,7 @@ impl HostState {
             navigator_slots: None,
             screen_slots: None,
             performance_slots: None,
+            task_clock: Default::default(),
             element_slots: None,
             platform_controls: None,
             platform_nodes: None,
@@ -2729,6 +2732,7 @@ impl RetainedMemory for HostState {
             navigator_slots: _,
             screen_slots: _,
             performance_slots: _,
+            task_clock: _,
             element_slots: _,
             platform_controls: _,
             platform_nodes: _,
@@ -3907,6 +3911,7 @@ fn dispatch_timer_task_to<'s>(ctx: &mut Ctx<'s>, deadline: f64) -> Result<bool, 
     let script_caller = ctx
         .member_get(&selected, "__trustCallbackSource")
         .map_err(EvalError::Throw)?;
+    long_tasks::callback(ctx, &handler);
     let (callback_error, callback_failed, callback_interrupted) =
         match ctx.call_callback_interruptible(&handler, callback_this, &args, &script_caller) {
             Ok(_) => (Value::Undefined, false, None),
@@ -5961,6 +5966,8 @@ mod desktop {
 
     /// Run a host task with the traversable it belongs to selected.
     fn dispatch_page_host_task(page: &mut TrustJsPage, task: TrustJsHostTask) {
+        // Each dispatch in a host batch has its own checkpoint.
+        long_tasks::begin(&mut page.engine);
         // HTML #event-loop-processing-model. A parser script (or an
         // earlier task in the same host batch) can open another Window
         // and start work there. Its initial Document is already active,
@@ -6457,6 +6464,7 @@ mod desktop {
                 }
             }
 
+            long_tasks::begin(&mut page.engine);
             // The traversable whose task ran, whose frontend went away, and
             // whether the others need their turns finished.
             let mut handled = None;
@@ -9213,6 +9221,7 @@ mod desktop {
             sync_top_layer_removals(page);
             let _ = page.engine.run_microtasks_interruptible();
         }
+        long_tasks::finish(&mut page.engine);
         if completed {
             update_page_icon(page);
         }
@@ -18855,6 +18864,35 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn long_task_timing_includes_the_microtask_checkpoint_after_a_short_timer() {
+            let html = r#"<!doctype html><output></output><script>
+                onload=()=>setTimeout(()=>{
+                    const at=performance.now();
+                    let finished=false;
+                    new PerformanceObserver((list,observer)=>{
+                        for (const item of list.getEntries()) {
+                            if (item.startTime+item.duration<at || item.duration<55) continue;
+                            observer.disconnect();
+                            document.querySelector('output').textContent='done'+' '+
+                                [item.name,item.attribution[0].containerType,finished,
+                                  Number.isInteger(item.duration)].join();
+                            break;
+                        }
+                    }).observe({type:'longtask'});
+                    Promise.resolve().then(()=>{
+                        const until=performance.now()+64;
+                        while(performance.now()<until){}
+                        finished=true;
+                    });
+                },0);
+            </script>"#;
+            assert_eq!(
+                page_result(html, PageEnv::bare("https://example.test")).await,
+                "self,window,true,true"
+            );
+        }
+
+        #[tokio::test]
         async fn responsive_selection_reuses_only_available_images_with_matching_request_modes() {
             let server = crate::http::referer_server::Server::start(|_| {
                 (
@@ -25357,6 +25395,7 @@ fn host_invoke_callback<'s>(
     for index in 0..length as usize {
         arguments.push(ctx.member_get(&list, &index.to_string())?);
     }
+    long_tasks::callback(ctx, &callback);
     ctx.with_callback_script_caller(&source, |ctx| {
         ctx.invoke_callback_entry(callback, this, &arguments)
     })
@@ -30470,6 +30509,7 @@ fn host_release_job_context<'s>(
 }
 
 fn host_enter_job_context<'s>(ctx: &mut Ctx<'s>, context: u64) {
+    long_tasks::note(ctx, context);
     let _ = host_call_trust(ctx, "bindWindowSettings", &[Value::Num(context as f64)]);
 }
 
@@ -31831,6 +31871,7 @@ fn host_eval_inline_classic<'s>(
     source: String,
     parser: bool,
 ) {
+    long_tasks::script(ctx);
     let _ = host_call_trust(ctx, "bindFrameForNode", &[Value::Num(node_id as f64)]);
     let trust = host_trust(ctx).ok();
     let old_current = trust
@@ -33552,6 +33593,7 @@ fn run_classic_source<'s>(
     source: &str,
     url: &str,
 ) -> Result<Value<'s>, Value<'s>> {
+    long_tasks::script(ctx);
     let origin = trust_js::SourceOrigin::new(url);
     let previous = ctx.replace_import_base(url.to_owned());
     let result = ctx.eval_classic_script_interruptible_with_origin(source, Some(&origin));
@@ -35415,6 +35457,7 @@ fn run_injected_classic_task(
             let options = module_policy::Options::element(cx, node_id, true);
             module_policy::Active::enter(cx.op_state(), context, options, HashMap::new())
         });
+        long_tasks::script(cx);
         let evaluated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             cx.eval_value_interruptible_with_origin(source, Some(&origin))
         }));
@@ -35539,6 +35582,7 @@ fn run_injected_module_task(
     let evaluated = resource_script_execution(engine, true, |engine| {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             engine.scope(|ctx| {
+                long_tasks::script(ctx);
                 match ctx.eval_module_script_interruptible(source, name, response_url) {
                     Ok(promise) => observe_module_rejection(ctx, promise, url),
                     Err(EvalError::Interrupted(reason)) => return Err(reason),
@@ -92002,6 +92046,114 @@ mod tests {
                     .contains("PerformanceObserver callback threw")
             );
         }
+    }
+
+    #[test]
+    fn long_task_timing_threshold_attribution_and_bounded_buffer() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = platform_engine_with_body();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            assert_eq!(
+                string_value(
+                    &mut engine,
+                    r#"(() => {
+                const check=(ok,label)=>{if(!ok)throw Error(label)};
+                check(PerformanceObserver.supportedEntryTypes.includes('longtask'),'types');
+                const start=performance.timeOrigin+10;
+                let entries, dropped;
+                const observer=new PerformanceObserver((list,self,opts)=>{
+                    dropped=opts.droppedEntriesCount;
+                    entries=list.getEntriesByType('longtask');
+                });
+                observer.observe({type:'longtask'});
+                __trust.reportLongTask(start,start+49.95,0);
+                check(observer.takeRecords().length===0,'threshold');
+                __trust.reportLongTask(start,start+50,0);
+                __trust.reportLongTask(start,start+100.9,-1);
+                for(let i=0;i<201;i++)__trust.reportLongTask(start,start+60,0);
+                check(!entries,'synchronous');
+                __trust.runPerformanceTask();
+                check(entries.length===203 && dropped===3,'live');
+                const e=entries[0], a=e.attribution[0];
+                check(e instanceof PerformanceLongTaskTiming && e instanceof PerformanceEntry &&
+                      e.name==='self' && e.entryType==='longtask' && e.duration===50 && Math.abs(e.startTime-10)<.11,'entry');
+                check(Object.isFrozen(e.attribution) && e.attribution.length===1 && e.attribution===e.attribution,'frozen');
+                check(a instanceof TaskAttributionTiming && a instanceof PerformanceEntry && a.name==='unknown' &&
+                    a.entryType==='taskattribution' && a.startTime===0 && a.duration===0 &&
+                    a.containerType==='window' && a.containerName+a.containerId+a.containerSrc==='','attribution');
+                check(entries[1].name==='multiple-contexts' && entries[1].duration===100,'multiple');
+                const id=performance.mark('current').navigationId;
+                check(e.toJSON().attribution===e.attribution && a.toJSON().navigationId===id && e.navigationId===id,'json');
+                check(!performance.getEntries().includes(e) && performance.getEntriesByType('longtask').length===0,'hidden');
+                const old=new PerformanceObserver(()=>{});
+                old.observe({type:'longtask',buffered:true});
+                const saved=old.takeRecords();
+                check(saved.length===200 && saved[0]===e,'buffered');
+                old.disconnect();observer.disconnect();
+                let count=0;
+                for(const f of [()=>new TaskAttributionTiming(),()=>new PerformanceLongTaskTiming(),
+                    ()=>TaskAttributionTiming.prototype.toJSON.call(e),
+                    ()=>Object.getOwnPropertyDescriptor(PerformanceLongTaskTiming.prototype,'duration').get.call(a)]){
+                    try{f();}catch(error){if(error instanceof TypeError)count++;}
+                }
+                check(count===4,'brand');
+                return 'long-ok';
+            })()"#
+                ),
+                "long-ok",
+                "{tier:?}"
+            );
+        }
+        let mut worker = worker_platform_engine();
+        assert_eq!(
+            string_value(
+                &mut worker,
+                "[typeof PerformanceLongTaskTiming,typeof TaskAttributionTiming,PerformanceObserver.supportedEntryTypes.includes('longtask')].join()"
+            ),
+            "undefined,undefined,false"
+        );
+    }
+
+    #[test]
+    fn long_task_timing_uses_live_window_ancestry_and_retirement() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            const frame=document.createElement('iframe');frame.name='story';frame.id='article';
+            document.body.append(frame);__trust.hydrateFrames();
+            const child=frame.contentWindow;
+            const observer=new PerformanceObserver(()=>{});
+            const other=new child.PerformanceObserver(()=>{});
+            observer.observe({type:'longtask'});other.observe({type:'longtask'});
+        "#,
+            "timing frame",
+        )
+        .unwrap();
+        let state = engine.host_mut::<HostState>().unwrap();
+        let id = state.dom.borrow().get_by_id("article").unwrap();
+        let context = state.frame_contexts[&id];
+        assert_eq!(
+            string_value(
+                &mut engine,
+                &format!(
+                    r#"
+            const begin=performance.timeOrigin+100;
+            __trust.reportLongTask(begin,begin+72,{context});
+            __trust.reportLongTask(begin,begin+72,0);
+            const [p,q]=observer.takeRecords(), [r,s]=other.takeRecords();
+            const owner=p.attribution[0];
+            frame.remove();
+            __trust.reportLongTask(begin,begin+72,{context});
+            [p.name,owner.containerType,owner.containerId,owner.containerName,r.name,s.name,
+                s.attribution[0].containerType,r instanceof child.PerformanceLongTaskTiming,
+                observer.takeRecords().length].join();
+        "#
+                )
+            ),
+            "same-origin-descendant,iframe,article,story,self,same-origin-ancestor,window,true,0"
+        );
     }
 
     #[test]

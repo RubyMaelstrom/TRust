@@ -2328,6 +2328,72 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (child.hasLifecycleListeners()) return true;
         return false;
     };
+    // Long Tasks #report-long-tasks and #what-is-exposed. Use the active
+    // Window tree of this top-level browsing context. The settings origin,
+    // independent of document.domain, governs access to container data.
+    trust.collectTaskWindows = function (records, parent) {
+        if (documentUnloaded || internalsFor(g.document).destroyed || navigableRecord.closed) return;
+        const record = {__proto__:null,control:trust,origin:messageWindowState.originKey,
+            context:storageContextId,frame:realmRootFrame,parent};
+        listAppend(records,record);
+        const children = renderingChildren();
+        for (let i=0;i<children.length;i++) children[i].collectTaskWindows(records,record);
+    };
+    function taskAncestor(node, descendant) {
+        for (let current=descendant.parent;current;current=current.parent)
+            if (current===node) return true;
+        return false;
+    }
+    trust.reportLongTask = function (start, end, context) {
+        if (end-start<50) return;
+        const records = [];
+        topTrust().collectTaskWindows(records,null);
+        let source = null;
+        for (let i=0;i<records.length;i++) if (records[i].context===context) {
+            source=records[i];
+            break;
+        }
+        // A detached culprit no longer has a top-level browsing context.
+        if (!source && context>=0) return;
+        for (let i=0;i<records.length;i++) {
+            const target=records[i];
+            let name='multiple-contexts', visible=source;
+            if (source===target) name='self';
+            else if (source) {
+                const same=source.origin===target.origin;
+                if (taskAncestor(source,target)) {
+                    name=same ? 'same-origin-ancestor' : 'cross-origin-ancestor';
+                    if (!same) visible=null;
+                } else if (taskAncestor(target,source)) {
+                    name=same ? 'same-origin-descendant' : 'cross-origin-descendant';
+                    if (!same) {
+                        // Disclose only the first foreign container under a
+                        // same-origin ancestor, never a deeper foreign URL.
+                        for (let p=source;p && p!==target;p=p.parent)
+                            if (p.parent.origin===target.origin && p.origin!==target.origin) visible=p;
+                    }
+                } else {
+                    name=same ? 'same-origin' : 'cross-origin-unreachable';
+                    if (!same) visible=null;
+                }
+            }
+            let type='window', id='', label='', src='';
+            // The container belongs to the *parent* document. Even a
+            // self-observed task cannot disclose attributes of a foreign
+            // parent. Do not consult author accessors on the frame.
+            if (visible && visible.parent && visible.parent.origin===target.origin && visible.frame) {
+                const tag=htmlElementName(visible.frame);
+                if (tag==='iframe' || tag==='embed' || tag==='object') {
+                    const node=nodeIds.get(visible.frame);
+                    type=tag;
+                    id=contentAttribute(node,'id') || '';
+                    if (tag!=='embed') label=contentAttribute(node,'name') || '';
+                    src=contentAttribute(node,tag==='object' ? 'data' : 'src') || '';
+                }
+            }
+            target.control.recordLongTask(start,end,name,type,id,label,src);
+        }
+    };
     // HTML #unload-a-document-and-its-descendants: the child navigables'
     // Documents first, then this Realm's. TRust keeps no Document alive in
     // session history (no back/forward cache), so none stays salvageable.
@@ -64371,7 +64437,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!state || (state.kind !== 'mark' && state.kind !== 'measure' &&
             state.kind !== 'resource' && state.kind !== 'navigation' &&
             state.kind !== 'visibility-state' && state.kind !== 'paint' && state.kind !== 'element' &&
-            state.kind !== 'largest-contentful-paint'))
+            state.kind !== 'largest-contentful-paint' && state.kind !== 'longtask' && state.kind !== 'taskattribution'))
             throw new TypeErrorCtor('Illegal PerformanceEntry invocation');
         return state;
     }
@@ -64439,7 +64505,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const entry = entries[i], state = requireEntry(entry);
             // Performance Timeline #filter-buffer-map-by-name-and-type:
             // These registry entries are available only through observers.
-            if (fromTimeline && (state.kind === 'largest-contentful-paint' || state.kind === 'element')) continue;
+            if (fromTimeline && (state.kind === 'largest-contentful-paint' || state.kind === 'element' ||
+                state.kind === 'longtask')) continue;
             if ((name === null || state.name === name) && (type === null || state.kind === type)) append(out,entry);
         }
         apply(sort,out,[(a,b) => read(a).startTime - read(b).startTime]);
@@ -64554,6 +64621,36 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Largest Contentful Paint #sec-largest-contentful-paint-interface,
     // f79fc4c8; Paint Timing #sec-PaintTimingMixin, 053f575b. These entry
     // objects have no public constructor and immutable native paint records.
+    class PerformanceLongTaskTiming extends PerformanceEntry {
+        constructor() { throw new TypeErrorCtor('Illegal constructor'); }
+        get startTime() { return requireKind(this,'longtask').startTime; }
+        get duration() { return requireKind(this,'longtask').duration; }
+        get name() { return requireKind(this,'longtask').name; }
+        get entryType() { return requireKind(this,'longtask').kind; }
+        get attribution() { return requireKind(this,'longtask').attribution; }
+        toJSON() {
+            const s = requireKind(this,'longtask');
+            return {name:s.name,entryType:s.kind,startTime:s.startTime,duration:s.duration,
+                navigationId:s.navigationId,attribution:s.attribution};
+        }
+    }
+    class TaskAttributionTiming extends PerformanceEntry {
+        constructor() { throw new TypeErrorCtor('Illegal constructor'); }
+        get startTime() { return requireKind(this,'taskattribution').startTime; }
+        get duration() { return requireKind(this,'taskattribution').duration; }
+        get name() { return requireKind(this,'taskattribution').name; }
+        get entryType() { return requireKind(this,'taskattribution').kind; }
+        get containerType() { return requireKind(this,'taskattribution').containerType; }
+        get containerName() { return requireKind(this,'taskattribution').containerName; }
+        get containerId() { return requireKind(this,'taskattribution').containerId; }
+        get containerSrc() { return requireKind(this,'taskattribution').containerSrc; }
+        toJSON() {
+            const s = requireKind(this,'taskattribution');
+            return {name:s.name,entryType:s.kind,startTime:s.startTime,duration:s.duration,
+                navigationId:s.navigationId,containerType:s.containerType,containerSrc:s.containerSrc,
+                containerId:s.containerId,containerName:s.containerName};
+        }
+    }
     // Element Timing #sec-PerformanceElementTiming and Paint Timing
     // #sec-PaintTimingMixin. [Default] toJSON (Web IDL #es-default-tojson)
     // skips Element, which is not a JSON type, on both paint interfaces.
@@ -64781,9 +64878,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Navigation Timing is Window-only; the supported list and observe()
     // filtering must agree in every global, including workers.
     const supportedTypes = freeze(worker ? ['mark','measure','resource']
-        : ['element','largest-contentful-paint','mark','measure','navigation','paint','resource','visibility-state']);
+        : ['element','largest-contentful-paint','longtask','mark','measure','navigation','paint','resource','visibility-state']);
     const supported = type => type === 'mark' || type === 'measure' || type === 'resource' ||
-        (!worker && (type === 'element' || type === 'navigation' || type === 'paint' || type === 'visibility-state' ||
+        (!worker && (type === 'element' || type === 'longtask' || type === 'navigation' || type === 'paint' || type === 'visibility-state' ||
             type === 'largest-contentful-paint'));
     function observerOptions(value) {
         const input = dictionary(value);
@@ -64890,6 +64987,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const list = create(PerformanceObserverEntryList.prototype); write(list,{kind:'entry-list',entries});
             const dropped = (state.types.resource ? owner.resourceDropped : 0) +
                 (state.types.element ? owner.elementDropped : 0) +
+                (state.types.longtask ? owner.longTaskDropped : 0) +
                 (state.types['largest-contentful-paint'] ? owner.lcpDropped || 0 : 0);
             const options = state.requiresDropped ? {droppedEntriesCount:dropped} : {};
             state.requiresDropped = false;
@@ -64934,6 +65032,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 write(entry,{kind:'paint',name,startTime,duration:0,navigationId:owner.navigationId});
                 queueEntry(owner,entry);
             }
+        };
+        installInterface(PerformanceLongTaskTiming,'PerformanceLongTaskTiming');
+        installInterface(TaskAttributionTiming,'TaskAttributionTiming');
+        owner.longTaskCount = owner.longTaskDropped = 0;
+        // High Resolution Time #dfn-coarsen-time and Long Tasks
+        // #report-long-tasks. Subtract in integer ticks to avoid rounding
+        // away the last millisecond of a task on a timestamp boundary.
+        host.recordLongTask = function (start,end,name,containerType,containerId,containerName,containerSrc) {
+            const first = floor(start * 10), last = floor(end * 10);
+            const startTime = first / 10 - owner.timeOrigin, duration = floor((last-first)/10);
+            const navigationId = owner.navigationId;
+            const item = create(TaskAttributionTiming.prototype);
+            write(item,{kind:'taskattribution',name:'unknown',duration:0,startTime:0,navigationId,
+                containerType,containerId,containerName,containerSrc});
+            const entry = create(PerformanceLongTaskTiming.prototype);
+            write(entry,{kind:'longtask',name,startTime,duration,navigationId,attribution:freeze([item])});
+            notifyEntry(owner,entry);
+            if (owner.longTaskCount < 200) { append(owner.entries,entry); owner.longTaskCount++; }
+            else owner.longTaskDropped++;
         };
         installInterface(PerformanceElementTiming,'PerformanceElementTiming');
         owner.elementCount = owner.elementDropped = 0;
@@ -65135,11 +65252,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             owner.lcp = {document:null,stopped:false,seen:new SetCtor(),size:0,width:0,height:0,count:0};
             owner.lcpDropped = 0;
             owner.elementCount = owner.elementDropped = 0;
+            owner.longTaskCount = owner.longTaskDropped = 0;
             owner.paints = 0;
             const remaining = [];
             for (let i=0;i<owner.entries.length;i++)
                 if (read(owner.entries[i]).kind !== 'largest-contentful-paint' &&
-                    read(owner.entries[i]).kind !== 'element' && read(owner.entries[i]).kind !== 'paint')
+                    read(owner.entries[i]).kind !== 'element' && read(owner.entries[i]).kind !== 'longtask' &&
+                    read(owner.entries[i]).kind !== 'paint')
                     append(remaining,owner.entries[i]);
             owner.entries = remaining;
         }
