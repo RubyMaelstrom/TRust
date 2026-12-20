@@ -158,6 +158,7 @@ struct Readiness {
 }
 
 struct Shared {
+    capture_audio: Arc<std::sync::OnceLock<super::audio::stream::Feed>>,
     // HTML #seeking aborts the previous algorithm immediately. The
     // consumer may have reports in its own task queue when this happens.
     requested: AtomicU64,
@@ -233,6 +234,7 @@ impl Player {
         };
         let generation = Arc::new(AtomicU64::new(0));
         let shared = Arc::new(Shared {
+            capture_audio: Arc::default(),
             requested: AtomicU64::new(0),
             generation: generation.clone(),
             commands: Mutex::new(VecDeque::new()),
@@ -380,6 +382,15 @@ impl Player {
             .duration
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The source tap follows the pitch/rate processor and precedes
+    /// local volume and mute. Create it only on captureStream().
+    pub(crate) fn capture_audio(&self, opaque: Arc<AtomicBool>) -> super::audio::stream::Feed {
+        self.shared
+            .capture_audio
+            .get_or_init(|| super::audio::stream::Feed::new(opaque))
+            .clone()
     }
 
     pub fn surface(&self) -> Arc<VideoSurface> {
@@ -1354,7 +1365,8 @@ impl Control {
                     rate: block.rate,
                     channels: block.channels.clamp(1, 8),
                 };
-                let sink = AudioSink::new(format, shared.wake.clone());
+                let sink =
+                    AudioSink::new(format, shared.wake.clone(), shared.capture_audio.clone());
                 sink.set_volume(volume.0, volume.1);
                 sink.set_rate(rate.0, rate.1);
                 let output = match &options.audio {

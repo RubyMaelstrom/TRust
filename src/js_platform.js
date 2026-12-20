@@ -13602,6 +13602,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const muted = __media_control(nodeIds.get(element), -1, "rateMuted", value);
         if (state.rateMuted === muted) return;
         state.rateMuted = muted;
+        if (state.capturers) trust.mediaStreams.update(state);
         publishMediaSelectors(state);
         sendVolume(element, state);
         updateControls(element, state);
@@ -13615,6 +13616,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             (state.mutedState === "default" && contentAttribute(nodeIds.get(element), "muted") !== null);
     }
     function sendVolume(element, state) {
+        if (state.stream) trust.mediaStreams.sync(state.stream);
         mediaControl(element, state, "volume", state.volume, mediaMuted(element, state));
         noteMediaAudible(element, state);
     }
@@ -13622,7 +13624,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // it plays (not paused or ended) unmuted at a non-zero volume, and its
     // resource has an audio track or has not yet said which tracks it has.
     function noteMediaAudible(element, state) {
-        const audible = state.player >= 0 && !state.paused && !state.ended && state.error === null
+        const audible = (state.player>=0 || state.stream!==null) && !state.paused && !state.ended && state.error === null
             && !mediaMuted(element, state) && state.volume > 0
             && (state.readyState < HAVE_METADATA || state.mediaTracks.some(track => track.kind === "audio"));
         topTrust().noteAudible(element, audible);
@@ -17741,6 +17743,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             delay: {mode: "max"}, "stereo-panner": {mode: "clamped-max"}, splitter: {mode: "explicit"},
             merger: {mode: "explicit"}, shaper: {mode: "max"}, analyser: {mode: "max"},
             convolver: {mode: "clamped-max"}, listener: {mode: "explicit", inputs: 0, outputs: 0},
+            "stream-source": {mode:"max",inputs:0}, "stream-track": {mode:"max",inputs:0},
+            "stream-destination": {mode:"explicit",outputs:0},
             "media-element": {mode: "max", inputs: 0}, worklet: {mode: "max"},
         };
         // Nodes whose channel count may not exceed two (#AudioNode-attributes
@@ -18559,6 +18563,43 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             get normalize() { return nodeRecord(this, "convolver").normalize; }
             set normalize(value) { nodeRecord(this, "convolver").normalize = !!value; }
         }
+        // Web Audio §§MediaStreamAudioDestinationNode, MediaStreamAudioSourceNode,
+        // MediaStreamTrackAudioSourceNode. Source selection is made only once.
+        class MediaStreamAudioDestinationNode extends AudioNode {
+            constructor(context,options=undefined) {
+                const owner=record(context);
+                const converted=nodeOptions(dictionary(options,"AudioNodeOptions"));
+                const out=trust.mediaStreams.destination();
+                super(token,context,"stream-destination",2,[],[out.id]);
+                const state=nodeRecord(this);
+                state.stream=out.object;
+                out.src.owner=this;
+                out.src.details=()=>({sampleRate:owner.rate,channelCount:state.channelCount});
+                applyNodeOptions(this,converted);
+            }
+            get stream() { return nodeRecord(this,"stream-destination").stream; }
+        }
+        class MediaStreamAudioSourceNode extends AudioNode {
+            constructor(context,options) {
+                record(context);
+                const stream=member(dictionary(options,"MediaStreamAudioSourceOptions"),"mediaStream");
+                const input=trust.mediaStreams.audioInput(stream,false);
+                super(token,context,"stream-source",2,[],[input.audio]);
+                const state=nodeRecord(this);
+                state.inputTrack=input.object;
+                state.mediaStream=stream;
+            }
+            get mediaStream() { return nodeRecord(this,"stream-source").mediaStream; }
+        }
+        class MediaStreamTrackAudioSourceNode extends AudioNode {
+            constructor(context,options) {
+                record(context);
+                const track=member(dictionary(options,"MediaStreamTrackAudioSourceOptions"),"mediaStreamTrack");
+                const input=trust.mediaStreams.audioInput(track,true);
+                super(token,context,"stream-track",2,[],[input.audio]);
+                nodeRecord(this).inputTrack=input.object;
+            }
+        }
         // MediaElementAudioSourceNode (#MediaElementAudioSourceNode): the
         // element's player renders into the graph instead of its output
         // (`MediaHost::tap`). An element has at most one such node, which it
@@ -18959,6 +19000,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 state.destination = new AudioDestinationNode(token, this, min(2, device[1]), device[1]);
                 if (allowedToStart()) startRendering(state);
             }
+            createMediaStreamDestination() {
+                record(this);
+                return new MediaStreamAudioDestinationNode(this);
+            }
+            createMediaStreamSource(mediaStream) {
+                record(this);
+                return new MediaStreamAudioSourceNode(this,{mediaStream});
+            }
+            createMediaStreamTrackSource(mediaStreamTrack) {
+                record(this);
+                return new MediaStreamTrackAudioSourceNode(this,{mediaStreamTrack});
+            }
             createMediaElementSource(mediaElement) {
                 record(this);
                 if (arguments.length < 1) throw new TypeError("createMediaElementSource requires a media element");
@@ -19333,6 +19386,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             AudioBufferSourceNode, AudioParam, AudioBuffer, PeriodicWave, OfflineAudioCompletionEvent,
             ConstantSourceNode, BiquadFilterNode, IIRFilterNode, DelayNode, StereoPannerNode, ChannelSplitterNode,
             ChannelMergerNode, WaveShaperNode, AnalyserNode, ConvolverNode, AudioListener,
+            MediaStreamAudioDestinationNode, MediaStreamAudioSourceNode, MediaStreamTrackAudioSourceNode,
             MediaElementAudioSourceNode, AudioProcessingEvent, Worklet, AudioWorklet, AudioWorkletNode,
             AudioParamMap]) {
             for (const name of Object.getOwnPropertyNames(ctor.prototype)) {
@@ -19351,6 +19405,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             [OfflineAudioContext, 1], [OfflineAudioCompletionEvent, 2], [ConstantSourceNode, 1],
             [BiquadFilterNode, 1], [IIRFilterNode, 2], [DelayNode, 1], [StereoPannerNode, 1],
             [ChannelSplitterNode, 1], [ChannelMergerNode, 1], [WaveShaperNode, 1], [AnalyserNode, 1],
+            [MediaStreamAudioDestinationNode,1], [MediaStreamAudioSourceNode,2], [MediaStreamTrackAudioSourceNode,2],
             [ConvolverNode, 1], [AudioListener, 0], [MediaElementAudioSourceNode, 2],
             [AudioProcessingEvent, 2], [Worklet, 0], [AudioWorklet, 0], [AudioWorkletNode, 2],
             [AudioParamMap, 0]])
@@ -51380,6 +51435,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         },
         requireCanvas(canvas) { requireElementKind(canvas,"HTMLCanvasElement"); },
         active(element) { return documentFullyActive(nodeDocumentOf(element)); },
+        volume(element,state) { return mediaMuted(element,state)?0:state.volume; },
         video(element) { return htmlElementName(element)==="video"; },
         autoplay(element) { return contentAttribute(nodeIds.get(element),"autoplay")!==null; },
         end:mediaReachedEnd,mediaTask:queueMediaTask,fire:queueFire,ready:setReadyState,addTracks:addMediaTracks,

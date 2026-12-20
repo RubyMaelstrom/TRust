@@ -54,6 +54,7 @@ function installMediaStreams(g, api) {
         visit(s.consumers,consumer=>consumer.changed());
     }
     function changed(t) {
+        if (t.kind==="audio") gateAudio(t);
         visit(t.owners,notify);
     }
     function membership(s,object,add,signal) {
@@ -445,7 +446,8 @@ function installMediaStreams(g, api) {
         if (src.ended) return;
         let muted=state.paused || state.ended || state.seeking || state.error!==null ||
             state.readyState<2 || (src.kind==="audio" && state.rateMuted) ||
-            !control(src.node,state.player,"captureClean");
+            (src.entry.streamTrack ? !src.entry.streamTrack.enabled || src.entry.streamTrack.muted ||
+                src.entry.streamTrack.ended : !control(src.node,state.player,"captureClean"));
         if (!muted && src.kind==="video") {
             visit(src.tracks,t=>{
                 if (!sample(t,true) || !t.version) muted=true;
@@ -469,6 +471,9 @@ function installMediaStreams(g, api) {
                 if (!src.muted) sample(t,true);
             };
             src.stopped=stopVideo;
+        } else {
+            src.started=startAudio;
+            src.settings=()=>audioSettings(src);
         }
         watch(sources,src);
         const object=createTrack(src);
@@ -545,6 +550,76 @@ function installMediaStreams(g, api) {
         return object;
     }}.captureStream);
 
+    // Web Audio §§MediaStreamAudioSourceNode, MediaStreamTrackAudioSourceNode,
+    // MediaStreamAudioDestinationNode. A clone has its own mute/enable gate
+    // and shares the producer, never another consumer's read position.
+    function startAudio(t,original) {
+        const src=t.source, shared=original || src.entry?.streamTrack;
+        t.audio=control(src.node,shared ? shared.audio : src.state?.player || 0,
+            "captureAudioOpen",t,shared?1:src.owner?2:0);
+        gateAudio(t);
+    }
+    function gateAudio(t) {
+        if (t.audio) control(t.source.node,t.audio,"captureAudioState",
+            t.enabled && !t.muted && !t.ended,t.ended);
+    }
+    function audioSettings(src) {
+        let settings;
+        visit(src.tracks,t=>{
+            if (!settings) {
+                const f=control(src.node,t.audio,"captureAudioSettings");
+                if (f) settings={sampleRate:f[0],channelCount:f[1]};
+            }
+        });
+        return settings || {};
+    }
+    function destination() {
+        const src=source("audio","",false);
+        src.owner=true;
+        src.started=startAudio;
+        src.settings=()=>src.details ? src.details() : audioSettings(src);
+        watch(sources,src);
+        const object=new MediaStream(), t=createTrack(src);
+        membership(stream(object),t,true,false);
+        return {__proto__:null,object,src,id:track(t).audio};
+    }
+    function audioInput(object,single) {
+        let chosen;
+        if (single) {
+            const t=track(object);
+            if (t.kind==="audio") chosen=t;
+        } else {
+            const s=stream(object);
+            // Generated identifiers are ASCII. Compare by code unit and
+            // pin that track for the node's entire lifetime.
+            for (let i=0; i<s.members.length; ++i) {
+                const t=s.members[i].t;
+                if (t.kind==="audio" && (!chosen || t.id<chosen.id)) chosen=t;
+            }
+        }
+        if (!chosen) throw new DOMException("No audio track","InvalidStateError");
+        return chosen;
+    }
+    function output(c,playing) {
+        const {element,state}=c;
+        let ids="";
+        if (playing) {
+            const entries=state.mediaTracks;
+            for (let i=0; i<entries.length; ++i) {
+                const e=entries[i], t=e.streamTrack;
+                if (e.kind==="audio" && e.record.enabled && !t.ended && t.audio) {
+                    if (ids) ids+=",";
+                    ids+=t.audio;
+                }
+            }
+        }
+        const gain=api.volume(element,state);
+        if (c.audioIds===ids && c.gain===gain) return;
+        c.audioIds=ids;
+        c.gain=gain;
+        control(nodeIds.get(element),0,"captureOutput",ids,gain);
+    }
+
     // Media Capture and Streams §MediaStreams in Media Elements.
     // No buffering or seeking. Keep the latest live sample and a linear
     // timeline that advances only during playout. The 250 ms timeupdate
@@ -558,6 +633,7 @@ function installMediaStreams(g, api) {
     function sync(c) {
         const {element,state}=c;
         const playing=!state.paused && !state.ended && !state.error && state.readyState>=3 && api.active(element);
+        output(c,playing);
         if (!playing) {
             position(c);
             c.start=null;
@@ -710,6 +786,6 @@ function installMediaStreams(g, api) {
             else apply(preload.set,this,[value]);
         }});
     return {__proto__:null,assigned,isStream:object=>!!streams.get(object),attach,detach,
-        position,sync,update,retire,paint,canvasChanged,listeners,retired,show,
+        position,sync,update,retire,paint,canvasChanged,listeners,retired,show,audioInput,destination,
         get hasCanvas() { return apply(mapSize,canvases,[])!==0; }};
 }

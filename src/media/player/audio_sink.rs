@@ -73,6 +73,7 @@ struct Queue {
 }
 
 pub(crate) struct AudioSink {
+    capture: Arc<std::sync::OnceLock<crate::media::audio::stream::Feed>>,
     format: Format,
     queue: Mutex<Queue>,
     checkpoints: Mutex<VecDeque<Checkpoint>>,
@@ -88,9 +89,14 @@ pub(crate) struct AudioSink {
 }
 
 impl AudioSink {
-    pub(crate) fn new(format: Format, need_data: Arc<(Mutex<bool>, Condvar)>) -> Arc<Self> {
+    pub(crate) fn new(
+        format: Format,
+        need_data: Arc<(Mutex<bool>, Condvar)>,
+        capture: Arc<std::sync::OnceLock<crate::media::audio::stream::Feed>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             format,
+            capture,
             queue: Mutex::new(Queue {
                 blocks: VecDeque::new(),
                 consumed: 0,
@@ -219,6 +225,9 @@ impl AudioSink {
 
     /// Forget everything queued; playback resumes at `time` (a seek).
     pub(crate) fn flush(&self, time: Micros) {
+        if let Some(feed) = self.capture.get() {
+            feed.reset();
+        }
         let mut queue = self.lock();
         queue.blocks.clear();
         queue.consumed = 0;
@@ -373,7 +382,11 @@ impl Render for AudioSink {
         let muted = self.muted.load(Ordering::Relaxed);
         let preserve = self.preserves_pitch.load(Ordering::Relaxed);
         let audible = rate_is_audible(rate);
-        let gain = if muted || !audible { 0.0 } else { volume };
+        let local_gain = if muted || !audible { 0.0 } else { volume };
+        // Media Capture from DOM Elements. Render a second copy only
+        // when captured, after rate processing and before the local gain.
+        let capture = self.capture.get();
+        let gain = if capture.is_some() { 1. } else { local_gain };
         let mut queue = self.lock();
         let mut produced = 0usize;
         let mut first_pts = None;
@@ -419,6 +432,15 @@ impl Render for AudioSink {
             }
             for sample in out[..produced * channels].iter_mut() {
                 *sample *= gain;
+            }
+        }
+        if let Some(feed) = capture {
+            let samples = &mut out[..produced * channels];
+            feed.push(self.format, samples);
+            if local_gain != 1. {
+                for sample in samples {
+                    *sample *= local_gain;
+                }
             }
         }
         out[produced * channels..].fill(0.0);
@@ -745,6 +767,7 @@ mod tests {
         AudioSink::new(
             Format { rate, channels },
             Arc::new((Mutex::new(false), Condvar::new())),
+            Arc::default(),
         )
     }
 
@@ -758,6 +781,29 @@ mod tests {
                     .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 0.5)
                     .collect::<Vec<_>>(),
             ),
+        }
+    }
+
+    #[test]
+    fn stream_capture_audio_precedes_local_gain_even_while_muted() {
+        use crate::media::audio::stream::{Feed, Reader, Track};
+        let feed = Feed::new(Arc::default());
+        let mut reader = Reader::new(Track::new(feed.clone()));
+        let sink = sink(48000, 1);
+        assert!(sink.capture.set(feed).is_ok());
+        sink.push(tone(0, 48000, 4096));
+        sink.set_volume(0., true);
+        let mut local = [1.; 128];
+        let mut captured = crate::webaudio::bus::Bus::default();
+        assert_eq!(sink.render(&mut local), 128);
+        assert_eq!(local, [0.; 128]);
+        reader.render(48000., 128, &mut captured);
+        assert!(captured.channel(0).iter().any(|x| x.abs() > 0.45));
+        sink.set_volume(0.25, false);
+        sink.render(&mut local);
+        reader.render(48000., 128, &mut captured);
+        for (&player, &raw) in local.iter().zip(captured.channel(0)) {
+            assert_eq!(player, raw * 0.25);
         }
     }
 

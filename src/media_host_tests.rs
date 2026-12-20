@@ -676,6 +676,177 @@ fn stream_capture_event_order_and_new_tracks_after_a_player_restarts() {
 }
 
 #[test]
+fn stream_capture_collection_and_taint_do_not_expose_new_pixels() {
+    let runtime = runtime();
+    let (mut engine, _tasks) = page(&runtime, "https://media.example/page");
+    eval(
+        &mut engine,
+        r#"
+        const c=document.createElement("canvas");
+        const ctx=c.getContext("2d");
+        const sample=c.captureStream(0);
+        const t=sample.getVideoTracks()[0];
+        t.onmute=()=>log.push('muted');
+        t.onunmute=()=>log.push('unmuted');
+        for(let i=0;i<5;i++) c.captureStream(0);
+    "#,
+        "manual tracks",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    for _ in 0..3 {
+        engine.collect_garbage_at_idle();
+    }
+    let state = engine.host_mut::<HostState>().unwrap();
+    assert_eq!(state.media.capture_track_count(), 1);
+    {
+        let dom = state.dom.borrow();
+        let mut canvases = dom.canvases.borrow_mut();
+        canvases.values_mut().next().unwrap().origin_clean = false;
+    }
+    eval(
+        &mut engine,
+        r#"
+        try {c.captureStream();} catch(e) {log.push(e.name);}
+        ctx.fillRect(0,0,1,1);
+        __trust.runRenderingFrame(__trust.now()+16);
+        while (__trust.hasPlatformTask()) __trust.runPlatformTask();
+    "#,
+        "become tainted without requesting a frame",
+    )
+    .unwrap();
+    assert_eq!(
+        string_value(&mut engine, "[log.join(),t.muted].join()"),
+        "SecurityError,muted,true"
+    );
+    eval(
+        &mut engine,
+        r#"
+        c.width=21;
+        t.requestFrame();
+        ctx.fillRect(0,0,1,1);
+        __trust.runRenderingFrame(__trust.now()+16);
+        while (__trust.hasPlatformTask()) __trust.runPlatformTask();
+    "#,
+        "a fresh clean backing store",
+    )
+    .unwrap();
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[log.join(),t.muted,t.getSettings().width].join()"
+        ),
+        "SecurityError,muted,unmuted,false,21"
+    );
+}
+
+#[test]
+fn stream_capture_web_audio_nodes_route_samples_and_pin_the_selected_track() {
+    let runtime = runtime();
+    let (mut engine, mut tasks) = page(&runtime, "https://media.example/page");
+    eval(&mut engine,r#"
+        __trust.key(document.body.__id,"a","KeyA",false,false,false,false,false,false);
+        const context=new AudioContext(), out=context.createMediaStreamDestination();
+        const oscillator=context.createOscillator();
+        oscillator.connect(out);
+        const live=out.stream, [first]=live.getAudioTracks(), second=first.clone();
+        const probe=context.createAnalyser();
+        const fromStream=context.createMediaStreamSource(live);
+        const fromTrack=context.createMediaStreamTrackSource(second);
+        const other=context.createAnalyser();
+        const samples=new Float32Array(2048);
+        function peak(node) {
+            node.getFloatTimeDomainData(samples);
+            return samples.reduce((m,x)=>Math.max(m,Math.abs(x)),0);
+        }
+        fromStream.connect(probe);fromTrack.connect(other);
+        live.removeTrack(first);
+        oscillator.start();
+        try {context.createMediaStreamSource(live)} catch(e) {log.push(e.name)}
+        try {context.createMediaStreamTrackSource(document.createElement('canvas').captureStream().getTracks()[0])}
+        catch(e){log.push(e.name)}
+    "#,"Web Audio stream connections").unwrap();
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[log.join(),fromStream.mediaStream===live,out.numberOfInputs,out.numberOfOutputs,out.channelCountMode,first.getSettings().channelCount,first.getSettings().sampleRate===context.sampleRate].join()"
+        ),
+        "InvalidStateError,InvalidStateError,true,1,0,explicit,2,true"
+    );
+    run_until(
+        &runtime,
+        &mut engine,
+        &mut tasks,
+        "peak(probe)>0.6 && peak(other)>0.6",
+    );
+    eval(&mut engine, "first.enabled=false;", "disable first track").unwrap();
+    run_until(
+        &runtime,
+        &mut engine,
+        &mut tasks,
+        "peak(probe)===0 && peak(other)>0.6",
+    );
+    eval(
+        &mut engine,
+        "first.stop();second.stop();oscillator.stop();context.close();",
+        "stop Web Audio",
+    )
+    .unwrap();
+}
+
+#[test]
+fn stream_capture_web_audio_cannot_read_foreign_audio_or_be_silenced_by_element_mute() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    let foreign = serve(&runtime);
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page.html"));
+    eval(
+        &mut engine,
+        &format!(
+            r#"
+        __trust.key(document.body.__id,"a","KeyA",false,false,false,false,false,false);
+        const ac=new AudioContext();
+        const a=document.createElement("audio"), b=document.createElement("audio");
+        a.src="{base}/sine.mp3"; b.src="{foreign}/sine.mp3";
+        a.loop=b.loop=a.muted=b.muted=true;
+        a.volume=0;
+        const near=a.captureStream(), far=b.captureStream();
+        a.play(); b.play();
+        const nearProbe=ac.createAnalyser(), farProbe=ac.createAnalyser();
+        const samples=new Float32Array(2048);
+        function peak(node) {{
+            node.getFloatTimeDomainData(samples);
+            return samples.reduce((m,x)=>Math.max(m,Math.abs(x)),0);
+        }}
+    "#
+        ),
+        "capture two origins",
+    )
+    .unwrap();
+    run_until(
+        &runtime,
+        &mut engine,
+        &mut tasks,
+        "near.active && far.active && a.readyState>=3 && b.readyState>=3",
+    );
+    eval(&mut engine,"const n=ac.createMediaStreamSource(near), f=ac.createMediaStreamSource(far);n.connect(nearProbe);f.connect(farProbe);","connect analysers").unwrap();
+    run_until(
+        &runtime,
+        &mut engine,
+        &mut tasks,
+        "peak(nearProbe)>0.01 && b.currentTime>0.1",
+    );
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[near.getAudioTracks()[0].muted,far.getAudioTracks()[0].muted,peak(farProbe)].join()"
+        ),
+        "false,true,0"
+    );
+    eval(&mut engine, "a.pause();b.pause();ac.close();", "stop").unwrap();
+}
+
+#[test]
 fn computed_inline_replaced_sizes_track_box_sizing_and_media_metadata() {
     let runtime = runtime();
     let base = serve(&runtime);

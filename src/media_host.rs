@@ -110,6 +110,14 @@ pub(super) struct MediaHost {
 }
 
 impl MediaHost {
+    #[cfg(test)]
+    pub(super) fn capture_track_count(&self) -> usize {
+        self.capture.track_count()
+    }
+
+    pub(super) fn stream_audio(&self, id: u64) -> Option<crate::media::audio::stream::Track> {
+        self.capture.audio(id)
+    }
     pub(super) fn sweep_capture(&mut self) {
         self.capture.sweep();
     }
@@ -176,6 +184,7 @@ impl MediaHost {
         for entry in self.players.values().filter(|entry| entry.node == node) {
             entry.player.route(entry.taint.audio_tap(&tap));
         }
+        self.capture.redirect(node, &tap);
         self.taps.insert(node, tap.clone());
         tap
     }
@@ -185,6 +194,7 @@ impl MediaHost {
     /// rerouted into a Web Audio graph are heard through its context,
     /// which its own traversable's mute silences.
     pub(super) fn apply_mutes(&self, muted: impl Fn(usize, u64) -> bool) {
+        self.capture.apply_mutes(&muted);
         for entry in self.players.values() {
             entry.mute.set(muted(entry.node, entry.context));
         }
@@ -1017,6 +1027,26 @@ pub(super) fn control<'s>(
     let b = args.get(4).cloned().unwrap_or(Value::Undefined);
     let number = |value: &Value| value.as_num_opt().unwrap_or(0.0);
     let flag = |value: &Value| matches!(value.kind(), ValueKind::Bool(true));
+    if op == "captureOutput" {
+        if let Some(node) = node {
+            let ids = host_arg_string(ctx, args, 3);
+            capture::output(ctx, node, &ids, number(&b));
+        }
+        return Ok(Value::Undefined);
+    }
+    if matches!(
+        op.as_str(),
+        "captureAudioOpen" | "captureAudioState" | "captureAudioSettings"
+    ) {
+        return Ok(capture::control(
+            ctx,
+            node.unwrap_or(usize::MAX),
+            id,
+            &op,
+            &a,
+            &b,
+        ));
+    }
     if op.starts_with("capture") {
         return Ok(node.map_or(Value::Undefined, |node| {
             capture::control(ctx, node, id, &op, &a, &b)

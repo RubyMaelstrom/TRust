@@ -29,6 +29,7 @@ mod alsa;
 mod null;
 #[cfg(target_os = "linux")]
 mod pulse;
+pub(crate) mod stream;
 mod tap;
 #[cfg(windows)]
 mod wasapi;

@@ -352,6 +352,15 @@ pub(super) fn binding<'s>(
     // for the graph.
     let element_tap =
         (op == "node" && name == "media-element").then(|| state.media.tap(whole(args, 9) as usize));
+    let stream_track = if op == "node"
+        && matches!(
+            name.as_str(),
+            "stream-source" | "stream-track" | "stream-destination"
+        ) {
+        state.media.stream_audio(whole(args, 9))
+    } else {
+        None
+    };
     let host = &mut state.webaudio;
     if op == "drop" {
         host.contexts.remove(&context);
@@ -567,6 +576,16 @@ pub(super) fn binding<'s>(
                     args.get(10)
                         .is_some_and(|value| matches!(value.kind(), ValueKind::Bool(true))),
                 )),
+                "stream-destination" => match stream_track {
+                    Some(track) => Box::new(nodes::StreamDestination::new(track.feed)),
+                    None => Box::new(nodes::Silent { channels: 1 }),
+                },
+                "stream-source" | "stream-track" => match stream_track {
+                    Some(track) => Box::new(nodes::StreamSource(
+                        crate::media::audio::stream::Reader::new(track),
+                    )),
+                    None => Box::new(nodes::Silent { channels: 1 }),
+                },
                 "media-element" => match element_tap {
                     Some(tap) => Box::new(nodes::MediaElementSource::new(tap)),
                     None => Box::new(nodes::Silent { channels: 1 }),

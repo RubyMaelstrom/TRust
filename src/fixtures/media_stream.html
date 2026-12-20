@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TRust · Canvas stream playback</title>
+<style>
+ * { box-sizing: border-box }
+ body { margin: 24px; color: #183146; background: #f2f6f8; font: 16px/1.5 sans-serif }
+ h1 { margin: 0; font: bold 24px/32px sans-serif }
+ p { margin: 8px 0 16px; max-width: 680px }
+ main, nav { display: flex; gap: 16px; flex-wrap: wrap; margin: 0 0 16px }
+ figure { margin: 0 }
+ figcaption { font-size: 14px; line-height: 24px; font-weight: bold }
+ video, canvas { width: 320px; height: 180px; display: block; background: #d6e0e4 }
+ button { color: white; background: #134e64; border: none; padding: 0; border-radius: 4px; width: 152px; height: 40px; font: bold 14px sans-serif }
+ button:focus-visible { outline: 3px solid #e67f18; outline-offset: 2px }
+ button:hover { background: #21667f }
+ output { display: block; background: white; border-left: 4px solid #158574; padding: 12px; max-width: 656px }
+</style>
+<h1>Canvas stream playback</h1>
+<p>Change the source. The video should hold the previous frame until you send the next one.</p>
+<main>
+  <figure><figcaption>Canvas source</figcaption><canvas id="source" width="320" height="180"></canvas></figure>
+  <figure><figcaption>Video preview</figcaption><video id="preview" width="320" height="180" muted playsinline></video></figure>
+</main>
+<nav aria-label="Stream controls">
+  <button id="change">Change source</button>
+  <button id="send">Send frame</button>
+  <button id="toggle">Disable track</button>
+  <button id="stop">End track</button>
+</nav>
+<output id="status">Waiting for the first frame</output>
+<p>Disable the track to see a black preview. Enable it again, then end the track. Reload to repeat.</p>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const source = byId("source");
+const context = source.getContext("2d");
+const preview = byId("preview");
+const statusLine = byId("status");
+const readback = document.createElement("canvas").getContext("2d");
+const colors = ["#135680", "#bd4e37", "#157563"];
+let index = 0;
+function paint() {
+    context.fillStyle = colors[index];
+    context.fillRect(0, 0, 320, 180);
+    context.fillStyle = "#ffffff";
+    context.font = "bold 48px sans-serif";
+    context.fillText("Frame " + (index + 1), 46, 105);
+}
+function report() {
+    if (!preview.readyState) return;
+    readback.drawImage(preview, 0, 0, 1, 1, 0, 0, 1, 1);
+    const observed = readback.getImageData(0, 0, 1, 1).data;
+    const pixel = Array.from(observed).slice(0, 3).join(",");
+    const frame = {"19,86,128": 1, "189,78,55": 2, "21,117,99": 3, "0,0,0": "black"}[pixel];
+    const state = preview.ended ? "ended" : preview.paused ? "paused" : "playing";
+    statusLine.textContent = "Source " + (index + 1) + " · Preview " + (frame || pixel) + " · " + state;
+}
+function afterPaint() {
+    requestAnimationFrame(() => requestAnimationFrame(report));
+}
+try {
+    const stream = source.captureStream(0);
+    const [track] = stream.getVideoTracks();
+    preview.srcObject = stream;
+    preview.onplaying = report;
+    preview.onended = report;
+    preview.play().catch(error => statusLine.textContent = String(error));
+    byId("change").onclick = () => { index = (index + 1) % colors.length; paint(); afterPaint(); };
+    byId("send").onclick = () => { track.requestFrame(); paint(); afterPaint(); };
+    byId("toggle").onclick = () => {
+        track.enabled = !track.enabled;
+        byId("toggle").textContent = track.enabled ? "Disable track" : "Enable track";
+        afterPaint();
+    };
+    byId("stop").onclick = () => {
+        track.stop();
+        for (const button of document.querySelectorAll("button")) button.disabled = true;
+    };
+    paint();
+} catch (error) {
+    statusLine.textContent = String(error);
+}
+</script>
+</html>
