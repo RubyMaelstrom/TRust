@@ -11,9 +11,21 @@ use crate::{ImageHrefResolver, ImageRendering, ShapeRendering, Size, TextRenderi
 /// The default nesting limit when parsing.
 pub const DEFAULT_MAX_DEPTH: u32 = 1024;
 
+/// CSS Masking basic shapes are resolved in the clipped element's
+/// local coordinates, once its fill and stroke bounds are available.
+pub type BasicClipResolver = fn(
+    &str,
+    &crate::Group,
+    crate::Rect,
+    f32,
+) -> Option<(tiny_skia_path::Path, crate::FillRule)>;
+
 /// Processing options.
 #[derive(Debug)]
 pub struct Options<'a> {
+    /// Optional host CSS parser for non-URL clipping paths. The arguments are
+    /// the CSS, converted group, nearest viewport and computed font size.
+    pub basic_clip_resolver: Option<BasicClipResolver>,
     /// Directory that will be used during relative paths resolving.
     ///
     /// Expected to be the same as the directory that contains the SVG file,
@@ -116,6 +128,7 @@ impl Default for Options<'_> {
     fn default() -> Options<'static> {
         Options {
             resources_dir: None,
+            basic_clip_resolver: None,
             dpi: 96.0,
             // Default font is user-agent dependent so we can use whichever we like.
             font_family: "Times New Roman".to_owned(),

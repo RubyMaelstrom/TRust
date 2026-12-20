@@ -1938,6 +1938,7 @@ fn concrete_object_size(
 
 fn secure_svg_options() -> resvg::usvg::Options<'static> {
     let mut options = resvg::usvg::Options::default();
+    options.basic_clip_resolver = Some(crate::layout2::clip_path::svg_basic_clip);
     // The HTML/SVG default object size when an image has no intrinsic width or
     // height. usvg's tool-oriented default is 100x100, so set the browser value.
     options.default_size = resvg::usvg::Size::from_wh(300.0, 150.0).unwrap();

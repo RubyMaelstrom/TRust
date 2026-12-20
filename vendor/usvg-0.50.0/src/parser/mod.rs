@@ -21,7 +21,7 @@ mod text;
 #[cfg(feature = "text")]
 pub(crate) use converter::Cache;
 pub use image::{ImageHrefDataResolverFn, ImageHrefResolver, ImageHrefStringResolverFn};
-pub use options::{DEFAULT_MAX_DEPTH, Options};
+pub use options::{BasicClipResolver, DEFAULT_MAX_DEPTH, Options};
 #[cfg(feature = "writer")]
 pub(crate) use svgtree::{AId, EId};
 

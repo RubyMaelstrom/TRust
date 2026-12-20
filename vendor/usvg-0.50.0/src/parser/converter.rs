@@ -749,6 +749,22 @@ pub(crate) fn convert_group(
         if clip_path.is_none() {
             return None;
         }
+    } else if !is_root_svg {
+        if let (Some(resolve), Some(value)) = (
+            state.opt.basic_clip_resolver,
+            node.attribute::<&str>(AId::ClipPath),
+        ) {
+            // Resolve basic shapes in the same user space as clipPath
+            // resources, before applying the group's own transform.
+            let font_size = super::units::resolve_font_size(node, state);
+            if let Some((outline, rule)) = resolve(value, &g, state.view_box.to_rect(), font_size) {
+                let mut clip = ClipPath::empty(cache.gen_clip_path_id());
+                let mut path = Path::new_simple(Arc::new(outline));
+                path.fill = Some(Fill { rule, ..Fill::default() });
+                clip.root.children.push(Node::Path(Box::new(path)));
+                clip_path = Some(Arc::new(clip));
+            }
+        }
     }
 
     let mut mask = None;

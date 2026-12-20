@@ -171,6 +171,54 @@ fn backdrop_filter_stops_at_backdrop_roots_and_contains_fixed_boxes() {
 }
 
 #[test]
+fn inline_svg_hits_and_pixels_share_local_css_clip_paths() {
+    let dom = Dom::parse_document(
+        r##"<!doctype html><style>
+        body{margin:0;background:white}svg{display:block;cursor:crosshair}
+        rect{fill:red;stroke:red;stroke-width:20px}
+        #fill{clip-path:inset(0) fill-box}
+        #stroke{clip-path:inset(5px) stroke-box}
+        g{clip-path:inset(10px 10px 10px 145px) view-box}
+        #ring {clip-path:path(evenodd,"M0 0H40V40H0Z M10 10h20v20H10Z") fill-box}
+        </style>
+        <svg id="root" width="200" height="100">
+          <rect id="fill" x="15" y="15" width="40" height="30"/>
+          <rect id="stroke" x="80" y="15" width="40" height="30"/>
+          <g><rect id="view" x="145" y="15" width="40" height="30"/></g>
+          <rect id="ring" x="15" y="57" width="40" height="40" style="stroke:none"/>
+        </svg>"##,
+    );
+    let root = dom.get_by_id("root").unwrap();
+    let checks = [
+        (9, 25, None),
+        (19, 25, Some("fill")),
+        (72, 25, None),
+        (77, 25, Some("stroke")),
+        (140, 25, None),
+        (150, 25, Some("view")),
+        (192, 25, None),
+        (19, 63, Some("ring")),
+        (34, 75, None),
+    ];
+    let expected =
+        checks.map(|(x, y, id)| (x, y, id.map_or(root, |name| dom.get_by_id(name).unwrap())));
+    let (scene, frame) = render_page(dom);
+    for (x, y, id) in expected {
+        let p = CssPoint::new(x as f32, y as f32);
+        assert_eq!(
+            pixel(&frame, x, y),
+            if id == root { WHITE } else { RED },
+            "pixels at {p:?}"
+        );
+        assert_eq!(
+            scene.page_hit_at(p).map(|hit| hit.node),
+            Some(id),
+            "hits at {p:?}"
+        );
+    }
+}
+
+#[test]
 fn clip_path_references_paths_shapes_and_boxes() {
     // CSS Masking 1 #ClipPathElement: children are OR'ed; objectBoundingBox
     // units scale with the border box. Invalid references clip nothing.

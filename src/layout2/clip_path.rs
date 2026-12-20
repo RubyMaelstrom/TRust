@@ -30,6 +30,7 @@ pub(crate) struct ClipPath {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ReferenceBox {
     Border,
+    View,
     Padding,
     Content,
     Margin,
@@ -135,6 +136,69 @@ enum Anchor {
     Origin,
 }
 
+/// CSS Masking 1 #the-clip-path. SVG graphics without a CSS layout
+/// box use different reference rectangles. Both rasterization and DOM
+/// hit testing ask the isolated SVG parser for this same local path.
+pub(crate) fn svg_basic_clip(
+    css: &str,
+    group: &resvg::usvg::Group,
+    viewport: resvg::usvg::Rect,
+    font_size: f32,
+) -> Option<(resvg::usvg::tiny_skia_path::Path, resvg::usvg::FillRule)> {
+    use ::vello_cpu::kurbo::PathEl;
+    use resvg::usvg::{FillRule, tiny_skia_path::PathBuilder};
+    let units = Units {
+        fs: font_size,
+        root: crate::dom::FONT_SIZE_INITIAL,
+        ch: font_size * 0.5,
+        zoom: 1.,
+    };
+    let vp = Vp {
+        w: viewport.width(),
+        h: viewport.height(),
+    };
+    let clip = ClipPath::parse(css, units, vp)?;
+    if matches!(clip.source, Source::Url(_) | Source::Svg(_)) {
+        return None;
+    }
+    let rect = match clip.reference {
+        ReferenceBox::Content | ReferenceBox::Padding => group.bounding_box()?,
+        ReferenceBox::Border | ReferenceBox::Margin => group.stroke_bounding_box()?,
+        ReferenceBox::View => viewport,
+    };
+    let reference = CssRect::new(rect.left(), rect.top(), rect.width(), rect.height());
+    let shape = if matches!(clip.source, Source::Box) {
+        PaintShape::Rect(reference)
+    } else {
+        clip.shape(reference)?
+    };
+    let evenodd = match &shape {
+        PaintShape::Polygon { evenodd, .. } => *evenodd,
+        PaintShape::Geometry(g) => g.single_path()?.1,
+        _ => false,
+    };
+    let mut path = PathBuilder::new();
+    for segment in crate::render::vello_cpu::shape_path(&shape).iter() {
+        match segment {
+            PathEl::MoveTo(p) => path.move_to(p.x as f32, p.y as f32),
+            PathEl::LineTo(p) => path.line_to(p.x as f32, p.y as f32),
+            PathEl::QuadTo(c, p) => path.quad_to(c.x as f32, c.y as f32, p.x as f32, p.y as f32),
+            PathEl::CurveTo(a, b, p) => path.cubic_to(
+                a.x as f32, a.y as f32, b.x as f32, b.y as f32, p.x as f32, p.y as f32,
+            ),
+            PathEl::ClosePath => path.close(),
+        }
+    }
+    Some((
+        path.finish()?,
+        if evenodd {
+            FillRule::EvenOdd
+        } else {
+            FillRule::NonZero
+        },
+    ))
+}
+
 impl ClipPath {
     pub(crate) fn parse(value: &str, units: Units, vp: Vp) -> Option<Self> {
         let trimmed = value.trim();
@@ -151,7 +215,8 @@ impl ClipPath {
         let lower = trimmed.to_ascii_lowercase();
         let mut parts = crate::dom::split_top_level_ws(&lower);
         let reference = |name: &str| match name {
-            "border-box" | "stroke-box" | "view-box" => Some(ReferenceBox::Border),
+            "border-box" | "stroke-box" => Some(ReferenceBox::Border),
+            "view-box" => Some(ReferenceBox::View),
             "padding-box" => Some(ReferenceBox::Padding),
             "content-box" | "fill-box" => Some(ReferenceBox::Content),
             "margin-box" => Some(ReferenceBox::Margin),
@@ -426,7 +491,7 @@ impl ClipPath {
             (border_box.height + margins[0] + margins[2]).max(0.),
         );
         let reference = match self.reference {
-            ReferenceBox::Border => border_box,
+            ReferenceBox::Border | ReferenceBox::View => border_box,
             ReferenceBox::Padding => padding_box,
             ReferenceBox::Content => content_box,
             ReferenceBox::Margin => margin_box,
@@ -452,7 +517,7 @@ impl ClipPath {
                 // the border (and padding) widths; the margin edge adds the
                 // margins with the outset-adjusted border radius.
                 let radii = match self.reference {
-                    ReferenceBox::Border => radii,
+                    ReferenceBox::Border | ReferenceBox::View => radii,
                     ReferenceBox::Padding => inset_corners(radii, border_box, padding_box),
                     ReferenceBox::Content => inset_corners(radii, border_box, content_box),
                     ReferenceBox::Margin => margin_corners(radii, border_box, margins),

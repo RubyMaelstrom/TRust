@@ -1971,7 +1971,7 @@ pub(super) fn shape_fill(shape: &PaintShape) -> vello_cpu::peniko::Fill {
     }
 }
 
-pub(super) fn shape_path(shape: &PaintShape) -> BezPath {
+pub(crate) fn shape_path(shape: &PaintShape) -> BezPath {
     match shape {
         PaintShape::Polygon { points, .. } => {
             let mut path = BezPath::new();
