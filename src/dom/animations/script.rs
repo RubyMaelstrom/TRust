@@ -126,6 +126,10 @@ impl TransitionEffect {
             .then_some(Self(effect))
     }
 
+    pub(in crate::dom) fn refresh(&mut self, dom: &Dom, target: StyleTarget) {
+        self.0.resolve(dom, target, &FxHashSet::default());
+    }
+
     pub(in crate::dom) fn bytes(&self) -> usize {
         self.0.bytes()
     }

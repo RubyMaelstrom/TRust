@@ -165,7 +165,7 @@ impl Dom {
 impl State {
     /// The replacement effects are ordered only against others on the
     /// same target. A generation's property names are in Unicode order.
-    pub(super) fn replacement_values(&mut self, dom: &Dom) -> FxHashMap<Key, String> {
+    pub(super) fn replacement_values(&mut self, dom: &Dom, now: f64) -> FxHashMap<Key, String> {
         let mut out: FxHashMap<Key, String> = FxHashMap::default();
         if self.replacements.is_empty() {
             return out;
@@ -179,13 +179,22 @@ impl State {
         });
         for key in order {
             let target = key.0;
-            let Some(t) = self
-                .running
-                .get(&key)
-                .and_then(|r| r.controller.as_ref())
-                .and_then(|c| c.progress)
-            else {
+            let Some(active) = self.running.get(&key) else {
                 continue;
+            };
+            let Some(t) = active.controller.as_ref().and_then(|c| c.progress) else {
+                continue;
+            };
+            let priority = (active.generation, property_name(key.1));
+            // Web Animations §Calculating the result of an effect stack.
+            // A native transition replaces its property's entire lower
+            // stack. Locate it only for properties touched by script.
+            let native = |index| {
+                self.running.get(&(target, index)).filter(|r| {
+                    r.controller
+                        .as_ref()
+                        .is_none_or(|c| !c.substitute && c.progress.is_some())
+                })
             };
             let Some(effect) = self.replacements.get_mut(&key) else {
                 continue;
@@ -194,6 +203,15 @@ impl State {
                 let index = property_index(name)?;
                 if let Some(prior) = out.get(&(target, index)) {
                     return Some(prior.clone());
+                }
+                if let Some(r) = native(index)
+                    && (r.generation, property_name(index)) < priority
+                {
+                    let color = || {
+                        target_value(dom, target, "color")
+                            .and_then(|v| values::Color::parse(dom, target.0, &v))
+                    };
+                    return Some(r.value(now, &color).css(index));
                 }
                 if index < PROPERTIES.len() {
                     self.before.get(&target)?[index]
@@ -206,7 +224,9 @@ impl State {
                 }
             });
             for (name, value) in sampled {
-                if let Some(index) = property_index(name) {
+                if let Some(index) = property_index(name)
+                    && native(index).is_none_or(|r| (r.generation, name) < priority)
+                {
                     out.insert((target, index), value);
                 }
             }

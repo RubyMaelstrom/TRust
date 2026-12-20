@@ -1901,7 +1901,7 @@ impl Dom {
                 h: self.viewport_px.1,
             };
             let mut pass = Pass {
-                replacements: state.replacement_values(self),
+                replacements: state.replacement_values(self, now),
                 prepared: prepared.as_ref(),
                 participation: FxHashMap::default(),
                 tree_order: None,
@@ -1909,6 +1909,14 @@ impl Dom {
                 now,
                 active,
             };
+            // Compute the before-change sample with the old resolved
+            // keyframes. Relative units and logical properties must be
+            // resolved again for the new after-change style.
+            for (&(target, _), replacement) in &mut state.replacements {
+                if candidates.contains(&target.0) {
+                    replacement.refresh(self, target);
+                }
+            }
             for id in candidates {
                 if self.tag_name(id).is_none() {
                     continue;
@@ -1949,7 +1957,7 @@ impl Dom {
             })
             .collect();
         if !state.replacements.is_empty() {
-            values.extend(state.replacement_values(self));
+            values.extend(state.replacement_values(self, now));
         }
         if state.values != values {
             // A presentation revision, not a DOM mutation: live collections

@@ -47353,6 +47353,56 @@ mod tests {
     }
 
     #[test]
+    fn web_animation_transition_stacks_include_native_values_and_refresh_relative_units() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const samples=[];
+                function start() {
+                    const el=document.body.appendChild(document.createElement("div"));
+                    el.style.cssText="left:0px;top:0px;transition:left 100s linear,top 100s linear;font-size:10px";
+                    void getComputedStyle(el).top;
+                    el.style.left="100px";
+                    el.style.top="100px";
+                    const [left,top]=el.getAnimations();
+                    left.currentTime=25000;
+                    top.currentTime=50000;
+                    return {el,left,top};
+                }
+                {
+                    const {el,left,top}=start();
+                    left.effect.setKeyframes({top:["200px","400px"]});
+                    samples.push(getComputedStyle(el).top);
+                    top.effect.setKeyframes([{offset:1,top:"100px",composite:"add"}]);
+                    samples.push(getComputedStyle(el).top);
+                }
+                {
+                    const {el,top}=start();
+                    top.effect.setKeyframes([{offset:1,left:"100px",composite:"add"}]);
+                    samples.push(getComputedStyle(el).left);
+                    el.style.left="0px";
+                    const next=el.getAnimations()[1];
+                    samples.push(next.transitionProperty,next.effect.getKeyframes()[0].left);
+                    next.currentTime=12500;
+                    samples.push(getComputedStyle(el).left);
+                }
+                {
+                    const {el,top}=start();
+                    top.effect.setKeyframes({left:["2em","6em"]});
+                    samples.push(getComputedStyle(el).left);
+                    el.style.fontSize="25px";
+                    samples.push(getComputedStyle(el).left);
+                }
+                return samples.join();
+            })()"#,
+            ),
+            "50px,300px,75px,left,75px,37.5px,40px,100px"
+        );
+    }
+
+    #[test]
     fn web_animation_transition_replacement_orders_cancellation_across_fractional_frames() {
         let mut engine = platform_engine_with_body();
         assert_eq!(
