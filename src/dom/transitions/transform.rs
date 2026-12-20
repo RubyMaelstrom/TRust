@@ -19,13 +19,105 @@ use super::{Len, Length, Linear, Vp};
 use crate::render::matrix3d::{self, Matrix3d};
 
 #[derive(Clone, Debug, PartialEq)]
-pub(in crate::dom) struct Transform(Vec<Primitive>);
+pub(in crate::dom) struct Transform(Vec<Function>);
+
+/// Transforms 1/2 #interpolation-of-transform-functions. Keep matching
+/// names and arities for author-visible computed values. Geometry and
+/// compositor math can share canonical primitives regardless of spelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    Canonical,
+    Translate,
+    TranslateX,
+    TranslateY,
+    TranslateZ,
+    Scale,
+    ScaleX,
+    ScaleY,
+    ScaleZ,
+    RotateX,
+    RotateY,
+    RotateZ,
+    Skew,
+    SkewX,
+    SkewY,
+}
+impl Form {
+    fn parse(name: &str, arity: usize) -> Self {
+        if arity != 1 {
+            return Self::Canonical;
+        }
+        match name {
+            "translate" => Self::Translate,
+            "translatex" => Self::TranslateX,
+            "translatey" => Self::TranslateY,
+            "translatez" => Self::TranslateZ,
+            "scale" => Self::Scale,
+            "scalex" => Self::ScaleX,
+            "scaley" => Self::ScaleY,
+            "scalez" => Self::ScaleZ,
+            "rotatex" => Self::RotateX,
+            "rotatey" => Self::RotateY,
+            "rotatez" => Self::RotateZ,
+            "skew" => Self::Skew,
+            "skewx" => Self::SkewX,
+            "skewy" => Self::SkewY,
+            _ => Self::Canonical,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Function {
+    primitive: Primitive,
+    form: Form,
+}
+impl Function {
+    fn identity(&self) -> Self {
+        Self {
+            primitive: self.primitive.identity(),
+            form: self.form,
+        }
+    }
+    fn computed_css(&self) -> String {
+        match (self.form, &self.primitive) {
+            (Form::Translate, Primitive::Translate(x, _)) => format!("translate({})", x.css(0)),
+            (Form::TranslateX, Primitive::Translate(x, _)) => format!("translateX({})", x.css(0)),
+            (Form::TranslateY, Primitive::Translate(_, y)) => format!("translateY({})", y.css(0)),
+            (Form::TranslateZ, Primitive::Translate3d(_, _, z)) => format!("translateZ({z}px)"),
+            (Form::Scale, Primitive::Scale(x, _)) => format!("scale({x})"),
+            (Form::ScaleX, Primitive::Scale(x, _)) => format!("scaleX({x})"),
+            (Form::ScaleY, Primitive::Scale(_, y)) => format!("scaleY({y})"),
+            (Form::ScaleZ, Primitive::Scale3d(_, _, z)) => format!("scaleZ({z})"),
+            (Form::RotateX, Primitive::Rotate3d(_, a)) => format!("rotateX({a}deg)"),
+            (Form::RotateY, Primitive::Rotate3d(_, a)) => format!("rotateY({a}deg)"),
+            (Form::RotateZ, Primitive::Rotate(a)) => format!("rotateZ({a}deg)"),
+            (Form::Skew, Primitive::Skew(x, _)) => format!("skew({x}deg)"),
+            (Form::SkewX, Primitive::Skew(x, _)) => format!("skewX({x}deg)"),
+            (Form::SkewY, Primitive::Skew(_, y)) => format!("skewY({y}deg)"),
+            _ => self.primitive.css(),
+        }
+    }
+}
+
+fn bounded(items: &[Function], budget: &mut usize, depth: u8) -> bool {
+    if items.len() > *budget || depth >= 32 {
+        return false;
+    }
+    *budget -= items.len();
+    items.iter().all(|f| match &f.primitive {
+        Primitive::Deferred(d) => {
+            bounded(&d.from, budget, depth + 1) && bounded(&d.to, budget, depth + 1)
+        }
+        _ => true,
+    })
+}
 
 /// A matrix interpolation deferred until the reference box is known.
 #[derive(Clone, Debug, PartialEq)]
 struct Deferred {
-    from: Vec<Primitive>,
-    to: Vec<Primitive>,
+    from: Vec<Function>,
+    to: Vec<Function>,
     /// None accumulates the matrices; Some interpolates them.
     progress: Option<f32>,
 }
@@ -265,12 +357,12 @@ impl Primitive {
             // `layout2::transform` resolves the remainders against the
             // reference box; an empty remainder is `none`.
             Self::Deferred(ref deferred) => {
-                let list = |list: &[Primitive]| {
+                let list = |list: &[Function]| {
                     if list.is_empty() {
                         "none".to_owned()
                     } else {
                         list.iter()
-                            .map(Primitive::css)
+                            .map(|f| f.primitive.css())
                             .collect::<Vec<_>>()
                             .join(" ")
                     }
@@ -314,8 +406,8 @@ impl Transform {
     /// flat box can be composed in 3D and projected once into its parent.
     /// Projective matrices need a renderer that represents a homography.
     pub(in crate::dom) fn affine(&self) -> bool {
-        fn affine(primitives: &[Primitive]) -> bool {
-            primitives.iter().all(|primitive| match primitive {
+        fn affine(primitives: &[Function]) -> bool {
+            primitives.iter().all(|f| match &f.primitive {
                 Primitive::Perspective(depth) => depth.is_infinite(),
                 Primitive::Matrix(m) => m[3] == 0. && m[7] == 0. && m[11] == 0. && m[15] == 1.,
                 Primitive::Deferred(value) => affine(&value.from) && affine(&value.to),
@@ -448,7 +540,10 @@ impl Transform {
                 }
                 _ => return None,
             };
-            result.push(primitive);
+            result.push(Function {
+                primitive,
+                form: Form::parse(&name, args.len()),
+            });
             rest = rest[close + 1..].trim_start();
         }
         Some(Self(result))
@@ -459,37 +554,85 @@ impl Transform {
     /// percentage translation, whose reference box only layout knows) or
     /// decomposed (a singular matrix).
     pub(in crate::dom) fn interpolate(&self, end: &Self, t: f32) -> Option<Self> {
+        self.combine(end, Some(t))
+    }
+
+    /// Pair functions directly. A missing term has the other term's
+    /// identity, including its function name. No padded input lists are
+    /// allocated on the per-frame path.
+    fn combine(&self, end: &Self, progress: Option<f32>) -> Option<Self> {
         let length = self.0.len().max(end.0.len());
-        let pad = |list: &[Primitive], other: &[Primitive]| -> Vec<Primitive> {
-            (0..length)
-                .map(|i| list.get(i).cloned().unwrap_or_else(|| other[i].identity()))
-                .collect()
-        };
-        let (a, b) = (pad(&self.0, &end.0), pad(&end.0, &self.0));
         let mut result = Vec::with_capacity(length);
-        for index in 0..length {
-            if let Some(primitive) = a[index].mix(&b[index], t) {
-                result.push(primitive);
+        for i in 0..length {
+            let identity;
+            let (a, b) = match (self.0.get(i), end.0.get(i)) {
+                (Some(a), Some(b)) => (a, b),
+                (Some(a), None) => {
+                    identity = a.identity();
+                    (a, &identity)
+                }
+                (None, Some(b)) => {
+                    identity = b.identity();
+                    (&identity, b)
+                }
+                _ => unreachable!("bounded by longer input"),
+            };
+            let pair = match progress {
+                Some(t) => a.primitive.mix(&b.primitive, t),
+                None => a.primitive.accumulate(&b.primitive),
+            };
+            if let Some(primitive) = pair {
+                result.push(Function {
+                    primitive,
+                    form: if a.form == b.form {
+                        a.form
+                    } else {
+                        Form::Canonical
+                    },
+                });
                 continue;
             }
-            let compose = |list: &[Primitive]| {
-                list.iter()
-                    .try_fold(matrix3d::IDENTITY, |matrix, primitive| {
-                        Some(matrix3d::multiply(&matrix, &primitive.matrix()?))
-                    })
+            // From the first mismatched pair the remainder becomes a
+            // matrix. Missing identity suffixes have no effect on it.
+            let from = self.0.get(i..).unwrap_or_default();
+            let to = end.0.get(i..).unwrap_or_default();
+            let compose = |list: &[Function]| {
+                list.iter().try_fold(matrix3d::IDENTITY, |m, f| {
+                    Some(matrix3d::multiply(&m, &f.primitive.matrix()?))
+                })
             };
-            match (compose(&a[index..]), compose(&b[index..])) {
-                (Some(from), Some(to)) => {
-                    result.push(Primitive::Matrix(interpolate_matrices(&from, &to, t)?));
+            let primitive = match (compose(from), compose(to)) {
+                (Some(a), Some(b)) => Primitive::Matrix(match progress {
+                    Some(t) => interpolate_matrices(&a, &b, t)?,
+                    None => matrix3d::accumulate(&a, &b),
+                }),
+                _ => {
+                    // A percentage needs the layout reference box. Keep
+                    // the padded suffixes so the deferred expression is
+                    // still a valid pair of transform lists. Bound both
+                    // expansion and nesting for repeated accumulation.
+                    let mut budget = 4096usize;
+                    if !bounded(from, &mut budget, 0) || !bounded(to, &mut budget, 0) {
+                        return None;
+                    }
+                    let pad = |items: &[Function], other: &[Function]| {
+                        items
+                            .iter()
+                            .cloned()
+                            .chain(other.iter().skip(items.len()).map(Function::identity))
+                            .collect()
+                    };
+                    Primitive::Deferred(Arc::new(Deferred {
+                        from: pad(from, to),
+                        to: pad(to, from),
+                        progress,
+                    }))
                 }
-                // A percentage translation (or an earlier deferred
-                // remainder) needs the reference box: defer to layout.
-                _ => result.push(Primitive::Deferred(Arc::new(Deferred {
-                    from: a[index..].to_vec(),
-                    to: b[index..].to_vec(),
-                    progress: Some(t),
-                }))),
-            }
+            };
+            result.push(Function {
+                primitive,
+                form: Form::Canonical,
+            });
             break;
         }
         Some(Self(result))
@@ -506,37 +649,41 @@ impl Transform {
         Self(self.0.iter().chain(&other.0).cloned().collect())
     }
 
-    pub(in crate::dom) fn accumulate(&self, other: &Self) -> Self {
-        let length = self.0.len().max(other.0.len());
-        let pad = |list: &[Primitive], other: &[Primitive]| {
-            (0..length)
-                .map(|i| list.get(i).cloned().unwrap_or_else(|| other[i].identity()))
-                .collect::<Vec<_>>()
+    /// A registered <transform-function> must still contain one
+    /// function after addition. Express list concatenation as one
+    /// equivalent transform when possible, otherwise as a matrix.
+    pub(in crate::dom) fn add_function(&self, other: &Self) -> Self {
+        let ([a], [b]) = (self.0.as_slice(), other.0.as_slice()) else {
+            return other.clone();
         };
-        let (a, b) = (pad(&self.0, &other.0), pad(&other.0, &self.0));
-        let mut result = Vec::with_capacity(length);
-        for i in 0..length {
-            if let Some(primitive) = a[i].accumulate(&b[i]) {
-                result.push(primitive);
-                continue;
+        let form = if a.form == b.form {
+            a.form
+        } else {
+            Form::Canonical
+        };
+        let primitive = match (&a.primitive, &b.primitive) {
+            (Primitive::Scale(x, y), Primitive::Scale(u, v)) => Primitive::Scale(x * u, y * v),
+            (Primitive::Rotate(..), Primitive::Rotate(..)) => return self.accumulate(other),
+            (x, y) if x.family() == Family::Translate && y.family() == Family::Translate => {
+                return self.accumulate(other);
             }
-            let compose = |list: &[Primitive]| {
-                list.iter()
-                    .try_fold(matrix3d::IDENTITY, |matrix, primitive| {
-                        Some(matrix3d::multiply(&matrix, &primitive.matrix()?))
-                    })
-            };
-            result.push(match (compose(&a[i..]), compose(&b[i..])) {
-                (Some(a), Some(b)) => Primitive::Matrix(matrix3d::accumulate(&a, &b)),
-                _ => Primitive::Deferred(Arc::new(Deferred {
-                    from: a[i..].to_vec(),
-                    to: b[i..].to_vec(),
-                    progress: None,
-                })),
-            });
-            break;
-        }
-        Self(result)
+            (x, y) if x.family() == Family::Scale && y.family() == Family::Scale => {
+                let [x, y, z] = x.scale3d();
+                let [u, v, w] = b.primitive.scale3d();
+                Primitive::Scale3d(x * u, y * v, z * w)
+            }
+            (a, b) => {
+                let (Some(a), Some(b)) = (a.matrix(), b.matrix()) else {
+                    return other.clone();
+                };
+                Primitive::Matrix(matrix3d::multiply(&a, &b))
+            }
+        };
+        Self(vec![Function { primitive, form }])
+    }
+
+    pub(in crate::dom) fn accumulate(&self, other: &Self) -> Self {
+        self.combine(other, None).unwrap_or_else(|| other.clone())
     }
 
     pub(in crate::dom) fn mix(&self, end: &Self, t: f32) -> Self {
@@ -548,16 +695,30 @@ impl Transform {
         if self.0.is_empty() {
             return "none".into();
         }
-        self.0.iter().map(|p| p.css()).collect::<Vec<_>>().join(" ")
+        self.0
+            .iter()
+            .map(|f| f.primitive.css())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    pub(in crate::dom) fn computed_css(&self) -> String {
+        if self.0.is_empty() {
+            return "none".into();
+        }
+        self.0
+            .iter()
+            .map(Function::computed_css)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     pub(in crate::dom) fn retained_bytes(&self) -> usize {
-        fn list(primitives: &[Primitive]) -> usize {
+        fn list(primitives: &[Function]) -> usize {
             primitives
                 .iter()
                 .map(|primitive| {
-                    std::mem::size_of::<Primitive>()
-                        + match primitive {
+                    std::mem::size_of::<Function>()
+                        + match &primitive.primitive {
                             Primitive::Deferred(deferred) => {
                                 std::mem::size_of::<Deferred>()
                                     + list(&deferred.from)
@@ -568,6 +729,6 @@ impl Transform {
                 })
                 .sum()
         }
-        list(&self.0) + (self.0.capacity() - self.0.len()) * std::mem::size_of::<Primitive>()
+        list(&self.0) + (self.0.capacity() - self.0.len()) * std::mem::size_of::<Function>()
     }
 }

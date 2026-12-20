@@ -1484,6 +1484,22 @@ fn parse_in(text: &str, quirks: bool) -> Vec<(String, String, bool)> {
     result
 }
 
+// CSS Backgrounds 3 #border-shorthands and CSSOM #serialize-a-css-value.
+// Omit initial components, retaining the keyword none when all three
+// are initial. Resolved (used) widths still serialize independently.
+fn border_side(values: &[&str]) -> String {
+    let compact = values
+        .iter()
+        .zip(["medium", "none", "currentcolor"])
+        .filter_map(|(text, initial)| (!text.eq_ignore_ascii_case(initial)).then_some(*text))
+        .collect::<Vec<_>>();
+    if compact.is_empty() {
+        "none".into()
+    } else {
+        compact.join(" ")
+    }
+}
+
 fn get(property: &str, declarations: &[(String, String, bool)]) -> String {
     let names = property_names(property);
     let values: Option<Vec<_>> = names
@@ -1555,6 +1571,9 @@ fn get(property: &str, declarations: &[(String, String, bool)]) -> String {
         // CSS Backgrounds 3 #propdef-border sets all four sides alike and
         // resets border-image; CSSOM #serialize-a-css-value returns the empty
         // string when the shorthand cannot exactly represent the longhands.
+        "border-top" | "border-right" | "border-bottom" | "border-left" if v.len() == 3 => {
+            border_side(&v)
+        }
         "border" if v.len() == 12 + BORDER_IMAGE_LONGHANDS.len() => {
             let (sides, image) = v.split_at(12);
             if sides.chunks(3).all(|side| side == &sides[..3])
@@ -1563,7 +1582,7 @@ fn get(property: &str, declarations: &[(String, String, bool)]) -> String {
                     .zip(BORDER_IMAGE_LONGHANDS)
                     .all(|(value, (_, initial))| *value == initial)
             {
-                sides[..3].join(" ")
+                border_side(&sides[..3])
             } else {
                 String::new()
             }
@@ -3676,6 +3695,11 @@ mod tests {
 
     #[test]
     fn border_shorthand_serializes_only_what_it_can_represent() {
+        for expected in ["pink", "2px", "none", "solid", "2px solid"] {
+            let block = parse(&format!("border: {expected}"));
+            assert_eq!(get("border", &block), expected);
+            assert_eq!(get("border-left", &block), expected);
+        }
         // CSS Backgrounds 3 #propdef-border: one width/style/color for all
         // sides, and border-image reset to its initial value. CSSOM
         // #serialize-a-css-value: otherwise the shorthand reads as "".

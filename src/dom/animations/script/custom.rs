@@ -9,6 +9,7 @@ pub(super) struct Operand {
     kind: Kind,
     unit: &'static str,
     list: Option<char>,
+    single_function: bool,
     parts: Vec<Value>,
 }
 
@@ -18,6 +19,7 @@ impl Operand {
             kind: Kind::Discrete,
             unit: "",
             list: None,
+            single_function: false,
             parts: vec![Value::Other(text)],
         }
     }
@@ -33,6 +35,7 @@ impl Operand {
             unit: false,
             integer: false,
         };
+        let single_function = syntax == Css::TransformFunction && list != Some('+');
         let (kind, unit) = match syntax {
             Css::Length | Css::LengthPercentage => (Kind::Length { negative: true }, ""),
             Css::Integer => (
@@ -81,6 +84,7 @@ impl Operand {
             kind,
             unit,
             list,
+            single_function,
             parts,
         }
     }
@@ -91,6 +95,9 @@ impl Operand {
             .map(|value| {
                 if matches!(self.kind, Kind::Number { integer: true, .. }) {
                     return value.final_css(self.kind);
+                }
+                if let Value::Transform(transform) = value {
+                    return transform.computed_css();
                 }
                 let mut text = value.css(self.kind);
                 text.push_str(self.unit);
@@ -105,6 +112,7 @@ impl Operand {
             && self.kind == other.kind
             && self.unit == other.unit
             && self.list == other.list
+            && self.single_function == other.single_function
             && self.parts.len() == other.parts.len()
     }
 
@@ -116,7 +124,14 @@ impl Operand {
             .parts
             .iter()
             .zip(&other.parts)
-            .map(|(a, b)| values::compose(a, b, op))
+            .map(|(a, b)| match (a, b) {
+                (Value::Transform(a), Value::Transform(b))
+                    if self.single_function && op == Composition::Add =>
+                {
+                    Value::Transform(a.add_function(b))
+                }
+                _ => values::compose(a, b, op),
+            })
             .collect();
         Self { parts, ..*self }
     }

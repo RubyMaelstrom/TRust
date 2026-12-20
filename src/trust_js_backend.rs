@@ -46999,6 +46999,32 @@ mod tests {
     }
 
     #[test]
+    fn web_animation_transform_computation_retains_matching_function_names_and_arities() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const e=document.body;
+            CSS.registerProperty({name:'--list', syntax:'<transform-list>', initialValue:'scale(1)', inherits:false});
+            CSS.registerProperty({name:'--single', syntax:'<transform-function>', initialValue:'translateX(10px)', inherits:false});
+            const a=e.animate({'--list':['translateX(0px) scale(2)','translateX(40px) scale(4)'],
+                                transform:['translateY(0px)','translateY(30px)']},100);
+            const b=e.animate({'--single':['translateX(0px)','translateX(20px)']},{duration:100,composite:'add'});
+            b.currentTime=a.currentTime=50;
+            const style=getComputedStyle(e), log=[style.getPropertyValue('--list'),style.getPropertyValue('--single')];
+            a.commitStyles();
+            log.push(e.style.transform);
+            a.effect.setKeyframes({'--list':['translateX(10px)','translateY(40px)']});
+            log.push(style.getPropertyValue('--list'));
+            return log.join('|');
+        })()"#
+            ),
+            "translateX(20px) scale(3)|translateX(20px)|translateY(15px)|translate(5px, 20px)"
+        );
+    }
+
+    #[test]
     fn web_animation_custom_tokens_are_discrete_live_inherited_and_committable() {
         let mut engine = platform_engine_with_body();
         assert_eq!(

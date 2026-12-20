@@ -2295,7 +2295,10 @@ impl Dom {
             // A discrete step to an unknown underlying value leaves the
             // property to its ordinary computation.
             if let Some(value) = sampled
-                .map(|(kind, value)| value.final_css(kind))
+                .map(|(kind, value)| match value {
+                    Value::Transform(transform) if committing.is_some() => transform.computed_css(),
+                    _ => value.final_css(kind),
+                })
                 .filter(|value| !value.is_empty())
             {
                 values.push((property, value));
