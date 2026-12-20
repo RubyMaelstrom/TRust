@@ -776,6 +776,7 @@ impl Dom {
             let mut hidden = self.hidden_cache.borrow_mut();
             let mut fonts = self.font_cache.borrow_mut();
             let mut font_units = self.font_units_cache.borrow_mut();
+            let mut zooms = self.zoom_cache.borrow_mut();
             let mut decorations = self.decoration_cache.borrow_mut();
             for &node in &affected {
                 self.transitions.invalidate(node);
@@ -790,6 +791,7 @@ impl Dom {
                 hidden.invalidate(node);
                 fonts.invalidate(node);
                 font_units.invalidate(node);
+                zooms.invalidate(node);
                 decorations.invalidate(node);
             }
             // Formatting constraints flow from ancestors; size changes flow
@@ -845,6 +847,7 @@ impl Dom {
         *self.hidden_cache.borrow_mut() = NodeCache::default();
         *self.font_cache.borrow_mut() = NodeCache::default();
         *self.font_units_cache.borrow_mut() = NodeCache::default();
+        *self.zoom_cache.borrow_mut() = NodeCache::default();
         *self.decoration_cache.borrow_mut() = NodeCache::default();
         self.layout_cache.borrow_mut().clear();
         self.box_tree_cache.borrow_mut().clear();

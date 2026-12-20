@@ -2310,6 +2310,7 @@ impl Dom {
                     computed.1.clear_node(node);
                     self.font_cache.borrow_mut().invalidate(node);
                     self.font_units_cache.borrow_mut().invalidate(node);
+                    self.zoom_cache.borrow_mut().invalidate(node);
                     self.decoration_cache.borrow_mut().invalidate(node);
                     self.push_composed_children(node, &mut stack);
                     if self.tag_name(node) == Some("slot") {

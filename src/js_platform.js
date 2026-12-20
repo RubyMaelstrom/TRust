@@ -13258,6 +13258,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // scroll-based lazy-loader reading `getBoundingClientRect().top` sees the
         // box move through the viewport, exactly as in a browser. `offset*` stays
         // document/offsetParent-relative (spec) — only the client rect shifts.
+        // CSSOM View #dom-element-currentcsszoom. Use the box's
+        // flattened ancestry, including display:contents and slots.
+        get currentCSSZoom() {
+            requireElementReceiver(this);
+            return __dom_rect(elementIdentity(this), 4) ?? 1;
+        }
         getBoundingClientRect() {
             return clientBoxRect(this) || createDOMRect();
         }
@@ -22251,10 +22257,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // CSSOM View §4 / HTML #the-page: a nested viewport is the embedding
     // element's used content box. Layout already resolves percentages, sizing
     // and the 300x150 replaced default; no box means a zero-size viewport.
+    function frameViewport(frame) {
+        return __dom_rect(nodeIds.get(frame), true, true) || [0, 0, 1];
+    }
     function frameViewportDimension(frame, axis) {
-        let content = null;
-        try { content = __dom_rect(nodeIds.get(frame), true); } catch (_) {}
-        return content ? (axis === "width" ? content[2] : content[3]) : 0;
+        return frameViewport(frame)[axis === "width" ? 0 : 1];
+    }
+    function windowDevicePixelRatio() {
+        const frame = trust.__activeFrame || realmRootFrame;
+        return windowAttributes.devicePixelRatio * (frame ? frameViewport(frame)[2] : 1);
     }
     function screenDimension(axis) {
         const parent = cfg.parentWindow && trustOf(cfg.parentWindow);
@@ -22284,8 +22295,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // records each child's initial size when publishing its Window, so the
     // first rendering update can also detect a resize before any prior sweep.
     const frameViewportSizes = new WeakMap();
-    function rememberFrameViewport(frame, width, height) {
-        frameViewportSizes.set(frame, [width, height]);
+    function rememberFrameViewport(frame, width, height, zoom = frameViewport(frame)[2]) {
+        frameViewportSizes.set(frame, [width, height, zoom]);
     }
     function fireChangedFrameViewportResizes(duringFrame = false) {
         if (duringFrame && !childWindowTrusts.size) return 0;
@@ -22299,11 +22310,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         for (let i = 0; i < frames.length; i++) {
             const frame = frames[i];
             if (!internalsOf(frame).frameUrl && !internalsOf(frame).contentRealmWindow) continue;
-            const width = frameViewportDimension(frame, "width");
-            const height = frameViewportDimension(frame, "height");
+            const size = frameViewport(frame);
+            const width = size[0], height = size[1];
             const old = frameViewportSizes.get(frame);
-            rememberFrameViewport(frame, width, height);
-            if (!old || (old[0] === width && old[1] === height)) continue;
+            if (old && old[0] === width && old[1] === height && old[2] === size[2]) continue;
+            frameViewportSizes.set(frame, size);
+            if (!old) continue;
+            if (old[0] === width && old[1] === height) {
+                // CSS Viewport 1 #zoom-om. A density-only change
+                // reselects images without firing a Window resize.
+                const child = trustOf(internalsOf(frame).contentRealmWindow);
+                if (child && child.reactToImageEnvironment) child.reactToImageEnvironment(true);
+                continue;
+            }
             changed++;
             // TRust JS creates a genuine child Realm for each navigable. Its
             // Window/EventTarget and listener registry therefore live in the
@@ -22391,7 +22410,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // reading matches between resize and delivery cannot eat a change.
         const size = state.viewport(), w = size[0], h = size[1];
         const sw = screenDimension("width"), sh = screenDimension("height");
-        const density = windowAttributes.devicePixelRatio;
+        const density = windowAttributes.devicePixelRatio * (size[2] || 1);
         if (state.w !== w || state.h !== h || state.sw !== sw || state.sh !== sh ||
             state.density !== density) {
             state.matches = !!__match_media(state.query, w, h, sw, sh);
@@ -22404,7 +22423,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const list = Reflect.construct(EventTarget, [], MediaQueryList);
         const size = viewport(), w = size[0], h = size[1];
         const sw = screenDimension("width"), sh = screenDimension("height");
-        const density = windowAttributes.devicePixelRatio;
+        const density = windowAttributes.devicePixelRatio * (size[2] || 1);
         // One host parse supplies the serialized list and initial state.
         const initial = __match_media(q, w, h, sw, sh, true);
         internalsFor(list).mediaQueryList = {
@@ -22521,10 +22540,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                         internalsOf(frame).trustParentWindow || g);
                 },
                 matchMedia(query) {
-                    return mediaQueryListForViewport(query, function () {
-                        return [frameViewportDimension(frame, "width"),
-                            frameViewportDimension(frame, "height")];
-                    });
+                    return mediaQueryListForViewport(query, () => frameViewport(frame));
                 },
                 // HTML #dom-window-close: a child navigable is not a
                 // top-level traversable, so close() returns at step 2.
@@ -24497,9 +24513,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const url = frameURLFor(frame);
         const sameOrigin = frameSameOriginWithParent(frame, parentLocation);
         const frameLocation = makeFrameLocation(frame, parentLocation);
-        const frameWidth = frameViewportDimension(frame, "width");
-        const frameHeight = frameViewportDimension(frame, "height");
-        rememberFrameViewport(frame, frameWidth, frameHeight);
+        const size = frameViewport(frame);
+        const frameWidth = size[0], frameHeight = size[1];
+        frameViewportSizes.set(frame, size);
         windowAttributes.location = frameLocation;
         windowAttributes.document = frameDocument(frame);
         const topWindow = internalsOf(frame).trustTopWindow || makeParentWindow(topLocation, frame,
@@ -36310,7 +36326,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // pair returns the same value).
     windowAttributes.devicePixelRatio = cfg.devicePixelRatio;
     windowAttributes.scrollX = 0; windowAttributes.scrollY = 0;
-    defineWindowAttribute("devicePixelRatio", "replaceable", () => windowAttributes.devicePixelRatio);
+    defineWindowAttribute("devicePixelRatio", "replaceable", windowDevicePixelRatio);
     function flushViewportAnchor() {
         if (windowAttributes.scrollY || windowAttributes.scrollX)
             __dom_scroll_get(realmRootFrame ? nodeIds.get(g.document) : topDocumentId, 10);
@@ -36611,7 +36627,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // builtin named by its identifier, with the shortest overload's length.
     g.matchMedia = {matchMedia(query) {
         return mediaQueryListForViewport(query, function () {
-            return [windowViewportDimension("width"), windowViewportDimension("height")];
+            const frame = trust.__activeFrame || realmRootFrame;
+            return frame ? frameViewport(frame) : [windowViewportWidth, windowViewportHeight, 1];
         });
     }}.matchMedia;
     // window.CSS — feature detection (used across the web, not just

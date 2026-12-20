@@ -97,6 +97,7 @@ pub(super) trait StyleBackend {
     fn hidden_cache(&self) -> &RefCell<NodeCache<BoxGeneration>>;
     fn font_cache(&self) -> &RefCell<NodeCache<f32>>;
     fn font_units_cache(&self) -> &RefCell<NodeCache<(u64, crate::layout2::Units)>>;
+    fn zoom_cache(&self) -> &RefCell<NodeCache<f64>>;
     fn decoration_cache(&self) -> &RefCell<NodeCache<(bool, bool)>>;
 
     // Document queries, through the view.
@@ -343,8 +344,74 @@ impl StyleBackend for Dom {
         &self.font_units_cache
     }
     #[inline]
+    fn zoom_cache(&self) -> &RefCell<NodeCache<f64>> {
+        &self.zoom_cache
+    }
+    #[inline]
     fn decoration_cache(&self) -> &RefCell<NodeCache<(bool, bool)>> {
         &self.decoration_cache
+    }
+}
+
+impl Dom {
+    /// CSS Viewport 1 #zoom-property. Frame descendants share the
+    /// graphical layout's coordinates, so the embedding scale participates
+    /// in layout too. CSSOM View converts back at the document boundary.
+    pub(crate) fn effective_zoom(&self, id: NodeId) -> f64 {
+        ComputeView(self).effective_zoom(id)
+    }
+
+    pub(crate) fn document_zoom(&self, id: NodeId) -> f64 {
+        self.frame_owner(id)
+            .map_or(1., |frame| self.effective_zoom(frame))
+    }
+    pub(crate) fn document_density(&self, id: NodeId) -> f32 {
+        (f64::from(self.device_pixel_ratio()) * self.document_zoom(id)) as f32
+    }
+}
+
+impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
+    /// Accumulate along the flattened tree. A slot's style applies to
+    /// assigned nodes, and a child Document inherits the container's
+    /// scale independently of CSS inheritance. Walk iteratively since a
+    /// geometry read can be the first access to a deeply nested branch.
+    pub(crate) fn effective_zoom(&self, id: NodeId) -> f64 {
+        if !self.is_valid(id) {
+            return 1.;
+        }
+        self.flush_style_invalidations();
+        let epoch = self.style_value_epoch();
+        let get = |node| self.zoom_cache().borrow().get(node, epoch).copied();
+        if let Some(z) = get(id) {
+            return z;
+        }
+        let parent = |node| {
+            self.style_parent(node)
+                .or_else(|| self.style_view().frame_owner(node))
+        };
+        let mut cursor = parent(id);
+        let mut pending = Vec::new();
+        let mut product = 1.;
+        while let Some(ancestor) = cursor {
+            if let Some(zoom) = get(ancestor) {
+                product = zoom;
+                break;
+            }
+            pending.push(ancestor);
+            cursor = parent(ancestor);
+        }
+        for node in pending.into_iter().rev().chain([id]) {
+            if self.tag_name(node).is_some()
+                && let Some(value) = self.computed_value_resolved(node, "zoom")
+                && let Ok(factor) = value.parse::<f64>()
+                && factor > 0.
+            {
+                product =
+                    (product * factor).clamp(f64::from(f32::MIN_POSITIVE), f64::from(f32::MAX));
+            }
+            self.zoom_cache().borrow_mut().put(node, epoch, product);
+        }
+        product
     }
 }
 

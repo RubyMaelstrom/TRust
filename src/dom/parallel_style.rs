@@ -108,6 +108,7 @@ struct Computed {
     font_px: Option<f32>,
     units: Option<(u64, Units)>,
     generation: Option<BoxGeneration>,
+    zoom: Option<f64>,
     decoration: Option<(bool, bool)>,
     custom: Option<CustomValues>,
     /// Transition endpoints for the next transition update; `Some(None)`:
@@ -148,6 +149,7 @@ struct Worker<'i, 'a> {
     hidden_cache: RefCell<NodeCache<BoxGeneration>>,
     font_cache: RefCell<NodeCache<f32>>,
     font_units_cache: RefCell<NodeCache<(u64, Units)>>,
+    zoom_cache: RefCell<NodeCache<f64>>,
     decoration_cache: RefCell<NodeCache<(bool, bool)>>,
     /// Registered custom properties keep the pass off, so only the
     /// resolution state (`var()` cycle detection) is used.
@@ -170,6 +172,7 @@ impl<'i, 'a> Worker<'i, 'a> {
             hidden_cache: Default::default(),
             font_cache: Default::default(),
             font_units_cache: Default::default(),
+            zoom_cache: Default::default(),
             decoration_cache: Default::default(),
             properties: Default::default(),
             page_support: Default::default(),
@@ -366,6 +369,10 @@ impl<'a> StyleBackend for Worker<'_, 'a> {
         &self.font_units_cache
     }
     #[inline]
+    fn zoom_cache(&self) -> &RefCell<NodeCache<f64>> {
+        &self.zoom_cache
+    }
+    #[inline]
     fn decoration_cache(&self) -> &RefCell<NodeCache<(bool, bool)>> {
         &self.decoration_cache
     }
@@ -517,6 +524,11 @@ impl<'p, 'i, 'a> Part<'p, 'i, 'a> {
                 .get(id, style_value_epoch)
                 .copied(),
             generation: worker.hidden_cache.borrow().get(id, inputs.epoch).copied(),
+            zoom: worker
+                .zoom_cache
+                .borrow()
+                .get(id, style_value_epoch)
+                .copied(),
             decoration: worker
                 .decoration_cache
                 .borrow()
@@ -688,6 +700,7 @@ impl<'d> Adopt<'d> {
         let mut hidden = dom.hidden_cache.borrow_mut();
         let mut fonts = dom.font_cache.borrow_mut();
         let mut units = dom.font_units_cache.borrow_mut();
+        let mut zooms = dom.zoom_cache.borrow_mut();
         let mut decorations = dom.decoration_cache.borrow_mut();
         for (offset, element) in run.computed.into_iter().enumerate() {
             let (id, _) = stream.entry(run.matched.start + offset);
@@ -712,6 +725,9 @@ impl<'d> Adopt<'d> {
             }
             if let Some(value) = element.units {
                 units.put(id, style_value_epoch, value);
+            }
+            if let Some(value) = element.zoom {
+                zooms.put(id, style_value_epoch, value);
             }
             if let Some(value) = element.decoration {
                 decorations.put(id, style_value_epoch, value);
@@ -935,6 +951,7 @@ struct Snapshot {
     cascade: Option<CascadedMaps>,
     font_px: Option<f32>,
     units: Option<(u64, Units)>,
+    zoom: Option<f64>,
     decoration: Option<(bool, bool)>,
 }
 
@@ -963,6 +980,7 @@ impl Dom {
                 .borrow()
                 .get(id, style_value_epoch)
                 .copied(),
+            zoom: self.zoom_cache.borrow().get(id, style_value_epoch).copied(),
             decoration: self
                 .decoration_cache
                 .borrow()
@@ -980,6 +998,7 @@ impl Dom {
         self.hidden_cache.borrow_mut().slots.clear();
         self.font_cache.borrow_mut().slots.clear();
         self.font_units_cache.borrow_mut().slots.clear();
+        self.zoom_cache.borrow_mut().slots.clear();
         self.decoration_cache.borrow_mut().slots.clear();
         *self.style_sharing.borrow_mut() = Default::default();
     }
@@ -1093,6 +1112,9 @@ impl Dom {
             if parallel.units.is_some() && serial.units.is_some() && parallel.units != serial.units
             {
                 report(id, "font units differ".into());
+            }
+            if parallel.zoom.is_some() && serial.zoom.is_some() && parallel.zoom != serial.zoom {
+                report(id, "effective zoom differs".into());
             }
             if parallel.decoration.is_some()
                 && serial.decoration.is_some()

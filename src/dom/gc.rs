@@ -250,6 +250,7 @@ impl Dom {
                 hidden_cache,
                 font_cache,
                 font_units_cache,
+                zoom_cache,
                 decoration_cache
             );
             self.computed_cache.get_mut().1.remove_node(id);
@@ -367,6 +368,7 @@ impl Dom {
             hidden_cache,
             font_cache,
             font_units_cache,
+            zoom_cache,
             decoration_cache
         );
         macro_rules! shrink_ref_map {
@@ -510,6 +512,7 @@ impl Dom {
             hidden_cache,
             font_cache,
             font_units_cache,
+            zoom_cache,
             decoration_cache
         );
         self.child_lists.get_mut().retain(valid);

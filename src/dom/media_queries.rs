@@ -129,7 +129,7 @@ impl Dom {
             list,
             viewport,
             screen,
-            self.device_pixel_ratio(),
+            self.document_density(node),
             self.scripting_enabled_for(node),
             Some(&mut text),
         );

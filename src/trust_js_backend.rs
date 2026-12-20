@@ -17921,6 +17921,42 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn css_zoom_exposes_rendered_ancestry_and_reselects_only_across_frames() {
+            let mut env = PageEnv::bare("https://example.test/zoom");
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r##"<!doctype html><button>hold</button><output></output>
+            <section id=outer style="zoom:2"><span id=i style="zoom:150%">visible</span>
+            <div id=hidden style="display:none;zoom:8">hidden</div>
+            <iframe id=f width=200 style="zoom:0.5"></iframe></section>
+            <script>
+            const pixel="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+            const log=[outer.currentCSSZoom,i.currentCSSZoom,hidden.currentCSSZoom];
+            let started=false;
+            f.onload=()=>{
+              if(started)return;
+              const w=f.contentWindow, img=f.contentDocument.querySelector("img");
+              if(!img)return;
+              started=true;
+              const mq=w.matchMedia("(resolution: 2dppx)");
+              log.push(w.devicePixelRatio,img.currentSrc.endsWith("#small"),mq.matches);
+              let resizes=0;
+              w.addEventListener("resize",()=>resizes++);
+              img.onload=()=>{
+                log.push(img.currentSrc.endsWith("#large"),w.devicePixelRatio,mq.matches,resizes);
+                document.querySelector("output").textContent="done"+" "+log.join("|");
+              };
+              f.style.zoom="100%";
+              log.push(w.devicePixelRatio, w.innerWidth,devicePixelRatio);
+            };
+            f.srcdoc='<img style="zoom:4" srcset="'+pixel+'#small 1x, '+pixel+'#large 2x">';
+            </script>"##;
+            assert_eq!(
+                page_result(html, env).await,
+                "2|3|1|1|true|false|2|200|1|true|2|true|0"
+            );
+        }
+
+        #[tokio::test]
         async fn image_button_type_changes_preserve_the_source_and_use_svg_default_sizes() {
             let mut env = PageEnv::bare("https://example.test/buttons");
             env.net = Some(tokio::runtime::Handle::current());
@@ -30176,14 +30212,26 @@ fn host_preload_link<'s>(
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
-    let (_, viewport, density) = host_layout_environment(ctx);
+    let (_, mut viewport, mut density) = host_layout_environment(ctx);
     let base = request_client_url(ctx);
-    let (node_id, href, destination, type_matches) = {
-        let dom = host_dom(ctx);
+    let dom = host_dom(ctx);
+    let (node_id, frame) = {
         let dom = dom.borrow();
         let Some(node_id) = host_arg_node(&dom, args, 0) else {
             return Ok(Value::Undefined);
         };
+        (node_id, dom.frame_owner(node_id))
+    };
+    if let Some(frame) = frame {
+        let geometry = ensure_host_geometry_for(ctx, "link-preload", None, false);
+        viewport = geometry.borrow().frame_viewports.get(&frame).map_or_else(
+            || crate::layout2::Viewport::new(0., 0.),
+            |r| crate::layout2::Viewport::new(r.width, r.height),
+        );
+        density *= dom.borrow().effective_zoom(frame) as f32;
+    }
+    let (href, destination, type_matches) = {
+        let dom = dom.borrow();
         if dom
             .attr(node_id, "media")
             .is_some_and(|media| !media.trim().is_empty() && !dom.media_matches_for(node_id, media))
@@ -30194,7 +30242,6 @@ fn host_preload_link<'s>(
             return Ok(Value::Undefined);
         };
         (
-            node_id,
             if destination == "image" {
                 // HTML #preload chooses from the link's source set before
                 // creating its request, using the same selection as <img>.
@@ -41661,7 +41708,7 @@ fn host_match_media<'s>(
         &query,
         viewport,
         size(3).unwrap_or(viewport),
-        dom.device_pixel_ratio(),
+        dom.document_density(document),
     );
     Ok(Value::Bool(matches))
 }
@@ -41721,6 +41768,9 @@ fn host_image_current_src<'s>(
     let selected = {
         let dom = dom.borrow();
         let client = state.window_request_urls.get(&owner).unwrap_or(&state.base);
+        // HTML #select-an-image-source-from-a-source-set uses the
+        // document's DPR, independent of the img's own local CSS zoom.
+        let density = state.device_pixel_ratio.get() * dom.document_zoom(id) as f32;
         if dom.tag_name(id) == Some("img")
             && crate::responsive_image::uses_srcset_or_picture(&dom, id)
         {
@@ -41731,20 +41781,13 @@ fn host_image_current_src<'s>(
                 id,
                 &client.clone(),
                 viewport,
-                state.device_pixel_ratio.get(),
+                density,
                 Some(&mut |source| {
                     image_host::available_for_selection(state, owner, document, cors, source)
                 }),
             )
         } else {
-            crate::responsive_image::select_for_request(
-                &dom,
-                id,
-                client,
-                viewport,
-                state.device_pixel_ratio.get(),
-                None,
-            )
+            crate::responsive_image::select_for_request(&dom, id, client, viewport, density, None)
         }
     };
     let environment = matches!(args.get(1).map(|v| v.kind()), Some(ValueKind::Bool(true)));
@@ -41957,6 +42000,26 @@ fn host_rect<'s>(
     } else {
         ensure_host_geometry(ctx, "bounding-rect", requested_box)
     };
+    // CSSOM View #dom-element-currentcsszoom and CSS Viewport 1
+    // #zoom-om. One nested viewport sample supplies both dimensions
+    // and its effective scale, including when a listener is installed.
+    if matches!(args.get(1).map(|v| v.kind()), Some(ValueKind::Bool(true)))
+        && matches!(args.get(2).map(|v| v.kind()), Some(ValueKind::Bool(true)))
+    {
+        let Some(frame) = id else {
+            return Ok(Value::Null);
+        };
+        let cached = cache.borrow();
+        let Some(view) = cached.frame_viewports.get(&frame) else {
+            return Ok(Value::Null);
+        };
+        let zoom = dom_handle.borrow().effective_zoom(frame);
+        return Ok(ctx.make_array(vec![
+            Value::Num(f64::from(view.width)),
+            Value::Num(f64::from(view.height)),
+            Value::Num(zoom),
+        ]));
+    }
     let rect = id.and_then(|id| {
         let cached = cache.borrow();
         let mut rect = if let Some(node) = svg_node {
@@ -42054,6 +42117,14 @@ fn host_rect<'s>(
         };
         Some((rect, viewport_fixed, parts))
     });
+    if args.get(1).and_then(Value::as_num_opt) == Some(4.) {
+        // HTML #being-rendered includes SVG boxes and off-screen boxes.
+        let node = svg_node.or(id);
+        return Ok(Value::Num(
+            node.filter(|_| rect.is_some())
+                .map_or(1., |node| dom_handle.borrow().effective_zoom(node)),
+        ));
+    }
     Ok(match rect {
         Some((_, _, Some(parts))) => ctx.make_array(parts),
         Some((rect, viewport_fixed, None))

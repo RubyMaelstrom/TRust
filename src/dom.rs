@@ -988,6 +988,9 @@ pub struct Dom {
     class_cache: RefCell<NodeCache<class_tokens::ClassTokens>>,
     child_lists: RefCell<child_collections::State>,
     query_lists: RefCell<query_collections::State>,
+    /// CSS Viewport 1 #effective-zoom in the shared layout coordinate
+    /// system. Like font metrics, invalidated throughout affected subtrees.
+    zoom_cache: RefCell<NodeCache<f64>>,
     /// Memoized per-element cascade WINNER MAPS for the current epoch (see
     /// `cascaded_maps`): the layout/serializer read 30+
     /// properties per element (across the flow AND the intrinsic-measurement
@@ -1549,6 +1552,7 @@ impl Dom {
             hidden_cache,
             font_cache,
             font_units_cache,
+            zoom_cache,
             decoration_cache,
             serialization_cache,
             svg_image_memo,
@@ -2061,6 +2065,7 @@ impl Dom {
         node_cache!(hidden_cache, BoxGeneration);
         node_cache!(font_cache, f32);
         node_cache!(font_units_cache, (u64, crate::layout2::Units));
+        node_cache!(zoom_cache, f64);
         node_cache!(decoration_cache, (bool, bool));
 
         match serialization_cache.try_borrow() {
@@ -2271,6 +2276,7 @@ impl Dom {
             hidden_cache: RefCell::new(NodeCache::default()),
             font_cache: RefCell::new(NodeCache::default()),
             font_units_cache: RefCell::new(NodeCache::default()),
+            zoom_cache: RefCell::new(NodeCache::default()),
             decoration_cache: RefCell::new(NodeCache::default()),
             serialization_cache: RefCell::new((u64::MAX, FxHashMap::default())),
             svg_image_memo: RefCell::new(SvgImageMemo::default()),
@@ -11024,6 +11030,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         self.custom_prop_cache().borrow_mut().1.remove(&id);
         self.font_cache().borrow_mut().invalidate(id);
         self.font_units_cache().borrow_mut().invalidate(id);
+        self.zoom_cache().borrow_mut().invalidate(id);
         self.decoration_cache().borrow_mut().invalidate(id);
         self.0.properties().discard_provisional_values(id);
     }

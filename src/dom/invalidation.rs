@@ -2453,6 +2453,7 @@ impl Dom {
             self.cascaded_cache.borrow_mut().invalidate(id);
             self.font_cache.borrow_mut().invalidate(id);
             self.font_units_cache.borrow_mut().invalidate(id);
+            self.zoom_cache.borrow_mut().invalidate(id);
             self.decoration_cache.borrow_mut().invalidate(id);
             self.layout_cache.borrow_mut().invalidate(id);
             self.box_tree_cache.borrow_mut().invalidate(id);

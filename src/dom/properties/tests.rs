@@ -970,3 +970,32 @@ fn zoom_property_accepts_factors_with_percentages_and_computes_before_inheritanc
         );
     }
 }
+
+// CSS Shadow 1 §4.1, CSS Viewport 1 #effective-zoom.
+#[test]
+fn effective_zoom_is_a_flat_tree_product_invalidated_by_slot_and_style_changes() {
+    let mut dom = Dom::parse_document(
+        "<!doctype html><main style='zoom:2'><x-host id=h style='zoom:125%'><div id=i style='zoom:50%'></div></x-host></main>",
+    );
+    let host = dom.get_by_id("h").unwrap();
+    let child = dom.get_by_id("i").unwrap();
+    let root = dom.attach_shadow(host);
+    let slot = dom.create_element("slot");
+    dom.set_attr(slot, "style", "zoom: 3");
+    dom.append(root, slot);
+    let second = dom.create_element("slot");
+    dom.set_attr(second, "name", "second");
+    dom.set_attr(second, "style", "zoom: 200%");
+    dom.append(root, second);
+    assert_eq!(dom.effective_zoom(child), 3.75);
+    dom.set_attr(slot, "style", "zoom: 4");
+    assert_eq!(dom.effective_zoom(child), 5.);
+    dom.set_attr(child, "slot", "second");
+    assert_eq!(dom.effective_zoom(child), 2.5);
+    dom.set_attr(host, "style", "zoom:0");
+    assert_eq!(dom.effective_zoom(child), 2.);
+    assert_eq!(
+        dom.cssom_resolved_value(child, "zoom").as_deref(),
+        Some("0.5")
+    );
+}
