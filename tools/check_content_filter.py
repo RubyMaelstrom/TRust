@@ -118,7 +118,9 @@ def run(binary, enabled):
         if not enabled:
             env["TRUST_CONTENT_BLOCKING"] = "off"
         env["TRUST_PAINT_VERIFY"] = "1"
-        url = f"http://127.0.0.1:{server.server_port}/"
+        # EasyList exempts bare localhost and 127.0.0.1 from generic
+        # hiding. A named loopback site exercises the ordinary policy.
+        url = f"http://player-check.localhost:{server.server_port}/"
         thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         try:
