@@ -580,13 +580,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             } finally { errorReportingMode = false; }
         }
         if (!notHandled) return;
+        // Reuse the extracted diagnostics. An arbitrary thrown object can
+        // expose throwing message/stack accessors, even from another Realm.
+        if (label) WK.consoleLines.push(label + ": " + (info.detail || info.message) + (info.stack ? "\n" + info.stack : ""));
         if (cfg.shared) {
-            WK.consoleLines.push(label ? errStr(label, exception)
-                : info.message + (info.filename ? " at " + info.filename + ":" + info.lineno + ":" + info.colno : ""));
+            if (!label) WK.consoleLines.push(info.message +
+                (info.filename ? " at " + info.filename + ":" + info.lineno + ":" + info.colno : ""));
             return;
         }
-        // The owner's console also receives this worker's diagnostic line.
-        if (label) WK.consoleLines.push(errStr(label, exception));
         WK.errors.push("\u0001error " + JSON.stringify({message: info.message, filename: info.filename,
             lineno: info.lineno, colno: info.colno}));
     }
@@ -656,6 +657,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // never a Window or a fabricated Document.
     g.__performance_adapter = {
         config: cfg,
+        report(callback, error, label) { reportException(error, label); },
         add(target, type, callback, options) { addListener.call(target,type,callback,options); },
         remove(target, type, callback, options) { removeListener.call(target,type,callback,options); },
         bufferFull(target) {

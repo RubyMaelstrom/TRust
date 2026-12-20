@@ -4522,6 +4522,10 @@ mod desktop {
         /// Alternate the platform and ready parser queues independently
         /// per traversable, including when several are continuously busy.
         prefer_parser: bool,
+        /// W3C requestIdleCallback #start-an-idle-period-algorithm.
+        /// No second period before this one ends, including when a
+        /// callback re-registers itself and no other task is ready.
+        idle_until: f64,
         /// Last controller viewport already incorporated into the current Document's bootstrap.
         initial_viewport_revision: Option<u64>,
         /// Its top-level Window's global, which the actor enters while it
@@ -5463,6 +5467,7 @@ mod desktop {
             page.traversables.push(TraversableSlot {
                 id: created.id,
                 prefer_parser: true,
+                idle_until: f64::NEG_INFINITY,
                 initial_viewport_revision: None,
                 realm: Some(realm),
                 channels: Some(TraversableChannels {
@@ -6133,6 +6138,7 @@ mod desktop {
             // An idle period ends before any traversable's next timer.
             let idle = plans
                 .iter()
+                .filter(|plan| page.traversables[plan.index].idle_until <= now)
                 .find_map(|plan| plan.idle_deadline.map(|end| (plan.index, end)))
                 .map(|(index, end)| (index, deadline.map_or(end, |deadline| end.min(deadline))))
                 .filter(|(_, end)| *end > now);
@@ -6274,6 +6280,22 @@ mod desktop {
                 (None, Some(render)) => (Some(render), Wake::Render(render_wake_index)),
                 (None, None) => (None, Wake::Maintenance),
             };
+            // A reposted callback needs a wake even without timers or
+            // rendering work. Park the actor until the previous idle period
+            // ends. A task, input or earlier render still interrupts the wait.
+            if let Some(end) = plans
+                .iter()
+                .filter(|plan| plan.idle_deadline.is_some())
+                .map(|plan| page.traversables[plan.index].idle_until)
+                .filter(|&end| end > now)
+                .min_by(f64::total_cmp)
+            {
+                let until = Duration::from_secs_f64((end - now) / 1000.);
+                if wait.is_none_or(|wait| until < wait) {
+                    wait = Some(until);
+                    timeout_wake = Wake::Maintenance;
+                }
+            }
             // ECMA-262 #sec-hostenqueuetimeoutjob and
             // #sec-enqueueatomicswaitasynctimeoutjob: an idle Agent must
             // still resolve finite Atomics.waitAsync waits at their deadline.
@@ -6572,6 +6594,7 @@ mod desktop {
                     prefer_command = true;
                 }
                 Wake::Idle(index, deadline) => {
+                    page.traversables[index].idle_until = deadline;
                     select_traversable(page, index);
                     handled = Some(index);
                     prepare_unbounded_task(interrupt);
@@ -7297,6 +7320,7 @@ mod desktop {
             traversables: vec![TraversableSlot {
                 id: TraversableId::default(),
                 prefer_parser: true,
+                idle_until: f64::NEG_INFINITY,
                 initial_viewport_revision,
                 realm: None,
                 channels: None,
@@ -22005,6 +22029,37 @@ document.body.appendChild(injected);
                 ),
                 "inline script frames do not report the document URL: {rendered}"
             );
+        }
+
+        #[tokio::test]
+        async fn actor_waits_for_the_next_idle_period_without_needing_a_timer() {
+            let html = r#"<!doctype html><output></output><script>
+                requestIdleCallback(first=>{
+                    const until=performance.now()+first.timeRemaining();
+                    requestIdleCallback(second=>{
+                        document.querySelector("output").textContent=
+                            'PERIOD:'+(!second.didTimeout && performance.now()+1>=until);
+                    });
+                });
+            </script>"#;
+            let (_handle, mut events) = spawn_page(html.into(), PageEnv::bare(DEFAULT_URL));
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::Updated { html, .. } | PageEvt::Static { html, .. })
+                            if html.contains(">PERIOD:") =>
+                        {
+                            assert!(html.contains(">PERIOD:true</output>"), "{html}");
+                            return;
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(_) => {}
+                        None => panic!("retired before the second idle period"),
+                    }
+                }
+            })
+            .await
+            .expect("idle period wake timed out");
         }
 
         #[tokio::test]
@@ -47591,6 +47646,179 @@ mod tests {
         })()"#
             ),
             "true,false,false,running,true"
+        );
+    }
+
+    #[test]
+    fn callback_reporting_uses_error_data_without_getters_or_proxy_traps() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r#"
+            const frame=document.createElement('iframe'), events=[];
+            document.body.append(frame);__trust.hydrateFrames();
+            const other=frame.contentWindow;
+            const error=new other.Error("from child"), traps=[];
+            const proxy=new Proxy({}, {
+                getPrototypeOf(){traps.push("prototype");throw 1},
+                get(){traps.push("get");throw 1},
+            });
+            addEventListener("error",e=>events.push([e.error===error,e.error===proxy,e.message].join(":")));
+            queueMicrotask(()=>{throw error});
+            queueMicrotask(()=>{throw proxy});
+        "#,"report callback errors").unwrap();
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(&mut engine, "events.join()+' '+traps.length"),
+            "true:false:Uncaught Error: from child,false:true:Uncaught [object] 0"
+        );
+    }
+
+    #[test]
+    fn callback_errors_follow_the_function_across_windows_and_task_sources() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            const f=document.createElement('iframe');
+            document.body.append(f);
+            __trust.hydrateFrames();
+            const child=f.contentWindow,seen=[];
+            window.onerror=()=>{ seen.push("scheduler");return true; };
+            child.onerror=(message,src,line,col,error)=>{
+                seen.push(error instanceof Error ? error.message : "wrong object");return true;
+            };
+            const fail=label=>new child.Function('throw new parent.Error("'+label+'")');
+            queueMicrotask(fail("microtask"));
+            document.createElement("canvas").toBlob(fail("canvas"));
+            const transfer=new DataTransfer();
+            transfer.items.add('hi','text/plain').getAsString(fail("transfer"));
+            const observer=new PerformanceObserver(fail("performance"));
+            observer.observe({type:"mark"});
+            performance.mark("foreign callback");
+            setTimeout(fail("timer"),0);
+            requestAnimationFrame(fail("frame"));
+            requestIdleCallback(fail("idle"));
+        "#,
+            "schedule cross-Window callbacks",
+        )
+        .unwrap();
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            for(let i=0;i<30 && __trust.hasPlatformTask();i++) __trust.runPlatformTask();
+            __trust.tickTo(__trust.now()+10);
+            __trust.runRenderingFrame(__trust.now()+20);
+            __trust.startIdlePeriod(__trust.now()+50);
+            for(let i=0;i<30 && __trust.hasPlatformTask();i++) __trust.runPlatformTask();
+            seen.sort().join()
+        "#
+            ),
+            "canvas,frame,idle,microtask,performance,timer,transfer"
+        );
+    }
+
+    #[test]
+    fn frame_callback_snapshot_survives_cancellation_and_borrowed_window_methods() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            const frame=document.createElement('iframe'), order=[];
+            document.body.append(frame);__trust.hydrateFrames();
+            const child=frame.contentWindow, handles=[];
+            const schedule=child.requestAnimationFrame;
+            const first=schedule.call(window,function(now){
+                "use strict";
+                order.push(this===undefined && typeof now==="number");
+                queueMicrotask(()=>{
+                    child.cancelAnimationFrame.call(window,handles[0]);
+                    requestAnimationFrame(()=>order.push("next"));
+                });
+            });
+            for (let i=0;i<300;i++) handles.push(requestAnimationFrame(()=>order.push(i)));
+            for (let i=1;i<299;i++) cancelAnimationFrame(handles[i]);
+            const other=schedule.call(child,()=>order.push("child"));
+            __trust.runRenderingFrame(100);
+            const current=order.join();
+            __trust.runRenderingFrame(130);
+            current+" "+order.join()+" "+(first===other)
+        "#
+            ),
+            "true,299,child true,299,child,next true"
+        );
+    }
+
+    #[test]
+    fn idle_callback_dictionary_reentry_and_dynamic_budget_use_the_right_window() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            const f=document.createElement('iframe'), log=[];
+            document.body.append(f);__trust.hydrateFrames();
+            const other=f.contentWindow;
+            const shouldNotRun=()=>log.push("unexpected");
+            try { requestIdleCallback(shouldNotRun, {get timeout(){throw 7}}) } catch(e) {log.push(e)}
+            try { requestIdleCallback(shouldNotRun, 42) } catch(e) {log.push(e.name)}
+            try { requestIdleCallback(shouldNotRun, {timeout:42n}) } catch(e) {log.push(e.name)}
+            const first=requestIdleCallback(function(d) {
+                "use strict";
+                log.push(this===undefined,other.IdleDeadline.prototype.timeRemaining.call(d)>=0);
+                const timer=setTimeout(shouldNotRun,5);
+                log.push(d.timeRemaining()<=5);
+                clearTimeout(timer);
+                const frame=requestAnimationFrame(shouldNotRun);
+                log.push(d.timeRemaining()<=17);
+                cancelAnimationFrame(frame);
+                cancelIdleCallback(last);
+                requestIdleCallback(()=>log.push("later"));
+            },new Proxy({},{
+                has(){throw Error("membership test")},
+                get(_,name){log.push(name);return 0}
+            }));
+            const last=requestIdleCallback(shouldNotRun);
+            log.push(first);
+            __trust.startIdlePeriod(__trust.now()+50);
+            __trust.runIdleTask();
+            log.push(__trust.runIdleTask());
+            __trust.startIdlePeriod(__trust.now()+50);
+            __trust.runIdleTask();
+            log.join();
+        "#
+            ),
+            "7,TypeError,TypeError,timeout,1,true,true,true,true,false,later"
+        );
+    }
+
+    #[test]
+    fn idle_callback_timeout_is_private_and_discarded_with_its_window() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            const f=document.createElement('iframe'), log=[];
+            document.body.append(f);__trust.hydrateFrames();
+            const child=f.contentWindow;
+            const blocked=()=>{throw Error("author timer called")};
+            const clear=window.clearTimeout;
+            window.setTimeout=window.clearTimeout=blocked;
+            const ticket=requestIdleCallback(d=>log.push(d.didTimeout,d.timeRemaining()),{timeout:2});
+            clear(ticket);
+            const cancel=requestIdleCallback(()=>log.push("canceled"), {timeout:2});
+            cancelIdleCallback(cancel);
+            requestIdleCallback.call(child,()=>log.push("removed"),{timeout:1});
+            f.remove();
+            __trust.tickTo(__trust.now()+12);
+            for(let i=0;i<10 && __trust.hasPlatformTask();i++) __trust.runPlatformTask();
+            log.push(__trust.hasIdleRequest());
+            log.join();
+        "#
+            ),
+            "true,0,false"
         );
     }
 
@@ -91516,8 +91744,11 @@ mod tests {
                 &mut engine,
                 r#"
                 globalThis.workerObserverAfterThrow = false;
+                let reads = 0, reported = 0;
+                const sentinel = {get message(){reads++; throw Error('formatting');}};
+                addEventListener("error",e=>{if(e.error===sentinel) reported++});
                 const throwing = new PerformanceObserver(() => {
-                    throwing.disconnect(); throw {get message(){throw Error('formatting');}};
+                    throwing.disconnect(); throw sentinel;
                 });
                 const remaining = new PerformanceObserver(() => {
                     workerObserverAfterThrow = true; remaining.disconnect();
@@ -91533,8 +91764,16 @@ mod tests {
                 string_value(&mut engine, "workerObserverAfterThrow"),
                 "true"
             );
+            assert_eq!(string_value(&mut engine, "[reads,reported].join()"), "0,1");
+            // HTML #report-an-exception: the owner gets a structured
+            // unhandled error with omitError. Diagnostics go to the console.
+            let record = string_value(&mut engine, "__wkr.takeErrors()");
+            let report: serde_json::Value =
+                serde_json::from_str(record.strip_prefix("\u{1}error ").unwrap()).unwrap();
+            assert_eq!(report["message"], "Uncaught [object]");
+            assert!(report.get("error").is_none());
             assert!(
-                string_value(&mut engine, "__wkr.takeErrors()")
+                string_value(&mut engine, "__wkr.takeConsole()")
                     .contains("PerformanceObserver callback threw")
             );
         }

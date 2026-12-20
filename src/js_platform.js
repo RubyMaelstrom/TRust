@@ -482,10 +482,51 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // is the currently-running timer task's nesting level, or zero for any
     // other task; it drives the normative four-millisecond nested-timer clamp.
     const timers = { q: [], now: 0, activeNesting: 0 };
-    // HTML §8.10: animation-frame callbacks belong to a per-target callback
-    // map, not the timer task source. `q` preserves insertion order; `deadline`
-    // represents the next rendering opportunity selected by the host.
-    const animationFrames = { q: [], deadline: null, captureDeadline: null, webDeadline: null, webLogical: false, webObserved: false, invoking: false };
+    // HTML #animationframeprovider and Cooperative Scheduling §§4–5.
+    // Each Window owns its handle maps. A linked registration order lets
+    // the host drain the eligible prefix without copying a queue, shifting
+    // its tail on each callback or holding canceled callbacks until a frame.
+    const CallbackMap = Map;
+    function callbackQueue() {
+        return {head:null, tail:null, serial:0, length:0};
+    }
+    function enqueueCallback(queue, slot, callback, source) {
+        const state = activeWindowState();
+        const handles = state[slot] || (state[slot] = {id:0, entries:new CallbackMap()});
+        const entry = {
+            id:++handles.id, callback, source, frame:trust.__activeFrame || null,
+            windowState:state, handles, serial:++queue.serial,
+            previous:queue.tail, next:null, timeoutTimer:null
+        };
+        messageApply(mapSet, handles.entries, [entry.id,entry]);
+        if (queue.tail) queue.tail.next = entry;
+        else queue.head = entry;
+        queue.tail = entry;
+        queue.length++;
+        return entry;
+    }
+    function dequeueCallback(queue, entry) {
+        if (entry.previous) entry.previous.next = entry.next;
+        else queue.head = entry.next;
+        if (entry.next) entry.next.previous = entry.previous;
+        else queue.tail = entry.previous;
+        entry.previous = entry.next = null;
+        queue.length--;
+        messageApply(mapDelete, entry.handles.entries, [entry.id]);
+        return entry;
+    }
+    function cancelCallback(queue, handles, id) {
+        const entry = handles && messageApply(mapGet, handles.entries, [id]);
+        return entry ? dequeueCallback(queue, entry) : null;
+    }
+    function retireCallbacks(queue, state) {
+        for (let entry = queue.head; entry;) {
+            const next = entry.next;
+            if (entry.windowState === state) dequeueCallback(queue, entry);
+            entry = next;
+        }
+    }
+    const animationFrames = { q: callbackQueue(), deadline: null, captureDeadline: null, webDeadline: null, webLogical: false, webObserved: false, invoking: false };
     // The absolute epoch at prelude boot. Rust keeps the shared monotonic
     // clock; synchronization can only advance it for one-shot snapshots.
     // Stale timer samples must not shift it behind native fetch timestamps.
@@ -3011,7 +3052,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function createWindowState(frame, context) {
         return {
             listenerTarget: {}, handlers: Object.create(null),
-            animationFrameIdentifier: 0,
+            animationFrameCallbacks: null, idleRequestCallbacks: null,
             timerIds: new Set(), timerIdentifier: 1,
             hasElementScrollListener: false,
             customElementState: null, customElementRegistry: null,
@@ -3060,9 +3101,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const listeners = getListenerMap(state.listenerTarget);
             if (listeners) listeners.release(state.listenerTarget, listeners);
         }
-        animationFrames.q = animationFrames.q.filter(
-            (entry) => entry.windowState !== state
-        );
+        if (state.animationFrameCallbacks) retireCallbacks(animationFrames.q, state);
+        if (state.idleRequestCallbacks) retireCallbacks(idleCallbacks, state);
         if (!animationFrames.q.length) animationFrames.deadline = null;
         state.timerIds.clear();
         timers.q = timers.q.filter((timer) => timer.windowState !== state);
@@ -4581,7 +4621,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const getPrototypeOf = Object.getPrototypeOf, objectCreate = Object.create, freeze = Object.freeze;
     const weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;
     const TypeErrorCtor = TypeError, toWellFormed = String.prototype.toWellFormed;
-    const isPrototypeOf = Object.prototype.isPrototypeOf, errorPrototype = Error.prototype;
+    // ECMA-262 #sec-error.iserror checks [[ErrorData]] across Realms
+    // without consulting user-controlled prototype chains.
+    const builtinIsError = Error.isError, errorPrototype = Error.prototype;
     const builtinErrorStack = getOwn(errorPrototype,"stack")?.get;
     const stringSplit = String.prototype.split, regexpExec = RegExp.prototype.exec;
     const iteratorSymbol = Symbol.iterator;
@@ -4830,7 +4872,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     const FRAME = /^\s*at (?:.*? \()?(.+?):(\d+):(\d+)\)?\s*$/;
     function errorInformation(exception) {
-        const info = {message: "", filename: "", lineno: 0, colno: 0, error: exception};
+        const info = {message: "", filename: "", lineno: 0, colno: 0, error: exception, stack: "", detail: ""};
         let stack;
         // HTML #extract-error, Web IDL #idl-DOMException. The
         // exception's own name and message are internal slots behind
@@ -4838,12 +4880,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // public properties, changes prototypes or throws across Realms.
         const slots = isObject(exception) ? apply(weakGet, internals, [exception]) : undefined;
         const domError = slots && getOwn(slots, "domException")?.value;
-        if (domError || (isObject(exception) && apply(isPrototypeOf, errorPrototype, [exception]))) {
-            const name = domError ? domError.name : dataProperty(exception, "name");
-            const message = domError ? domError.message : dataProperty(exception, "message");
+        if (domError || builtinIsError(exception)) {
+            let name, message;
+            // An Error can inherit through a proxy. A failure to read a
+            // diagnostic property must not consume the original exception.
+            try {
+                name = domError ? domError.name : dataProperty(exception, "name");
+                message = domError ? domError.message : dataProperty(exception, "message");
+                if (!domError) stack = dataProperty(exception, "stack");
+            } catch (_) {}
             const label = typeof name === "string" && name ? name : "Error";
+            info.detail = typeof message === "string" && message ? message : label;
             info.message = "Uncaught " + (typeof message === "string" && message ? label + ": " + message : label);
-            if (!domError) stack = dataProperty(exception, "stack");
             // TRust JS stores the location in the error's internal slot.
             // Use the original accessor directly, never an author getter.
             if (typeof stack !== "string" && builtinErrorStack) {
@@ -4853,9 +4901,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             let text;
             try { text = typeof exception === "symbol" ? "Symbol()" : isObject(exception) ? "[object]" : `${exception}`; }
             catch (_) { text = "exception"; }
+            info.detail = text;
             info.message = "Uncaught " + text;
         }
         if (typeof stack === "string") {
+            info.stack = stack;
             const lines = apply(stringSplit, stack, ["\n"]);
             for (let i = 0; i < lines.length; i++) {
                 const frame = apply(regexpExec, FRAME, [lines[i]]);
@@ -5338,11 +5388,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
         }
         if (notHandled && log) {
-            let detail;
-            try {
-                detail = String((exception && exception.message) || exception);
-                if (exception && typeof exception.stack === "string") detail += "\n" + exception.stack;
-            } catch (_) { detail = info.message; }
+            const detail = muted ? info.message : info.detail + (info.stack ? "\n" + info.stack : "");
             trust.errors.push(label + ": " + detail + extra);
         }
         return notHandled;
@@ -5356,12 +5402,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return reportException(exception, String(label || "script"), !!muted, "", false, location);
     };
     trust.reportCallbackException = reportException;
-    // #invoke-custom-element-reactions and Web IDL "report" use the
-    // callback's associated global, even after the node changes Document.
-    function reportCustomException(callback, error, label) {
+    // Web IDL #invoke-a-callback-function, exception behavior "report".
+    // The callback's associated Realm owns the error event. A third
+    // Realm can supply the exception or schedule the task.
+    function reportCallbackFailure(callback, error, label, extra = "") {
         const owner = foreignListenerOwner(callback);
-        if (owner) owner.reportCallbackException(error, label);
-        else reportException(error, label);
+        if (owner) owner.reportCallbackException(error, label, false, extra);
+        else reportException(error, label, false, extra);
     }
     // HTML #dom-reporterror.
     g.reportError = { reportError(e) {
@@ -19093,7 +19140,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const invoke = (callback, value) => {
                     if (typeof callback !== "function") return;
                     try { apply(callback, undefined, [value]); }
-                    catch (error) { reportException(error, "decodeAudioData callback"); }
+                    catch (error) { reportCallbackFailure(callback, error, "decodeAudioData callback"); }
                 };
                 return new PromiseCtor((resolve, reject) => {
                     let bytes = null;
@@ -20702,7 +20749,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             __queue_dom_task(() => {
                 const blob = encoded ? fileAPI.createBlob(encoded[1], encoded[0]) : null;
                 try { invokeCallback(callback, undefined, [blob], g); }
-                catch (e) { reportException(e); }
+                catch (e) { reportCallbackFailure(callback, e, "toBlob callback"); }
             });
         }
         // HTML #dom-canvas-transfercontroltooffscreen.
@@ -26115,7 +26162,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             setElementIsValue(element, null);
             setCreatedElementRegistry(element, registry, registry === documentRegistry(document));
         } catch (error) {
-            reportCustomException(ctor, error, "custom element constructor");
+            reportCallbackFailure(ctor, error, "custom element constructor");
             // A script can retain the object allocated by a failed
             // constructor. This is a different, newly allocated element.
             element = newElementWrapper(__dom_create_element_ns(HTML_NS, prefix || "", name, docId),
@@ -26251,7 +26298,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             queue.head = reaction.next;
             if (queue.head === null) queue.tail = null;
             try { messageApply(reaction.callback, element, reaction.args); }
-            catch (error) { reportCustomException(reaction.callback, error, reaction.callbackName); }
+            catch (error) { reportCallbackFailure(reaction.callback, error, reaction.callbackName); }
             if (single) return;
         }
     }
@@ -26284,7 +26331,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let queue = slots.ceReactionQueue;
         if (!queue && ceQueue === null) {
             try { messageApply(callback, element, args); }
-            catch (error) { reportCustomException(callback, error, name); }
+            catch (error) { reportCallbackFailure(callback, error, name); }
             return;
         }
         if (!queue) queue = slots.ceReactionQueue = {head: null, tail: null};
@@ -26410,7 +26457,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         internals.ceConstructing = false;
         if (failure) {
             internals.ceDefinition = null;
-            reportCustomException(ctor, failure.error, "custom element ctor");
+            reportCallbackFailure(ctor, failure.error, "custom element ctor");
             return el;
         }
         internals.ceFailed = false;
@@ -33520,7 +33567,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const data = activeClipboardText.get(item) ?? item.data;
             __queue_dom_task(() => {
                 try { messageApply(callback, undefined, [data]); }
-                catch (error) { reportException(error, "DataTransferItem callback"); }
+                catch (error) { reportCallbackFailure(callback, error, "DataTransferItem callback"); }
             });
         }
         getAsFile() {
@@ -33647,7 +33694,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!callback) return;
         __queue_dom_task(() => {
             try { messageApply(callback, undefined, [argument]); }
-            catch (error) { reportException(error, "Entries API callback"); }
+            catch (error) { reportCallbackFailure(callback, error, "Entries API callback"); }
         });
     }
     // Web IDL dictionary FileSystemFlags {create, exclusive}, in order.
@@ -33752,7 +33799,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 reader.reading = false;
                 if (errorCallback) {
                     try { messageApply(errorCallback, undefined, [error]); }
-                    catch (thrown) { reportException(thrown, "Entries API callback"); }
+                    catch (thrown) { reportCallbackFailure(errorCallback, thrown, "Entries API callback"); }
                 }
             });
             if (reader.directory === null) {
@@ -33772,7 +33819,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (!entries.length) reader.done = true;
                 reader.reading = false;
                 try { messageApply(successCallback, undefined, [entries]); }
-                catch (error) { reportException(error, "Entries API callback"); }
+                catch (error) { reportCallbackFailure(successCallback, error, "Entries API callback"); }
             });
         }
     }
@@ -36010,7 +36057,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         native(op, input) { return __service_worker(op, storageContextId, input); },
         bindReporting(notify) { trust.reportingNotification = notify; },
         reportCallback(callback, observer, records) {
-            invokeCallback(callback, observer, [records, observer], g);
+            try { invokeCallback(callback, observer, [records, observer], g); }
+            catch (error) { reportCallbackFailure(callback, error, "ReportingObserver callback"); }
         },
         bind(control) { trust.serviceResult = control.result; trust.serviceNotice = control.notice; trust.serviceWorkerWork = control.resident; trust.serviceClientInfo = control.clientInfo; trust.serviceClientChanged = control.clientChanged; trust.serviceInitialNavigation = control.initialNavigation; },
         clientInfo() {
@@ -40373,7 +40421,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (!entries.length) continue;
                 state.queuedEntries = [];
                 try { roApply(state.callback, observer, [entries, observer]); }
-                catch (error) { reportCustomException(state.callback, error, "IntersectionObserver"); }
+                catch (error) { reportCallbackFailure(state.callback, error, "IntersectionObserver"); }
             }
         }});
     }
@@ -40933,7 +40981,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (entries.length) {
                 delivered += entries.length;
                 try { roApply(state.callback, observer, [entries, observer]); }
-                catch (error) { reportCustomException(state.callback, error, "ResizeObserver"); }
+                catch (error) { reportCallbackFailure(state.callback, error, "ResizeObserver"); }
             }
             state.active.length = 0;
         }
@@ -40972,19 +41020,28 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // task source and two callback lists; it is not a zero-delay timer. The
     // host starts an idle period only when no ordinary task is runnable and
     // supplies its real end time (at most 50 ms, or the next scheduled task).
-    const idleCallbacks = { pending: [], runnable: [], seq: 0 };
+    const idleCallbacks = callbackQueue();
     const idleTasks = [];
     const idleDeadlineToken = {};
-    const idleDeadlineState = new WeakMap();
+    const idleDeadlineState = internalsFor(internalSlots).idleDeadlines ||= privateSlots();
+    // HTML #event-loop-processing-model computes a fresh deadline on
+    // each call. Timers and animation requests made during an idle
+    // callback can shorten the budget. Use the object's clock even if
+    // timeRemaining was borrowed from another Window.
+    function idleBudget(deadline) {
+        const next = topTrust().nextDeadline();
+        if (next !== null) deadline = Math.min(deadline, next - agentTimeOffset);
+        return Math.max(0, deadline - currentTime());
+    }
     class IdleDeadline {
-        constructor(token, deadline, didTimeout) {
+        constructor(token = undefined, deadline, didTimeout) {
             if (token !== idleDeadlineToken) throw new TypeError("Illegal constructor");
-            idleDeadlineState.set(this, { deadline, didTimeout });
+            idleDeadlineState.set(this, { deadline, didTimeout, budget:idleBudget });
         }
         timeRemaining() {
             const state = idleDeadlineState.get(this);
             if (!state) throw new TypeError("Illegal invocation");
-            return Math.max(0, state.deadline - currentTime());
+            return state.didTimeout ? 0 : state.budget(state.deadline);
         }
         get didTimeout() {
             const state = idleDeadlineState.get(this);
@@ -40994,42 +41051,39 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get [Symbol.toStringTag]() { return "IdleDeadline"; }
     }
     g.IdleDeadline = IdleDeadline;
-    function takeIdleCallback(handle) {
-        for (const list of [idleCallbacks.pending, idleCallbacks.runnable]) {
-            const index = list.findIndex((entry) => entry.handle === handle);
-            if (index >= 0) return list.splice(index, 1)[0];
+    trust.scheduleIdle = function (source, callback, timeout) {
+        const entry = enqueueCallback(idleCallbacks, "idleRequestCallbacks", callback, source);
+        if (timeout > 0) {
+            // This wait does not occupy an author timer handle. In
+            // particular, clearTimeout cannot cancel an idle request.
+            const {windowState, id} = entry;
+            entry.timeoutTimer = addTimer(() => {
+                entry.timeoutTimer = null;
+                idleTasks.push({ kind: "timeout", windowState, id });
+            }, timeout, [], false, 0x100000000 + entry.serial, 0, windowState, entry.frame, g);
         }
-        return null;
-    }
-    g.requestIdleCallback = {requestIdleCallback(callback, options = undefined) {
+        return entry.id;
+    };
+    g.requestIdleCallback = makeCallbackAPI(function (source, receiver, callback, options) {
+        const owner = timerOwner(receiver);
         if (typeof callback !== "function") throw new TypeError("requestIdleCallback callback must be callable");
-        const handle = ++idleCallbacks.seq;
-        const entry = {
-            handle,
-            callback,
-            frame: trust.__activeFrame || null,
-            timeoutTimer: null,
-        };
-        idleCallbacks.pending.push(entry);
-        if (options !== undefined && options !== null && "timeout" in Object(options)) {
-            const number = Number(options.timeout);
-            const timeout = Number.isFinite(number) ? (Math.trunc(number) >>> 0) : 0;
-            if (timeout > 0) {
-                entry.timeoutTimer = g.setTimeout(() => {
-                    entry.timeoutTimer = null;
-                    idleTasks.push({ kind: "timeout", handle });
-                }, timeout);
-            }
-        }
-        return handle;
-    }}.requestIdleCallback;
+        // Web IDL #js-to-dictionary. A getter can throw or itself
+        // register work. Complete conversion before allocating a handle.
+        if (options !== null && options !== undefined && typeof options !== "object" && typeof options !== "function")
+            throw new TypeError("IdleRequestOptions must be a dictionary");
+        const timeout = options == null ? 0 : (+options.timeout >>> 0);
+        return owner.scheduleIdle(source, callback, timeout);
+    }, "requestIdleCallback", 1, false, false, true);
+    trust.cancelIdle = function(handle) {
+        const entry = cancelCallback(idleCallbacks, activeWindowState().idleRequestCallbacks, handle);
+        if (entry && entry.timeoutTimer !== null) cancelScheduledTimer(entry.windowState, entry.timeoutTimer);
+    };
     g.cancelIdleCallback = {cancelIdleCallback(handle) {
-        handle = Number(handle) >>> 0;
-        const entry = takeIdleCallback(handle);
-        if (entry && entry.timeoutTimer !== null) g.clearTimeout(entry.timeoutTimer);
+        if (!arguments.length) throw new TypeError("Missing idle callback handle");
+        timerOwner(this).cancelIdle(+handle >>> 0);
     }}.cancelIdleCallback;
     trust.hasIdleRequest = function () {
-        if (idleCallbacks.pending.length > 0 || idleCallbacks.runnable.length > 0) return true;
+        if (idleCallbacks.length) return true;
         for (const childTrust of childWindowTrusts)
             if (childTrust.hasIdleRequest()) return true;
         return false;
@@ -41037,10 +41091,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.startIdlePeriod = function (deadline) {
         deadline = Number(deadline) - agentTimeOffset;
         deadline = Math.min(currentTime() + 50, Math.max(currentTime(), deadline));
-        idleCallbacks.runnable.push(...idleCallbacks.pending);
-        idleCallbacks.pending.length = 0;
-        if (idleCallbacks.runnable.length) idleTasks.push({ kind: "period", deadline });
-        let started = idleCallbacks.runnable.length > 0;
+        // Appending pending to runnable preserves registration order.
+        // The last eligible serial separates the two logical lists.
+        let started = idleCallbacks.length > 0;
+        if (started) idleTasks.push({ kind: "period", deadline, limit:idleCallbacks.serial });
         const agentDeadline = deadline + agentTimeOffset;
         for (const childTrust of childWindowTrusts)
             started = childTrust.startIdlePeriod(agentDeadline) || started;
@@ -41053,21 +41107,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let deadline = currentTime();
         let didTimeout = false;
         if (task.kind === "timeout") {
-            entry = takeIdleCallback(task.handle);
+            entry = cancelCallback(idleCallbacks, task.windowState.idleRequestCallbacks, task.id);
             didTimeout = true;
-        } else if (currentTime() < task.deadline && idleCallbacks.runnable.length) {
-            entry = idleCallbacks.runnable.shift();
+        } else if (idleCallbacks.head && idleCallbacks.head.serial <= task.limit && idleBudget(task.deadline) > 0) {
+            entry = dequeueCallback(idleCallbacks, idleCallbacks.head);
             deadline = task.deadline;
         }
         if (entry) {
-            if (entry.timeoutTimer !== null) g.clearTimeout(entry.timeoutTimer);
+            if (entry.timeoutTimer !== null) cancelScheduledTimer(entry.windowState, entry.timeoutTimer);
             const deadlineArg = new IdleDeadline(idleDeadlineToken, deadline, didTimeout);
-            try { runInFrame(entry.frame, () => entry.callback(deadlineArg)); }
-            catch (e) { runInFrame(entry.frame, () => reportException(e, "idle callback")); }
+            try { runInFrame(entry.frame, () => invokeCallback(entry.callback, undefined, [deadlineArg], entry.source)); }
+            catch (e) { runInFrame(entry.frame, () => reportCallbackFailure(entry.callback, e, "idle callback")); }
         }
-        if (task.kind === "period" && currentTime() < task.deadline && idleCallbacks.runnable.length) {
-            idleTasks.push({ kind: "period", deadline: task.deadline });
-        }
+        if (task.kind === "period" && idleCallbacks.head && idleCallbacks.head.serial <= task.limit
+            && idleBudget(task.deadline) > 0) idleTasks.push(task);
         return true;
     };
 
@@ -46451,8 +46504,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #dom-cleartimeout and #dom-clearinterval: distinct operations that
     // clear the same map of active timers.
     function clearTimer(id) {
-        id = Number(id) | 0;
-        const windowState = activeWindowState();
+        cancelScheduledTimer(activeWindowState(), Number(id) | 0);
+    }
+    function cancelScheduledTimer(windowState, id) {
         windowState.timerIds.delete(id);
         timers.q = timers.q.filter(
             (timer) => timer.windowState !== windowState || timer.id !== id
@@ -46477,6 +46531,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             ? null : enterFrame(task.frame || null);
         return task.fn;
     }
+    const timerFunctionSource = Function.prototype.toString;
     function finishTimerTask(task, error, failed) {
         const owner = task && task.__trustTimerOwner;
         if (owner && owner !== trust) {
@@ -46488,10 +46543,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (failed) {
                 let handlerSource = "";
                 try {
-                    handlerSource = Function.prototype.toString.call(task.fn);
+                    handlerSource = messageApply(timerFunctionSource, task.fn, []);
                     if (handlerSource.length > 768) handlerSource = handlerSource.slice(0, 768) + "…";
                 } catch (_) {}
-                reportException(error, "timer", false, handlerSource ? "\nTimer handler: " + handlerSource : "");
+                reportCallbackFailure(task.fn, error, "timer", handlerSource ? "\nTimer handler: " + handlerSource : "");
             }
         } finally {
             if (task.__frameToken) leaveFrame(task.__frameToken);
@@ -46524,23 +46579,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return completionValue;
     }
     trust.runSelectedTimerTask = function (task) { return runTimerTask(task, 1); };
-    g.requestAnimationFrame = {requestAnimationFrame(callback) {
-        if (typeof callback !== "function") throw new TypeError("requestAnimationFrame callback must be callable");
-        const windowState = activeWindowState();
-        const id = ++windowState.animationFrameIdentifier;
-        animationFrames.q.push({
-            id, callback, windowState, frame: trust.__activeFrame || null,
-        });
+    trust.scheduleFrameCallback = function (source, callback) {
+        const entry = enqueueCallback(animationFrames.q, "animationFrameCallbacks", callback, source);
         if (animationFrames.deadline === null) animationFrames.deadline = currentTime() + 16;
-        return id;
-    }}.requestAnimationFrame;
-    g.cancelAnimationFrame = {cancelAnimationFrame(handle) {
-        handle = Number(handle);
-        const windowState = activeWindowState();
-        animationFrames.q = animationFrames.q.filter(
-            (entry) => entry.windowState !== windowState || entry.id !== handle
-        );
+        return entry.id;
+    };
+    g.requestAnimationFrame = makeCallbackAPI(function (source, receiver, callback) {
+        const owner = timerOwner(receiver);
+        if (typeof callback !== "function") throw new TypeError("requestAnimationFrame callback must be callable");
+        return owner.scheduleFrameCallback(source, callback);
+    }, "requestAnimationFrame", 1, false, false, true);
+    trust.cancelFrameCallback = function (id) {
+        cancelCallback(animationFrames.q, activeWindowState().animationFrameCallbacks, id);
         if (!animationFrames.q.length) animationFrames.deadline = null;
+    };
+    g.cancelAnimationFrame = {cancelAnimationFrame(handle) {
+        if (!arguments.length) throw new TypeError("Missing animation frame handle");
+        timerOwner(this).cancelFrameCallback(+handle >>> 0);
     }}.cancelAnimationFrame;
     pristineAnimationFrameMethods = animationFrameMethods();
     topAnimationFrameMethods = pristineAnimationFrameMethods;
@@ -46573,34 +46628,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             trust.sampleDocumentTimeline(frameTime);
             trust.updateCssTransitions();
         }
-        // HTML "run the animation frame callbacks": snapshot the callback-map
-        // keys, then remove each callback immediately before invoking it. A
-        // callback queued during this pass is therefore deferred to the next
-        // rendering opportunity, while an earlier callback can still cancel a
-        // later handle from this snapshot.
-        // `q` combines the ordered callback maps of several target Documents.
-        // Snapshot the map entries themselves, not their numeric handles:
-        // handles are only unique within one target, and a navigation during a
-        // callback can replace a Document then reuse its handle before this
-        // rendering opportunity has finished.
-        const callbacks = animationFrames.q.slice();
+        // HTML #run-the-animation-frame-callbacks snapshots handles.
+        // Use an insertion serial, independent of per-Window handle reuse.
+        // A cancellation unlinks the entry immediately. New registrations
+        // (including from promise reactions) wait for the next frame.
+        const queue = animationFrames.q, limit = queue.serial;
         animationFrames.deadline = null;
         let invoked = 0;
-        for (const callbackEntry of callbacks) {
-            const index = animationFrames.q.indexOf(callbackEntry);
-            if (index < 0) continue;
-            const entry = animationFrames.q.splice(index, 1)[0];
+        while (queue.head && queue.head.serial <= limit) {
+            const entry = dequeueCallback(queue, queue.head);
             invoked++;
             // HTML #run-the-animation-frame-callbacks invokes each
             // callback separately. Web IDL #invoke cleans up after
             // running script, including its queued promise reactions.
             animationFrames.invoking = true;
             try {
-                try { runInFrame(entry.frame, () => entry.callback(
-                    trust.performanceTimestamp ? trust.performanceTimestamp(now) : now)); }
+                try { runInFrame(entry.frame, () => invokeCallback(entry.callback, undefined,
+                    [trust.performanceTimestamp ? trust.performanceTimestamp(now) : now], entry.source)); }
                 catch (e) {
                     __web_animation("checkpoint");
-                    runInFrame(entry.frame, () => reportCustomException(entry.callback,e,"animation frame"));
+                    runInFrame(entry.frame, () => reportCallbackFailure(entry.callback,e,"animation frame"));
                     continue;
                 }
                 __web_animation("checkpoint");
@@ -46686,7 +46733,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (typeof fn !== "function") throw new TypeError("queueMicrotask callback must be callable");
         messageApply(microtaskThen, microtaskPromise, [function () {
             try { invokeCallback(fn, undefined, [], source); }
-            catch (e) { reportException(e, "microtask"); }
+            catch (e) { reportCallbackFailure(fn, e, "microtask"); }
         }]);
     }, "queueMicrotask", 1);
     webglEventTask = g.setTimeout;
@@ -59262,7 +59309,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             childSamples.push(childTrust.taskQueueState());
         return "timers=" + timers.q.length + "(once=" + oneShots + ",interval=" + intervals + ")" +
             ",raf=" + animationFrames.q.length +
-            ",idle=" + idleCallbacks.pending.length + "/" + idleCallbacks.runnable.length + "/" + idleTasks.length +
+            ",idle=" + idleCallbacks.length + "/" + idleTasks.length +
             ",network=" + networkTasks.length + ",remoteEvent=" + remoteEventTasks.length +
             ",dom=" + domTasks.length + "[" + domSample + "]" +
             ",loadListeners=" + lsFor(g, "load").length + "[" + loadSample + "]" +
@@ -64143,6 +64190,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const paintTimingConnected = __dom_is_connected, paintTimingNodeType = __dom_node_type;
     g.__performance_adapter = {
         config: cfg, add: addL, remove: removeL,
+        report: reportCallbackFailure,
         notRestoredReasons:navigationController.notRestoredReasons,
         bufferFull(target) { dispatch(target,createTrustedEvent(Event,'resourcetimingbufferfull'),false); },
         paintElement(id, documentId) {
@@ -64714,10 +64762,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // prevent delivery to the remaining registered observers.
             try { apply(state.callback,observer,[list,observer,options]); }
             catch (error) {
-                // Error formatting itself can encounter throwing author
-                // accessors/coercion. Reporting must still let delivery proceed.
-                try { append(host.errors,'PerformanceObserver callback: ' + ((error && error.message) || error)); }
-                catch (_) { try { append(host.errors,'PerformanceObserver callback threw'); } catch (_) {} }
+                adapter.report(state.callback, error, "PerformanceObserver callback threw");
             }
         }
         return true;
