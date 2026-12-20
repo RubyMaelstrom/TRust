@@ -475,3 +475,112 @@ fn motion_pixels_and_container_bounds_account_for_addition_after_scale() {
     let alpha = |x: u32| image.rgba[((10 * image.width + x) * 4 + 3) as usize];
     assert_eq!((alpha(10), alpha(60)), (0, 255));
 }
+
+#[test]
+fn paint_components_resolve_late_and_keep_references() {
+    let (dom, _doc) = load(
+        r##"<svg id="svg" fill="currentColor" color="red">
+        <g><path id="a" color="blue" stroke="url(#line) currentColor"/>
+        <path id="b" color="green" style="fill: context-fill" />
+        <path id="c" fill="initial" stroke="none" />
+        <stop id="p" stop-color="red"/>
+        </g></svg>"##,
+    );
+    let value = |id, property| {
+        dom.cssom_resolved_value(dom.get_by_id(id).unwrap(), property)
+            .unwrap()
+    };
+    assert_eq!(value("a", "fill"), "rgb(0, 0, 255)");
+    let stroke = value("a", "stroke");
+    assert!(
+        stroke.starts_with("url(") && stroke.ends_with(") rgb(0, 0, 255)"),
+        "{stroke}"
+    );
+    assert_eq!(value("b", "fill"), "context-fill");
+    assert_eq!(value("c", "fill"), "rgb(0, 0, 0)");
+    assert_eq!(value("c", "stroke"), "none");
+    assert_eq!(value("p", "stop-color"), "rgb(255, 0, 0)");
+    assert_eq!(value("a", "lighting-color"), "rgb(255, 255, 255)");
+    assert_eq!(
+        dom.attr(dom.get_by_id("a").unwrap(), "stroke"),
+        Some("url(#line) currentColor")
+    );
+}
+
+#[test]
+fn animated_paints_use_live_ancestors_and_same_frame_color() {
+    let (mut dom, doc) = load(
+        r##"<svg id="svg">
+        <g id="parent" fill="lime" color="blue">
+            <g>
+                <rect id="child" color="red" stroke="none" width="8" height="8">
+                    <animate attributeName="stroke" from="currentc\olor" to="white" dur="2s" />
+                    <animate attributeName="fill" from="black" to="inherit" dur="2s"/>
+                    <set attributeName="color" to="blue"/>
+                </rect>
+                <rect id="in" width="8" height="8" x="10"><animate attributeName="fill" to="white" dur="2s"/></rect>
+            </g>
+            <set attributeName="fill" to="red"/>
+        </g>
+    </svg>"##,
+    );
+    seek(&mut dom, doc, 1.);
+    let child = dom.get_by_id("child").unwrap();
+    let value = |dom: &Dom, id, prop| dom.cssom_resolved_value(id, prop).unwrap();
+    assert_eq!(value(&dom, child, "stroke"), "rgb(128, 128, 255)");
+    assert_eq!(value(&dom, child, "fill"), "rgb(128, 0, 0)");
+    assert_eq!(
+        value(&dom, dom.get_by_id("in").unwrap(), "fill"),
+        "rgb(255, 128, 128)"
+    );
+    assert_eq!(dom.attr(child, "stroke"), Some("none"));
+    seek(&mut dom, doc, 3.);
+    assert_eq!(value(&dom, child, "fill"), "rgb(255, 0, 0)");
+    assert_eq!(value(&dom, child, "stroke"), "none");
+}
+
+#[test]
+fn animated_color_delta_and_linear_rgb_follow_the_target() {
+    let (mut dom, doc) = load(
+        r#"<svg id="svg">
+        <rect id="a"><animate attributeName="fill" from="transparent" by="red" dur="2s"/></rect>
+        <rect id="b" color-interpolation="linearRGB"><animate color-interpolation="sRGB" attributeName="fill" from="black" to="white" dur="2s"/></rect>
+        <rect id="c"><animate attributeName="fill" from="transparent" to="red" dur="2s"/></rect>
+    </svg>"#,
+    );
+    seek(&mut dom, doc, 1.);
+    let value = |id| {
+        dom.svg_animated_value(dom.get_by_id(id).unwrap(), "fill")
+            .unwrap()
+    };
+    assert_eq!(value("a"), "rgba(128, 0, 0, 0.5)");
+    assert_eq!(value("b"), "rgb(188, 188, 188)");
+    assert_eq!(value("c"), "rgba(255, 0, 0, 0.5)");
+}
+
+#[test]
+fn mixed_lengths_retain_the_one_definite_viewport_axis_before_layout() {
+    let (mut dom, doc) = load(
+        r#"<svg id="svg" width="800">
+        <rect id="w" width="10" height="12"><animate attributeName="width" by="calc(4% + 8px)" dur="4s"/></rect>
+        <svg width="50%" height="80" viewBox="0 0 40 20">
+            <circle id="c" r="2"><animateMotion values="0 0;50% 80%" dur="4s"/></circle>
+        </svg></svg>"#,
+    );
+    let root = dom.get_by_id("svg").unwrap();
+    let w = dom.get_by_id("w").unwrap();
+    let c = dom.get_by_id("c").unwrap();
+    seek(&mut dom, doc, 2.);
+    assert_eq!(dom.svg_initial_size(w), (800., 150.));
+    assert_eq!(dom.svg_animated_value(w, "width"), Some("30"));
+    assert_eq!(
+        &dom.svg_ctm(c, false, (800., 150.)).unwrap()[4..],
+        &[160., 32.]
+    );
+    dom.set_attr(root, "width", "400");
+    dom.svg_advance(doc, 0., Action::Read);
+    assert_eq!(dom.svg_animated_value(w, "width"), Some("22"));
+    dom.remove_attr(root, "width");
+    dom.set_attr(root, "height", "500");
+    assert_eq!(dom.svg_initial_size(w), (300., 500.));
+}

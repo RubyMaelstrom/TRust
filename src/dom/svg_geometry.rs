@@ -421,10 +421,7 @@ impl Dom {
     }
 
     fn path_user_length(&self, id: NodeId) -> f64 {
-        let outer = self
-            .svg_outermost(id)
-            .and_then(|root| self.svg_definite_viewport(root))
-            .unwrap_or((300., 150.));
+        let outer = self.svg_initial_size(id);
         self.svg_path_shape(id, outer, false).total_length()
     }
 
@@ -455,10 +452,7 @@ impl Dom {
             return None;
         }
         let viewport = || {
-            let outer = self
-                .svg_outermost(id)
-                .and_then(|root| self.svg_definite_viewport(root))
-                .unwrap_or((300., 150.));
+            let outer = self.svg_initial_size(id);
             let [w, h, _] = self.svg_length_context(id, outer);
             (w, h)
         };
@@ -674,6 +668,11 @@ impl Dom {
     /// cascaded `width`/`height` (which include the presentation attributes,
     /// SVG 2 §8.12), or `None` when one of them needs layout.
     pub(crate) fn svg_definite_viewport(&self, svg: NodeId) -> Option<(f64, f64)> {
+        let [width, height] = self.svg_intrinsic_dimensions(svg);
+        Some((width?, height?))
+    }
+
+    fn svg_intrinsic_dimensions(&self, svg: NodeId) -> [Option<f64>; 2] {
         let units = crate::layout2::Units::of(self, svg);
         let viewport = self.document_viewport(svg);
         let dimension = |property: &str| {
@@ -681,7 +680,34 @@ impl Dom {
             let resolved = crate::layout2::svg_resource_dimension(&value, units, viewport)?;
             resolved.parse::<f64>().ok().filter(|px| px.is_finite())
         };
-        Some((dimension("width")?, dimension("height")?))
+        [dimension("width"), dimension("height")]
+    }
+
+    /// SVG 2 #SizingSVGInCSS, CSS Images 3 #default-sizing. An animation
+    /// can be sampled before layout or on a hidden element. Resolve the
+    /// two independent axes before consulting the default object size.
+    /// A viewBox supplies its own percentage basis in svg_user_space_size.
+    pub(super) fn svg_initial_size(&self, id: NodeId) -> (f64, f64) {
+        let Some(svg) = self.svg_outermost(id) else {
+            return (300., 150.);
+        };
+        let [w, h] = self.svg_intrinsic_dimensions(svg);
+        if let (Some(w), Some(h)) = (w, h) {
+            return (w, h);
+        }
+        if let Some(view) = self.svg_view_box(svg) {
+            let ratio = view.w / view.h;
+            if ratio > 0. && ratio.is_finite() {
+                if let Some(w) = w {
+                    return (w, w / ratio);
+                }
+                if let Some(h) = h {
+                    return (h * ratio, h);
+                }
+                return (300f64.min(150. * ratio), 150f64.min(300. / ratio));
+            }
+        }
+        (w.unwrap_or(300.), h.unwrap_or(150.))
     }
 
     /// The size of the SVG viewport `svg` establishes. `outer` is the

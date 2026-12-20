@@ -204,7 +204,7 @@ impl Scene {
             .retain(|&node, _| dom.is_valid(node) && dom.owner_document(node) == Some(document));
         let was_listening = self.graph.listens();
         self.graph.rescan(dom, document, &ordered, &self.languages);
-        self.programs = values::compile(dom, &self.graph);
+        self.programs = values::compile(dom, &mut self.graph);
         self.listeners_changed |= was_listening || self.graph.listens();
         self.epoch = Some(dom.epoch());
     }
@@ -239,8 +239,14 @@ impl Scene {
         let mut next = frame.next;
         // SMIL §3.5. Stable sorting puts later document-order effects on
         // top for simultaneous starts. Frozen effects keep their priority.
-        self.effects
-            .sort_by(|a, b| a.sample.begin.total_cmp(&b.sample.begin));
+        // SVG Animations #Inheritance, CSS Color 4 #currentcolor-color.
+        // Finish a parent's paint before its descendants and color
+        // before dependent paints. This never reorders one stack.
+        self.effects.sort_by(|a, b| {
+            a.paint_order
+                .cmp(&b.paint_order)
+                .then_with(|| a.sample.begin.total_cmp(&b.sample.begin))
+        });
         let values = values::compose(dom, &self.programs, &self.effects, now, &mut next);
         let changed: Vec<_> = self
             .values

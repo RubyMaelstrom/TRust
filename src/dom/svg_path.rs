@@ -183,7 +183,10 @@ impl Data {
             let end = start + width(c);
             for (i, &v) in self.values[start..end].iter().enumerate() {
                 let v = if c.eq_ignore_ascii_case(&b'A') && matches!(i, 3 | 4) {
-                    f64::from(v != 0.)
+                    // SVG 2 #TheDProperty, CSS Shapes 1 #shape-interpolation.
+                    // Flags are fractions in [0,1]. Clamp an overshooting
+                    // easing result to that range before the boolean test.
+                    f64::from(v > 0.)
                 } else {
                     v
                 };
@@ -301,8 +304,8 @@ impl Data {
                         to: end,
                         radii: (args[0].abs(), args[1].abs()).into(),
                         x_rotation: args[2].to_radians(),
-                        large_arc: args[3] != 0.,
-                        sweep: args[4] != 0.,
+                        large_arc: args[3] > 0.,
+                        sweep: args[4] > 0.,
                     };
                     if let Some(arc) = Arc::from_svg_arc(&arc) {
                         // Relative tolerance limits subdivision to at most
@@ -483,6 +486,16 @@ mod tests {
         assert_eq!(bbox("b"), [50., 20., 30., 10.]);
         assert_eq!(bbox("c"), [0.; 4]);
         assert_eq!(bbox("d"), [2., 3., 30., 40.]);
+    }
+
+    #[test]
+    fn arc_flags_are_bounded_even_when_easing_moves_past_the_endpoints() {
+        let a = Data::from_attribute("M0 0A20 10 0 0 1 10 10").unwrap();
+        let b = Data::from_attribute("M0 0A20 10 0 1 0 20 10").unwrap();
+        let at = |t| a.combine(&b, 1. - t, t).unwrap().attribute();
+        assert_eq!(at(-1.), "M 0 0 A 20 10 0 0 1 0 10");
+        assert_eq!(at(0.5), "M 0 0 A 20 10 0 1 1 15 10");
+        assert_eq!(at(2.), "M 0 0 A 20 10 0 1 0 30 10");
     }
 
     #[test]

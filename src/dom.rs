@@ -9242,6 +9242,9 @@ impl Dom {
         {
             return Some(number);
         }
+        if let Some(paint) = value.as_deref().filter(|_| is_svg_paint(name)) {
+            return Some(self.cssom_svg_paint(id, None, name, paint));
+        }
         // CSSOM #resolved-values: a color property's resolved value is its
         // used color, so `currentcolor` takes the element's color.
         if (is_color_property(name) || matches!(name, "column-rule-color" | "caret-color"))
@@ -9689,6 +9692,9 @@ impl Dom {
         {
             return Some(number);
         }
+        if let Some(paint) = value.as_deref().filter(|_| is_svg_paint(name)) {
+            return Some(self.cssom_svg_paint(id, Some(which), name, paint));
+        }
         if (is_color_property(name) || matches!(name, "column-rule-color" | "caret-color"))
             && let Some(color) = value.as_deref()
         {
@@ -9786,6 +9792,54 @@ impl Dom {
         color_scheme::system_color(color, self.color_scheme(id))
             .and_then(properties::resolved_color)
             .unwrap_or_else(|| color.to_string())
+    }
+
+    /// SVG 2 #SpecifyingPaint and CSSOM #serialize-a-css-component-value.
+    /// Resolve only the color component at read time. A 'currentcolor'
+    /// keyword must still inherit as a keyword, including in a URL fallback.
+    fn cssom_svg_paint(
+        &self,
+        id: NodeId,
+        pseudo: Option<PseudoEl>,
+        name: &str,
+        paint: &str,
+    ) -> String {
+        let mut color = paint.trim();
+        let mut prefix = None;
+        if matches!(name, "fill" | "stroke") && color.contains('(') {
+            let mut parser = cssparser::Parser::new(color);
+            if parser.expect_url().is_ok() {
+                let (url, rest) = color.split_at(parser.position().byte_index());
+                color = rest.trim();
+                if color.is_empty() {
+                    return url.to_owned();
+                }
+                prefix = Some(url);
+            }
+        }
+        let decoded = color
+            .contains('\\')
+            .then(|| properties::ident(color))
+            .flatten();
+        let color = decoded.as_deref().unwrap_or(color);
+        let resolved = if let Some(which) = pseudo
+            && color.eq_ignore_ascii_case("currentcolor")
+        {
+            self.cssom_pseudo_resolved_value(id, which, "color")
+                .unwrap_or_else(|| "rgb(0, 0, 0)".into())
+        } else if matches!(name, "fill" | "stroke")
+            && ["none", "context-fill", "context-stroke"]
+                .iter()
+                .any(|keyword| color.eq_ignore_ascii_case(keyword))
+        {
+            color.to_ascii_lowercase()
+        } else {
+            self.cssom_color(id, name, color)
+        };
+        match prefix {
+            Some(url) => format!("{url} {resolved}"),
+            None => resolved,
+        }
     }
 
     fn cssom_custom_value(
@@ -23485,6 +23539,11 @@ const PROPS: &[PropDef] = &[
 /// the additional visibility/pointer/transform clauses are cited below.
 fn cssom_initial_value(name: &str) -> Option<&'static str> {
     match name {
+        // SVG 2 #FillProperty, #StrokeProperty and #StopColorProperty,
+        // Filter Effects 1 #FloodColorProperty and #LightingColorProperty.
+        "fill" | "stop-color" | "flood-color" => Some("black"),
+        "stroke" => Some("none"),
+        "lighting-color" => Some("white"),
         "d" | "path-length" => Some("none"),
         "text-decoration-line" => Some("none"),
         "text-decoration-style" => Some("solid"),
@@ -30124,6 +30183,13 @@ fn length_percentage_minimum(name: &str) -> Option<f64> {
         | "column-width" => Some(0.0),
         _ => None,
     }
+}
+
+fn is_svg_paint(name: &str) -> bool {
+    matches!(
+        name,
+        "fill" | "stroke" | "stop-color" | "flood-color" | "lighting-color"
+    )
 }
 
 fn is_color_property(prop: &str) -> bool {

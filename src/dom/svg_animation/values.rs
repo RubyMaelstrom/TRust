@@ -4,9 +4,12 @@
 
 use super::super::svg_path::{self, Data as PathData};
 use super::super::{
+    WideKeyword,
     animations::values::{Color, serialize_color},
+    cssom_initial_value,
     svg_geometry::Axis,
     transitions::cubic_bezier,
+    wide_keyword,
 };
 use super::transforms::{self, Transform};
 use super::{Dom, NodeId, timing::Sample};
@@ -138,10 +141,7 @@ impl Kind {
                 _ => Axis::Other,
             };
             let reference = if text.contains('%') {
-                let outer = dom
-                    .svg_outermost(target)
-                    .and_then(|root| dom.svg_definite_viewport(root))
-                    .unwrap_or((300., 150.));
+                let outer = dom.svg_initial_size(target);
                 let [w, h, _] = dom.svg_length_context(target, outer);
                 (w, h)
             } else {
@@ -216,6 +216,15 @@ impl Kind {
                 Value::Text(s.to_owned())
             }
             Self::Color => {
+                if let Some(keyword) = wide_keyword(s) {
+                    if matches!(keyword, WideKeyword::Inherit)
+                        || (matches!(keyword, WideKeyword::Unset | WideKeyword::Revert)
+                            && matches!(name, "fill" | "stroke" | "color"))
+                    {
+                        return Some(Value::Inherited);
+                    }
+                    return self.parse(dom, target, name, cssom_initial_value(name)?);
+                }
                 let color = Color::parse(dom, target, s)
                     .or_else(|| Color::parse(dom, target, &dom.resolve_vars(target, s)))?;
                 match color {
@@ -281,6 +290,7 @@ enum Value {
     Scalar(f64),
     Color(DynamicColor),
     Current,
+    Inherited,
     Text(String),
     List(Vec<f64>),
 }
@@ -312,7 +322,7 @@ impl Value {
         }
     }
 
-    fn add(&self, other: &Self, scale: f64) -> Option<Self> {
+    fn add(&self, other: &Self, scale: f64, space: Space) -> Option<Self> {
         Some(match (self, other) {
             (Self::Path(a), Self::Path(b)) => Self::Path(a.combine(b, 1., scale)?),
             (Self::Scalar(a), Self::Scalar(b)) => Self::Scalar(a + b * scale),
@@ -320,9 +330,9 @@ impl Value {
                 Self::List(a.iter().zip(b).map(|(v, w)| v + w * scale).collect())
             }
             (Self::Color(a), Self::Color(b)) => {
-                let mut a = a.convert(Space::Srgb);
-                let b = b.convert(Space::Srgb);
-                for i in 0..3 {
+                let mut a = a.convert(space);
+                let b = b.convert(space);
+                for i in 0..4 {
                     a.components[i] += b.components[i] * scale as f32;
                 }
                 Self::Color(a)
@@ -383,6 +393,7 @@ impl Value {
             Self::Scalar(v) => atom(*v),
             Self::Color(c) => Some(serialize_color(c.convert(Space::Srgb), true)),
             Self::Current => Some(String::from("currentcolor")),
+            Self::Inherited => Some(String::from("inherit")),
             Self::Text(s) => Some(s.clone()),
             Self::List(v) => {
                 let mut out = String::new();
@@ -520,6 +531,43 @@ impl Keys {
     }
 }
 
+type Stack<'a> = FxHashMap<(NodeId, &'a str), (Kind, Value)>;
+
+/// Read the current sample without consulting a previous frame. The
+/// document's animation scene is detached while composing it. An
+/// explicit CSS winner stops inheritance from an animated ancestor.
+fn paint_at(
+    dom: &Dom,
+    stack: &Stack<'_>,
+    target: NodeId,
+    mut node: Option<NodeId>,
+    name: &str,
+) -> Option<Value> {
+    let inherits = matches!(name, "fill" | "stroke" | "color");
+    while let Some(id) = node {
+        if let Some((_, value)) = stack.get(&(id, name)) {
+            return Some(value.clone());
+        }
+        let source = dom.cascaded(id, name);
+        let keyword = source.as_deref().and_then(wide_keyword);
+        if !(matches!(keyword, Some(WideKeyword::Inherit))
+            || inherits
+                && (source.is_none()
+                    || matches!(keyword, Some(WideKeyword::Unset | WideKeyword::Revert))))
+            || dom.transitions.value(id, name).is_some()
+            || dom.animations.value(id, name).is_some()
+        {
+            let text = dom.computed_value_resolved(id, name)?;
+            let v = Kind::Color.parse(dom, id, name, &text)?;
+            if !matches!(v, Value::Inherited) && !(name == "color" && matches!(v, Value::Current)) {
+                return Some(v);
+            }
+        }
+        node = dom.style_parent(id);
+    }
+    Kind::Color.parse(dom, target, name, cssom_initial_value(name)?)
+}
+
 pub(super) struct AttributeEffect {
     name: String,
     kind: Kind,
@@ -529,6 +577,7 @@ pub(super) struct AttributeEffect {
     sum: bool,
     accumulate: bool,
     space: Space,
+    color_delta: bool,
     base: Option<Value>,
 }
 
@@ -556,6 +605,16 @@ impl AttributeEffect {
         let set = tag == "set";
         let mut to_only = false;
         let mut sum = !set && attr("additive").is_some_and(|s| s.trim_ascii() == "sum");
+        let space = if kind == Kind::Color
+            && dom
+                .computed_value_resolved(target, "color-interpolation")
+                .is_some_and(|s| s.eq_ignore_ascii_case("linearRGB"))
+        {
+            Space::LinearSrgb
+        } else {
+            Space::Srgb
+        };
+        let mut color_delta = false;
         let values = if set {
             vec![parse(attr("to")?)?]
         } else if let Some(list) = attr("values") {
@@ -576,14 +635,26 @@ impl AttributeEffect {
             }
         } else {
             let by = parse(attr("by")?)?;
-            if let Some(from) = attr("from") {
+            if kind == Kind::Color {
+                // SMIL Animation §3.2.1: "by" is a delta. Add the
+                // scaled components rather than premultiplying and
+                // interpolating the absolute endpoint of a color ramp.
+                color_delta = true;
+                let left = if let Some(from) = attr("from") {
+                    parse(from)?
+                } else {
+                    sum = true;
+                    parse("transparent")?
+                };
+                vec![left, by]
+            } else if let Some(from) = attr("from") {
                 let left = parse(from)?;
-                let right = left.add(&by, 1.)?;
+                let right = left.add(&by, 1., space)?;
                 vec![left, right]
             } else {
                 // A by animation always adds to the underlying value.
                 sum = true;
-                vec![by.add(&by, -1.)?, by]
+                vec![by.add(&by, -1., space)?, by]
             }
         };
         let mut mode = if set || kind == Kind::Discrete {
@@ -611,6 +682,12 @@ impl AttributeEffect {
         } else if (to_only || sum) && kind == Kind::Path {
             let css = dom.computed_value_resolved(target, name)?;
             Some(Value::Path(PathData::from_css(&css, true)?))
+        } else if (to_only || sum)
+            && kind == Kind::Color
+            && dom.cascaded(target, name).is_none()
+            && matches!(name, "fill" | "stroke" | "color")
+        {
+            Some(Value::Inherited)
         } else if to_only || sum {
             let css = dom.cascaded(target, name);
             let source = css
@@ -667,15 +744,6 @@ impl AttributeEffect {
             !simple.is_finite(),
             distances.as_deref(),
         )?;
-        let space = if kind == Kind::Color
-            && dom
-                .computed_value(node, "color-interpolation")
-                .is_some_and(|s| s.eq_ignore_ascii_case("linearRGB"))
-        {
-            Space::LinearSrgb
-        } else {
-            Space::Srgb
-        };
         Some(Self {
             name: name.to_owned(),
             kind,
@@ -685,6 +753,7 @@ impl AttributeEffect {
             sum,
             accumulate,
             space,
+            color_delta,
             base,
         })
     }
@@ -694,18 +763,25 @@ impl AttributeEffect {
         dom: &Dom,
         target: NodeId,
         sample: Sample,
-        lower: Option<&Value>,
+        stack: &Stack<'_>,
     ) -> Option<Value> {
+        let name = self.name.as_str();
+        let lower = stack.get(&(target, name)).map(|(_, v)| v);
         let current = |v: &Value| {
-            if matches!(v, Value::Current) {
-                let Color::Value { color, .. } =
-                    Color::parse(dom, target, &dom.svg_used_color(target))?
-                else {
-                    return None;
-                };
-                Some(Value::Color(color))
+            let resolved = if matches!(v, Value::Inherited) {
+                paint_at(dom, stack, target, dom.style_parent(target), name)?
             } else {
-                Some(v.clone())
+                v.clone()
+            };
+            if matches!(resolved, Value::Current) {
+                let from = if name == "color" {
+                    dom.style_parent(target)
+                } else {
+                    Some(target)
+                };
+                paint_at(dom, stack, target, from, "color")
+            } else {
+                Some(resolved)
             }
         };
         let underlying = || lower.or(self.base.as_ref()).and_then(current);
@@ -716,15 +792,25 @@ impl AttributeEffect {
             current(&self.values[index - usize::from(self.to_only)])
         };
         let (i, t) = self.keys.segment(sample.progress);
-        let mut value = endpoint(i)?;
-        if t > 0. {
-            value = value.interpolate(&endpoint(i + 1)?, t, self.space);
-        }
-        if self.accumulate
-            && sample.iteration > 0.
-            && let Some(added) = value.add(&current(self.values.last()?)?, sample.iteration)
-        {
-            value = added;
+        let mut value = if self.color_delta {
+            endpoint(0)?.add(&endpoint(1)?, if i == 0 { t } else { 1. }, self.space)?
+        } else {
+            let start = endpoint(i)?;
+            if t > 0. {
+                start.interpolate(&endpoint(i + 1)?, t, self.space)
+            } else {
+                start
+            }
+        };
+        if self.accumulate && sample.iteration > 0. {
+            let end = if self.color_delta {
+                endpoint(0)?.add(&endpoint(1)?, 1., self.space)?
+            } else {
+                current(self.values.last()?)?
+            };
+            if let Some(added) = value.add(&end, sample.iteration, self.space) {
+                value = added;
+            }
         }
         if let Kind::Transform(t) = self.kind {
             let mut operation = t.format(&value.serialize(self.kind)?);
@@ -740,7 +826,7 @@ impl AttributeEffect {
             return Some(Value::Text(operation));
         }
         if self.sum {
-            let added = underlying().and_then(|base| base.add(&value, 1.));
+            let added = underlying().and_then(|base| base.add(&value, 1., self.space));
             if self.kind == Kind::Path {
                 value = added?;
             } else if let Some(added) = added {
@@ -781,10 +867,10 @@ impl Program {
 
 pub(super) type Programs = FxHashMap<NodeId, Program>;
 
-pub(super) fn compile(dom: &Dom, graph: &super::Graph) -> Programs {
+pub(super) fn compile(dom: &Dom, graph: &mut super::Graph) -> Programs {
     let mut declarations = FxHashMap::default();
     let mut programs = Programs::default();
-    for (node, target, simple) in graph.targets() {
+    for (node, target, simple, paint_order) in graph.targets() {
         if dom.tag_name(node) == Some("animateMotion") {
             if let Some(motion) = motion::Motion::new(dom, node, target, simple) {
                 programs.insert(node, Program::Motion(Box::new(motion)));
@@ -800,6 +886,12 @@ pub(super) fn compile(dom: &Dom, graph: &super::Graph) -> Programs {
             .contains(&program.name)
         {
             continue;
+        }
+        if program.kind == Kind::Color {
+            let depth = std::iter::successors(Some(target), |&n| dom.style_parent(n))
+                .take(dom.nodes.len())
+                .count();
+            *paint_order = 2 * depth + usize::from(program.name != "color");
         }
         programs.insert(node, Program::Attribute(Box::new(program)));
     }
@@ -834,8 +926,7 @@ pub(super) fn compose(
             }
             Program::Attribute(p) => {
                 let key = (effect.target, p.name.as_str());
-                let lower = stack.get(&key).map(|(_, value)| value);
-                let Some(value) = p.evaluate(dom, effect.target, effect.sample, lower) else {
+                let Some(value) = p.evaluate(dom, effect.target, effect.sample, &stack) else {
                     continue;
                 };
                 stack.insert(key, (p.kind, value));

@@ -169,6 +169,13 @@ impl Color {
 
     pub(in crate::dom) fn parse(dom: &Dom, id: NodeId, text: &str) -> Option<Self> {
         let text = text.trim();
+        // CSS Syntax 3 #consume-name. A SMIL attribute can supply its
+        // color token directly, before declaration normalization.
+        let decoded = text
+            .contains('\\')
+            .then(|| super::super::properties::ident(text))
+            .flatten();
+        let text = decoded.as_deref().unwrap_or(text);
         if text.eq_ignore_ascii_case("currentcolor") {
             return Some(Self::Current);
         }

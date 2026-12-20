@@ -83,10 +83,7 @@ impl Route {
                 )?;
             }
             "line" | "circle" | "ellipse" | "polygon" | "polyline" | "rect" => {
-                let outer = dom
-                    .svg_outermost(target)
-                    .and_then(|root| dom.svg_definite_viewport(root))
-                    .unwrap_or((300., 150.));
+                let outer = dom.svg_initial_size(target);
                 let path = dom.svg_geometry_path(target, outer);
                 for (i, element) in path.elements().iter().enumerate() {
                     self.push(i, *element);

@@ -39,6 +39,7 @@ struct History {
 }
 
 struct Animation {
+    paint_order: usize,
     node: NodeId,
     root: NodeId,
     target: Option<NodeId>,
@@ -142,6 +143,7 @@ pub(super) fn target(dom: &Dom, node: NodeId) -> Option<NodeId> {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Contribution {
+    pub paint_order: usize,
     pub duration: f64,
     pub paused: bool,
     pub node: NodeId,
@@ -206,6 +208,7 @@ impl Graph {
                 .unwrap_or_default();
             by_node.insert(node, items.len());
             items.push(Animation {
+                paint_order: 0,
                 node,
                 root,
                 target,
@@ -268,10 +271,17 @@ impl Graph {
         self.rebuild = true;
     }
 
-    pub(super) fn targets(&self) -> impl Iterator<Item = (NodeId, NodeId, f64)> + '_ {
-        self.items
-            .iter()
-            .filter_map(|item| Some((item.node, item.target?, item.timing.simple)))
+    pub(super) fn targets(
+        &mut self,
+    ) -> impl Iterator<Item = (NodeId, NodeId, f64, &mut usize)> + '_ {
+        self.items.iter_mut().filter_map(|item| {
+            Some((
+                item.node,
+                item.target?,
+                item.timing.simple,
+                &mut item.paint_order,
+            ))
+        })
     }
 
     pub(super) fn listens(&self) -> bool {
@@ -453,6 +463,7 @@ impl Graph {
                 && let Some(sample) = pos.latest.and_then(|i| item.timing.sample(i, now))
             {
                 frame.effects.push(Contribution {
+                    paint_order: item.paint_order,
                     duration: item.timing.simple,
                     paused: clock.paused,
                     target,
