@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>IntersectionObserver in an opaque child</title>
+<style>
+    iframe { display: block; width: 180px; height: 100px; border: 0 }
+</style>
+<output>Waiting for child</output>
+<script>
+addEventListener("message", event => {
+    if (event.source === document.querySelector("iframe").contentWindow)
+        document.querySelector("output").textContent = "done " + event.data;
+});
+</script>
+<iframe sandbox="allow-scripts" srcdoc="<!doctype html>
+<style>
+    body { margin: 0 }
+    div { width: 40px; height: 20px }
+    #below { margin-top: 100px }
+</style>
+<div id=above></div><div id=below></div>
+<script>
+    const observer = new IntersectionObserver(([below, above]) => {
+        observer.disconnect();
+        parent.postMessage([below.rootBounds === null &amp;&amp; above.rootBounds === null,
+            below.isIntersecting, below.intersectionRatio, above.isIntersecting, above.intersectionRatio].join('|'), '*');
+    }, { rootMargin: '200px', scrollMargin: '200px' });
+    observer.observe(document.getElementById('below'));
+    observer.observe(document.getElementById('above'));
+</script>"></iframe>

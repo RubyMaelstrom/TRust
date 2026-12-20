@@ -281,6 +281,63 @@ pub(super) fn media_number(
     Some(value)
 }
 
+/// Intersection Observer #parse-a-margin, CSS Syntax 3 component
+/// values, CSS Values 4 #absolute-lengths. Percentages stay percentages
+/// until the undilated width of the relevant scrollport is known.
+pub(crate) fn observer_margin(text: &str) -> Option<([f64; 4], u8, String)> {
+    let mut parser = Parser::new(text);
+    let mut sides = [(0., false); 4];
+    let mut count = 0;
+    while !parser.is_exhausted() {
+        let side = sides.get_mut(count)?;
+        parser.skip_whitespace();
+        let start = parser.position();
+        *side = match parser.next().ok()? {
+            Token::Percentage { unit_value, .. } if unit_value.is_finite() => {
+                // Avoid a second rounding through CSSParser's normalized
+                // f32 ratio on common percentages such as 30%.
+                let fallback = f64::from(*unit_value) * 100.;
+                let percent = parser
+                    .slice_from(start)
+                    .strip_suffix('%')
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(fallback);
+                (percent, true)
+            }
+            Token::Dimension { value, unit, .. } if value.is_finite() => (
+                f64::from(*value) * values::absolute_scale(&unit.to_ascii_lowercase())?,
+                false,
+            ),
+            _ => return None,
+        };
+        count += 1;
+    }
+    match count {
+        1 => sides = [sides[0]; 4],
+        2 => {
+            sides[2] = sides[0];
+            sides[3] = sides[1];
+        }
+        3 => sides[3] = sides[1],
+        _ => {}
+    }
+    let mut mask = 0u8;
+    let mut css = String::new();
+    for (index, (value, pct)) in sides.iter().copied().enumerate() {
+        if index != 0 {
+            css.push(' ');
+        }
+        css.push_str(&crate::dom::cssom::css_number(value));
+        if pct {
+            mask |= 1 << index;
+            css.push('%');
+        } else {
+            css.push_str("px");
+        }
+    }
+    Some((sides.map(|s| s.0), mask, css))
+}
+
 pub(crate) fn source_size_length(text: &str, viewport: (f32, f32)) -> Option<f32> {
     media_number(text, &Kind::Length, viewport, 0.).map(|n| n as f32)
 }

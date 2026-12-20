@@ -185,6 +185,7 @@ pub(crate) fn snap_line_width(px: f32, device_pixel_ratio: f32) -> f32 {
 #[cfg(test)]
 pub(crate) use session::layout_pass_count;
 pub(crate) use session::{LayoutFragments, LayoutWork};
+pub(crate) use spatial::{ObserverMargin, ObserverViewport};
 
 /// Validate SVG sizing presentation values without consulting an element's
 /// font/cascade (which would recurse while constructing its cascade map).

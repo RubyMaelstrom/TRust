@@ -568,9 +568,13 @@ impl ScrollTree {
         target: NodeId,
         root: Option<NodeId>,
         mut rect: CssRect,
-        scroll: CssPoint,
-        origin: CssPoint,
+        view: ObserverViewport,
     ) -> Option<CssRect> {
+        let ObserverViewport {
+            scroll,
+            origin,
+            margin,
+        } = view;
         let target_bounds = rect;
         let mut polygon = None;
         for link in self.chain(target, false) {
@@ -580,10 +584,18 @@ impl ScrollTree {
             {
                 break;
             }
+            // CSS Overflow 3: hidden, auto and scroll establish scroll
+            // containers. Pure clip and paint containment do not.
+            let clip = match margin {
+                Some(margin) if link.axes[0] || link.axes[1] => {
+                    margin.expand(link.clip, dom.effective_zoom(link.node))?
+                }
+                _ => link.clip,
+            };
             let transform = self.clip_to_viewport(dom, link, scroll, origin);
             let [_, b, c, _, _, _] = transform.0;
             if polygon.is_none() && b == 0. && c == 0. {
-                let port = super::transform::bounds(transform, link.clip);
+                let port = super::transform::bounds(transform, clip);
                 let [clip_x, clip_y] = link.clip_axes;
                 rect = overlap(
                     rect,
@@ -599,14 +611,14 @@ impl ScrollTree {
             let inverse = transform.inverse()?;
             let polygon = polygon.get_or_insert_with(|| IntersectionPolygon::new(rect));
             if link.clip_axes[0] {
-                let left = link.clip.x;
-                let right = left + link.clip.width;
+                let left = clip.x;
+                let right = left + clip.width;
                 polygon.clip(|point| inverse.map_point(point).x - left);
                 polygon.clip(|point| right - inverse.map_point(point).x);
             }
             if link.clip_axes[1] {
-                let top = link.clip.y;
-                let bottom = top + link.clip.height;
+                let top = clip.y;
+                let bottom = top + clip.height;
                 polygon.clip(|point| inverse.map_point(point).y - top);
                 polygon.clip(|point| bottom - inverse.map_point(point).y);
             }
@@ -729,9 +741,49 @@ impl ScrollTree {
     }
 }
 
+/// Intersection Observer #apply-scroll-margin-to-a-scrollport.
+/// Dilate before mapping through the current transformation matrix.
+/// Both axes use the undilated width as the percentage basis.
+#[derive(Copy, Clone, Default)]
+pub(crate) struct ObserverMargin {
+    pub sides: [f64; 4],
+    pub percentages: u8,
+}
+impl ObserverMargin {
+    fn expand(self, rect: CssRect, zoom: f64) -> Option<CssRect> {
+        let delta = |side: usize| {
+            if self.percentages & (1 << side) != 0 {
+                self.sides[side] * f64::from(rect.width) / 100.
+            } else {
+                self.sides[side] * zoom
+            }
+        };
+        let [top, right, bottom, left] = [0, 1, 2, 3].map(delta);
+        let width = f64::from(rect.width) + left + right;
+        let height = f64::from(rect.height) + top + bottom;
+        let coord = |n: f64| n.clamp(-1e30, 1e30) as f32;
+        (width >= 0. && height >= 0.).then(|| {
+            CssRect::new(
+                coord(f64::from(rect.x) - left),
+                coord(f64::from(rect.y) - top),
+                coord(width),
+                coord(height),
+            )
+        })
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct ObserverViewport {
+    pub scroll: CssPoint,
+    pub origin: CssPoint,
+    pub margin: Option<ObserverMargin>,
+}
+
 pub(crate) struct ObserverClips {
     pub(crate) intersection: Option<CssRect>,
     pub(crate) root_padding: Option<CssRect>,
+    pub(crate) root_scrolls: bool,
     pub(crate) contained: bool,
 }
 
@@ -767,12 +819,74 @@ impl super::LayoutFragments {
             );
             let near = !dom.inside_skipped_contents(node)
                 && tree
-                    .clip_observer_target(dom, node, None, rect, scroll, origin)
+                    .clip_observer_target(
+                        dom,
+                        node,
+                        None,
+                        rect,
+                        ObserverViewport {
+                            scroll,
+                            origin,
+                            margin: None,
+                        },
+                    )
                     .and_then(|clip| overlap(viewport, clip))
                     .is_some();
             *samples.entry(node).or_default() |= near;
         }
         samples
+    }
+
+    /// Intersection Observer #calculate-intersection-rect-algo. The
+    /// implicit root is the top-level viewport. Map its visible region
+    /// down the embedding chain, clipping each document to its own
+    /// viewport, so all targets in it share one projection per observer.
+    /// Coordinates stay in the shared physical layout until the last step.
+    pub(crate) fn observer_frame_clip(
+        &self,
+        dom: &Dom,
+        document: NodeId,
+        mut bounds: CssRect,
+        margin: Option<ObserverMargin>,
+        scrolls: impl ExactSizeIterator<Item = CssPoint>,
+    ) -> Option<CssRect> {
+        let tree = self.scroll_tree(dom);
+        let mut ancestors = Vec::with_capacity(scrolls.len());
+        let mut owner = dom.frame_owner(document);
+        for scroll in scrolls {
+            let frame = owner?;
+            if dom.inside_skipped_contents(frame) {
+                return None;
+            }
+            let link = tree.scrollport(frame).filter(|link| link.viewport)?;
+            let zoom = dom.document_zoom(frame) as f32;
+            ancestors.push((link, CssPoint::new(scroll.x * zoom, scroll.y * zoom)));
+            owner = dom.frame_owner(frame);
+        }
+        if owner.is_some() || ancestors.is_empty() {
+            return None;
+        }
+        let mut origin = CssPoint::default();
+        for (link, scroll) in ancestors.into_iter().rev() {
+            let view = ObserverViewport {
+                origin,
+                scroll,
+                margin,
+            };
+            let visible = tree.clip_observer_target(dom, link.node, None, bounds, view)?;
+            let into_parent = tree
+                .clip_to_viewport(dom, link, scroll, origin)
+                .then(Affine2d::translate(link.clip_origin.x, link.clip_origin.y));
+            let local = super::transform::bounds(into_parent.inverse()?, visible);
+            let port = CssRect::new(0., 0., link.size[0], link.size[1]);
+            let port = match margin {
+                Some(m) => m.expand(port, dom.effective_zoom(link.node))?,
+                None => port,
+            };
+            bounds = overlap(local, port)?;
+            origin = link.clip_origin;
+        }
+        Some(bounds)
     }
 
     pub(crate) fn observer_clips(
@@ -781,17 +895,19 @@ impl super::LayoutFragments {
         target: NodeId,
         root: Option<NodeId>,
         target_rect: Option<CssRect>,
-        scroll: CssPoint,
-        origin: CssPoint,
+        view: ObserverViewport,
     ) -> ObserverClips {
         let tree = self.scroll_tree(dom);
         let contained = root.is_none_or(|root| tree.is_contained_by(target, root));
         ObserverClips {
-            intersection: target_rect.filter(|_| contained).and_then(|rect| {
-                tree.clip_observer_target(dom, target, root, rect, scroll, origin)
-            }),
+            intersection: target_rect
+                .filter(|_| contained)
+                .and_then(|rect| tree.clip_observer_target(dom, target, root, rect, view)),
             root_padding: root
-                .and_then(|root| tree.observer_root_padding(dom, root, scroll, origin)),
+                .and_then(|root| tree.observer_root_padding(dom, root, view.scroll, view.origin)),
+            root_scrolls: root
+                .and_then(|r| tree.scrollport(r))
+                .is_some_and(|link| !link.viewport && (link.axes[0] || link.axes[1])),
             contained,
         }
     }

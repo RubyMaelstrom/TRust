@@ -3091,7 +3091,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (internalsFor(ioNotify[i]).windowState === state) ioNotify.splice(i, 1);
         }
         moRecomputeKinds();
-        if (!IO.length) ioInitialUpdatePending = false;
+        if (!IO.length) { ioInitialUpdatePending = false; ioCheckAt = null; }
         if (!RO.length) roInitialUpdatePending = false;
         if (!intersectionTasks.length) ioTaskQueued = false;
         if (reuseWindow) return;
@@ -3495,20 +3495,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return (value) => {
             if (value === null || (typeof value !== "object" && typeof value !== "function"))
                 throw new TypeError("The value is not a sequence");
-            const method = value[Symbol.iterator];
-            if (typeof method !== "function") throw new TypeError("The value is not iterable");
-            const iterator = messageApply(method, value, []);
-            if (iterator === null || (typeof iterator !== "object" && typeof iterator !== "function"))
-                throw new TypeError("The iterator is not an object");
-            const next = iterator.next, result = [];
-            for (;;) {
-                const step = messageApply(next, iterator, []);
-                if (step === null || (typeof step !== "object" && typeof step !== "function"))
-                    throw new TypeError("The iterator result is not an object");
-                if (step.done) return result;
-                listAppend(result, convert(step.value));
-            }
+            return idlSequenceWithMethod(convert, value, value[Symbol.iterator]);
         };
+    }
+    // Web IDL #es-union selects a sequence by obtaining @@iterator.
+    // Sequence conversion must use that method without a second Get.
+    function idlSequenceWithMethod(convert, value, method) {
+        if (typeof method !== "function") throw new TypeError("The value is not iterable");
+        const iterator = messageApply(method, value, []);
+        if (iterator === null || (typeof iterator !== "object" && typeof iterator !== "function"))
+            throw new TypeError("The iterator is not an object");
+        const next = iterator.next, result = [];
+        for (;;) {
+            const step = messageApply(next, iterator, []);
+            if (step === null || (typeof step !== "object" && typeof step !== "function"))
+                throw new TypeError("The iterator result is not an object");
+            if (step.done) return result;
+            listAppend(result, convert(step.value));
+        }
     }
     function listAppend(list, value) {
         eventDefine(list, list.length, {__proto__: null, value, writable: true, enumerable: true, configurable: true});
@@ -39240,6 +39244,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const ioNotify = [];
     let ioTaskQueued = false;
     let ioInitialUpdatePending = false;
+    // One wakeup for changed registrations still within their delay.
+    // Unchanged observations never keep the event loop ticking.
+    let ioCheckAt = null;
     // Resize Observer 1 #lifetime. Keep strong references only to
     // observers with targets, in constructor order.
     const RO = [];
@@ -39259,7 +39266,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         const waiting = layoutDeferredByBlocker && renderBlockingDelay() > 0;
         let pending = !waiting && (layoutDeferredByBlocker || fixup || autofocusRenderingUpdate() ||
-            ioInitialUpdatePending || roInitialUpdatePending || lazyLoadUpdatePending ||
+            ioInitialUpdatePending || (ioCheckAt !== null && currentTime() >= ioCheckAt) ||
+            roInitialUpdatePending || lazyLoadUpdatePending ||
             smoothScrolls.size > 0 || PENDING_ELEMENT_SCROLLS.size > 0 || viewportScrollRequest !== null);
         for (const child of renderingChildren()) if (child.hasRenderingUpdate()) pending = true;
         // A child's insertion steps append to this Document's candidates.
@@ -39275,135 +39283,173 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         for (const child of renderingChildren()) if (child.hasIntersectionObserver()) return true;
         return false;
     };
-    // Parse a rootMargin string into 4 {v, pct} offsets in CSS-margin order
-    // (top, right, bottom, left), each px or %. Percentages resolve per-axis
-    // against the root rect (top/bottom vs height, left/right vs width); the px
-    // form is the overwhelming real-world case (Steam/archive use px or none).
-    function ioParseRootMargin(s) {
-        const parts = String(s == null ? "0px" : s).trim().split(/\s+/);
-        const one = (p) => {
-            const m = /^(-?\d*\.?\d+)(px|%)?$/.exec(p || "");
-            return m ? { v: parseFloat(m[1]), pct: m[2] === "%" } : { v: 0, pct: false };
-        };
-        const t = one(parts[0]);
-        const r = parts.length > 1 ? one(parts[1]) : t;
-        const b = parts.length > 2 ? one(parts[2]) : t;
-        const l = parts.length > 3 ? one(parts[3]) : r;
-        return [t, r, b, l];
+    // Intersection Observer §§2–3. Convert the dictionary before running
+    // the constructor algorithm. Keep callback state and geometry private
+    // even when the page shadows prototype getters or replaces globals.
+    const ioSort = Array.prototype.sort, ioRangeError = RangeError;
+    let ioSequence = 0;
+    function ioThresholds(value) {
+        if (value === undefined) return [0];
+        if (value !== null && (typeof value === "object" || typeof value === "function")) {
+            const method = value[geometryIterator];
+            if (method != null) return idlSequenceWithMethod(idlDouble, value, method);
+        }
+        return [idlDouble(value)];
     }
-    function ioNormThresholds(t) {
-        let arr;
-        if (t === undefined || t === null) arr = [0];
-        else if (Array.isArray(t)) arr = t.slice();
-        else arr = [t];
-        arr = arr.map(Number).filter((n) => n >= 0 && n <= 1);
-        if (!arr.length) arr = [0];
-        arr.sort((a, b) => a - b);
-        return arr;
+    function ioMember(receiver) {
+        const state = internalsOf(receiver).intersectionObserver;
+        if (!state) throw new ReceiverTypeError("Illegal invocation");
+        return state;
     }
-    g.IntersectionObserver = class {
-        constructor(cb, opts) {
-            internalsFor(this).cb = cb;
-            internalsFor(this).windowState = activeWindowState();
-            opts = opts || {};
-            const root = opts.root == null ? null : opts.root;
-            const rootType = root === null ? 0 : nodeTypeOf(root);
-            if (root !== null && rootType !== 1 && rootType !== 9) {
-                throw new TypeError("IntersectionObserver root must be an Element or Document");
+    function ioEntryMember(receiver) {
+        const state = internalsOf(receiver).intersectionEntry;
+        if (!state) throw new ReceiverTypeError("Illegal invocation");
+        return state;
+    }
+    function ioInsert(list, observer, order) {
+        let index = list.length;
+        while (index && ioMember(list[index - 1]).order > order) index--;
+        roApply(roSplice, list, [index, 0, observer]);
+    }
+    function ioRetain(observer, order) { ioInsert(IO, observer, order); }
+    function ioRelease(observer) {
+        for (let i = 0; i < IO.length; i++) {
+            if (IO[i] === observer) { roApply(roSplice, IO, [i, 1]); break; }
+        }
+        if (!IO.length) { ioInitialUpdatePending = false; ioCheckAt = null; }
+    }
+    class IntersectionObserver {
+        constructor(callback, options = undefined) {
+            if (typeof callback !== "function") throw new ReceiverTypeError("Expected a callback");
+            if (options != null && typeof options !== "object" && typeof options !== "function")
+                throw new ReceiverTypeError("Expected IntersectionObserverInit");
+            const opts = options ?? {__proto__:null};
+            let delay = idlLong(opts.delay);
+            const root = opts.root ?? null;
+            let rootType = 0;
+            if (root !== null) {
+                if (elementIdentity(root) !== undefined) rootType = 1;
+                else if (isDocumentReceiver(root)) rootType = 9;
+                else throw new ReceiverTypeError("Expected Element or Document");
             }
-            internalsFor(this).root = root;
-            internalsFor(this).rootType = rootType;
-            this.rootMargin = opts.rootMargin == null ? "0px 0px 0px 0px" : String(opts.rootMargin);
-            internalsFor(this).rm = ioParseRootMargin(opts.rootMargin);
-            this.thresholds = ioNormThresholds(opts.threshold);
-            // Each registration: {el, lastIndex, lastIx}. Start lastIndex at -1
-            // so the FIRST update always queues an entry (the spec's
-            // previousThresholdIndex = -1) — i.e. observe() yields one initial
-            // callback with the current state, isIntersecting possibly false.
-            internalsFor(this).targets = [];
-            internalsFor(this).queuedEntries = [];
-        }
-        get root() { return internalsFor(this).root; }
-        observe(el) {
-            if (!el) return;
-            for (let i = 0; i < internalsFor(this).targets.length; i++) if (internalsFor(this).targets[i].el === el) return;
-            internalsFor(this).targets.push({ el: el, lastIndex: -1, lastIx: false });
-            if (IO.indexOf(this) < 0) IO.push(this);
-            // Intersection Observer §3.2.4 requests an update during HTML's
-            // next rendering opportunity. It does not manufacture a timer.
-            ioInitialUpdatePending = true;
-        }
-        unobserve(el) {
-            for (let i = 0; i < internalsFor(this).targets.length; i++) {
-                if (internalsFor(this).targets[i].el === el) { internalsFor(this).targets.splice(i, 1); break; }
+            const rootValue = opts.rootMargin;
+            const rootMargin = rootValue === undefined ? "0px" : idlDOMString(rootValue);
+            const scrollValue = opts.scrollMargin;
+            const scrollMargin = scrollValue === undefined ? "0px" : idlDOMString(scrollValue);
+            const thresholds = ioThresholds(opts.threshold);
+            const trackVisibility = !!opts.trackVisibility;
+            const rm = __dom_observer_margin(rootMargin);
+            if (!rm) throw new DOMException("Invalid rootMargin", "SyntaxError");
+            const sm = __dom_observer_margin(scrollMargin);
+            if (!sm) throw new DOMException("Invalid scrollMargin", "SyntaxError");
+            for (let i = 0; i < thresholds.length; i++) {
+                if (thresholds[i] < 0 || thresholds[i] > 1)
+                    throw new ioRangeError("IntersectionObserver threshold outside [0, 1]");
             }
-            if (!internalsFor(this).targets.length) { const k = IO.indexOf(this); if (k >= 0) IO.splice(k, 1); }
+            if (thresholds.length > 1) roApply(ioSort, thresholds, [(a, b) => a - b]);
+            if (!thresholds.length) listAppend(thresholds, 0);
+            if (trackVisibility && delay < 100) delay = 100;
+            const slots = internalsFor(this);
+            slots.windowState = activeWindowState();
+            slots.intersectionObserver = {
+                callback, root, rootType, rm, sm, thresholds: roFreeze(thresholds),
+                dilate: !!(sm[0] || sm[1] || sm[2] || sm[3]),
+                delay, trackVisibility, notified: false, order: ioSequence++, targets: [], queuedEntries: [],
+                retain: ioRetain, release: ioRelease, schedule() { ioInitialUpdatePending = true; },
+            };
         }
-        disconnect() { internalsFor(this).targets = []; const k = IO.indexOf(this); if (k >= 0) IO.splice(k, 1); }
+        get root() { return ioMember(this).root; }
+        get rootMargin() { return ioMember(this).rm[5]; }
+        get scrollMargin() { return ioMember(this).sm[5]; }
+        get thresholds() { return ioMember(this).thresholds; }
+        get delay() { return ioMember(this).delay; }
+        get trackVisibility() { return ioMember(this).trackVisibility; }
+        observe(target) {
+            const state = ioMember(this), targets = state.targets;
+            requireElementReceiver(target);
+            for (let i = 0; i < targets.length; i++) if (targets[i].el === target) return;
+            if (!targets.length) state.retain(this, state.order);
+            listAppend(targets, {el:target, id:elementIdentity(target), lastIndex:-1, lastIx:false,
+                lastVisible:false, lastTime:-Infinity});
+            state.schedule();
+        }
+        unobserve(target) {
+            const state = ioMember(this), targets = state.targets;
+            requireElementReceiver(target);
+            for (let i = 0; i < targets.length; i++) {
+                if (targets[i].el !== target) continue;
+                roApply(roSplice, targets, [i, 1]);
+                if (!targets.length) state.release(this);
+                break;
+            }
+        }
+        disconnect() {
+            const state = ioMember(this);
+            state.targets.length = 0;
+            state.release(this);
+        }
         takeRecords() {
-            const entries = internalsFor(this).queuedEntries;
-            internalsFor(this).queuedEntries = [];
+            const state = ioMember(this), entries = state.queuedEntries;
+            state.queuedEntries = [];
             return entries;
         }
-    };
-    // W3C Intersection Observer §2.3 exposes every entry attribute on
-    // IntersectionObserverEntry.prototype. Libraries use those Web IDL members
-    // for feature detection; advertising only `isIntersecting` makes a complete
-    // native observer look partial and causes them to install polling polyfills.
-    // Keep the geometry values immutable, as DOMRectReadOnly values are.
-    function ioEntryRect(init) {
-        init = init || {};
-        return DOMRectReadOnly.fromRect(init);
     }
-    g.IntersectionObserverEntry = class IntersectionObserverEntry {
+    function ioEntryRect(value) {
+        const rect = rectInit(value);
+        return createDOMRectReadOnly(rect[0], rect[1], rect[2], rect[3]);
+    }
+    class IntersectionObserverEntry {
         constructor(init) {
-            if (init === null || init === undefined)
-                throw new TypeError("Failed to construct 'IntersectionObserverEntry': 1 argument required");
-            init = Object(init);
-            const required = ["time", "rootBounds", "boundingClientRect",
-                "intersectionRect", "isIntersecting", "intersectionRatio", "target"];
-            for (let i = 0; i < required.length; i++) {
-                if (!(required[i] in init))
-                    throw new TypeError("Failed to construct 'IntersectionObserverEntry': required member '" + required[i] + "' is undefined");
+            if (init === null || (typeof init !== "object" && typeof init !== "function"))
+                throw new ReceiverTypeError("Expected IntersectionObserverEntryInit");
+            function required(name) {
+                const value = init[name];
+                if (value === undefined) throw new ReceiverTypeError("Missing " + name);
+                return value;
             }
-            if (!init.target || typeof nodeIds.get(init.target) !== "number")
-                throw new TypeError("Failed to construct 'IntersectionObserverEntry': target is not an Element");
-            internalsFor(this).entry = Object.freeze({
-                time: Number(init.time),
-                rootBounds: init.rootBounds === null ? null : ioEntryRect(init.rootBounds),
-                boundingClientRect: ioEntryRect(init.boundingClientRect),
-                intersectionRect: ioEntryRect(init.intersectionRect),
-                isIntersecting: Boolean(init.isIntersecting),
-                intersectionRatio: Number(init.intersectionRatio),
-                target: init.target,
-            });
+            const boundingClientRect = ioEntryRect(required("boundingClientRect"));
+            const intersectionRatio = idlDouble(required("intersectionRatio"));
+            const intersectionRect = ioEntryRect(required("intersectionRect"));
+            const isIntersecting = !!required("isIntersecting");
+            const isVisible = !!required("isVisible");
+            const bounds = required("rootBounds");
+            const rootBounds = bounds === null ? null : ioEntryRect(bounds);
+            const target = required("target");
+            requireElementReceiver(target);
+            const time = idlDouble(required("time"));
+            internalsFor(this).intersectionEntry = {
+                boundingClientRect, intersectionRatio, intersectionRect,
+                isIntersecting, isVisible, rootBounds, target, time,
+            };
         }
-    };
-    Object.defineProperties(g.IntersectionObserverEntry.prototype, {
-        time: { get() { return internalsFor(this).entry.time; }, enumerable: true, configurable: true },
-        rootBounds: { get() { return internalsFor(this).entry.rootBounds; }, enumerable: true, configurable: true },
-        boundingClientRect: { get() { return internalsFor(this).entry.boundingClientRect; }, enumerable: true, configurable: true },
-        intersectionRect: { get() { return internalsFor(this).entry.intersectionRect; }, enumerable: true, configurable: true },
-        isIntersecting: { get() { return internalsFor(this).entry.isIntersecting; }, enumerable: true, configurable: true },
-        intersectionRatio: { get() { return internalsFor(this).entry.intersectionRatio; }, enumerable: true, configurable: true },
-        target: { get() { return internalsFor(this).entry.target; }, enumerable: true, configurable: true },
-    });
-
-    function queueIntersectionObserverTask(observer) {
-        if (ioNotify.indexOf(observer) < 0) ioNotify.push(observer);
+        get time() { return ioEntryMember(this).time; }
+        get rootBounds() { return ioEntryMember(this).rootBounds; }
+        get boundingClientRect() { return ioEntryMember(this).boundingClientRect; }
+        get intersectionRect() { return ioEntryMember(this).intersectionRect; }
+        get isIntersecting() { return ioEntryMember(this).isIntersecting; }
+        get isVisible() { return ioEntryMember(this).isVisible; }
+        get intersectionRatio() { return ioEntryMember(this).intersectionRatio; }
+        get target() { return ioEntryMember(this).target; }
+    }
+    function queueIntersectionObserverTask(observer, state) {
+        if (!state.notified) {
+            state.notified = true;
+            ioInsert(ioNotify, observer, state.order);
+        }
         if (ioTaskQueued) return;
         ioTaskQueued = true;
         const frame = trust.__activeFrame || null;
-        intersectionTasks.push({ frame: frame, windowState: activeWindowState(), fn: function () {
+        listAppend(intersectionTasks, { frame, windowState: activeWindowState(), fn: function () {
             ioTaskQueued = false;
-            const notify = ioNotify.splice(0);
+            const notify = roApply(roSplice, ioNotify, [0]);
             for (let i = 0; i < notify.length; i++) {
-                const o = notify[i];
-                const entries = internalsFor(o).queuedEntries;
-                internalsFor(o).queuedEntries = [];
+                const observer = notify[i], state = ioMember(observer);
+                state.notified = false;
+                const entries = state.queuedEntries;
                 if (!entries.length) continue;
-                try { internalsFor(o).cb.call(o, entries, o); }
-                catch (e) { reportException(e, "IntersectionObserver"); }
+                state.queuedEntries = [];
+                try { roApply(state.callback, observer, [entries, observer]); }
+                catch (error) { reportCustomException(state.callback, error, "IntersectionObserver"); }
             }
         }});
     }
@@ -39485,9 +39531,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return contentVisibilitySteps(applyPending, true);
     };
     trust.intersectionViewportFor = function (documentId) {
-        return nodeIds.get(g.document) === documentId ? intersectionViewport() : null;
+        return nodeIds.get(g.document) === documentId ? messageWindowState : null;
     };
-    function explicitDocumentIntersectionViewport(documentId) {
+    function intersectionWindow(documentId) {
         const local = trust.intersectionViewportFor(documentId);
         if (local) return local;
         const frameId = __dom_frame_owner(documentId);
@@ -39504,80 +39550,144 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return null;
     }
+    const ioMin = Math.min, ioMax = Math.max;
+    function ioMargin(margin, side, width) {
+        if (!margin) return 0;
+        return margin[4] & (1 << side) ? margin[side] / 100 * width : margin[side];
+    }
+    function ioRootBounds(root, rm, sm) {
+        if (!root) return null;
+        const width = root[2];
+        return [
+            root[0] - ioMargin(rm, 3, width) - ioMargin(sm, 3, width),
+            root[1] - ioMargin(rm, 0, width) - ioMargin(sm, 0, width),
+            root[0] + width + ioMargin(rm, 1, width) + ioMargin(sm, 1, width),
+            root[1] + root[3] + ioMargin(rm, 2, width) + ioMargin(sm, 2, width),
+        ];
+    }
+    function ioThresholdIndex(thresholds, ratio) {
+        // Upper bound preserves duplicates, without scanning a long
+        // threshold sequence for every target on every scroll.
+        let lo = 0, hi = thresholds.length;
+        while (lo < hi) {
+            const mid = lo + ((hi - lo) >>> 1);
+            if (thresholds[mid] > ratio) hi = mid;
+            else lo = mid + 1;
+        }
+        return lo;
+    }
+    // Intersection Observer #intersection-root. The implicit root
+    // belongs to the top-level browsing context. Keep its rectangle
+    // distinct from the visible part in the target document. Only the
+    // latter may participate in calculations for a cross-origin target.
+    function ioDocument(state, doc, win, view) {
+        const result = {view, disclose:true, rm:state.rm, sm:state.dilate ? state.sm : null,
+            root:null, local:null};
+        if (!view) return result;
+        if (state.rootType === 1) return result;
+        let viewport = view, offsets = null;
+        if (state.rootType === 0) {
+            let top = win;
+            for (let parent = win.parent(); parent; parent = parent.parent()) {
+                if (!offsets) offsets = [];
+                viewport = parent.intersectionViewport();
+                listAppend(offsets, viewport[0]);
+                listAppend(offsets, viewport[1]);
+                top = parent;
+            }
+            if (!sameOriginDomain(win, top)) {
+                result.disclose = false;
+                result.rm = result.sm = null;
+            }
+        }
+        const sm = result.sm;
+        const root = ioRootBounds([0,0,viewport[2],viewport[3]], result.rm, sm);
+        result.root = result.local = root;
+        if (offsets) {
+            const args = [doc, root[0], root[1], root[2], root[3], sm && sm[0],
+                sm && sm[1], sm && sm[2], sm && sm[3], sm && sm[4]];
+            for (let i = 0; i < offsets.length; i++) listAppend(args, offsets[i]);
+            result.local = roApply(__dom_observer_frame, undefined, args);
+        }
+        return result;
+    }
+    function ioPublish(state, rec, now, context, dr, clip, skip, visible) {
+        const bounds = context.local, root = context.root;
+        const x = dr ? dr[0] : 0, y = dr ? dr[1] : 0;
+        const w = dr ? dr[2] : 0, h = dr ? dr[3] : 0;
+        let isIx = false, ratio = 0, left = 0, top = 0, width = 0, height = 0;
+        if (dr && bounds && !skip && bounds[0] <= bounds[2] && bounds[1] <= bounds[3]) {
+            isIx = x + w >= bounds[0] && x <= bounds[2] && y + h >= bounds[1] && y <= bounds[3];
+            if (clip) {
+                const l = ioMax(clip[0], bounds[0]), t = ioMax(clip[1], bounds[1]);
+                const r = ioMin(clip[0] + clip[2], bounds[2]), b = ioMin(clip[1] + clip[3], bounds[3]);
+                if (r >= l && b >= t) { left = l; top = t; width = r - l; height = b - t; }
+            }
+            ratio = w * h > 0 ? ioMin(1, width * height / (w * h)) : isIx ? 1 : 0;
+        }
+        const idx = ioThresholdIndex(state.thresholds, ratio);
+        const changed = idx !== rec.lastIndex || isIx !== rec.lastIx || visible !== rec.lastVisible;
+        const due = rec.lastTime + state.delay;
+        if (now < due) {
+            if (changed && (ioCheckAt === null || due < ioCheckAt)) ioCheckAt = due;
+            return 0;
+        }
+        rec.lastTime = now;
+        if (!changed) return 0;
+        rec.lastIndex = idx;
+        rec.lastIx = isIx;
+        rec.lastVisible = visible;
+        const entry = roCreate(IntersectionObserverEntry.prototype);
+        internalsFor(entry).intersectionEntry = {
+            time: trust.performanceTimestamp ? trust.performanceTimestamp(now) : now,
+            target:rec.el, isIntersecting:isIx, isVisible:visible, intersectionRatio:ratio,
+            boundingClientRect:createDOMRectReadOnly(x,y,w,h),
+            intersectionRect:createDOMRectReadOnly(left,top,width,height),
+            rootBounds:!context.disclose || !root ? null : createDOMRectReadOnly(root[0],root[1],
+                ioMax(0,root[2]-root[0]),ioMax(0,root[3]-root[1])),
+        };
+        listAppend(state.queuedEntries, entry);
+        return 1;
+    }
     trust.updateIntersections = function (localOnly = false) {
         if (!localOnly) return updateDocumentObservers("updateIntersections");
         ioInitialUpdatePending = false;
-        const lazyQueued = updateLazyLoads();
-        if (!IO.length) return lazyQueued;
-        let queued = lazyQueued;
-        const ownViewport = intersectionViewport();
-        const observers = IO.slice();
-        for (let oi = 0; oi < observers.length; oi++) {
-            const o = observers[oi];
-            const rm = internalsFor(o).rm;
-            const state = internalsFor(o);
-            const elementRoot = state.rootType === 1;
-            const rootId = elementRoot ? nodeIds.get(state.root) : null;
-            const documentId = state.rootType === 9 ? nodeIds.get(state.root) : null;
-            // A same-origin child Document can be the explicit root even
-            // when its observing script belongs to a different Window.
-            const dimensions = documentId === null ? ownViewport : explicitDocumentIntersectionViewport(documentId);
-            if (!dimensions) continue;
-            const [sx, sy, vw, vh] = dimensions;
-            const viewport = [0, 0, vw, vh];
-            const ths = o.thresholds;
-            const entries = [];
-            const targets = internalsFor(o).targets.slice();
+        ioCheckAt = null;
+        let queued = updateLazyLoads();
+        if (!IO.length) return queued;
+        const now = currentTime(), own = intersectionViewport();
+        const localDocument = nodeIds.get(g.document);
+        for (let oi = 0; oi < IO.length; oi++) {
+            const o = IO[oi], state = ioMember(o);
+            const element = state.rootType === 1, explicit = state.rootType !== 0;
+            const rootId = element ? elementIdentity(state.root) : null;
+            const documentId = element ? __dom_owner_document(rootId) : explicit ? nodeIds.get(state.root) : null;
+            const targets = state.targets;
+            let count = 0, previousDocument = null, context = null;
             for (let ti = 0; ti < targets.length; ti++) {
-                const rec = targets[ti];
-                const targetId = nodeIds.get(rec.el);
-                const geometry = documentId !== null && __dom_owner_document(targetId) !== documentId ? null
-                    : __dom_observer_boxes(targetId, rootId, sx, sy);
-                const dr = geometry && geometry[0];
-                const clip = geometry && geometry[1];
-                const root = elementRoot ? (geometry && geometry[2]) : viewport;
-                const [rX, rY, rW, rH] = root || [0, 0, 0, 0];
-                const margin = entry => entry.pct ? (entry.v / 100) * rW : entry.v;
-                const rL = rX - margin(rm[3]), rT = rY - margin(rm[0]);
-                const rR = rX + rW + margin(rm[1]), rB = rY + rH + margin(rm[2]);
-                const rootBounds = {
-                    x: rL, y: rT, left: rL, top: rT, right: rR, bottom: rB,
-                    width: rR - rL, height: rB - rT,
-                };
-                const [tL, tT, tW, tH] = dr || [0, 0, 0, 0];
-                const tR = tL + tW, tB = tT + tH;
-                const isIx = !!dr && !!root && !geometry[3] && tR >= rL && tL <= rR && tB >= rT && tT <= rB;
-                const [cL, cT, cW, cH] = clip || [0, 0, 0, 0];
-                const iL = Math.max(cL, rL), iT = Math.max(cT, rT);
-                const iR = Math.min(cL + cW, rR), iB = Math.min(cT + cH, rB);
-                const hasIntersection = !!clip && !!root && iR >= iL && iB >= iT;
-                const iW = Math.max(0, iR - iL), iH = Math.max(0, iB - iT);
-                const targetArea = tW * tH;
-                const ratio = targetArea > 0
-                    ? (hasIntersection ? Math.min(1, (iW * iH) / targetArea) : 0)
-                    : (isIx ? 1 : 0);
-                // thresholdIndex = index of first threshold strictly greater than
-                // ratio, else thresholds.length.
-                let idx = ths.length;
-                for (let k = 0; k < ths.length; k++) { if (ths[k] > ratio) { idx = k; break; } }
-                if (idx === rec.lastIndex && isIx === rec.lastIx) continue;
-                rec.lastIndex = idx; rec.lastIx = isIx;
-                const bcr = {
-                    x: tL, y: tT, left: tL, top: tT,
-                    right: tR, bottom: tB, width: tW, height: tH,
-                };
-                const ir = hasIntersection
-                    ? { x: iL, y: iT, left: iL, top: iT, right: iR, bottom: iB, width: iW, height: iH }
-                    : { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
-                entries.push(new g.IntersectionObserverEntry({
-                    target: rec.el, isIntersecting: isIx, intersectionRatio: ratio,
-                    boundingClientRect: bcr, intersectionRect: ir, rootBounds: rootBounds, time: g.performance.now(),
-                }));
+                const rec = targets[ti], id = rec.id;
+                const targetDocument = __dom_owner_document(id);
+                const doc = explicit ? documentId : targetDocument;
+                if (!context || doc !== previousDocument) {
+                    previousDocument = doc;
+                    const win = doc === localDocument ? messageWindowState : doc == null ? null : intersectionWindow(doc);
+                    context = ioDocument(state,doc,win,win === messageWindowState ? own : win && win.intersectionViewport());
+                }
+                const view = context.view, sm = context.sm;
+                let geometry = null;
+                if (view && targetDocument === doc) {
+                    geometry = sm ? __dom_observer_boxes(id, rootId, view[0], view[1],
+                        sm[0], sm[1], sm[2], sm[3], sm[4]) :
+                        __dom_observer_boxes(id, rootId, view[0], view[1]);
+                }
+                if (element) context.root = context.local = geometry ?
+                    ioRootBounds(geometry[2], context.rm, geometry[4] ? sm : null) : null;
+                count += ioPublish(state, rec, now, context, geometry && geometry[0],
+                    geometry && geometry[1], !geometry || geometry[3], false);
             }
-            if (entries.length) {
-                queued += entries.length;
-                internalsFor(o).queuedEntries.push(...entries);
-                queueIntersectionObserverTask(o);
+            if (count) {
+                queued += count;
+                queueIntersectionObserverTask(o, state);
             }
         }
         return queued;
@@ -39720,7 +39830,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return { initial: ioInitialUpdatePending, taskQueued: ioTaskQueued,
             tasks: intersectionTasks.length, notify: ioNotify.length,
             observers: IO.map(o => ({rootMargin:o.rootMargin, root:o.root && nodeIds.get(o.root),
-                pending:internalsFor(o).queuedEntries.length, targets:internalsFor(o).targets.map(t => ({
+                pending:ioMember(o).queuedEntries.length, targets:ioMember(o).targets.map(t => ({
                     node:nodeIds.get(t.el), id:t.el.id, index:t.lastIndex, intersecting:t.lastIx
                 }))})) };
     };
@@ -39827,7 +39937,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             state.release(this);
         }
     }
-    for (const C of [ResizeObserver, ResizeObserverEntry, ResizeObserverSize]) {
+    for (const C of [IntersectionObserver, IntersectionObserverEntry, ResizeObserver, ResizeObserverEntry, ResizeObserverSize]) {
         for (const name of Object.getOwnPropertyNames(C.prototype)) {
             if (name !== "constructor") Object.defineProperty(C.prototype, name, { enumerable: true });
         }
@@ -41516,6 +41626,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         location: loc,
         captureEvent,
         frameRect(id) { return frameContentClientRect(wrap(id)); },
+        intersectionViewport,
         pointerOrigin() {
             const parent = this.parent();
             if (!parent) return {x:0,y:0};
@@ -45712,9 +45823,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return trust.readyState === "complete" ? 0 : __dom_render_delay(nodeIds.get(g.document));
     }
     function animationFrameDeadline() {
-        if (documentVisibility === "hidden" || animationFrames.deadline === null) return null;
+        if (documentVisibility === "hidden") return null;
+        let deadline = animationFrames.deadline;
+        if (deadline === null || (ioCheckAt !== null && ioCheckAt < deadline)) deadline = ioCheckAt;
+        if (deadline === null) return null;
         const delay = renderBlockingDelay();
-        return Math.max(animationFrames.deadline, renderingNotBefore, delay ? currentTime() + delay : -Infinity);
+        return Math.max(deadline, renderingNotBefore, delay ? currentTime() + delay : -Infinity);
     }
     function ownNextDeadline() {
         let best = animationFrameDeadline();

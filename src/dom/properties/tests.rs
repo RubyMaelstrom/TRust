@@ -999,3 +999,34 @@ fn effective_zoom_is_a_flat_tree_product_invalidated_by_slot_and_style_changes()
         Some("0.5")
     );
 }
+
+#[test]
+fn intersection_observer_margin_accepts_only_absolute_css_tokens_and_percentages() {
+    let parse = super::observer_margin;
+    assert_eq!(
+        parse(" /* empty */ "),
+        Some(([0.; 4], 0, "0px 0px 0px 0px".into()))
+    );
+    assert_eq!(
+        parse("30% 1in/**/-.25PX"),
+        Some(([30., 96., -0.25, 96.], 1, "30% 96px -0.25px 96px".into()))
+    );
+    assert_eq!(parse("12pt +5%").unwrap().2, "16px 5% 16px 5%");
+    assert_eq!(
+        parse(r"1\70 x 1.25pc -5e1% 1cm").unwrap().2,
+        "1px 20px -50% 37.795276px"
+    );
+    for invalid in [
+        "0",
+        "0.0",
+        "1px 2px 3px 4px 5px",
+        "2em",
+        "5px,",
+        "1.2mm 0",
+        "calc(2px)",
+        "2% / 3%",
+        "2. px",
+    ] {
+        assert!(parse(invalid).is_none(), "{invalid}");
+    }
+}

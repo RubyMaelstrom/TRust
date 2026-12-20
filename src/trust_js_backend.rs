@@ -21953,6 +21953,15 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test]
+        async fn intersection_observer_opaque_child_does_not_expose_top_bounds_or_dilate_clips() {
+            let html = include_str!("fixtures/intersection_observer_frame.html");
+            assert_eq!(
+                page_result(html, PageEnv::bare("https://example.test/observe-frame")).await,
+                "true|false|0|true|1"
+            );
+        }
+
+        #[tokio::test]
         async fn child_observer_registration_requests_its_initial_rendering_opportunity() {
             // Intersection Observer #pending-initial-observation: observing
             // a child target needs an update even without a DOM mutation or
@@ -23892,7 +23901,9 @@ host_functions! {
     ("__dom_rect", 1, guarded_rect, [0]),
     ("__dom_text_rects", 5, guarded_text_rects, [0]),
     ("__dom_resize_box", 4, guarded_resize_box, [0]),
-    ("__dom_observer_boxes", 4, guarded_observer_boxes, [0, 1]),
+    ("__dom_observer_margin", 1, host_observer_margin, []),
+    ("__dom_observer_frame", 10, guarded_observer_frame, [0]),
+    ("__dom_observer_boxes", 9, guarded_observer_boxes, [0, 1]),
     ("__dom_content_visibility_update", 10, guarded_content_visibility_update, [0]),
     ("__dom_content_visibility_focus", 1, guarded_content_visibility_focus, [0]),
     ("__geometry_bind", 2, geometry_host::bind, []),
@@ -25230,6 +25241,7 @@ node_access_guards! {
     guarded_rect = host_rect, [0], Invalidate;
     guarded_text_rects = host_text_rects, [0], Invalidate;
     guarded_resize_box = host_resize_box, [0], Invalidate;
+    guarded_observer_frame = host_observer_frame, [0], Invalidate;
     guarded_observer_boxes = host_observer_boxes, [0, 1], Invalidate;
     guarded_content_visibility_update = content_visibility_host::update, [0, 6, 8], Invalidate;
     guarded_content_visibility_focus = content_visibility_host::focus, [0], Invalidate;
@@ -42431,6 +42443,81 @@ fn host_resize_box<'s>(
     Ok(ctx.make_array(values))
 }
 
+/// One private record carries the four offsets, a percentage mask and
+/// their CSS serialization. DOMString conversion has already run in JS.
+fn host_observer_margin<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let text = host_arg_string(ctx, args, 0);
+    let Some((sides, mask, css)) = crate::dom::observer_margin(&text) else {
+        return Ok(Value::Null);
+    };
+    let mut values = Vec::with_capacity(6);
+    values.extend(sides.map(Value::Num));
+    values.push(Value::Num(f64::from(mask)));
+    values.push(ctx.string(css));
+    Ok(ctx.make_array(values))
+}
+
+/// Project a top-level rectangle once for this observer and child
+/// Document. The prelude passes the ancestor viewport scrolls as
+/// trailing pairs, inside out. No ancestor node crosses the binding.
+fn host_observer_frame<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    use crate::core::CssPoint;
+    use crate::render::CssRect;
+    let dom_handle = host_dom(ctx);
+    let Some(document) = host_arg_node(&dom_handle.borrow(), args, 0) else {
+        return Ok(Value::Null);
+    };
+    let Some(offsets) = args.get(10..) else {
+        return Ok(Value::Null);
+    };
+    let number = |i: usize| args.get(i).and_then(Value::as_num_opt).unwrap_or(0.);
+    let [x, y, right, bottom] = [1, 2, 3, 4].map(|i| number(i) as f32);
+    if x > right || y > bottom {
+        return Ok(Value::Null);
+    }
+    let root = CssRect::new(x, y, right - x, bottom - y);
+    let margin = args[5]
+        .as_num_opt()
+        .map(|_| crate::layout2::ObserverMargin {
+            sides: [5, 6, 7, 8].map(number),
+            percentages: number(9) as u8,
+        });
+    let (pairs, []) = offsets.as_chunks::<2>() else {
+        return Ok(Value::Null);
+    };
+    let scrolls = pairs.iter().map(|p| {
+        CssPoint::new(
+            p[0].as_num_opt().unwrap_or(0.) as f32,
+            p[1].as_num_opt().unwrap_or(0.) as f32,
+        )
+    });
+    let cache = ensure_host_geom_cache(ctx, "intersection-viewport");
+    let dom = dom_handle.borrow();
+    let zoom = dom.document_zoom(document);
+    let rect = cache
+        .borrow()
+        .fragments
+        .as_ref()
+        .and_then(|f| f.observer_frame_clip(&dom, document, root, margin, scrolls));
+    drop(dom);
+    let Some(rect) = rect else {
+        return Ok(Value::Null);
+    };
+    Ok(ctx.make_array(
+        [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height]
+            .map(|x| Value::Num(f64::from(x) / zoom))
+            .to_vec(),
+    ))
+}
+
 /// Element and clipping rectangles in the target's document viewport.
 /// Intersection Observer §§3.2.7–3.2.8 uses the unclipped target bounds for
 /// isIntersecting and the containing block's clipping for intersectionRatio.
@@ -42461,10 +42548,13 @@ fn host_observer_boxes<'s>(
         };
         (target, root, dom.frame_owner(target))
     };
-    let scroll = CssPoint::new(
-        args.get(2).and_then(Value::as_num_opt).unwrap_or(0.) as f32,
-        args.get(3).and_then(Value::as_num_opt).unwrap_or(0.) as f32,
-    );
+    let zoom = dom_handle.borrow().document_zoom(target);
+    let number = |i: usize| args.get(i).and_then(Value::as_num_opt).unwrap_or(0.);
+    let scroll = CssPoint::new((number(2) * zoom) as f32, (number(3) * zoom) as f32);
+    let margin = (args.len() >= 9).then(|| crate::layout2::ObserverMargin {
+        sides: [4, 5, 6, 7].map(number),
+        percentages: number(8) as u8,
+    });
     let cache = ensure_host_geom_cache(ctx, "intersection-observations");
     let cached = cache.borrow();
     let dom = dom_handle.borrow();
@@ -42498,21 +42588,30 @@ fn host_observer_boxes<'s>(
         ))
     };
     let target_rect = rect(target);
-    let (clipped, padding, contained) =
+    let view = crate::layout2::ObserverViewport {
+        scroll,
+        origin,
+        margin,
+    };
+    let (clipped, padding, contained, scrolls) =
         cached
             .fragments
             .as_ref()
-            .map_or((target_rect, None, root.is_none()), |fragments| {
-                let clips =
-                    fragments.observer_clips(&dom, target, root, target_rect, scroll, origin);
-                (clips.intersection, clips.root_padding, clips.contained)
+            .map_or((target_rect, None, root.is_none(), false), |fragments| {
+                let clips = fragments.observer_clips(&dom, target, root, target_rect, view);
+                (
+                    clips.intersection,
+                    clips.root_padding,
+                    clips.contained,
+                    clips.root_scrolls,
+                )
             });
     let root_rect = padding.or_else(|| root.and_then(rect));
     let encode = |ctx: &mut Ctx<'s>, rect: Option<CssRect>| {
         rect.map_or(Value::Null, |rect| {
             ctx.make_array(
                 [rect.x, rect.y, rect.width, rect.height]
-                    .map(|x| Value::Num(f64::from(x)))
+                    .map(|x| Value::Num(f64::from(x) / zoom))
                     .to_vec(),
             )
         })
@@ -42520,7 +42619,13 @@ fn host_observer_boxes<'s>(
     let target = encode(ctx, target_rect.filter(|_| contained));
     let clipped = encode(ctx, clipped.filter(|_| !skipped));
     let root = encode(ctx, root_rect);
-    Ok(ctx.make_array(vec![target, clipped, root, Value::Bool(skipped)]))
+    Ok(ctx.make_array(vec![
+        target,
+        clipped,
+        root,
+        Value::Bool(skipped),
+        Value::Bool(scrolls),
+    ]))
 }
 
 /// CSSOM View §6: sizes and borders come from untransformed layout fragments;
@@ -60307,7 +60412,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 333, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 335, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -83269,6 +83374,163 @@ mod tests {
     }
 
     #[test]
+    fn intersection_observer_init_converts_in_dictionary_order_and_validates_css_tokens() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"
+            const out=[], order=[];
+            const values={get [Symbol.iterator](){
+                order.push("i");return function*(){yield .75; yield ".2"; yield .75;};
+            }};
+            const make=options=>new IntersectionObserver(()=>{},options);
+            const observer=make({
+                get threshold(){order.push("t");return values},
+                get scrollMargin(){order.push("s");return "12pt/**/ -5%"},
+                get delay(){order.push("d");return 8.5},
+                get root(){order.push("r");return document},
+                get rootMargin(){order.push("m");return "-5% 2px 0.5in"},
+                get trackVisibility(){order.push("v");return true},
+            });
+            out.push(order.join(""),observer.root===document,observer.rootMargin,observer.scrollMargin,
+                observer.delay,observer.trackVisibility,observer.thresholds.join(), Object.isFrozen(observer.thresholds),
+                make({threshold:[]}).thresholds.join(),make({threshold:null}).thresholds.join());
+            for(const fn of [
+                ()=>new IntersectionObserver(null),()=>make(5),()=>make({root:document.createTextNode("")}),
+                ()=>make({threshold:NaN}),()=>make({threshold:{[Symbol.iterator]:1}}),
+                ()=>make({threshold:new Set([0,1.01])}),()=>make({threshold:-1}),
+                ()=>make({rootMargin:null}),()=>make({rootMargin:"0"}),
+                ()=>make({scrollMargin:"2vh"}),()=>make({rootMargin:"bad",threshold:2}),
+                ()=>make({rootMargin:"bad",threshold:[Infinity]}),
+                ()=>observer.observe(document),()=>observer.unobserve(),()=>IntersectionObserver.prototype.disconnect.call({})
+            ]) {try {fn();out.push("failed");}catch(e){out.push(e.name);}}
+            out.join("|")
+        "#,
+        );
+        assert_eq!(
+            result,
+            concat!(
+                "drmstiv|true|-5% 2px 48px 2px|16px -5% 16px -5%|100|true|0.2,0.75,0.75|true|0|0|",
+                "TypeError|TypeError|TypeError|TypeError|TypeError|RangeError|RangeError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|TypeError|TypeError|TypeError|TypeError"
+            )
+        );
+    }
+
+    #[test]
+    fn intersection_observer_entries_have_branded_required_immutable_values() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"
+            const out=[];
+            const source={width:8,x:2};
+            const init={rootBounds:null, target:document.body, time:3, boundingClientRect:source, intersectionRect:{},
+                intersectionRatio:.2, isIntersecting:true, isVisible:false};
+            const entry=new IntersectionObserverEntry(init);
+            source.width=150;
+            out.push(entry.boundingClientRect.right,entry.rootBounds===null,entry.isVisible,
+                entry.intersectionRect instanceof DOMRectReadOnly,entry.time,entry.intersectionRatio,entry.target===document.body);
+            for(const change of [{isVisible:undefined},{time:NaN},{target:document},{intersectionRatio:Infinity}]) {
+                try {new IntersectionObserverEntry({...init,...change});out.push(false)}catch(e){out.push(e instanceof TypeError)}
+            }
+            try {Object.getOwnPropertyDescriptor(IntersectionObserverEntry.prototype,"time").get.call({});out.push(false)}
+            catch(e){out.push(e instanceof TypeError)}
+            out.join("|")
+        "#,
+        );
+        assert_eq!(
+            result,
+            "10|true|false|true|3|0.2|true|true|true|true|true|true"
+        );
+    }
+
+    #[test]
+    fn intersection_observer_uses_internal_thresholds_and_queues_in_creation_order() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"
+            const a=new IntersectionObserver(function(entries,observer){
+                log.push("A",observer===this,entries.length);
+            }),b=new IntersectionObserver(entries=>log.push("B",entries.length)),log=[];
+            const target=document.body;
+            Object.defineProperty(b,"thresholds",{get(){throw Error("author hook")}});
+            b.observe(target);
+            b.observe(target);
+            a.observe(target);
+            __trust.updateIntersections();
+            b.disconnect();
+            a.unobserve(target);
+            __trust.runPlatformTask();
+            log.join("|")
+        "#,
+        );
+        assert_eq!(result, "A|true|1|B|1");
+    }
+
+    #[test]
+    fn intersection_observer_scroll_margin_dilates_only_scrollports_and_combines_at_root() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"
+            document.body.innerHTML='<div id=p style="position:absolute;left:40px;top:40px;width:120px;height:60px;overflow:hidden;border:4px solid"><div style="height:60px"></div><div id=t style="height:40px"></div></div>';
+            const target=document.getElementById("t"),port=document.getElementById("p");
+            function sample(root,rm,sm){
+                const observer=new IntersectionObserver(()=>{}, {root,rootMargin:rm,scrollMargin:sm});
+                observer.observe(target);__trust.updateIntersections();
+                const entry=observer.takeRecords()[0];observer.disconnect();
+                return [entry.intersectionRect.height,entry.intersectionRatio,entry.isIntersecting,
+                        root?entry.rootBounds.bottom:"-"].join("/");
+            }
+            const log=[sample(null,"20px","10%"),sample(port,"10%","8px"),sample(port,"0px","-50px")];
+            port.style.overflow="clip";
+            log.push(sample(null,"20px","10%"),sample(port,"10%","8px"));
+            port.style.overflow="auto";
+            port.style.transform="scale(2)";port.style.transformOrigin="0 0";
+            log.push(sample(null,"0px","10px"));
+            log.join("|")
+        "#,
+        );
+        assert_eq!(
+            result,
+            "12/0.3/true/-|20/0.5/true/124|0/0/false/94|0/0/true/-|12/0.3/true/116|20/0.25/true/-"
+        );
+    }
+
+    #[test]
+    fn intersection_observer_delay_defers_crossings_without_creating_polling_timers() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"
+            const target=document.createElement("div");
+            target.style.cssText="position:absolute;top:5px;left:0;width:20px;height:20px";
+            document.body.appendChild(target);
+            const observer=new IntersectionObserver(()=>{}, {threshold:[0,.4,.4,1],delay:5000});
+            observer.observe(target);
+            const log=[__trust.updateIntersections(),observer.takeRecords()[0].isIntersecting];
+            __trust.runPlatformTask();
+            log.push(__trust.updateIntersections(),__trust.nextDeadline()===null);
+            target.style.top="-10px";
+            log.push(__trust.updateIntersections(),observer.takeRecords().length);
+            const due=__trust.nextDeadline();
+            log.push(due!==null && due>__trust.now(),__trust.nextDeadlineIsAnimationFrame());
+            __trust.tickTo(due);
+            log.push(__trust.updateIntersections(),observer.takeRecords()[0].intersectionRatio);
+            __trust.runPlatformTask();
+            log.push(__trust.updateIntersections(),__trust.nextDeadline()===null);
+            target.style.top="-30px";
+            __trust.updateIntersections();
+            observer.disconnect();
+            log.push(__trust.nextDeadline()===null);
+            log.join("|")
+        "#,
+        );
+        assert_eq!(result, "1|true|0|true|0|0|true|true|1|0.5|0|true|true");
+    }
+
+    #[test]
     fn intersection_observer_records_then_notifies_on_its_task_source() {
         // Intersection Observer §§3.2.4–3.2.6: the rendering update queues
         // entries and one IntersectionObserver task; it does not synchronously
@@ -83417,6 +83679,43 @@ mod tests {
             })()"#,
         );
         assert_eq!(actual, "0:0:0|1:10:40,0:0:40");
+    }
+
+    #[test]
+    fn intersection_observer_top_root_projects_into_scrolled_zoomed_child_viewports() {
+        let mut engine = platform_engine_with_body();
+        let actual = string_value(
+            &mut engine,
+            r#"(()=>{
+            const frame=document.createElement("iframe");
+            frame.style.cssText="position:absolute;top:-40px;left:0;width:80px;height:100px;border:0;zoom:2";
+            frame.srcdoc='<!doctype html><style>body{margin:0}</style><div style="height:30px"></div>'+
+                '<div id="target" style="height:20px"></div><div style="height:250px"></div>';
+            document.body.append(frame);
+            __trust.hydrateFrames();
+            const win=frame.contentWindow,doc=frame.contentDocument,target=doc.getElementById("target");
+            const sample=(Constructor,options)=>{
+                const observer=new Constructor(()=>{},options);
+                observer.observe(target);
+                __trust.updateIntersections();
+                const e=observer.takeRecords()[0];
+                observer.disconnect();
+                return [e.isIntersecting,e.intersectionRatio,e.boundingClientRect.top,e.intersectionRect.height,
+                        e.rootBounds.width===innerWidth,e.rootBounds.height===innerHeight].join("/");
+            };
+            const log=[sample(IntersectionObserver,{}),sample(win.IntersectionObserver,{}),
+                       sample(IntersectionObserver,{root:doc}),sample(IntersectionObserver,{rootMargin:"20px 0px"})];
+            win.scrollTo(0,30);
+            log.push(sample(IntersectionObserver,{}));
+            frame.style.top="10px";
+            log.push(sample(IntersectionObserver,{}));
+            return log.join("|");
+        })()"#,
+        );
+        assert_eq!(
+            actual,
+            "true/0.5/30/10/true/true|true/0.5/30/10/true/true|true/1/30/20/false/false|true/1/30/20/true/false|false/0/0/0/true/true|true/1/0/20/true/true"
+        );
     }
 
     #[test]
