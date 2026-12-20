@@ -6086,7 +6086,13 @@ impl DesktopWindow {
                 self.bookmark_command("bookmark");
                 return;
             }
-            if self.modifiers.alt_key() && !self.modifiers.control_key() {
+            // Alt+Shift+B belongs to HTML access keys on a live page.
+            if self.modifiers.alt_key()
+                && !self.modifiers.control_key()
+                && !(self.modifiers.shift_key()
+                    && self.tab.browser.page_is_live()
+                    && matches!(self.tab.focus, FocusTarget::Page | FocusTarget::Form { .. }))
+            {
                 self.bookmark_command("bookmarks");
                 return;
             }

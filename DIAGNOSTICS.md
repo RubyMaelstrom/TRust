@@ -409,7 +409,7 @@ commands.
 | `--popup-limit N` | Opt into a specific lifetime limit of 1 to 32 additional windows. The WPT runner accepts this option for tests that open several groups of windows. | off |
 | `--click X,Y` | Primary mouse click at a viewport point in CSS pixels | — |
 | `--tap X,Y` | Primary touch tap at a viewport point | — |
-| `--key KEY` | Press and release a UI Events key such as `ArrowRight`, `F4`, `Enter`, `Escape` or a character | — |
+| `--key KEY` | Press and release a UI Events key such as `ArrowRight`, `F4`, `Enter`, `Escape` or a character. Prefix a key with `Alt+`, `Shift+`, `Ctrl+` or `Meta+` to include modifiers. | — |
 | `--drag X,Y,X,Y[,X,Y...]` | Hold the primary button through the listed points and release at the last one | — |
 | `--drag-cancel X,Y,X,Y[,X,Y...]` | Follow the same path and press Escape before releasing | — |
 | `--click-settle SECS` | Quiet period after each interaction | `--settle` |
@@ -422,6 +422,7 @@ These fixtures exercise a leap-day choice and an author-supplied drag payload.
 
 ```sh
 target/release/trust-headless --width 820 --height 680 --tap 205,30 --key ArrowRight --key Enter src/fixtures/input_picker.html
+target/release/trust-headless --key Alt+Shift+P --key Alt+Shift+F --key Alt+Shift+C --key Alt+Shift+D src/fixtures/access_keys.html
 target/release/trust-headless --width 800 --height 680 --drag 80,60,350,60 src/fixtures/page_drag.html
 ```
 

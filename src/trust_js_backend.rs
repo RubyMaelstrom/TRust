@@ -38673,6 +38673,40 @@ fn host_input<'s>(
     let op = host_arg_string(ctx, args, 1);
     let arg = args.get(2).cloned().unwrap_or(Value::Undefined);
     let dom = host_dom(ctx);
+    if op == "access-key-label" {
+        let key = {
+            let dom = dom.borrow();
+            host_arg_node(&dom, args, 0).and_then(|id| dom.assigned_access_key(id))
+        };
+        return Ok(match key {
+            Some(key) => ctx.string_from_engine_text(format!("Alt+Shift+{key}")),
+            None => ctx.string_from_engine_text(""),
+        });
+    }
+    if op == "access-command" {
+        use crate::dom::access_key::Command;
+        let value = host_arg_string(ctx, args, 2);
+        let [key] = value.as_bytes() else {
+            return Ok(Value::Null);
+        };
+        let command = {
+            let dom = dom.borrow();
+            host_arg_node(&dom, args, 0).and_then(|doc| dom.access_command(doc, char::from(*key)))
+        };
+        let Some((id, action)) = command else {
+            return Ok(Value::Null);
+        };
+        let (select, multiple) = match action {
+            Command::Pick { select, multiple } => (Some(select), multiple),
+            _ => (None, false),
+        };
+        return Ok(ctx.make_array(vec![
+            host_id_value(Some(id)),
+            Value::Bool(action == Command::FocusAndClick),
+            host_id_value(select),
+            Value::Bool(multiple),
+        ]));
+    }
     if op == "presentation-editing-host" {
         let dom = dom.borrow();
         return Ok(host_arg_node(&dom, args, 0)
@@ -83785,6 +83819,26 @@ mod tests {
             assert_eq!(
                 test_value_string(&mut engine, &value),
                 "html-tables-ok",
+                "{tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_access_key_commands_use_current_document_state_and_can_be_canceled() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = platform_engine_with_body();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            let value = eval_test_value(
+                &mut engine,
+                include_str!("fixtures/access_keys.mjs"),
+                "keyboard access commands",
+            )
+            .unwrap();
+            assert_eq!(
+                test_value_string(&mut engine, &value),
+                "access-keys-ok",
                 "{tier:?}"
             );
         }

@@ -138,7 +138,8 @@ usage: trust-headless [options] URL|FILE
   --drag X,Y,X,Y[,X,Y...]  drag through viewport points and release
   --drag-cancel X,Y,X,Y[,X,Y...]  drag and press Escape before release
   --key KEY       press and release a UI Events key, e.g. F4, ArrowDown,
-                  Enter, Escape or a single character (repeatable)
+                  Enter, Escape or a single character. Modifier prefixes
+                  are supported, e.g. Alt+Shift+B (repeatable)
   --click-settle SECONDS  quiet period after each action (default: --settle)
   -h, --help      show this message
 
@@ -812,7 +813,20 @@ async fn replay_drag(
     });
 }
 
-fn replay_key(key: &str) -> KeyInput {
+fn replay_key(mut key: &str) -> KeyInput {
+    let mut modifiers = trust::core::Modifiers::default();
+    while let Some((prefix, rest)) = key.split_once('+')
+        && !rest.is_empty()
+    {
+        match prefix {
+            "Alt" => modifiers.alt = true,
+            "Shift" => modifiers.shift = true,
+            "Ctrl" | "Control" => modifiers.control = true,
+            "Meta" => modifiers.meta = true,
+            _ => break,
+        }
+        key = rest;
+    }
     let key = match key {
         "Enter" => Key::Enter,
         "Tab" => Key::Tab,
@@ -831,15 +845,20 @@ fn replay_key(key: &str) -> KeyInput {
         other => Key::Other(other.to_owned()),
     };
     KeyInput {
-        code: if matches!(key, Key::Character(_)) {
-            String::new()
-        } else {
-            key.dom_name().to_owned()
+        code: match &key {
+            Key::Character(ch) if ch.len() == 1 && ch.as_bytes()[0].is_ascii_alphabetic() => {
+                format!("Key{}", ch.to_ascii_uppercase())
+            }
+            Key::Character(ch) if ch.len() == 1 && ch.as_bytes()[0].is_ascii_digit() => {
+                format!("Digit{ch}")
+            }
+            Key::Character(_) => String::new(),
+            _ => key.dom_name().to_owned(),
         },
         key,
         location: 0,
         state: KeyState::Pressed,
-        modifiers: Default::default(),
+        modifiers,
         repeat: false,
         composing: false,
     }
@@ -1703,6 +1722,18 @@ mod tests {
         resolve_reference, settle_page, snapshot_image_sources,
     };
     use trust::core::FetchedDocument;
+
+    #[test]
+    fn access_key_replay_supports_modifiers_letters_digits_and_a_literal_plus() {
+        let key = super::replay_key("Alt+Shift+B");
+        assert_eq!(key.key.dom_name(), "B");
+        assert_eq!(key.code, "KeyB");
+        assert!(key.modifiers.alt && key.modifiers.shift && !key.modifiers.control);
+        assert_eq!(super::replay_key("Shift+2").code, "Digit2");
+        assert_eq!(super::replay_key("Ctrl++").key.dom_name(), "+");
+        assert_eq!(super::replay_key("+").key.dom_name(), "+");
+        assert_eq!(super::replay_key("Shift+Tab").key, super::Key::Tab);
+    }
 
     #[test]
     fn popup_limit_is_bounded_and_opt_in() {

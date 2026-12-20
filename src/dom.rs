@@ -43,6 +43,7 @@ pub(crate) use properties::{
     select_image_set_option, source_size_length, valid_legacy_color,
 };
 
+pub(crate) mod access_key;
 #[cfg(feature = "architecture-diagnostics")]
 pub(crate) mod architecture_diagnostics;
 pub(crate) mod arena;

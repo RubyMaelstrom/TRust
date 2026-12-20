@@ -7546,14 +7546,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // PointerEvent; UI Events gives it bubbles + cancelable + COMPOSED (it
     // must escape shadow trees — a listener outside a component hears clicks
     // on its internals, retargeted to the host).
-    function syntheticClickEvent(trusted) {
-        const pointing = !!(trusted && nativePointerPosition);
+    function syntheticClickEvent(trusted, keyboard = null) {
+        const pointing = !!(trusted && !keyboard && nativePointerPosition);
         const init = {
             bubbles: true, cancelable: true, composed: true, view: g,
             detail: pointing ? nativePointerPosition.detail || 1 : 0, button: 0, buttons: 0,
             pointerId: pointing ? 1 : -1, pointerType: pointing ? "mouse" : "",
         };
         if (pointing) Object.assign(init, nativePointerPosition);
+        if (keyboard) {
+            init.ctrlKey = keyboard.ctrlKey;
+            init.shiftKey = keyboard.shiftKey;
+            init.altKey = keyboard.altKey;
+            init.metaKey = keyboard.metaKey;
+        }
         return trusted
             ? pointing ? integralPointerEvent("click", init) : createTrustedEvent(PointerEvent, "click", init)
             : createPlatformPointerEvent("click", init);
@@ -7892,6 +7898,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return node && ((node.localName === "summary" && hasClickActivation(node))
             || (node.localName === "details" && hasDefaultDisclosureSummary(node)));
     }
+    // HTML #accesskey, #commands. Resolve after keydown listeners have
+    // run. A keyboard command is never a mouse click or an edit.
+    function runAccessCommand(init) {
+        let key = init.key;
+        // Shift normally changes a digit to a layout-dependent symbol.
+        if (init.code.length === 6 && init.code.startsWith("Digit")) key = init.code[5];
+        if (key.length !== 1) return false;
+        const action = __dom_input(nodeIds.get(g.document), "access-command", key);
+        if (action === null) return false;
+        if (init.repeat) return true;
+        const target = wrap(action[0]);
+        if (typeof action[2] === "number") {
+            trust.formPickOption(action[2], action[0], action[3]);
+        } else if (target) {
+            if (action[1]) focusingSteps(target, {preventScroll: false});
+            dispatch(target, syntheticClickEvent(true, init), false);
+        }
+        return true;
+    }
+
     trust.key = function (id, key, code, repeat, composing, shift, ctrl, alt, meta, released = false, location = 0, resolveKeypress = null) {
         trust.lastClickSubmit = null;
         if (pointerInput.pageDrag) {
@@ -7945,6 +7971,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return true;
             }
             if (released) return prevented;
+            if (!prevented && !composing && alt && shift && !ctrl && !meta && runAccessCommand(init))
+                return true;
             if (init.key === " " && !repeat) spaceDisclosure = null;
             if (!prevented && !composing && !ctrl && !meta && !shift &&
                 (init.key === "ArrowDown" || init.key === "F4") && htmlElementName(t) === "input") {
@@ -45014,11 +45042,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return idlLong(rects[0][edge] + (window ? window[scroll] : 0));
             } }, property).get});
     }
-    // HTML #dom-accesskeylabel: no access key is assigned, so "".
+    // HTML #dom-accesskeylabel. Use the same key assignment as activation
+    // even when the element is detached or disabled.
     Object.defineProperty(HTMLElement.prototype, "accessKeyLabel", {configurable: true, enumerable: true,
         get: Object.getOwnPropertyDescriptor({ get accessKeyLabel() {
             if (htmlElementName(this) === "") throw new TypeError("Illegal invocation");
-            return "";
+            return __dom_input(elementIdentity(this), "access-key-label", null);
         } }, "accessKeyLabel").get});
     // HTML #dom-draggable: the draggable attribute's state, defaulting to
     // true for images and hyperlinks with an href.

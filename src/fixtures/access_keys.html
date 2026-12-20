@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TRust · Keyboard access</title>
+<style>
+ * { box-sizing: border-box }
+ body { background: #eef3f5; color: #163345; font: 16px/1.5 sans-serif; margin: 24px }
+ main { max-width: 670px }
+ h1 { margin: 0; font: 700 26px/34px sans-serif }
+ p { margin: 6px 0 16px }
+ section { background: white; padding: 6px 18px }
+ .line { display: flex; min-height: 62px; align-items: center; gap: 16px }
+ .line + .line { border-top: 1px solid #e2ebee }
+ kbd { font: 700 14px monospace; color: #134e64; min-width: 144px }
+ .item { flex: 1 }
+ button { background: #164f68; color: white; border: none; border-radius: 4px; padding: 8px 18px; font: bold 15px sans-serif }
+ button:disabled { color: #566978; background: #e2ebee }
+ input, select { font: 16px sans-serif }
+ input[type="text"] { width: 192px }
+ :focus-visible { outline: 3px solid #d57916; outline-offset: 2px }
+ output { display: block; background: #dcf2eb; padding: 12px 16px; border-left: 4px solid #14836c; margin: 16px 0 6px }
+ @media (max-width: 520px) { .line { display: block; padding: 10px 0 } kbd { display: block; padding-bottom: 5px } }
+</style>
+<main>
+<h1>Keyboard access</h1>
+<p>Use the keys shown next to each control, in order. The disabled button should have no effect.</p>
+<section aria-label="Shortcut tests">
+  <div class="line"><kbd></kbd><div class="item"><button id="press" accesskey="p">Count a press</button></div></div>
+  <div class="line"><kbd></kbd><div class="item"><label>Focus field <input type="text" id="field" accesskey="f"></label></div></div>
+  <div class="line"><kbd></kbd><div class="item"><label><input type="checkbox" id="checked" accesskey="c"> Check this box</label></div></div>
+  <div class="line"><kbd></kbd><div class="item"><label>Destination <select id="destination"><option>Forest</option><option accesskey="d">Dunes</option></select></label></div></div>
+  <div class="line"><kbd></kbd><div class="item"><button id="blocked" disabled accesskey="x">Disabled</button></div></div>
+</section>
+<output id="status" aria-live="polite"></output>
+<p>After one pass the counter should read 1, the field should have received focus, the box should be checked and Dunes should be selected.</p>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+for (const row of document.querySelectorAll('.line')) {
+  row.querySelector('kbd').textContent = row.querySelector('[accesskey]').accessKeyLabel || "Unassigned";
+}
+let presses = 0, focused = false, blocked = false;
+function update() {
+  const result = [presses+(presses===1 ? " press" : " presses"), focused ? "Field received focus" : "No focus yet",
+      byId('checked').checked ? "Checked" : "Unchecked", byId('destination').value];
+  if (blocked) result.push("Unexpected disabled click");
+  byId('status').textContent = result.join(" · ");
+}
+byId('press').onclick = () => { ++presses; update(); };
+byId('field').onfocus = () => { focused = true; update(); };
+byId('checked').onchange = byId('destination').onchange = update;
+byId('blocked').onclick = () => { blocked = true; update(); };
+update();
+</script>
+</html>

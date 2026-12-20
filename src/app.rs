@@ -8735,6 +8735,37 @@ impl App {
                 _ => return,
             }
         }
+        // A terminal may report only key presses. As with picker
+        // shortcuts, send one complete sequence to the resident page.
+        if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT)
+            && let KeyCode::Char(ch) = key.code
+            && ch.is_ascii_alphanumeric()
+            && let Some(handle) = &self.live_page
+        {
+            use crate::core::{Key, KeyInput, KeyState, Modifiers};
+            let code = if ch.is_ascii_digit() {
+                format!("Digit{ch}")
+            } else {
+                format!("Key{}", ch.to_ascii_uppercase())
+            };
+            for state in [KeyState::Pressed, KeyState::Released] {
+                let input = KeyInput {
+                    key: Key::Character(ch.into()),
+                    code: code.clone(),
+                    location: 0,
+                    state,
+                    modifiers: Modifiers {
+                        alt: true,
+                        shift: true,
+                        ..Default::default()
+                    },
+                    repeat: state == KeyState::Pressed && key.kind == KeyEventKind::Repeat,
+                    composing: false,
+                };
+                let _ = handle.try_send_user(crate::js::PageCmd::Key { node: None, input });
+            }
+            return;
+        }
         self.notice = false;
         let page = i64::from(self.last_inner.1.max(2)) - 1;
         match key.code {
@@ -17480,6 +17511,34 @@ mod tests {
         app.on_mouse_event(mouse(MouseEventKind::Up(Left), dx, dy));
         assert_eq!(value(&app, 2), "20");
         assert!(app.adjusting_range().is_none());
+    }
+
+    #[tokio::test]
+    async fn terminal_access_key_delivers_cancellable_commands_and_a_key_release() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let mut app = live_form_app(
+            r#"
+            <button accesskey="b" type=button id=press>Press</button>
+            <p id=report></p><script>
+            let n=0;
+            const report=document.getElementById("report");
+            document.getElementById("press").onclick=()=>++n;
+            document.addEventListener("keydown",e=>e.preventDefault(),{once:true});
+            document.addEventListener("keyup",e=>{
+                report.textContent = "released-"+n+"-"+(e.altKey&&e.shiftKey);
+            });
+            </script>"#,
+        )
+        .await;
+        app.mode = super::Mode::Session;
+        for count in 0..2 {
+            app.on_terminal_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('B'),
+                KeyModifiers::ALT | KeyModifiers::SHIFT,
+            )))
+            .await;
+            wait_for_rendered_text(&mut app, &format!("released-{count}-true")).await;
+        }
     }
 
     #[tokio::test]
