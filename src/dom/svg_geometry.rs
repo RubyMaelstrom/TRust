@@ -111,7 +111,7 @@ const INHERITED_GEOMETRY_PROPERTIES: &[&str] = &[
 
 /// Single-length attributes of the copied elements that may hold CSS units
 /// usvg does not resolve (see `Dom::usvg_length`).
-const GEOMETRY_LENGTH_ATTRIBUTES: &[&str] = &[
+pub(super) const GEOMETRY_LENGTH_ATTRIBUTES: &[&str] = &[
     "x",
     "y",
     "width",
@@ -463,7 +463,24 @@ impl Dom {
         reference: (f64, f64),
     ) -> Option<f64> {
         use svgtypes::LengthUnit;
-        let length: svgtypes::Length = value.trim().parse().ok()?;
+        // SVG 2 #Units permits CSS lengths in geometry attributes too.
+        // The CSS viewport supplies vw/vh, while percentages use the
+        // nearest SVG user space, even inside a mixed calc() expression.
+        let basis = || match axis {
+            Axis::X => reference.0,
+            Axis::Y => reference.1,
+            Axis::Other => reference.0.hypot(reference.1) / std::f64::consts::SQRT_2,
+        };
+        let Ok(length) = value.trim().parse::<svgtypes::Length>() else {
+            use crate::layout2::value::{Len, Vp};
+            let (w, h) = self.document_viewport(id);
+            let units = crate::layout2::Units::of(self, id);
+            let len = Len::parse(value, units, Vp { w, h })?;
+            return len
+                .resolve(Some(basis() as f32))
+                .filter(|n| n.is_finite())
+                .map(f64::from);
+        };
         let number = length.number;
         let value = match length.unit {
             LengthUnit::None | LengthUnit::Px => number,
@@ -474,15 +491,7 @@ impl Dom {
             LengthUnit::Mm => number * 96.0 / 25.4,
             LengthUnit::Pt => number * 4.0 / 3.0,
             LengthUnit::Pc => number * 16.0,
-            LengthUnit::Percent => {
-                let (width, height) = reference;
-                number / 100.0
-                    * match axis {
-                        Axis::X => width,
-                        Axis::Y => height,
-                        Axis::Other => ((width * width + height * height) / 2.0).sqrt(),
-                    }
-            }
+            LengthUnit::Percent => number / 100. * basis(),
         };
         value.is_finite().then_some(value)
     }
@@ -510,7 +519,7 @@ impl Dom {
     /// SVG 2 §8.12), or `None` when one of them needs layout.
     pub(crate) fn svg_definite_viewport(&self, svg: NodeId) -> Option<(f64, f64)> {
         let units = crate::layout2::Units::of(self, svg);
-        let viewport = self.viewport_px();
+        let viewport = self.document_viewport(svg);
         let dimension = |property: &str| {
             let value = self.computed_value_resolved(svg, property)?;
             let resolved = crate::layout2::svg_resource_dimension(&value, units, viewport)?;
@@ -1021,12 +1030,12 @@ impl Dom {
     /// other CSS length that needs no viewport percentage (`rem`, `ch`,
     /// viewport units, math functions) resolved to px with the element's
     /// font and the CSS viewport (SVG 2 types.html#presentation-attribute-css-value).
-    fn usvg_length<'v>(&self, id: NodeId, value: &'v str) -> Cow<'v, str> {
+    pub(super) fn usvg_length<'v>(&self, id: NodeId, value: &'v str) -> Cow<'v, str> {
         if value.trim().parse::<svgtypes::Length>().is_ok() {
             return Cow::Borrowed(value);
         }
         let units = crate::layout2::Units::of(self, id);
-        match crate::layout2::absolute_length_px(value.trim(), units, self.viewport_px()) {
+        match crate::layout2::absolute_length_px(value.trim(), units, self.document_viewport(id)) {
             Some(px) => Cow::Owned(crate::dom::cssom::css_number(f64::from(px))),
             None => Cow::Borrowed(value),
         }
@@ -2330,6 +2339,34 @@ mod tests {
         assert_eq!(metrics.substring_length(0, u32::MAX), Some(14.0));
         assert_eq!(metrics.substring_length(4, 0), None);
         assert_eq!(TextMetrics::empty().substring_length(0, 0), Some(0.0));
+    }
+
+    #[test]
+    fn svg_lengths_resolve_viewport_units_and_percentages_in_different_spaces() {
+        let mut dom = Dom::parse_document(
+            r#"<svg width="160" height="120" viewBox="0 0 160 120">
+         <svg id="child" x="10vw" y="25vh" width="50" height="50"><rect width="2" height="2"/></svg>
+         </svg>"#,
+        );
+        let id = dom.get_by_id("child").unwrap();
+        for (w, h, x, y) in [(800., 600., 80., 150.), (500., 400., 50., 100.)] {
+            dom.set_viewport_px(w, h);
+            assert_eq!(
+                dom.svg_ctm(id, true, (160., 120.)),
+                Some([1., 0., 0., 1., x, y])
+            );
+            assert_eq!(
+                dom.svg_length(id, "calc(10vw + 50%)", Axis::X, (160., 120.)),
+                Some(x + 80.)
+            );
+            assert_eq!(dom.svg_length(id, "50%", Axis::Y, (160., 120.)), Some(60.));
+            let root = dom.svg_outermost(id).unwrap();
+            let markup = dom.svg_render_markup(root, None).unwrap();
+            assert!(
+                markup.contains(&format!("x=\"{x}\"")) && markup.contains(&format!("y=\"{y}\"")),
+                "{markup}"
+            );
+        }
     }
 
     #[test]

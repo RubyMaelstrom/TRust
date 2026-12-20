@@ -16574,9 +16574,12 @@ impl Dom {
             let parent = self
                 .style_parent(id)
                 .map_or(FONT_SIZE_INITIAL, |parent| self.font_px(parent));
-            if let Some(px) =
-                font_size_px_at(value, parent, self.root_font_px(), self.viewport_px())
-            {
+            if let Some(px) = font_size_px_at(
+                value,
+                parent,
+                self.root_font_px(),
+                self.document_viewport(id),
+            ) {
                 return px;
             }
         }
@@ -16689,7 +16692,11 @@ impl Dom {
         let dimensions = ["width", "height"].map(|property| {
             self.computed_value_resolved(id, property)
                 .and_then(|value| {
-                    crate::layout2::svg_resource_dimension(&value, units, self.viewport_px())
+                    crate::layout2::svg_resource_dimension(
+                        &value,
+                        units,
+                        self.document_viewport(id),
+                    )
                 })
         });
         if dimensions.iter().any(Option::is_some)
@@ -16848,6 +16855,19 @@ impl Dom {
                         } else {
                             value.to_string()
                         };
+                        // The isolated SVG image has no access to the
+                        // embedding Document's CSS viewport or root font.
+                        // Leave ordinary SVG numbers and percentages alone.
+                        if value
+                            .as_bytes()
+                            .last()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b')')
+                            && svg_geometry::GEOMETRY_LENGTH_ATTRIBUTES.contains(&name)
+                            && self.namespace_uri(id) == Some(SVG_NAMESPACE)
+                            && let std::borrow::Cow::Owned(resolved) = self.usvg_length(id, &value)
+                        {
+                            return Some(resolved);
+                        }
                         Some(if keep_current_color {
                             value
                         } else {
