@@ -463,6 +463,14 @@ function installWebAnimations(g, api) {
     function setPending(a, task) {
         if (!a.pending) a.ready = deferred();
         a.pending = task;
+        // #waiting-for-the-associated-effect. Work submitted during
+        // a rendering update can use this very frame as its first image.
+        // Hold that ready time until the asynchronous play task runs.
+        a.readyAt = readyTime(a);
+    }
+    function readyTime(a) {
+        return a.pending === "play" && a.timeline && timelineOf(a.timeline).scheduler.inFrame()
+            ? clock(a.timeline) : null;
     }
     function ready(a) {
         a.pending = null;
@@ -511,6 +519,7 @@ function installWebAnimations(g, api) {
         if (effect && effect.animation) associate(effect.animation,null);
         if (a.effect) a.effect.animation = null;
         a.effect = effect;
+        a.readyAt = readyTime(a);
         if (effect) effect.animation = a;
         a.dirty = true;
         changed(a);
@@ -583,7 +592,7 @@ function installWebAnimations(g, api) {
     }
     function advance(a) {
         if (a.pending) {
-            const at = clock(a.timeline);
+            const at = a.readyAt === null ? clock(a.timeline) : a.readyAt;
             if (at === null) return;
             if (a.pending === "pause") {
                 if (a.start !== null && a.hold === null) a.hold = (at-a.start)*a.rate;
@@ -670,6 +679,7 @@ function installWebAnimations(g, api) {
             else timelineOf(value);
             if (a.timeline === value) return;
             a.timeline = value;
+            a.readyAt = readyTime(a);
             if (a.start !== null) a.hold = null;
             changed(a);
         }
@@ -735,7 +745,7 @@ function installWebAnimations(g, api) {
         AnimationPlaybackEvent,Animation]) expose(C);
 
     const agent = internalsFor(api.shared).animations ||= {__proto__:null,next:0,
-        targets:new Set(), count:0, sweep:128};
+        targets:new Set(), count:0, sweep:128, waiting:0, inactive:new Set(), adoptionPending:false};
     const deref = WeakRef.prototype.deref;
     function eachTarget(fn) {
         apply(each,agent.targets,[ref=>{
@@ -899,7 +909,9 @@ function installWebAnimations(g, api) {
     // #animation-frame-loop. Active timelines share the rendering lane
     // with requestAnimationFrame. Never keep a frame request alive solely
     // for idle, paused, zero-rate or filling animations.
-    const running = new Set(), replacements = new Set();
+    const running = new Set(), replacements = new Set(), remap = new Set();
+    const size = descriptor(Set.prototype,"size").get, contains = String.prototype.includes;
+    let remapEpoch = -1;
     let events = [], ticking = false;
     let pendingFrames = 0, pendingRemoval = false;
     function schedule() {
@@ -909,6 +921,7 @@ function installWebAnimations(g, api) {
         } else api.frames.webDeadline = null;
     }
     const scheduler = {__proto__:null,
+        inFrame() { return ticking || api.frames.invoking; },
         begin(a) { apply(add,running,[a]); ++pendingFrames; schedule(); },
         end(a) { if (apply(remove,running,[a])) --pendingFrames; schedule(); },
         send(event) { apply(push,events,[event]); schedule(); },
@@ -928,7 +941,21 @@ function installWebAnimations(g, api) {
         }
         sample(a,timing);
         const active = a.timeline && clock(a.timeline) !== null ? timelineOf(a.timeline).scheduler : null;
-        const owner = a.pending || state === "running" && a.rate !== 0 ? active : null;
+        // #waiting-for-the-associated-effect. A target whose document
+        // has no browsing context cannot present its first frame. Wake
+        // pending playback on adoption without polling an inactive tree.
+        const waiting = active && a.pending === "play" && e && e.target &&
+            !documentFullyActive(nodeDocumentForRegistry(e.target));
+        if (waiting && !a.waiting) {
+            a.waiting = new WeakRef(a);
+            apply(add,agent.inactive,[a.waiting]);
+            ++agent.waiting;
+        } else if (!waiting && a.waiting) {
+            apply(remove,agent.inactive,[a.waiting]);
+            a.waiting = null;
+            --agent.waiting;
+        }
+        const owner = !waiting && (a.pending || state === "running" && a.rate !== 0) ? active : null;
         if (a.scheduled !== owner) {
             if (a.scheduled) a.scheduled.end(a);
             if (owner) owner.begin(a);
@@ -936,6 +963,25 @@ function installWebAnimations(g, api) {
         }
         if (active && target && state === "finished" && timing.progress !== null)
             active.replace(target);
+    }
+    function adopted() {
+        if (agent.adoptionPending) return;
+        agent.adoptionPending = true;
+        promiseJob(()=>{
+            agent.adoptionPending = false;
+            apply(each,agent.inactive,[ref=>{
+                const a = apply(deref,ref,[]);
+                if (!a) {
+                    apply(remove,agent.inactive,[ref]);
+                    --agent.waiting;
+                } else if (a.effect && a.effect.target &&
+                    documentFullyActive(nodeDocumentForRegistry(a.effect.target))) {
+                    a.dirty = true;
+                    a.readyAt = null;
+                    sync(a,playState(a));
+                }
+            }]);
+        });
     }
     function queuePlayback(a,type) {
         const timelineTime = clock(a.timeline);
@@ -965,6 +1011,7 @@ function installWebAnimations(g, api) {
                 apply(push,entries,[a]);
         }]);
         apply(sort,entries,[order]);
+        let logical = false, remaining = 0;
         const seen = {__proto__:null};
         for (let i=entries.length-1; i>=0; --i) {
             const a = entries[i], e = a.effect;
@@ -973,7 +1020,9 @@ function installWebAnimations(g, api) {
             for (let j=0; j<e.frames.length; ++j) {
                 const props = e.frames[j].properties;
                 for (const name in props) {
-                    const longhands = parse(host("names:"+(e.pseudo || ""),nodeIds.get(target),props[name][0]));
+                    const css = props[name][0];
+                    if (apply(contains,css,["inline"]) || apply(contains,css,["block"])) logical = true;
+                    const longhands = parse(host("names:"+(e.pseudo || ""),nodeIds.get(target),css));
                     for (let k=0; k<longhands.length; ++k) {
                         if (!covered[longhands[k]]) replaced = false;
                         covered[longhands[k]] = true;
@@ -984,11 +1033,30 @@ function installWebAnimations(g, api) {
                 a.replace = "removed";
                 sync(a,"finished");
                 queuePlayback(a,"remove");
-            }
+            } else ++remaining;
+        }
+        // Re-evaluate physical coverage if a writing mode changes.
+        // No frame request is needed for a stack of held values.
+        if (logical && remaining > 1) {
+            apply(add,remap,[bucket.ref]);
+            api.frames.webLogical = true;
         }
     }
     function tick() {
         if (ticking) return;
+        if (api.frames.webLogical) {
+            const epoch = __dom_epoch();
+            if (epoch !== remapEpoch) {
+                remapEpoch = epoch;
+                apply(each,remap,[ref=>{
+                    apply(remove,remap,[ref]);
+                    const target = apply(deref,ref,[]);
+                    if (target) scheduler.replace(target);
+                }]);
+                api.frames.webLogical = apply(size,remap,[]) !== 0;
+            }
+        }
+        if (api.frames.webDeadline === null) return;
         ticking = true;
         api.frames.webDeadline = null;
         try {
@@ -1017,5 +1085,5 @@ function installWebAnimations(g, api) {
             schedule();
         }
     }
-    trust.webAnimations = {__proto__:null,animate:animateTarget,timeline:defaultTimeline,tick};
+    trust.webAnimations = {__proto__:null,animate:animateTarget,timeline:defaultTimeline,tick,adopted,agent};
 }

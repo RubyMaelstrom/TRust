@@ -47103,6 +47103,85 @@ mod tests {
     }
 
     #[test]
+    fn web_animation_frame_ready_time_and_microtasks_follow_the_callback_that_created_it() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const log = [], e = document.body;
+            let first, second, frame, other;
+            requestAnimationFrame(t=>{
+                frame=t; log.push('before');
+                Promise.resolve().then(()=>{
+                    first=e.animate({opacity:0},{duration:5,fill:'both'});
+                    second=e.animate({opacity:1},{duration:5,fill:'both'});
+                    second.timeline=new DocumentTimeline({originTime:5});
+                    log.push('job');
+                });
+            });
+            requestAnimationFrame(()=>log.push('after'));
+            __trust.runRenderingFrame(100);
+            const next=e.animate(null,100);
+            requestAnimationFrame(t=>other=t);
+            __trust.runRenderingFrame(120);
+            log.push(first.startTime===frame, (second.startTime+5)===frame, first.replaceState,
+                     next.startTime===other);
+            return log.join('|');
+        })()"#
+            ),
+            "before|job|after|true|true|removed|true"
+        );
+    }
+
+    #[test]
+    fn web_animation_pending_play_on_an_inactive_target_wakes_after_adoption() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const inactive=document.implementation.createHTMLDocument('inert');
+            const target=inactive.body.appendChild(inactive.createElement('span'));
+            const a=target.animate({opacity:[0,1]},1000);
+            a.timeline=document.timeline;
+            __trust.runRenderingFrame(10);
+            const log = [a.pending,__trust.hasAnimationFrameCallbacks()];
+            document.body.append(target);
+            requestAnimationFrame(()=>{});
+            __trust.runRenderingFrame(30);
+            __trust.runRenderingFrame(50);
+            log.push(a.pending,a.playState,__trust.hasAnimationFrameCallbacks());
+            return log.join(',');
+        })()"#
+            ),
+            "true,false,false,running,true"
+        );
+    }
+
+    #[test]
+    fn web_animation_frame_reports_foreign_exceptions_to_the_callback_realm() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const a=document.createElement('iframe'), b=document.createElement('iframe'), seen=[];
+            document.body.append(a,b);
+            __trust.hydrateFrames();
+            const first=a.contentWindow, second=b.contentWindow;
+            first.onerror=()=>{ seen.push('scheduler');return true; };
+            second.onerror=()=>{ seen.push('callback');return true; };
+            first.requestAnimationFrame(new second.Function('throw new parent.Error("bad frame")'));
+            __trust.runRenderingFrame(100);
+            return seen.join(',');
+        })()"#
+            ),
+            "callback"
+        );
+    }
+
+    #[test]
     fn web_animation_registry_scopes_shadow_and_inactive_documents() {
         let mut engine = platform_engine_with_body();
         assert_eq!(

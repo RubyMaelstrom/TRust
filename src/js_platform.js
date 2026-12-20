@@ -485,7 +485,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML §8.10: animation-frame callbacks belong to a per-target callback
     // map, not the timer task source. `q` preserves insertion order; `deadline`
     // represents the next rendering opportunity selected by the host.
-    const animationFrames = { q: [], deadline: null, webDeadline: null };
+    const animationFrames = { q: [], deadline: null, webDeadline: null, webLogical: false, invoking: false };
     // The absolute epoch at prelude boot. Rust keeps the shared monotonic
     // clock; synchronization can only advance it for one-shot snapshots.
     // Stale timer samples must not shift it behind native fetch timestamps.
@@ -10361,6 +10361,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function insertedNodeSteps(parent, node, oldParent, oldIndex, silent = false) {
         const id = nodeIds.get(node);
         const effects = __dom_insertion_effects(id, nodeIds.get(parent));
+        if (trust.webAnimations && trust.webAnimations.agent.waiting) trust.webAnimations.adopted();
         if (effects & INSERT_RANGES) {
             rangesRemove(node, oldParent, oldIndex);
             rangesInsert(parent, node);
@@ -23405,6 +23406,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (typeof result === "number") {
                     if (result < 0) throw new TypeError("The node is not valid");
                 } else ceReactions(() => ceAdopt(result));
+                if (trust.webAnimations.agent.waiting) trust.webAnimations.adopted();
                 syncWrapperSubtreeRetention(nodeId);
             } finally {
                 if (owner) finishDeferredInsertion(takeDeferredScriptRuns(owner));
@@ -31434,7 +31436,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         svgDeliver(__svg_time(nodeIds.get(document), "load", 0, navigatorLanguages.join(",")));
     }
     trust.updateDocumentAnimations = function() {
-        if (animationFrames.webDeadline !== null) trust.webAnimations.tick();
+        if (animationFrames.webDeadline !== null || animationFrames.webLogical) trust.webAnimations.tick();
         return trust.updateSvgAnimations();
     };
     trust.updateSvgAnimations = function() {
@@ -46222,9 +46224,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (index < 0) continue;
             const entry = animationFrames.q.splice(index, 1)[0];
             invoked++;
-            try { runInFrame(entry.frame, () => entry.callback(
-                trust.performanceTimestamp ? trust.performanceTimestamp(now) : now)); }
-            catch (e) { runInFrame(entry.frame, () => reportException(e, "animation frame")); }
+            // HTML #run-the-animation-frame-callbacks invokes each
+            // callback separately. Web IDL #invoke cleans up after
+            // running script, including its queued promise reactions.
+            animationFrames.invoking = true;
+            try {
+                try { runInFrame(entry.frame, () => entry.callback(
+                    trust.performanceTimestamp ? trust.performanceTimestamp(now) : now)); }
+                catch (e) {
+                    __web_animation("checkpoint");
+                    runInFrame(entry.frame, () => reportCustomException(entry.callback,e,"animation frame"));
+                    continue;
+                }
+                __web_animation("checkpoint");
+            } finally { animationFrames.invoking = false; }
         }
         if (animationFrames.q.length && animationFrames.deadline === null) {
             animationFrames.deadline = currentTime() + 16;
