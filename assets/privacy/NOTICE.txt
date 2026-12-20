@@ -22,7 +22,9 @@ SHA-256 of the uncompressed bytes
 54399b1001a4ba1746a059c66b1f4755c76f55eb6210f8ceb41927149870afc9
 
 TRust compresses each file with gzip and compiles both together with
-Brave's adblock-rust engine for local matching. Some filter extensions
-are unsupported. TRust does not load remote scriptlets or redirect
+Brave's adblock-rust engine for local matching. For a separate popup
+index, TRust selects explicit popup rules and maps that option to the
+engine's document type. Some filter extensions are unsupported.
+TRust does not load remote scriptlets or redirect
 resources from these subscriptions. The source lists remain available
 in assets/privacy, independently of the generated matching data.

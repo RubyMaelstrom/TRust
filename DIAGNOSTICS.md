@@ -1172,7 +1172,9 @@ crashtests are not run. Only testharness.js tests are supported.
 The browser checks page requests and redirect destinations against the local
 EasyList and EasyPrivacy snapshots and built-in rules. A blocked request fails
 before service worker interception, cache lookup, preflight or transfer.
-Direct top-level navigation is still available. A small user stylesheet hides
+Explicit popup rules apply when a page asks for a new window. Blocking the
+window preserves the gesture for another action. Direct navigation and
+named windows that already exist are unaffected. A small user stylesheet hides
 matching ad containers on HTTP and HTTPS pages without changing the document.
 It supports simple class and ID selectors, selected attribute matches and
 site exceptions. The browser does not run scriptlets from these lists.
@@ -1190,7 +1192,9 @@ still apply.
 The local replay serves an ad decision behind a redirect, a banner and
 the same silent one-second AV1 test pattern for both videos. It checks
 requests seen by the server, live reuse of the ad slot, and playback through
-the program’s end. It alternates the two modes in isolated headless processes.
+the program’s end. It then attempts a tracking beacon, a normal save and
+two popups with one window available. The two modes alternate in isolated
+headless processes.
 
 ```sh
 python3 tools/check_content_filter.py --pairs 3

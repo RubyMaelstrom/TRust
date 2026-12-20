@@ -37,6 +37,7 @@ fn main() {
 // sources together so exceptions can cancel rules from either list.
 fn compile_filters(out: &std::path::Path) {
     let mut filters = adblock::lists::FilterSet::new(false);
+    let mut windows = adblock::lists::FilterSet::new(false);
     for path in [
         "assets/privacy/easylist.txt.gz",
         "assets/privacy/easyprivacy.txt.gz",
@@ -47,9 +48,44 @@ fn compile_filters(out: &std::path::Path) {
         flate2::read::GzDecoder::new(file)
             .read_to_string(&mut text)
             .unwrap_or_else(|e| panic!("read {path}: {e}"));
+        windows.add_filter_list(popup_filters(&text), Default::default());
         filters.add_filter_list(text, Default::default());
     }
+    let popup = adblock::Engine::new_with_filter_set(windows);
+    std::fs::write(out.join("popup-filter.dat"), popup.serialize())
+        .expect("write the new-window filter index");
     let engine = adblock::Engine::new_with_filter_set(filters);
     std::fs::write(out.join("content-filter.dat"), engine.serialize())
         .expect("write the content filter index");
+}
+
+// Adblock Plus filter options. Only explicit $popup filters
+// apply to new windows. The matcher has no popup type, so use its
+// document type in a separate index. Keep exception syntax, domains,
+// third-party and other qualifiers for the engine to interpret.
+fn popup_filters(list: &str) -> String {
+    let mut out = String::new();
+    for raw in list.lines() {
+        let line = raw.trim();
+        if line.starts_with(['!', '[']) || !line.contains("popup") {
+            continue;
+        }
+        let Some((pattern, options)) = line.rsplit_once('$') else {
+            continue;
+        };
+        if !options.split(',').any(|option| option == "popup") {
+            continue;
+        }
+        out.push_str(pattern);
+        out.push_str("$document");
+        for option in options
+            .split(',')
+            .filter(|s| !matches!(*s, "popup" | "document"))
+        {
+            out.push(',');
+            out.push_str(option);
+        }
+        out.push('\n');
+    }
+    out
 }

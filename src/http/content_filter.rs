@@ -34,15 +34,19 @@ pub(crate) fn engine() -> &'static Engine {
         // Network requests are preparsed. Page-specific hiding exceptions
         // also need a resolver for URLs parsed by the engine itself.
         let _ = adblock::url_parser::set_domain_resolver(Box::new(Resolver));
-        let mut filters = Engine::default();
-        filters
-            .deserialize(include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/content-filter.dat"
-            )))
-            .expect("embedded content filter index must match its build-time codec");
-        filters
+        load_index(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/content-filter.dat"
+        )))
     })
+}
+
+fn load_index(data: &[u8]) -> Engine {
+    let mut filters = Engine::default();
+    filters
+        .deserialize(data)
+        .expect("embedded content filter index must match its build-time codec");
+    filters
 }
 
 /// Ad and tracker hosts blocked for subresource requests. A rule covers the
@@ -190,6 +194,10 @@ pub(crate) fn cosmetic_rules(url: &Url) -> adblock::cosmetic_filter_cache::UrlSp
 }
 
 fn matches(url: &Url, client: Option<&Url>, kind: &str, method: &str) -> bool {
+    check(engine(), url, client, kind, method)
+}
+
+fn check(filters: &Engine, url: &Url, client: Option<&Url>, kind: &str, method: &str) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
@@ -205,7 +213,24 @@ fn matches(url: &Url, client: Option<&Url>, kind: &str, method: &str) -> bool {
     let wire = match_url(url, host);
     let input =
         adblock::request::Request::preparsed(&wire, host, source, kind, third_party, method);
-    engine().check_network_request(&input).should_block()
+    filters.check_network_request(&input).should_block()
+}
+
+/// HTML #the-rules-for-choosing-a-navigable. Consult only the explicit
+/// new-window rules before allocating a traversable or consuming the
+/// gesture. Address-bar navigation and existing targets take no part.
+pub(crate) fn popup(url: &Url, client: &Url, method: &str) -> bool {
+    static POPUPS: OnceLock<Engine> = OnceLock::new();
+    if !enabled() || !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let filters = POPUPS.get_or_init(|| {
+        load_index(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/popup-filter.dat"
+        )))
+    });
+    check(filters, url, Some(client), "document", method)
 }
 
 pub(super) fn blocked(request: &super::Request) -> bool {
@@ -352,6 +377,20 @@ mod tests {
         assert!(!video_ad_tag(&url(
             "https://example.test/player?next=/vast.php?zoneid=1"
         )));
+    }
+
+    #[test]
+    fn content_filter_popup_rules_have_their_own_exceptions() {
+        let page = url("https://publisher.test/");
+        let blocked = |s: &str| popup(&url(s), &page, "GET");
+        assert!(blocked("https://youradexchange.com/video/select.php"));
+        assert!(blocked("https://ad.doubleclick.net/banner"));
+        assert!(!blocked(
+            "https://ad.doubleclick.net/clk?ref=ad&destinationURL=shop"
+        ));
+        assert!(!blocked("https://accounts.google.com/Login"));
+        assert!(!blocked("https://publisher.test/checkout"));
+        assert!(!blocked("about:blank"));
     }
 
     #[tokio::test]

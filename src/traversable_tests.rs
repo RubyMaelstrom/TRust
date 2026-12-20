@@ -704,6 +704,56 @@ async fn native_touch_ids_are_independent_between_top_level_contexts() {
 }
 
 #[tokio::test]
+async fn content_filter_popup_targets_match_the_final_link_or_form_url() {
+    let html = r#"<a target=_blank href="/click?a=1&amp;popunder=yes" id=ad>ad</a>
+        <form target=_blank action="/read">
+            <input name=n value=1>
+            <button id=sponsor name=popunder value=yes>sponsor</button>
+            <button id=post formmethod=post formaction="/post?n=1&amp;popunder=yes">post</button>
+            <button id=read formaction="/read?n=1&amp;popunder=yes">read</button>
+        </form><a target=_blank id=done href="/done">done</a>
+        <script>setInterval(() => {}, 1000);</script>"#;
+    let commands = ["ad", "sponsor", "post", "read", "done"]
+        .into_iter()
+        .map(|id| PageCmd::Click(node(html, id)))
+        .collect();
+    let (_page, events, auxiliaries) = run_group(html, commands, |events, _| {
+        opened(events)
+            .iter()
+            .any(|request| request.url.ends_with("/done"))
+    })
+    .await;
+    assert!(auxiliaries.is_empty());
+    let requests = opened(&events);
+    assert_eq!(requests.len(), 2, "{events:?}");
+    assert_eq!(
+        requests[0].submission.as_ref().expect("reader form").body,
+        b"n=1"
+    );
+    assert!(requests[1].url.ends_with("/done"));
+}
+
+#[tokio::test]
+async fn content_filter_popup_rejection_preserves_activation_for_the_requested_window() {
+    let html = r#"<button id=b>open</button><output id=o></output><script>
+        document.getElementById('b').onclick=()=>{
+            const ad=open("https://youradexchange.com/video/select.php","_blank","popup");
+            const active=navigator.userActivation.isActive;
+            const requested=open('about:blank','reader');
+            document.getElementById('o').textContent=[ad===null,active,!!requested,
+                navigator.userActivation.isActive].join();
+        };
+    </script>"#;
+    let (_page, events, auxiliaries) =
+        run_group(html, vec![PageCmd::Click(node(html, "b"))], |events, _| {
+            !output(presented(events)).is_empty()
+        })
+        .await;
+    assert_eq!(auxiliaries.len(), 1);
+    assert_eq!(output(presented(&events)), "true,true,true,false");
+}
+
+#[tokio::test]
 async fn window_open_blank_query_and_fragment_keep_the_initial_document() {
     // HTML #window-open-steps updates the initial Document's URL
     // synchronously when the new URL matches about:blank.

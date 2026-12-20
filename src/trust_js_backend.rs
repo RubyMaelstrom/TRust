@@ -25154,6 +25154,27 @@ fn host_history_binding<'s>(
 ) -> Result<Value<'s>, Value<'s>> {
     let op = host_arg_string(ctx, args, 0);
     let value = args.get(1).cloned().unwrap_or(Value::Undefined);
+    if op == "popupBlocked" {
+        let Some(context) = value.as_num_opt().map(|id| id as u64) else {
+            return Ok(Value::Bool(false));
+        };
+        let Ok(url) = url::Url::parse(&host_arg_usv(ctx, args, 2)) else {
+            return Ok(Value::Bool(false));
+        };
+        let source = request_context_url(ctx, context);
+        let client = ctx.host_mut::<HostState>().map_or_else(
+            || source.clone(),
+            |state| request_origin_for_context(state, context, &source),
+        );
+        let method = if matches!(args.get(3).map(Value::kind), Some(ValueKind::Bool(true))) {
+            "POST"
+        } else {
+            "GET"
+        };
+        return Ok(Value::Bool(crate::http::content_filter::popup(
+            &url, &client, method,
+        )));
+    }
     if op == "requiresNoopener" {
         use crate::http::opener::Value::{SameOrigin, SameOriginPlusCoep};
         // HTML #the-rules-for-choosing-a-navigable. Match origins

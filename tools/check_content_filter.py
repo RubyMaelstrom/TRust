@@ -2,7 +2,8 @@
 """Exercise built-in filtering and actual playback with a release headless browser.
 
 A loopback page uses TRust's silent one-second AV1 test pattern for both
-the sponsor and the program. No live ad service or user profile is involved.
+the sponsor and the program, then tries beacons and a pair of popups.
+No live ad service or user profile is involved.
 Each pair alternates which run has filtering enabled.
 """
 
@@ -65,7 +66,15 @@ screenVideo.onplaying=()=>{
 };
 screenVideo.onended=()=>{
   if(screenVideo.currentSrc.endsWith("/sponsor.mp4")) play("/program.mp4");
-  else result.textContent="playback "+decision+" "+initial+" "+reused+" "+firstFrame+" ms";
+  else {
+    // sendBeacon reports queuing. The server checks actual delivery.
+    const queued=navigator.sendBeacon("/api/ad-track") && navigator.sendBeacon("/saved");
+    // With one window allowed, rejecting the first should leave room for the second.
+    const ad=open("/offer?item=2&popunder=yes","offer","popup");
+    const reader=open("/reader","reader");
+    result.textContent="playback "+decision+" "+initial+" "+reused+" "+firstFrame+
+        " ms "+[queued, !!ad, !!reader].join();
+  }
 };
 </script>"""
 TAG = b"""<VAST version="3.0"><Ad><InLine><Creatives><Creative><Linear>
@@ -76,6 +85,12 @@ TAG = b"""<VAST version="3.0"><Ad><InLine><Creatives><Creative><Linear>
 class Page(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def do_POST(self):
+        with self.server.lock:
+            self.server.seen[urlsplit(self.path).path] += 1
+        self.send_response(204)
+        self.end_headers()
 
     def do_GET(self):
         route = urlsplit(self.path).path
@@ -94,6 +109,8 @@ class Page(BaseHTTPRequestHandler):
             data, mime = MOVIE, "video/mp4"
         elif route == "/ads/advert.jpg":
             data, mime = b"", "image/jpeg"
+        elif route in ("/offer", "/reader"):
+            data, mime = b"<!doctype html><p>Opened</p>", "text/html"
         else:
             self.send_error(404)
             return
@@ -126,6 +143,7 @@ def run(binary, enabled):
         try:
             proc = subprocess.run(
                 [str(binary), "--focused", "--allow-autoplay", "--js-diagnostics",
+                 "--popup-limit", "1",
                  "--timeout", "20", "--settle", "0.45", "--click", "75,40",
                  "--click-settle", "3", url],
                 env=env, capture_output=True, text=True, timeout=35,
@@ -134,12 +152,15 @@ def run(binary, enabled):
             server.shutdown()
             thread.join()
         expected = "0 none block" if enabled else "200 block block"
-        match = re.search(r"playback " + expected + r" (\d+) ms", proc.stdout)
+        popups = "false,true" if enabled else "true,false"
+        match = re.search(r"playback " + expected + r" (\d+) ms true," + popups, proc.stdout)
         with server.lock:
             seen = server.seen.copy()
-        ads = ("/do2/fresh-zone/vast", "/sponsor.mp4", "/ads/advert.jpg")
+        ads = ("/do2/fresh-zone/vast", "/sponsor.mp4", "/ads/advert.jpg",
+               "/api/ad-track", "/offer")
         if (proc.returncode or not match or "panicked=true" in proc.stderr
                 or not seen["/program.mp4"] or not seen["/next"]
+                or not seen["/saved"] or bool(seen["/reader"]) != enabled
                 or any(bool(seen[path]) == enabled for path in ads)):
             raise SystemExit(f"Check failed with filtering={enabled}, requests={dict(seen)}\n"
                              f"{proc.stdout}\n{proc.stderr}")

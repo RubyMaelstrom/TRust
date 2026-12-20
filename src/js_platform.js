@@ -9465,9 +9465,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const record = formSubmissionRecord(form, submitter, entries, method, parsed[0], enctype, encoding);
         const scheme = parsed[0].slice(0, parsed[0].indexOf(":")).toLowerCase();
         if (scheme === "http" || scheme === "https") {
-            // The user's edits leave with the submission.
-            noteUserEdits(false);
-            slots.preparedSubmission = record;
             // HTML #form-submission-algorithm: the rules for choosing a
             // navigable for the form's target (the submitter's formtarget,
             // else the form's, else the document's base target). A new
@@ -9480,11 +9477,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const namedTraversable = named && !frameNamed(nodeDocumentOf(form), target)
                 ? trust.namedTraversable(target) : null;
             const requestsNew = keyword === "_blank" || namedTraversable === undefined;
-            const choice = requestsNew ? newTraversableChoice(form) : "existing";
+            // Popup rules see the submitted URL. GET replaces the original
+            // query, while POST leaves the entry list in the body.
+            const isPost=method==="post";
+            const hash=parsed[0].indexOf("#");
+            const fragment=hash<0 ? "" : parsed[0].slice(hash);
+            const destination=isPost ? parsed[0] : withoutHash(parsed[0]).split("?")[0]+"?"+record.body+fragment;
+            const choice = requestsNew ? newTraversableChoice(form, destination, isPost) : "existing";
             if (choice === "blocked") return {handled: true};
             // HTML #navigate: nothing navigates the unloading Document's
             // navigable.
             if (choice !== "new" && unloadCounter > 0) return {handled: true};
+            // No submission was planned if target selection failed. Leave
+            // pending form data and the user's unsaved edits alone then.
+            noteUserEdits(false);
+            slots.preparedSubmission = record;
             if (choice === "new") {
                 // The submission navigates the new top-level traversable:
                 // without noopener an auxiliary browsing context of this
@@ -9514,10 +9521,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 : keyword==="_top" ? topTrust()
                 : keyword==="_parent" && cfg.parentWindow ? trustOf(cfg.parentWindow) : trust;
             if (!control) return {handled:true};
-            const isPost=method==="post";
-            const hash=parsed[0].indexOf("#");
-            const fragment=hash<0 ? "" : parsed[0].slice(hash);
-            const destination=isPost ? parsed[0] : withoutHash(parsed[0]).split("?")[0]+"?"+record.body+fragment;
             const submitterId=submitter && submitter!==form ? nodeIds.get(submitter) : null;
             const replace=control===trust && !pageShowing;
             const top=control===topTrust();
@@ -24902,16 +24905,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const context = trust.resourceClientContext(nodeIds.get(element));
         return context !== 0 && historyBinding("requiresNoopener", context);
     }
-    function newTraversableChoice(element) {
+    function newTraversableChoice(element, url, post = false) {
         if (internalsOf(nodeDocumentOf(element)).sandbox & SANDBOX_AUXILIARY) return "blocked";
         const state = windowStateForNode(nodeDocumentOf(element) || element);
         if (popupAllowance) {
             if (!popupAllowance.remaining) return "blocked";
-            popupAllowance.remaining--;
         } else if (!hasTransientActivation(state)) {
             trust.logs.push("[warn] TRust blocked a popup: no user activation");
             return "blocked";
         }
+        // A rejected ad window gets neither the gesture nor a slot in
+        // the headless allowance. Resolve named targets before this check.
+        if (url && historyBinding("popupBlocked",
+            trust.resourceClientContext(nodeIds.get(element)), url, post))
+            return "blocked";
+        if (popupAllowance) popupAllowance.remaining--;
         if (!newTraversablesSupported) return "current";
         consumeUserActivationEverywhere();
         return "new";
@@ -24987,7 +24995,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
         }
         if (destination === "new") {
-            const choice = newTraversableChoice(anchor);
+            const choice = newTraversableChoice(anchor, url);
             if (choice === "blocked") return null;
             if (choice === "current") destination = subject;
         }
@@ -38241,7 +38249,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // restrictions, including across indirect eval.
             if (incumbent!==g && trustOf(incumbent)?.navigationSnapshot().sandbox & SANDBOX_AUXILIARY)
                 return null;
-            const choice = newTraversableChoice(sourceDocument);
+            const choice = newTraversableChoice(sourceDocument, urlRecord && urlRecord[0]);
             if (choice === "blocked") return null;
             if (choice === "current") chosen = {kind: "self"};
             else {
