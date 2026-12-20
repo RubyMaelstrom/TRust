@@ -27644,6 +27644,10 @@ fn request_web_options<'s>(
     };
     crate::http::WebRequestOptions {
         request_policy,
+        beacon: args
+            .get(7)
+            .and_then(Value::as_text)
+            .is_some_and(|s| s.as_ref() == "beacon"),
         reporter: ctx
             .host::<HostState>()
             .filter(|state| state.worker_self.is_some())
@@ -33039,7 +33043,9 @@ fn host_ws_open<'s>(
                 "http"
             })
             .ok()?;
-        if !crate::http::subresource_allowed(&origin, &http_equivalent) {
+        if !crate::http::subresource_allowed(&origin, &http_equivalent)
+            || crate::http::content_filter::websocket(&resolved, &origin)
+        {
             return None;
         }
         let id = sockets.next_id;

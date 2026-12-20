@@ -1,0 +1,28 @@
+TRust content filter subscriptions
+
+EasyList and EasyPrivacy are by The EasyList authors (https://easylist.to/).
+These two data files are distributed under Creative Commons
+Attribution-ShareAlike 3.0 Unported. The license applies to the filter
+data, including its compiled representation. See
+https://creativecommons.org/licenses/by-sa/3.0/legalcode and the source
+licensing information at https://easylist.to/pages/licence.html.
+
+The compressed files contain unmodified upstream subscriptions, version
+202612201747, published on 20 December 2026. Their upstream revision is
+https://github.com/easylist/easylist/commit/eb6185a84f101898c1c355a0c452960344aa5b31
+
+EasyList
+https://easylist.to/easylist/easylist.txt
+SHA-256 of the uncompressed bytes
+e4516a49dd655f0642649caed9bd067723987d4f66eaf1fac01dc4f6493c945e
+
+EasyPrivacy
+https://easylist.to/easylist/easyprivacy.txt
+SHA-256 of the uncompressed bytes
+54399b1001a4ba1746a059c66b1f4755c76f55eb6210f8ceb41927149870afc9
+
+TRust compresses each file with gzip and compiles both together with
+Brave's adblock-rust engine for local matching. Some filter extensions
+are unsupported. TRust does not load remote scriptlets or redirect
+resources from these subscriptions. The source lists remain available
+in assets/privacy, independently of the generated matching data.

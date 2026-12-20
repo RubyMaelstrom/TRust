@@ -55,6 +55,9 @@ architecture-diagnostics = ["trust-js/architecture-diagnostics"]
 asm = ["rav1d/asm", "rav1d/asm_arm64_dotprod", "rav1d/asm_arm64_i8mm", "rav1d/asm_arm64_sve2"]
 
 [dependencies]
+# Share a compiled filter set between page actors. Use TRust's existing
+# public-suffix resolver and the thread-safe engine.
+adblock = { version = "=0.13.10", default-features = false, features = ["full-regex-handling"] }
 accesskit = "0.25.2"
 accesskit_winit = { version = "0.34.2", default-features = false, features = ["accesskit_unix", "tokio", "rwh_06"] }
 # Web Crypto AES-GCM, including its standardized 32/64-bit tags. Reuse the
@@ -406,6 +409,9 @@ wasmi_collections = { path = "vendor/wasmi_collections-2.0.5" }
 ratatui-image = { path = "vendor/ratatui-image-11.1.0" }
 
 [build-dependencies]
+# Compile the pinned local subscriptions with the runtime codec.
+adblock = { version = "=0.13.10", default-features = false, features = ["full-regex-handling"] }
+flate2 = "1"
 # The snapshot only uses the parser and codec from the same engine source.
 trust-js = { path = "../trust-js/crates/trust-js", default-features = false }
 

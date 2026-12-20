@@ -30,6 +30,7 @@ use crate::tls;
 mod alt_svc;
 mod body_stream;
 mod content_coding;
+pub(crate) mod content_filter;
 pub(crate) mod cookie_store;
 pub(crate) mod cross_origin;
 pub(crate) mod embedding;
@@ -380,6 +381,9 @@ pub(crate) struct WebRequestOptions {
     pub integrity: String,
     pub(crate) request_policy: Option<std::sync::Arc<script_policy::RequestPolicy>>,
     pub keepalive: bool,
+    /// Beacon #sendbeacon-method distinguishes a ping from an ordinary
+    /// Fetch request with the same destination and keepalive flag.
+    pub(crate) beacon: bool,
     pub priority: &'static str,
     pub reload_navigation: bool,
     pub history_navigation: bool,
@@ -441,6 +445,7 @@ impl Default for WebRequestOptions {
             integrity: String::new(),
             request_policy: None,
             keepalive: false,
+            beacon: false,
             priority: "auto",
             reload_navigation: false,
             history_navigation: false,
@@ -3803,15 +3808,10 @@ async fn fetch_redirecting_inner(
         // Fetch #potentially-override-response-for-a-request applies to the
         // current URL, including after HTTP-redirect fetch. Reject a blocked
         // subresource before service workers, the HTTP cache or CORS preflight.
-        if request
-            .fetch_metadata
-            .is_some_and(|m| m.destination != "document")
-            && is_ad_or_tracker_url(&request.url)
-        {
-            return Err(TimedFetchError::network(
-                "Subresource blocked by ad filter".into(),
-                navigation_start,
-            ));
+        if content_filter::blocked(&request) {
+            // No network activity took place for this URL. As with a
+            // failed fetch precondition, do not report transport timing.
+            return Err(String::from("Subresource blocked by ad filter").into());
         }
         if let Some(policy) = &request.fetch_policy
             && policy.mode == RequestMode::SameOrigin
@@ -11320,55 +11320,10 @@ fn data_frame_document(url: &Url) -> Option<String> {
     Some(decode_nested_document_body(url, content_type, &bytes, None).text)
 }
 
-/// Ad and tracker hosts blocked for subresource requests. A rule covers the
-/// host and its subdomains. Blocking the VAST ad tag lets the player handle
-/// an unavailable ad before it selects or downloads the pre-roll media.
-const AD_TRACKER_HOSTS: &[&str] = &[
-    "tsyndicate.com",
-    "rokavitynagejy.com",
-    "ad.twinrdengine.com",
-    "magsrv.com",
-    "pemsrv.com",
-    "exoclick.com",
-    "exosrv.com",
-    "doubleclick.net",
-    "googlesyndication.com",
-    "googletagservices.com",
-    "googletagmanager.com",
-    "google-analytics.com",
-    "adservice.google.com",
-    "amazon-adsystem.com",
-    "adnxs.com",
-    "criteo.com",
-    "taboola.com",
-    "outbrain.com",
-    "scorecardresearch.com",
-    "quantserve.com",
-    "moatads.com",
-    "popads.net",
-    "popcash.net",
-    "propellerads.com",
-    "juicyads.com",
-    "trafficjunky.net",
-    "adsterra.com",
-];
-
-fn is_ad_or_tracker_url(url: &Url) -> bool {
-    let Some(Host::Domain(host)) = url.host() else {
-        return false;
-    };
-    // HTTP(S) URL parsing already lowercases the domain.
-    let host = host.trim_end_matches('.');
-    AD_TRACKER_HOSTS.iter().any(|&rule| {
-        host.strip_suffix(rule)
-            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
-    })
-}
-
 /// A public page must not pivot us into fetching subresources (scripts,
 /// page-initiated fetch/XHR) from private address space; same-host is
 /// always fine (localhost dev included). Known ad/tracker networks are
-/// blocked outright (see `AD_TRACKER_HOSTS`).
+/// rejected early. Full request filtering runs at every HTTP hop.
 pub(crate) fn subresource_allowed(page: &Url, script: &Url) -> bool {
     // A blob: Document's origin is its URL's origin, that of the URL in its
     // path (URL #concept-url-origin): gate its requests by that host.
@@ -11387,7 +11342,7 @@ pub(crate) fn subresource_allowed(page: &Url, script: &Url) -> bool {
     if script.scheme() == "file" {
         return crate::file::allowed_from(page, script);
     }
-    if is_ad_or_tracker_url(script) {
+    if content_filter::blocked_host(script) {
         return false;
     }
     if page.host() == script.host() {
@@ -24892,6 +24847,7 @@ customElements.define('lit-counter', LitCounter);
             "https://www.googletagmanager.com/gtag/js",
             "https://rokavitynagejy.com/do2/zone/vast?categories=video",
             "https://AD.TWINRDENGINE.COM./adraw?zone=video",
+            "https://youradexchange.com/video/select.php?zone=video",
         ] {
             assert!(
                 !subresource_allowed(&page, &Url::parse(url).unwrap()),
