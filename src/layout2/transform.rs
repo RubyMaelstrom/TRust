@@ -370,7 +370,7 @@ fn rotate(radians: f32) -> Affine2d {
 }
 
 /// Top-level component slices, retaining nested CSS math as one value.
-fn components(text: &str) -> Option<Vec<&str>> {
+pub(crate) fn components(text: &str) -> Option<Vec<&str>> {
     let mut parser = cssparser::Parser::new(text);
     let mut parts = Vec::new();
     while !parser.is_exhausted() {
@@ -413,26 +413,8 @@ fn origin(text: &str, units: Units, viewport: Vp) -> Option<[Len; 2]> {
 /// CSS Transforms 2 #individual-transforms `rotate`: an angle about `z`,
 /// a named axis, or an `x y z` vector.
 fn individual_rotation(text: &str) -> Option<Operation> {
-    let mut parts = components(text)?;
-    // The <angle> is the component with an angle unit; a bare zero may
-    // be one only when nothing else is (`0 0 1 45deg`).
-    let index = parts
-        .iter()
-        .position(|s| angle(s).is_some() && number(s).is_none())
-        .or_else(|| parts.iter().position(|s| angle(s).is_some()))?;
-    let radians = angle(parts.remove(index))?;
-    let axis = match parts.as_slice() {
-        [] => [0., 0., 1.],
-        [name] => match name.to_ascii_lowercase().as_str() {
-            "x" => [1., 0., 0.],
-            "y" => [0., 1., 0.],
-            "z" => [0., 0., 1.],
-            _ => return None,
-        },
-        [x, y, z] => [number(x)?, number(y)?, number(z)?],
-        _ => return None,
-    };
-    Some(rotation_operation(axis, radians))
+    let (axis, degrees) = crate::dom::individual::rotation(text)?;
+    Some(rotation_operation(axis, degrees.to_radians()))
 }
 
 /// `rotate3d()` about `axis`: a 2D rotation when the axis is ±z.

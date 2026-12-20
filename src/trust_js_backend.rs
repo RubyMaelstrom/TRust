@@ -47438,6 +47438,38 @@ mod tests {
     }
 
     #[test]
+    fn web_animation_individual_transforms_serialize_interpolate_and_compose() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const n=document.body.appendChild(document.createElement('div'));
+            n.style.cssText='scale:200% 2 100%;translate:0px 0%;rotate:-1 0 0 100grad';
+            const cs=getComputedStyle(n);
+            const out=[n.style.scale,n.style.rotate,cs.scale,cs.translate,cs.rotate];
+            const a=n.animate({translate:['-20px','50%'],rotate:['0deg','0 1 0 2turn'],scale:['none','4 5 3']},
+                {duration:1000,fill:'both'});
+            a.currentTime=500;
+            out.push(cs.translate,cs.rotate,cs.scale);
+            a.effect.composite='add';
+            out.push(cs.scale);
+            a.effect.composite='accumulate';
+            out.push(cs.scale);
+            a.cancel();
+            n.style.transition='scale 1s linear';
+            void cs.scale;
+            n.style.scale='4';
+            const transition=n.getAnimations()[0];
+            transition.currentTime=500;
+            return out.concat(transition.transitionProperty,cs.scale).join('|');
+        })()"#
+            ),
+            "2|x -100grad|2|0px 0%|x -90deg|calc(25% - 10px)|y 360deg|2.5 3 2|5 6 2|3.5 4 2|scale|3"
+        );
+    }
+
+    #[test]
     fn web_animation_disconnected_paused_owner_wakes_once_and_cancels_asynchronously() {
         let mut engine = platform_engine_with_body();
         assert_eq!(

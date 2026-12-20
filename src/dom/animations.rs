@@ -1821,6 +1821,20 @@ impl Dom {
     }
 
     /// Sample every CSS animation at `seconds` on the document timeline.
+    /// CSS Transitions 1 #starting. When a seek or cancellation and
+    /// a restyle share a sample, an endpoint must see the previous
+    /// declarative stack at its current time, without a retired script
+    /// value. New CSS animation declarations are matched afterwards.
+    pub(super) fn refresh_pending_animation_sample(&mut self, now: f64) {
+        if !self.animations.script_dirty || self.animations.values.is_empty() {
+            return;
+        }
+        let values = self.sample_animations(&self.animations.elements, now);
+        if values != self.animations.values {
+            self.apply_animation_values(values);
+        }
+    }
+
     pub(crate) fn update_css_animations(&mut self, seconds: f64) {
         self.flush_css_removals();
         if !self.animations.defer_compositor_layout {

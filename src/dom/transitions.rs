@@ -96,7 +96,7 @@ pub(super) const PROPERTIES: [&str; 20] = [
 ];
 /// Additional transition endpoints, including discrete pairs when an
 /// author opts in (CSS Transitions 2 #transition-behavior-property).
-pub(super) const EXTENDED: [&str; 49] = [
+pub(super) const EXTENDED: [&str; 52] = [
     "color",
     "background-color",
     "border-top-color",
@@ -148,6 +148,9 @@ pub(super) const EXTENDED: [&str; 49] = [
     "d",
     "path-length",
     "overlay",
+    "translate",
+    "scale",
+    "rotate",
 ];
 /// Every transitioned property: `PROPERTIES`, then `EXTENDED`.
 const COUNT: usize = PROPERTIES.len() + EXTENDED.len();
@@ -1936,6 +1939,7 @@ impl Dom {
             state.watch_epoch = Some(self.style_epoch);
         }
         if full || !invalid.is_empty() || state.epoch != Some(self.epoch) {
+            self.refresh_pending_animation_sample(now);
             state.generation = state.generation.wrapping_add(1);
             let active = state
                 .running

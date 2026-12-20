@@ -1835,6 +1835,11 @@ fn public_value(property: &str, value: String) -> String {
     if property.starts_with("--") || property.eq_ignore_ascii_case("unicode-range") {
         return value;
     }
+    if matches!(property, "translate" | "scale" | "rotate")
+        && let Some(part) = super::individual::specified(property, &value)
+    {
+        return crate::dom::serialize_css_value_components(&part).into_owned();
+    }
     if let Some(number) = opacity_percentage_number(property, &value) {
         return number;
     }

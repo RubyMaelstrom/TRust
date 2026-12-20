@@ -7,6 +7,7 @@
 //! #interpolation-of-filters, CSS Display 4 #visibility. CSSWG snapshot
 //! 81c27f686901 (2026-09-06).
 
+use super::super::individual::Individual;
 use super::super::svg_path::Data as PathData;
 use super::super::{Dom, NodeId, split_top_level_commas, split_top_level_ws};
 use crate::layout2::value::{Len, Node as Length, Vp};
@@ -59,6 +60,10 @@ pub(in crate::dom) enum Kind {
     Filter,
     /// CSS Transforms 1 #interpolation-of-transforms `<transform-list>`.
     Transform,
+    /// CSS Transforms 2 #individual-transforms.
+    Translate,
+    Scale,
+    Rotate,
     /// Every other animatable property.
     Discrete,
 }
@@ -141,6 +146,9 @@ impl Kind {
             "overlay" => Self::Overlay,
             "filter" | "backdrop-filter" => Self::Filter,
             "transform" => Self::Transform,
+            "translate" => Self::Translate,
+            "scale" => Self::Scale,
+            "rotate" => Self::Rotate,
             _ => Self::Discrete,
         }
     }
@@ -667,6 +675,7 @@ pub(in crate::dom) enum Value {
     Length(Linear),
     Positions(Vec<Linear>),
     Number(f32),
+    Individual(Individual),
     Transform(super::super::transitions::transform::Transform),
     /// Kept as specified (after substitution); animates discretely.
     Other(String),
@@ -733,6 +742,14 @@ impl Value {
                     .map(Self::Number),
             },
             Kind::Filter => parse_filters(dom, id, trimmed, vp).map(Self::Filters),
+            Kind::Translate | Kind::Scale | Kind::Rotate => {
+                let name = match kind {
+                    Kind::Translate => "translate",
+                    Kind::Scale => "scale",
+                    _ => "rotate",
+                };
+                Individual::parse(dom, id, None, name, trimmed, vp).map(Self::Individual)
+            }
             Kind::Transform => super::super::transitions::transform::Transform::parse(
                 trimmed,
                 crate::layout2::Units::of(dom, id),
@@ -779,6 +796,7 @@ impl Value {
                 .collect::<Vec<_>>()
                 .join(", "),
             Self::Number(value) => number(*value),
+            Self::Individual(value) => value.css(),
             Self::Transform(transform) => transform.css(),
             Self::Other(text) => text.clone(),
         }
@@ -1005,6 +1023,9 @@ fn mix_value_range(
             }
             Value::Number(value)
         }
+        (Value::Individual(a), Value::Individual(b)) => {
+            Value::Individual(a.combine(*b, Some(t), false)?)
+        }
         (Value::Transform(a), Value::Transform(b)) => Value::Transform(a.interpolate(b, t)?),
         _ => return None,
     })
@@ -1088,6 +1109,9 @@ pub(super) fn compose(base: &Value, effect: &Value, operation: super::Compositio
         (Value::Path(a), Value::Path(b)) => a
             .combine(b, 1., 1.)
             .map_or_else(|| base.clone(), |v| Value::Path(std::sync::Arc::new(v))),
+        (Value::Individual(a), Value::Individual(b)) => a
+            .combine(*b, None, operation == Accumulate)
+            .map_or_else(|| effect.clone(), Value::Individual),
         (Value::Number(a), Value::Number(b)) => Value::Number(a + b),
         (Value::ClipMargin(a, x), Value::ClipMargin(b, y)) if a == b => {
             Value::ClipMargin(a, linear(*x, *y))

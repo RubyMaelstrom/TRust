@@ -75,6 +75,7 @@ mod generated;
 mod html_hints;
 pub(crate) mod html_parser;
 mod image_map;
+pub(crate) mod individual;
 mod input;
 mod invalidation;
 pub(crate) mod mathml;
@@ -9053,6 +9054,22 @@ impl Dom {
         name: &str,
         value: &'a str,
     ) -> Cow<'a, str> {
+        if matches!(name, "translate" | "scale" | "rotate")
+            && !value.eq_ignore_ascii_case("none")
+            && let Some(part) = individual::Individual::parse(
+                self,
+                id,
+                pseudo,
+                name,
+                value,
+                crate::layout2::value::Vp {
+                    w: self.viewport_px.0,
+                    h: self.viewport_px.1,
+                },
+            )
+        {
+            return Cow::Owned(part.css());
+        }
         if name == "touch-action"
             && let Some(action) = crate::touch::TouchAction::parse(value)
         {
