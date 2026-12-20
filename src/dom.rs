@@ -13514,8 +13514,11 @@ impl Dom {
         }
     }
 
-    fn build_style_index(&self, previous: Option<StyleIndex>) -> StyleIndex {
+    fn build_style_index(&self, mut previous: Option<StyleIndex>) -> StyleIndex {
         let mut index = StyleIndex::default();
+        index
+            .hiding
+            .register(self, self.document(), previous.as_mut());
         let mut font_faces: FxHashMap<NodeId, Vec<crate::http::CssFontFace>> = FxHashMap::default();
         let mut order = 0;
         // Cascade layers are scoped like the rules themselves ("scoped to
@@ -13530,7 +13533,7 @@ impl Dom {
                 // Each content Document has an independent font environment,
                 // including when it declares no downloadable fonts at all.
                 font_faces.entry(id).or_default();
-                index.hiding.child(id);
+                index.hiding.register(self, id, previous.as_mut());
             }
             // Evaluate the media attribute before sheet_cascade_text
             // filters disabled and currently non-matching sheets.

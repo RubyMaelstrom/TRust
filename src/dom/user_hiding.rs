@@ -16,21 +16,68 @@ use std::sync::OnceLock;
 
 #[derive(Default)]
 pub(super) struct Hiding {
-    root: OnceLock<Rules>,
-    children: FxHashMap<NodeId, OnceLock<Rules>>,
+    root: Option<Site>,
+    children: FxHashMap<NodeId, Site>,
+}
+
+struct Site {
+    address: Box<str>,
+    rules: OnceLock<Box<Rules>>,
 }
 
 impl Hiding {
-    pub(super) fn child(&mut self, document: NodeId) {
-        self.children.entry(document).or_default();
+    /// CSSOM edits rebuild the author index but not the user's filters.
+    /// Move an initialized set across that rebuild only while the document
+    /// and its filter URL still match. Each new Window starts independently.
+    pub(super) fn register(&mut self, dom: &Dom, doc: NodeId, previous: Option<&mut StyleIndex>) {
+        if !content_filter::enabled() {
+            return;
+        }
+        let primary = doc == dom.document();
+        // The document URL determines exceptions. Ignore a cross-origin
+        // <base>, which changes only resource resolution.
+        let url = dom.properties.document_bases.get(&doc).or(if primary {
+            dom.doc_url.as_ref()
+        } else {
+            None
+        });
+        let Some(url) = url.filter(|url| matches!(url.scheme(), "http" | "https")) else {
+            return;
+        };
+        let key = content_filter::cosmetic_key(url);
+        let prior = previous.and_then(|prev| {
+            if primary {
+                prev.hiding.root.take()
+            } else {
+                prev.hiding.children.remove(&doc)
+            }
+        });
+        let site = prior
+            .filter(|site| *site.address == *key)
+            .unwrap_or_else(|| Site {
+                address: key.into_owned().into_boxed_str(),
+                rules: OnceLock::new(),
+            });
+        if primary {
+            self.root = Some(site)
+        } else {
+            self.children.insert(doc, site);
+        }
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        self.children.capacity() * std::mem::size_of::<(NodeId, OnceLock<Rules>)>()
-            + std::iter::once(&self.root)
+        self.children.capacity() * std::mem::size_of::<(NodeId, Site)>()
+            + self
+                .root
+                .iter()
                 .chain(self.children.values())
-                .filter_map(OnceLock::get)
-                .map(Rules::retained_bytes)
+                .map(|site| {
+                    site.address.len()
+                        + site
+                            .rules
+                            .get()
+                            .map_or(0, |r| std::mem::size_of::<Rules>() + r.retained_bytes())
+                })
                 .sum::<usize>()
     }
 }
@@ -57,8 +104,8 @@ fn identifier(text: &str) -> bool {
 }
 
 impl Rules {
-    fn new(url: &url::Url) -> Self {
-        let site = content_filter::cosmetic_rules(url);
+    fn new(url: &str) -> Self {
+        let site = content_filter::engine().url_cosmetic_resources(url);
         let mut rules = Self {
             generic: !site.generichide,
             exceptions: site.exceptions,
@@ -193,29 +240,21 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         {
             return false;
         }
+        if view.nodes.attrs_in_no_namespace(id).next().is_none() {
+            return false;
+        }
         let doc = view.nodes.owner_document(id);
-        let primary = doc == self.document();
-        // The Document URL determines filter exceptions. A cross-origin
-        // <base> changes resource resolution only.
-        let url = self
-            .0
-            .properties()
-            .document_bases
-            .get(&doc)
-            .or_else(|| primary.then(|| self.0.doc_url()).flatten());
-        let Some(url) = url.filter(|url| matches!(url.scheme(), "http" | "https")) else {
-            return false;
-        };
         let index = self.0.style_index();
-        let hiding = &index.hiding;
-        let rules = if primary {
-            &hiding.root
-        } else if let Some(child) = hiding.children.get(&doc) {
-            child
+        let site = if doc == self.document() {
+            index.hiding.root.as_ref()
         } else {
-            return false;
+            index.hiding.children.get(&doc)
         };
-        rules.get_or_init(|| Rules::new(url)).hides(view, id, tag)
+        site.is_some_and(|site| {
+            site.rules
+                .get_or_init(|| Box::new(Rules::new(&site.address)))
+                .hides(view, id, tag)
+        })
     }
 }
 
@@ -277,6 +316,34 @@ mod tests {
             &format!("{MARKUP}<base href='https://mediafire.com/'>"),
         );
         assert!(hidden(&with_base));
+    }
+
+    #[test]
+    fn content_filter_reuses_only_the_current_documents_rules() {
+        let mut dom = site(
+            "news.example",
+            "<!doctype html><div id=ad_banner>story</div>",
+        );
+        let node = dom.get_by_id("ad_banner").unwrap();
+        assert!(dom.computed_display(node).as_deref() == Some("none"));
+        let rules = |dom: &Dom| {
+            let index = dom.style_index();
+            index
+                .hiding
+                .root
+                .as_ref()
+                .and_then(|site| site.rules.get())
+                .map(|r| std::ptr::from_ref(r.as_ref()))
+        };
+        let cached = rules(&dom).unwrap();
+        dom.touch_style();
+        drop(dom.style_index());
+        assert_eq!(rules(&dom), Some(cached));
+        dom.update_document_url(
+            dom.document(),
+            url::Url::parse("https://mediafire.com/download").unwrap(),
+        );
+        assert_ne!(dom.computed_display(node).as_deref(), Some("none"));
     }
 
     #[test]

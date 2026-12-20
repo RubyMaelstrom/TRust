@@ -188,9 +188,9 @@ fn match_url<'a>(url: &'a Url, host: &str) -> Cow<'a, str> {
 
 /// A page's own URL supplies any selector exceptions. Do not give
 /// matching code credentials or fragments.
-pub(crate) fn cosmetic_rules(url: &Url) -> adblock::cosmetic_filter_cache::UrlSpecificResources {
+pub(crate) fn cosmetic_key(url: &Url) -> Cow<'_, str> {
     let host = url.host_str().unwrap_or("").trim_end_matches('.');
-    engine().url_cosmetic_resources(&match_url(url, host))
+    match_url(url, host)
 }
 
 fn matches(url: &Url, client: Option<&Url>, kind: &str, method: &str) -> bool {
