@@ -770,3 +770,33 @@ fn reflected_units_change_without_rescaling_the_paint_sample() {
     assert!(dom.svg_reflected_value(t, "dx").is_none());
     assert_eq!(dom.attr(r, "width"), Some("10"));
 }
+
+#[test]
+fn settled_seeks_preserve_the_clock_and_resume_on_changes() {
+    let (mut dom, doc) = load(
+        r#"<svg id="svg"><rect id="r" height="8">
+        <animate id="a" attributeName="height" from="0" to="20" dur="4s" fill="freeze"/>
+    </rect></svg>"#,
+    );
+    let root = dom.get_by_id("svg").unwrap();
+    let a = dom.get_by_id("a").unwrap();
+    let r = dom.get_by_id("r").unwrap();
+    seek(&mut dom, doc, 4.);
+    let graph = &dom.svg_animation.documents[&doc].graph;
+    assert!(graph.settled_seek(Some(5.), 4.));
+    assert!(!graph.settled_seek(Some(4.), 3.));
+    tick(&mut dom, doc, 0.);
+    dom.svg_advance(doc, 0., Action::Control(root, "seek", 1e6));
+    assert_eq!(dom.svg_animation_time(root, 0.), 1e6);
+    assert_eq!(dom.svg_animated_value(r, "height"), Some("20"));
+    assert!(tick(&mut dom, doc, 0.).is_empty());
+    dom.set_attr(a, "to", "24");
+    dom.svg_advance(doc, 0., Action::Control(root, "seek", 1e6 + 1.));
+    assert_eq!(dom.svg_animated_value(r, "height"), Some("24"));
+    dom.svg_advance(doc, 0., Action::Control(a, "begin", 0.));
+    assert_eq!(dom.svg_animated_value(r, "height"), Some("0"));
+    dom.svg_advance(doc, 0., Action::Control(root, "seek", 1e6 + 3.));
+    assert_eq!(dom.svg_animated_value(r, "height"), Some("12"));
+    dom.svg_advance(doc, 0., Action::Control(root, "seek", 1.));
+    assert_eq!(dom.svg_animated_value(r, "height"), Some("6"));
+}

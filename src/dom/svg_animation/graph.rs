@@ -56,6 +56,9 @@ pub(super) struct Graph {
     by_node: FxHashMap<NodeId, usize>,
     watches: FxHashMap<NodeId, Vec<Watch>>,
     rebuild_at: f64,
+    has_syncbases: bool,
+    has_runtime_ends: bool,
+    static_after: Option<f64>,
     rebuild: bool,
 }
 
@@ -262,6 +265,7 @@ impl Graph {
                 }
             }
         }
+        self.has_syncbases = !connections.is_empty();
         for (from, to) in connections {
             items[from].dependents.push(to);
         }
@@ -362,6 +366,17 @@ impl Graph {
         changed
     }
 
+    /// With no graph dependencies or resettable runtime ends, seeking
+    /// between two positions after the last interval cannot change a
+    /// sample or dispatch events (SMIL Timing #HyperlinkingAndTiming).
+    /// The next DOM edit, instance time or event rebuilds this bound.
+    pub(super) fn settled_seek(&self, from: Option<f64>, to: f64) -> bool {
+        !self.rebuild
+            && self
+                .static_after
+                .is_some_and(|end| from.is_some_and(|at| at >= end) && to >= end)
+    }
+
     /// Propagate interval changes in dependency order. Closed cycles
     /// without an external instance stay unresolved. For an open cycle
     /// only propagate the first future interval, then revisit it when
@@ -370,16 +385,36 @@ impl Graph {
         self.rebuild = false;
         self.rebuild_at = f64::INFINITY;
         let mut queue = VecDeque::new();
-        let mut queued = vec![false; self.items.len()];
+        let mut queued = vec![
+            false;
+            if self.has_syncbases {
+                self.items.len()
+            } else {
+                0
+            }
+        ];
+        let mut last = 0f64;
+        self.has_runtime_ends = false;
         for (index, item) in self.items.iter_mut().enumerate() {
-            let mut times = item.timing.instances.clone();
-            times.extend(&item.history.dynamic);
-            item.intervals = item.timing.intervals(&times);
+            let dynamic = &item.history.dynamic;
+            self.has_runtime_ends |= !dynamic.end.is_empty();
+            item.intervals = if dynamic.begin.is_empty() && dynamic.end.is_empty() {
+                item.timing.intervals(&item.timing.instances)
+            } else {
+                let mut times = item.timing.instances.clone();
+                times.extend(dynamic);
+                item.timing.intervals(&times)
+            };
+            if let Some(interval) = item.intervals.last() {
+                last = last.max(interval.end);
+            }
             if !item.links.is_empty() {
                 queue.push_back(index);
                 queued[index] = true;
             }
         }
+        self.static_after =
+            (!self.has_syncbases && !self.has_runtime_ends && last.is_finite()).then_some(last);
         let now = frame.now;
         let mut budget = MAX_PROPAGATION;
         while let Some(index) = queue.pop_front() {
@@ -446,17 +481,25 @@ impl Graph {
         // SMIL Timing #HyperlinkingAndTiming: on a backwards seek
         // retain resolved begins, but reset runtime ends past the new
         // position. Static and syncbase ends are always recomputed.
-        if let Some(root) = frame.seeking
+        if self.has_runtime_ends
+            && let Some(root) = frame.seeking
             && let Some(to) = frame.clocks.get(&root).and_then(|c| c.time(frame.now))
         {
             for item in &mut self.items {
                 if item.root == root && item.history.at.is_some_and(|before| before > to) {
                     let ends = &mut item.history.dynamic.end;
-                    ends.truncate(ends.partition_point(|&at| at <= to));
+                    let keep = ends.partition_point(|&at| at <= to);
+                    self.rebuild |= keep < ends.len();
+                    ends.truncate(keep);
                 }
             }
         }
-        if self.rebuild || self.rebuild_at <= frame.now || frame.seeking.is_some() {
+        // Local timing lists do not depend on a seek position. Only
+        // syncbases can reveal different future intervals on a seek.
+        if self.rebuild
+            || self.rebuild_at <= frame.now
+            || (frame.seeking.is_some() && self.has_syncbases)
+        {
             self.resolve(frame);
         }
         frame.next = frame.next.min(self.rebuild_at);

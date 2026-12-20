@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>TRust SVG animation sampling workload</title>
+<svg width="720" height="240" viewBox="0 0 720 240" aria-label="A grid of animated shapes"></svg>
+<pre>Waiting for load</pre>
+<script>
+const svg = document.querySelector('svg');
+const output = document.querySelector('pre');
+svg.pauseAnimations();
+
+function group(source, count) {
+    const items = [];
+    for (let index = 0; index < count; index++) {
+        items.push('<rect width="5" height="5" x="' + ((index % 24) * 8) +
+             '" y="' + (Math.floor(index / 24) * 8) + '" fill="teal">' + source + '</rect>');
+    }
+    svg.innerHTML = items.join('');
+    svg.setCurrentTime(0);
+}
+
+function timeSamples(name, count, seconds, read) {
+    let check = 0;
+    const start = performance.now();
+    for (let i = 1; i <= count; i++) {
+        svg.setCurrentTime(seconds(i));
+        check += read();
+    }
+    const elapsed = performance.now() - start;
+    return name + '=' + Math.round(elapsed) + ' check=' + Math.round(check);
+}
+
+window.addEventListener('load', () => {
+    const times = [];
+    group('<animate attributeName="width" from="5" to="85" dur="8s" repeatCount="indefinite"/>', 480);
+    const width = svg.lastElementChild.width.animVal;
+    times.push(timeSamples('width', 192, i => i / 16, () => width.value));
+    times.push(timeSamples('rewind', 192, i => (191 - (i * 71) % 192) / 16, () => width.value));
+    group('<animateMotion path="M0 0 C50 140 200 60 400 0" dur="4s" rotate="auto" repeatCount="indefinite"/>', 120);
+    const rect = svg.lastElementChild;
+    times.push(timeSamples('curve', 128, i => i / 32, () => rect.getCTM().e));
+    group('<set attributeName="height" to="20" begin="4s" dur="1s" fill="freeze"/>', 480);
+    const height = svg.lastElementChild.height.animVal;
+    times.push(timeSamples('unchanged', 192, i => 6 + i / 32, () => height.value));
+    output.textContent = times.join('\n');
+});
+</script>

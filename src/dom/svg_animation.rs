@@ -588,6 +588,9 @@ impl Dom {
             Action::Control(node, op, value) => {
                 if let Some(root) = self.svg_outermost(node) {
                     let clock = scene.clocks.entry(root).or_default();
+                    let settled = op == "seek"
+                        && node == root
+                        && scene.graph.settled_seek(clock.time(now), value);
                     match op {
                         "pause" | "unpause" if node == root => clock.pause(now, op == "pause"),
                         "seek" if node == root => clock.set(now, value),
@@ -599,8 +602,10 @@ impl Dom {
                         ),
                         _ => {}
                     }
-                    let seek = (op == "seek").then_some(root);
-                    scene.update(self, document, now, seek, true);
+                    if !settled {
+                        let seek = (op == "seek").then_some(root);
+                        scene.update(self, document, now, seek, true);
+                    }
                 }
             }
             Action::Event(node, event, detail, key) => {
