@@ -9239,13 +9239,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             messageApply(elementGetAttribute, submitter, ["formnovalidate"]) !== null) return true;
         return messageApply(elementGetAttribute, form, ["novalidate"]) !== null;
     }
-    // HTML #cannot-navigate for a form: not connected, or its document is
-    // not fully active.
-    function formCannotNavigate(form) {
-        // A discarded frame's Document can still have a Window and
-        // connected descendants. It cannot initiate a new submission.
-        // HTMLFormElement named properties must not affect these checks.
-        return !nativeDomRelative(form, 12) || !documentFullyActive(nodeDocumentOf(form));
+    // HTML #cannot-navigate. Only an anchor can navigate when detached.
+    // Even a connected element may belong to a discarded frame. Use the
+    // native slots after handlers have run, including on named forms.
+    function cannotNavigate(element) {
+        return (internalsOf(element).trustLN !== "a" && !nativeDomRelative(element, 12)) ||
+            !documentFullyActive(nodeDocumentOf(element));
     }
     // HTML #concept-input-type-image-coordinate: the click position relative
     // to the image when activated by a pointing device, otherwise (0, 0).
@@ -9423,7 +9422,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // over by the page (prevented, invalid, a dialog, or planned here).
     function submitForm(form, submitter, fromSubmitMethod, plan = true, user = false) {
         const slots = internalsFor(form);
-        if (formCannotNavigate(form) || slots.constructingEntryList) return {handled: true};
+        if (cannotNavigate(form) || slots.constructingEntryList) return {handled: true};
         const formDocument = nodeDocumentOf(form);
         if (internalsOf(formDocument).sandbox & SANDBOX_FORMS) return {handled: true, prevented: true};
         if (!fromSubmitMethod) {
@@ -9443,11 +9442,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 slots.firingSubmissionEvents = false;
             }
             if (!shouldContinue) return {handled: true, prevented: true};
-            if (formCannotNavigate(form)) return {handled: true};
+            if (cannotNavigate(form)) return {handled: true};
         }
         const encoding = formEncoding(form);
         const entries = constructEntryList(form, submitter === form ? null : submitter, encoding);
-        if (entries === null || formCannotNavigate(form)) return {handled: true};
+        if (entries === null || cannotNavigate(form)) return {handled: true};
         const method = submissionMethod(form, submitter);
         if (method === "dialog") {
             const subject = nearestDialog(form);
@@ -24954,7 +24953,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const raw = activationHyperlinkURL(anchor);
         // Presence, not non-emptiness, creates the hyperlink. `href=""`
         // resolves to the document's current base URL.
-        if (raw === null) return null;
+        if (raw === null || cannotNavigate(anchor)) return null;
         const subject = frameOwnerForNode(anchor);
         // HTML #following-hyperlinks-2: encoding-parse relative to the
         // subject's node document.
@@ -24965,8 +24964,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (reflectedValue(anchor, "download") !== null) {
             // HTML #downloading-resources. Retain the resource now: an
             // immediate URL.revokeObjectURL() must not lose a started read.
-            if (!trust.downloadsBlocked && documentFullyActive(anchor.ownerDocument)
-                && (anchor.localName === "a" || anchor.isConnected))
+            if (!trust.downloadsBlocked)
                 navigationController.start({__proto__:null,parts:__url_parse(url,null),type:"push",source:anchor,
                     user,download:anchor.getAttribute("download"),state:null},()=>{
                         navigationController.interrupt();

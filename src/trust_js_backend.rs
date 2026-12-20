@@ -76962,6 +76962,47 @@ mod tests {
     }
 
     #[test]
+    fn hyperlink_activation_checks_the_current_document_and_connection() {
+        // DOM #concept-event-dispatch chooses the target before its listeners
+        // run. HTML #cannot-navigate checks its current state afterwards.
+        let mut engine = platform_engine();
+        eval(
+            &mut engine,
+            r#"
+            const root = document.appendChild(document.createElement("html"));
+            const other = document.implementation.createHTMLDocument();
+            function follow(link) { return __trust.followAnchorDefault(link.__id); }
+            const a = document.createElement("a"), area = document.createElement("area");
+            a.href = "/anchor"; area.href = "/map";
+            const results = [follow(a), follow(area)];
+            root.appendChild(area);
+            results.push(follow(area));
+            Object.defineProperties(area, {
+                localName: {value: "a"},
+                isConnected: {value: true},
+                ownerDocument: {value: document}
+            });
+            area.addEventListener("click", () => area.remove());
+            __trust.click(area.__id);
+            results.push(follow(area));
+            root.appendChild(a);
+            a.addEventListener("click", () => other.body.appendChild(a));
+            __trust.click(a.__id);
+            results.push(follow(a));
+            other.body.appendChild(area);
+            results.push(follow(area));
+            globalThis.activationChecks = results.join("|");
+        "#,
+            "hyperlink activation checks",
+        )
+        .unwrap();
+        assert_eq!(
+            string_value(&mut engine, "activationChecks"),
+            "https://example.com/anchor||https://example.com/map|||"
+        );
+    }
+
+    #[test]
     fn hyperlink_activation_uses_the_click_event_path() {
         // DOM §2.9 chooses the first activation-behavior object while building
         // the click event path. It can therefore be an ancestor of a Text or
