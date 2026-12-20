@@ -1215,6 +1215,7 @@ headless processes.
 ```sh
 python3 tools/check_content_filter.py --pairs 3
 python3 tools/check_content_filter.py --scripts --pairs 9
+python3 tools/check_content_filter.py --links --pairs 9
 ```
 
 The printed time runs from the click to the program’s `playing` event.
@@ -1226,6 +1227,13 @@ page script. It requires the normal script to execute once in both modes
 and checks each URL against the server log. The server uses persistent
 HTTP/1.1 connections with TCP_NODELAY and adds no delays. The timer starts
 in the page before the first external tag and ends after the page script.
+
+The third command checks a sponsored link, an image directly inside an
+affiliate link and a slot identified by its data attribute. It verifies
+that the surrounding text, a nested image and an ordinary link stay
+visible. A click replaces the sponsored items with regular content. No
+link is followed. The timer measures computed display reads for 3,000
+unrelated links on the same page, including the cost of JavaScript.
 
 ### HTML functionality audit
 

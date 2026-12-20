@@ -5,7 +5,8 @@ A loopback page uses TRust's silent one-second AV1 test pattern for both
 the sponsor and the program, then tries beacons and a pair of popups.
 No live ad service or user profile is involved.
 Each pair alternates which run has filtering enabled.
-Use --scripts instead to measure a chain of parser-blocking scripts.
+Use --scripts to measure a chain of parser-blocking scripts.
+Use --links to check link and image rules alongside ordinary article links.
 """
 
 import argparse
@@ -99,6 +100,44 @@ document.getElementById("ready").textContent="Ready "+ads+" / "+site+" in "+ms;
 </script>""")
 
 
+# No link is followed. Evaluate the subscription's literal attribute
+# selectors and the direct-child combinator separately, then change the
+# destination. A URL inside a different link's query cannot hide the link.
+LINK_PAGE = b"""<!doctype html><meta charset="utf-8">
+<title>Local article links</title>
+<style>body {margin:16px} button {width:160px;height:48px} a {display:block!important}</style>
+<button id="reuse">Reuse slots</button>
+<div id="slot" data-block-type="ad">Sponsored slot</div>
+<a id="offer" href="https://aads.com/campaigns/creative">Sponsored article</a>
+<a id="story" href="https://track.fiverr.com/visit/click">Article
+  <img src="/pixel.svg"><span><img id="nested" src="/pixel.svg"></span></a>
+<a id="regular" href="/read?next=https://aads.com/campaigns/creative">Ordinary link</a>
+<output id="state"></output>
+<main hidden></main>
+<script>
+const get = id => document.getElementById(id);
+const nodes = [get("slot"),get("offer"),document.querySelector("img"),
+               get("story"),get("nested"),get("regular")];
+const bits = () => nodes.map(n => getComputedStyle(n).display === "none" ? 0 : 1).join("");
+const main = document.querySelector("main"), rows = [];
+for(let i = 0; i < 3000; ++i)
+    rows.push('<a href="https://news.example.test/articles/' + i + '">News</a>');
+main.innerHTML = rows.join("");
+get("reuse").onclick = () => {
+    const initial = bits();
+    get("slot").dataset.blockType = "article";
+    get("offer").href = "/news";
+    get("story").href = "/culture";
+    const links = main.querySelectorAll("a");
+    let visible = 0;
+    const start = performance.now();
+    for(const link of links) if(getComputedStyle(link).display === "block") ++visible;
+    const elapsed = Math.round((performance.now() - start) * 10);
+    get("state").textContent = "Links " + initial + " " + bits() + " " + visible + " in " + elapsed;
+};
+</script>"""
+
+
 class Page(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -162,6 +201,19 @@ class Scripts(Page):
             self.send_error(404)
 
 
+class Links(Page):
+    def do_GET(self):
+        with self.server.lock:
+            self.server.seen[self.path] += 1
+        if self.path == "/":
+            self.respond(LINK_PAGE, "text/html")
+        elif self.path == "/pixel.svg":
+            self.respond(b'<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">'
+                         b'<rect width="8" height="8" fill="green"/></svg>', "image/svg+xml")
+        else:
+            self.send_error(404)
+
+
 def visit(binary, enabled, handler):
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server, tempfile.TemporaryDirectory() as tmp:
         server.seen = Counter()
@@ -175,13 +227,14 @@ def visit(binary, enabled, handler):
             env["TRUST_CONTENT_BLOCKING"] = "off"
         args = [str(binary), "--focused", "--js-diagnostics", "--timeout", "20", "--settle", "0.45"]
         host = "127.0.0.1"
-        if handler is Page:
+        if handler in (Page, Links):
             env["TRUST_PAINT_VERIFY"] = "1"
             # EasyList exempts bare localhost and 127.0.0.1 from generic
             # hiding. A named loopback site exercises the ordinary policy.
             host = "player-check.localhost"
-            args.extend(["--allow-autoplay", "--popup-limit", "1", "--click", "75,40",
-                         "--click-settle", "3"])
+            args.extend(["--click", "75,40", "--click-settle", "3" if handler is Page else "0.4"])
+            if handler is Page:
+                args.extend(["--allow-autoplay", "--popup-limit", "1"])
         args.append(f"http://{host}:{server.server_port}/")
         thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         thread.start()
@@ -232,18 +285,36 @@ def run_scripts(binary, enabled):
     return elapsed
 
 
+def run_links(binary, enabled):
+    proc, seen = visit(binary, enabled, Links)
+    before = "000111" if enabled else "111111"
+    match = re.search(rf"Links {before} 111111 3000 in (\d+)", proc.stdout)
+    if not match or seen != Counter(["/", "/pixel.svg"]):
+        raise SystemExit(f"Link check failed with filtering={enabled}, requests={dict(seen)}\n"
+                         f"{proc.stdout}\n{proc.stderr}")
+    elapsed = int(match[1]) / 10
+    mode = "default" if enabled else "off"
+    print(f"{mode:>7}  {elapsed:6.1f} ms for 3,000 visible article links, "
+          f"visibility {before} changed to 111111", flush=True)
+    return elapsed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/trust-headless")
     parser.add_argument("--pairs", type=int, default=1)
-    parser.add_argument("--scripts", action="store_true",
-                        help="compare the parser script workload instead of playback")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--scripts", action="store_true", help="compare parser script time")
+    group.add_argument("--links", action="store_true", help="check links and slot reuse")
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
     timings = {True: [], False: []}
-    measure = run_scripts if args.scripts else run
-    label = "script time" if args.scripts else "click to program playback"
+    measure, label = run, "click to program playback"
+    if args.scripts:
+        measure, label = run_scripts, "script time"
+    elif args.links:
+        measure, label = run_links, "style reads for 3,000 article links"
     for index in range(args.pairs):
         for enabled in ((False, True) if index % 2 else (True, False)):
             timings[enabled].append(measure(args.binary.resolve(), enabled))
