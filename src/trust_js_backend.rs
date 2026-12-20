@@ -41318,7 +41318,9 @@ fn host_transition_events<'s>(
     _args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     sync_css_transitions_for(ctx, false);
-    let events = host_dom(ctx).borrow_mut().take_css_transition_events();
+    let events = host_dom(ctx)
+        .borrow_mut()
+        .take_css_transition_events_for_script();
     Ok(ctx.string_from_engine_text(serde_json::to_string(&events).unwrap()))
 }
 
@@ -41329,7 +41331,9 @@ fn host_animation_events<'s>(
     _args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     sync_css_transitions_for(ctx, false);
-    let events = host_dom(ctx).borrow_mut().take_css_animation_events();
+    let events = host_dom(ctx)
+        .borrow_mut()
+        .take_css_animation_events_for_script();
     Ok(ctx.string_from_engine_text(serde_json::to_string(&events).unwrap()))
 }
 
@@ -47226,6 +47230,37 @@ mod tests {
             })()"#
             ),
             "true,true,true,true,false,true,0,true"
+        );
+    }
+
+    #[test]
+    fn web_animation_replacement_and_unobserved_native_events_share_a_frame_queue() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const style=document.createElement('style'), log=[];
+            style.textContent='@keyframes x{to{opacity:.2}}@keyframes y{to{opacity:.7}}';
+            document.head.append(style);
+            const box=document.body;
+            for (const type of ['animationstart','animationcancel','animationend'])
+                box.addEventListener(type,e=>log.push(e.type+':'+e.animationName));
+            box.style.animation='x 50s';
+            const a=box.getAnimations()[0];
+            __trust.runRenderingFrame(20);
+            box.style.animation='y 50s';
+            __trust.runRenderingFrame(40);
+            const active=box.getAnimations()[0];
+            log.push(a.playState,active.animationName);
+            active.onfinish=()=>log.push('finished');
+            active.oncancel=()=>log.push('canceled');
+            active.finish(); active.cancel();
+            __trust.runRenderingFrame(60);
+            return log.join('|');
+        })()"#
+            ),
+            "animationstart:x|animationcancel:x|animationstart:y|idle|y|finished|canceled|animationcancel:y"
         );
     }
 

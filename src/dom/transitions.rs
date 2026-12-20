@@ -1713,7 +1713,20 @@ impl Dom {
                 .values()
                 .any(|r| r.controller.is_none())
     }
+    #[cfg(test)]
     pub(crate) fn take_css_transition_events(&mut self) -> Vec<TransitionEvent> {
+        self.take_css_transition_events_for_script()
+            .into_iter()
+            .map(|r| r.0)
+            .collect()
+    }
+
+    /// Web Animations #animation-frame-loop. Event times are offsets
+    /// from this sample. The Window converts them to its own timeline
+    /// before merging with script playback and other CSS event records.
+    pub(crate) fn take_css_transition_events_for_script(
+        &mut self,
+    ) -> Vec<(TransitionEvent, f64, u64, usize)> {
         let mut events = std::mem::take(&mut self.transitions.events);
         if events.is_empty() {
             return vec![];
@@ -1741,7 +1754,11 @@ impl Dom {
                 .then(a.generation.cmp(&b.generation))
                 .then(a.event.1.cmp(b.event.1))
         });
-        events.into_iter().map(|e| e.event).collect()
+        let now = self.transitions.now;
+        events
+            .into_iter()
+            .map(|e| (e.event, (e.time - now) * 1000., e.generation, e.tree_order))
+            .collect()
     }
     pub(crate) fn update_css_transitions(&mut self, seconds: f64) {
         self.flush_style_invalidations();

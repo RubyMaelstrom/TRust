@@ -5830,29 +5830,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (phase && trust.performanceLifecycle) trust.performanceLifecycle(phase + 'End');
         }
     };
-    // CSS Transitions 1 #transition-events: a pseudo-element's transition
-    // fires at its originating element with `pseudoElement` naming it.
-    trust.dispatchCssTransitionEvents = function (json) {
-        for (const [id, propertyName, type, elapsedTime, pseudoElement] of JSON.parse(json)) {
-            const target = wrap(id);
-            if (target) dispatch(target, createTrustedEvent(TransitionEvent, type,
-                { bubbles: true, propertyName, elapsedTime, pseudoElement: pseudoElement || "" }), false);
-        }
-    };
-    // CSS Animations 1 #events / CSS Animations 2 #event-dispatch: one
-    // AnimationEvent per animation-name item, at its owning element (the
-    // originating element of a pseudo-element's animation).
-    trust.dispatchCssAnimationEvents = function (json) {
-        for (const [id, animationName, type, elapsedTime, pseudoElement] of JSON.parse(json)) {
-            const target = wrap(id);
-            if (target) dispatch(target, createTrustedEvent(AnimationEvent, type,
-                { bubbles: true, animationName, elapsedTime, pseudoElement: pseudoElement || "" }), false);
-        }
-    };
     trust.updateCssTransitions = function () {
         refreshEmbedded();
-        trust.dispatchCssTransitionEvents(__dom_transition_events());
-        trust.dispatchCssAnimationEvents(__dom_animation_events());
+        // Both native and script-controlled effects contribute to
+        // the owning document's single animation event queue.
+        const transitions=__dom_transition_events(), animations=__dom_animation_events();
+        if (transitions!=="[]") trust.webAnimations.nativeEvents(transitions,0);
+        if (animations!=="[]") trust.webAnimations.nativeEvents(animations,1);
         if (childWindowTrusts.size) updateDocumentObservers("updateDocumentAnimations");
         else trust.updateDocumentAnimations();
     };
@@ -37132,6 +37116,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const lookup = (k) => {
             k = domString(k);
             if (!k.startsWith("--")) k = k.toLowerCase();
+            if (animationFrames.webObserved) trust.webAnimations.flushChanges();
             const v = pseudo === null ? __dom_computed(id, k) : cssOp("computed-pseudo", source, k);
             return v == null ? "" : v;
         };

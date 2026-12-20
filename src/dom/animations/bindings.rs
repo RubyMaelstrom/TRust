@@ -183,7 +183,8 @@ impl Dom {
                     continue;
                 }
                 let local = a.current(now);
-                let initial = starts.contains(&(target, position)) || local == 0. && a.start == now;
+                let initial = starts.contains(&(target, position))
+                    || a.phase == Phase::Before && local == 0. && a.start == now;
                 let progress = a.sample_progress(now);
                 claimed |= a.controller.is_none();
                 let uid = a

@@ -907,7 +907,7 @@ function installWebAnimations(g, api) {
     expose(CSSTransition);
     const observed = new Map(), mapDelete=Map.prototype.delete;
     let observing = false, observedEpoch = -1, observations = 0;
-    const upper=String.prototype.toUpperCase, slice=String.prototype.slice;
+    const upper=String.prototype.toUpperCase;
     function attributeName(css) {
         if (css === "float") return "cssFloat";
         if (css === "offset") return "cssOffset";
@@ -1026,19 +1026,51 @@ function installWebAnimations(g, api) {
                 a.css.owner=null;
                 a.css=null;
                 a.dirty=true;
-                a.order=++agent.next;
+                a.appendOnPlay=true;
             }]);
             api.frames.webObserved=apply(descriptorOfMapSize,observed,[])!==0;
         } finally {observing=false;}
     }
     const descriptorOfMapSize=descriptor(Map.prototype,"size").get;
 
+    function nativeEvents(input,kind) {
+        const records=parse(input);
+        for (let i=0; i<records.length; ++i) {
+            const entry=records[i], record=entry[0], owner=api.wrap(record[0]);
+            if (!owner) continue;
+            const doc=nodeDocumentForRegistry(owner);
+            const receiver=doc && trustOf(internalsOf(doc).documentRealm);
+            (receiver && receiver.webAnimations || trust.webAnimations).queueNative(owner,record,kind,entry[1],entry[2],entry[3]);
+        }
+    }
+    function queueNative(owner,record,kind,offset,position,tree) {
+        const css={__proto__:null,kind,owner,name:record[1],pseudo:record[4],position,tree};
+        const a={__proto__:null,css,order:0};
+        const type=record[2];
+        const init={__proto__:null,bubbles:true,elapsedTime:record[3],pseudoElement:css.pseudo};
+        if (kind===0) init.propertyName=css.name;
+        else init.animationName=css.name;
+        const event=createTrustedEvent(kind===0 ? TransitionEvent : AnimationEvent,type,init);
+        const cancel=type==="transitioncancel" || type==="animationcancel";
+        scheduler.send({__proto__:null,a,when:trust.documentTimelineTime()+offset,cancel,
+            send:()=>dispatch(owner,event,false)});
+    }
+    function eventOrder(x,y) {
+        if (x.when!==y.when) return x.when-y.when;
+        // Events at a shared boundary use the last ownership snapshot.
+        // Queue cancellation of an old effect before a new effect starts.
+        const rank=e=>e.playback ? -2 : e.cancel ? -1 : 0;
+        return rank(x)-rank(y) || order(x.a,y.a);
+    }
     // Script timing drives the original native endpoints unless script
     // replaced the effect, changed its target or supplied new keyframes.
     function drive(a,timing) {
         const css=a.css;
         if (!css) return false;
         const custom=css.custom || !a.effect;
+        if (timing && timing.localTime!==null) {
+            css.lastActive=timing.phase==="active" ? max(0,timing.localTime-a.effect.timing.delay) : 0;
+        }
         const progress=custom || a.replace==="removed" ? null : timing.progress;
         if (css.progress !== progress) {
             host("drive:"+css.pseudo,nodeIds.get(css.owner),css.uid,css.kind===0 ? css.name : "",progress);
@@ -1070,14 +1102,15 @@ function installWebAnimations(g, api) {
         let when=now===null ? -Infinity : now+timelineOf(a.timeline).origin;
         if (kind!=="cancel" && now!==null && a.start!==null && a.rate && finite(at))
             when=a.start+at/a.rate+timelineOf(a.timeline).origin;
-        scheduler.send({__proto__:null,when,a:target,send:()=>dispatch(css.owner,event,false)});
+        scheduler.send({__proto__:null,when,a:target,cancel:kind==="cancel",
+            send:()=>dispatch(css.owner,event,false)});
     }
     function styleCancel(a) {
         const css=owned(a);
         if (!css) return;
         if (css.phase!=="idle" && css.phase!=="after") {
             const time=currentTime(a), t=a.effect && a.effect.timing || defaultTiming;
-            const elapsed=max(0,min((time===null ? 0 : time)-t.delay,activeDuration(t)));
+            const elapsed=time===null ? (css.lastActive || 0) : max(0,min(time-t.delay,activeDuration(t)));
             styleEvent(a,"cancel",elapsed,null);
         }
         css.phase="idle";
@@ -1114,7 +1147,7 @@ function installWebAnimations(g, api) {
                 }
             } else if (prior==="after" && (phase==="active" || phase==="before")) {
                 send("start",end);
-                if (phase==="before") send("end",start);
+                if (phase==="before") styleEvent(a,"end",start,t.delay+end);
             }
         }
         css.phase=phase;
@@ -1203,6 +1236,12 @@ function installWebAnimations(g, api) {
         }
     };
     function sync(a,state) {
+        // CSS Animations / Transitions 2 #animation-composite-order:
+        // a disassociated effect joins the global list when restarted.
+        if (a.appendOnPlay && state!=="idle") {
+            a.order=++agent.next;
+            a.appendOnPlay=false;
+        }
         const e = a.effect, timing = e && computed(e,currentTime(a));
         const target = e && e.target && relevant(a,timing) ? e.target : null;
         if (target !== a.registered) {
@@ -1269,7 +1308,7 @@ function installWebAnimations(g, api) {
             when = a.start === null || !a.rate || effectEnd(a) === Infinity ? null :
                 a.start + effectEnd(a)/a.rate;
         timeline.scheduler.send({__proto__:null,when:when === null ? -Infinity : when+timeline.origin,
-            a:eventOwner(a),send});
+            a:eventOwner(a),playback:true,send});
     }
     // #removing-replaced-animations. Walk the stack top down, collecting
     // the union of properties covered by higher replaceable effects.
@@ -1346,7 +1385,7 @@ function installWebAnimations(g, api) {
             host("checkpoint");
             const queue = events;
             events = [];
-            apply(sort,queue,[(x,y)=>x.when-y.when || order(x.a,y.a)]);
+            apply(sort,queue,[eventOrder]);
             for (let i=0; i<queue.length; ++i) {
                 queue[i].send();
                 // HTML #clean-up-after-running-script. Jobs from a playback
@@ -1358,5 +1397,5 @@ function installWebAnimations(g, api) {
             schedule();
         }
     }
-    trust.webAnimations = {__proto__:null,animate:animateTarget,timeline:defaultTimeline,tick,adopted,agent,refresh};
+    trust.webAnimations = {__proto__:null,animate:animateTarget,timeline:defaultTimeline,tick,adopted,agent,refresh,nativeEvents,queueNative,flushChanges};
 }

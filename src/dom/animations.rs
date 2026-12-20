@@ -1781,7 +1781,20 @@ impl Dom {
     /// CSS Animations 2 #event-dispatch, ordered by scheduled time, then
     /// tree order and position in `animation-name` (Web Animations
     /// #animation-frame-loop, CSS Animations 2 #animation-composite-order).
+    #[cfg(test)]
     pub(crate) fn take_css_animation_events(&mut self) -> Vec<AnimationEvent> {
+        self.take_css_animation_events_for_script()
+            .into_iter()
+            .map(|r| r.0)
+            .collect()
+    }
+
+    /// Web Animations #animation-frame-loop. Event times are offsets
+    /// from this sample. The Window converts them to its own timeline
+    /// before merging with script playback and other CSS event records.
+    pub(crate) fn take_css_animation_events_for_script(
+        &mut self,
+    ) -> Vec<(AnimationEvent, f64, u64, usize)> {
         let mut events = std::mem::take(&mut self.animations.events);
         events.sort_by(|a, b| {
             a.time
@@ -1789,7 +1802,18 @@ impl Dom {
                 .then(a.tree_order.cmp(&b.tree_order))
                 .then(a.index.cmp(&b.index))
         });
-        events.into_iter().map(|event| event.event).collect()
+        let now = self.animations.now;
+        events
+            .into_iter()
+            .map(|e| {
+                (
+                    e.event,
+                    (e.time - now) * 1000.,
+                    e.index as u64,
+                    e.tree_order,
+                )
+            })
+            .collect()
     }
 
     /// Sample every CSS animation at `seconds` on the document timeline.
