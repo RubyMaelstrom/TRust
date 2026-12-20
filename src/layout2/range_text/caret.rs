@@ -260,7 +260,15 @@ impl Index {
             if piece.item.invisible {
                 continue;
             }
-            let delta = displacement(line.owner);
+            // An input's synthetic line can share its parent's inline
+            // formatting context. Include the editor's own scroll offset
+            // for both point queries and the resulting caret rectangle.
+            let owner = if control.is_some() && dom.tag_name(target) == Some("input") {
+                Some(target)
+            } else {
+                line.owner
+            };
+            let delta = displacement(owner);
             let local = line
                 .transform
                 .inverse()?

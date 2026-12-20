@@ -62,6 +62,9 @@ pub(super) struct ScrollLink {
     /// paint keeps the embedding scrollport and all its ancestors.
     viewport: bool,
     pub size: [f32; 2],
+    /// Inline overflow of the editor's single shaped line. Absent on
+    /// other boxes. Its padding and the field surface stay stationary.
+    pub input_range: Option<f32>,
     clip_origin: CssPoint,
     /// Ancestor clipping is independent of the scrollport's size
     /// and of the padding area used as an explicit observer root.
@@ -71,6 +74,17 @@ pub(super) struct ScrollLink {
 }
 
 impl ScrollLink {
+    pub(super) fn input_area(&self) -> Option<(CssRect, crate::core::CssSize)> {
+        let extra = self.input_range?;
+        let [width, height] = self.size;
+        let viewport = CssRect::new(self.clip_origin.x, self.clip_origin.y, width, height);
+        let content = crate::core::CssSize::new(
+            width + if self.axes[0] { extra } else { 0. },
+            height + if self.axes[1] { extra } else { 0. },
+        );
+        Some((viewport, content))
+    }
+
     /// A textarea's inline content and a nested viewport have their own
     /// clip. For ordinary scroll containers keep the precise paint clip.
     pub(super) fn viewport_clip(&self) -> Option<CssRect> {
@@ -263,6 +277,7 @@ impl ScrollTree {
             axes: port.overflow.map(Overflow::scrollable),
             viewport: port.viewport,
             size: [port.bounds.width, port.bounds.height],
+            input_range: None,
             clip_origin: CssPoint::new(port.bounds.x, port.bounds.y),
             clip: port.clip,
             clip_axes: port.overflow.map(|value| value != Overflow::Visible),
@@ -308,6 +323,8 @@ impl ScrollTree {
         let viewport = fragment.paint.child_viewport;
         let overflow = if is_box && dom.tag_name(fragment.node) == Some("textarea") {
             textarea_overflow(dom, fragment.node)
+        } else if is_box && let Some(axis) = super::overflow::input_axis(dom, fragment.node) {
+            super::overflow::input_overflow(axis)
         } else {
             fragment.paint.overflow
         };
@@ -387,6 +404,54 @@ impl ScrollTree {
                 {
                     self.auto_clip_edges
                         .push((id, super::transform::bounds(transform, padding_box)));
+                }
+                // Reuse the shaped value, including the masking run for
+                // passwords. The hint is not editable scrolling content.
+                // A blockified input already has a link on its outer box.
+                if let Some(id) = node
+                    && matches!(piece.item.kind, super::ItemKind::Form)
+                    && let Some(axis) = super::overflow::input_axis(dom, id)
+                {
+                    if !self.nodes.contains_key(&id)
+                        && let Some(bounds) =
+                            super::measure::replaced_padding_box(fragment, line, piece)
+                    {
+                        let content = self.link(
+                            border,
+                            id,
+                            Scrollport {
+                                bounds,
+                                clip: bounds,
+                                overflow: super::overflow::input_overflow(axis),
+                                viewport: false,
+                            },
+                            transform,
+                        );
+                        self.nodes.insert(id, NodeSpaces { border, content });
+                        node = dom.parent_flat(id);
+                    }
+                    if let Some(link) = self
+                        .nodes
+                        .get(&id)
+                        .and_then(|spaces| spaces.content.chain)
+                        .and_then(|i| self.links.get_mut(i))
+                        .filter(|link| link.node == id)
+                    {
+                        link.input_range = Some(match &piece.shaped {
+                            Some(label)
+                                if piece.item.pseudo.is_none() && !label.text.is_empty() =>
+                            {
+                                let indent = super::graphics::control_indent(
+                                    dom,
+                                    id,
+                                    piece,
+                                    context.viewport,
+                                );
+                                (label.advance + indent - piece.paint_width).max(0.)
+                            }
+                            _ => 0.,
+                        });
+                    }
                 }
                 if let Some(id) = node
                     && piece.replaced_box.is_some()

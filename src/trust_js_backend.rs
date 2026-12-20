@@ -43277,7 +43277,8 @@ fn host_scroll_get<'s>(
         let retained = if !matches!(
             dom.tag_name(id),
             Some("html" | "body" | "textarea" | "iframe" | "frame")
-        ) && dom.overflow_axes(id).iter().any(|axis| axis.scrollable())
+        ) && (dom.tag_name(id) == Some("input")
+            || dom.overflow_axes(id).iter().any(|axis| axis.scrollable()))
         {
             cache
                 .borrow()
@@ -48918,6 +48919,62 @@ mod tests {
             "[120,[[160,-200,80],[120,-160,120],[60,-100,120],[60,-100,180],[0,0,0],\
               [60,-100,180],[0,0,240],[60,-100,180]],[[60,-100,true]]]"
         );
+    }
+
+    #[test]
+    fn single_line_input_scroll_uses_the_shaped_inline_extent_and_tracks_mutation() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine, r#"(() => {
+            function check(v, message) { if (!v) throw Error(message); }
+            const owner=document.body.appendChild(document.createElement("div"));
+            const a=owner.appendChild(document.createElement("input"));
+            a.style.cssText="width:120px;height:22px;padding:4px;border:2px solid;font:16px monospace";
+            a.value="abcdefghij".repeat(10);
+            for (const mode of ["block", "flex", "grid"]) {
+                owner.style.display=mode;
+                const start = a.getBoundingClientRect().left;
+                check(a.scrollWidth > a.clientWidth + 100, "extent " + mode + " " + a.scrollWidth);
+                a.scrollLeft=33; a.scrollTop=12;
+                a.select();
+                check(a.scrollLeft===33 && a.scrollTop===0, "selected offset " + mode + " " + a.scrollLeft);
+                check(a.getBoundingClientRect().left===start, "stationary box");
+                a.scrollLeft=1e6;
+                check(Math.abs(a.scrollLeft-(a.scrollWidth-a.clientWidth))<1, "max " + mode);
+                a.scrollLeft=0;
+            }
+            owner.style.display="block";
+            a.style.display="block";
+            a.style.zoom=1.5;
+            a.dir="rtl";
+            a.scrollLeft=42;
+            check(a.scrollLeft===0,"reverse origin");
+            a.scrollLeft=-40;
+            check(Math.abs(a.scrollLeft+40)<0.01,"zoom and rtl " + a.scrollLeft);
+            a.scrollLeft=-1e6;
+            check(Math.abs(a.scrollLeft+a.scrollWidth-a.clientWidth)<1, "reverse range");
+            a.value="x";
+            check(a.scrollWidth===a.clientWidth && !a.scrollLeft,"shrunk " + a.scrollLeft);
+            a.value="x".repeat(90);
+            check(!a.scrollLeft,"regrown");
+            a.value="";
+            a.placeholder="abc".repeat(120);
+            check(a.scrollWidth===a.clientWidth, "hint");
+            a.style.zoom=1;
+            a.dir="ltr";
+            for (const type of ["text","password","email","url","search","tel"]) {
+                a.type=type;
+                a.value="x".repeat(90);
+                a.scrollLeft=35;
+                check(a.scrollLeft===35 && a.scrollHeight===a.clientHeight,type + " " + a.scrollLeft);
+            }
+            a.type="button";
+            check(a.scrollLeft===0, "button");
+            a.type="text";
+            a.style.cssText+=";writing-mode:vertical-rl;width:24px;height:110px";
+            a.value="x".repeat(150);
+            a.scrollLeft=6; a.scrollTop=17;
+            check(a.scrollHeight>a.clientHeight && a.scrollTop===17 && a.scrollLeft===0, "vertical " + [a.scrollHeight,a.clientHeight,a.scrollTop,a.scrollLeft]);
+        })()"#, "input inline scrollport").unwrap();
     }
 
     #[test]

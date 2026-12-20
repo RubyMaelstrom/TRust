@@ -532,9 +532,35 @@ impl LayoutFragments {
     /// CSSOM can share the exact retained area of an ordinary scrolling box
     /// with graphical paint. Other box kinds use its complete projection.
     pub(crate) fn element_scrolling_area(&self, dom: &Dom, node: NodeId) -> Option<PxRect> {
-        self.scroll_tree(dom)
+        let port = self
+            .scroll_tree(dom)
             .scrollport(node)
             .filter(|port| port.axes[0] || port.axes[1])?;
+        if let Some((viewport, content)) = port.input_area() {
+            let [x_reverse, y_reverse] = super::scroll_reverse(dom, node);
+            return Some(PxRect {
+                left: f64::from(
+                    viewport.x
+                        - if x_reverse {
+                            content.width - viewport.width
+                        } else {
+                            0.
+                        },
+                ),
+                top: f64::from(
+                    viewport.y
+                        - if y_reverse {
+                            content.height - viewport.height
+                        } else {
+                            0.
+                        },
+                ),
+                width: f64::from(content.width),
+                height: f64::from(content.height),
+                css_width: None,
+                css_height: None,
+            });
+        }
         self.scroll_areas(dom).nodes.get(&node).copied()
     }
 
@@ -551,8 +577,18 @@ impl LayoutFragments {
         let port = tree
             .scrollport(node)
             .filter(|port| port.axes[0] || port.axes[1])?;
-        let area = self.scroll_areas(dom).nodes.get(&node)?;
         let reverse = super::scroll_reverse(dom, node);
+        if let Some(extra) = port.input_range {
+            let clamp = |axis: usize, value| {
+                if port.axes[axis] {
+                    super::clamp_scroll_axis(value, f64::from(extra), reverse[axis])
+                } else {
+                    0.
+                }
+            };
+            return Some((clamp(1, top), clamp(0, left)));
+        }
+        let area = self.scroll_areas(dom).nodes.get(&node)?;
         let clamp = |axis: usize, value, extent| {
             if port.axes[axis] {
                 super::clamp_scroll_axis(value, extent - f64::from(port.size[axis]), reverse[axis])

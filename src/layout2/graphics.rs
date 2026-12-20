@@ -923,7 +923,10 @@ impl<'a> Builder<'a> {
             } else {
                 fragment.scroll_padding_box()
             };
-            if tag == Some("textarea") {
+            if tag == Some("input") && self.collect_input_scrollport(node, fixed) {
+                // The native editor owns this port. Its outer control
+                // does not contribute an additional block scroller.
+            } else if tag == Some("textarea") {
                 if let Some((_, piece)) = super::control_piece(fragment, node) {
                     self.collect_textarea_scrollport(piece, viewport, fixed);
                 }
@@ -957,17 +960,25 @@ impl<'a> Builder<'a> {
                 });
             }
         }
-        if let FragKind::Line(line) = &fragment.kind
-            && !line.sideways
-        {
+        if let FragKind::Line(line) = &fragment.kind {
             for piece in &line.pieces {
-                if piece.replaced_box.is_some()
-                    && matches!(piece.item.kind, super::ItemKind::Form)
-                    && self.dom.tag_name(piece.item.node) == Some("textarea")
-                    && let Some(viewport) =
-                        super::overflow::inline_textarea_scrollport(fragment, piece)
+                if piece.replaced_box.is_none() || !matches!(piece.item.kind, super::ItemKind::Form)
                 {
-                    self.collect_textarea_scrollport(piece, viewport, fixed);
+                    continue;
+                }
+                let node = piece.item.node;
+                match self.dom.tag_name(node) {
+                    Some("input") => {
+                        self.collect_input_scrollport(node, fixed);
+                    }
+                    Some("textarea") if !line.sideways => {
+                        if let Some(viewport) =
+                            super::overflow::inline_textarea_scrollport(fragment, piece)
+                        {
+                            self.collect_textarea_scrollport(piece, viewport, fixed);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -976,6 +987,44 @@ impl<'a> Builder<'a> {
                 self.collect_scroll_containers(child, fixed);
             }
         }
+    }
+
+    /// Single-line editors can reuse their shaped run at any offset.
+    /// A short value needs no scroll commands or extra display-list data.
+    fn collect_input_scrollport(&mut self, node: NodeId, fixed: bool) -> bool {
+        let Some(link) = self.scroll_tree.scrollport(node) else {
+            return false;
+        };
+        let Some((viewport, content)) = link.input_area() else {
+            return false;
+        };
+        let Some(extra) = link.input_range.filter(|&value| value > 0.) else {
+            return true;
+        };
+        if self.scroll_indices.contains_key(&node) {
+            return true;
+        }
+        let reverse = super::overflow::scroll_reverse(self.dom, node);
+        let offset = |axis: usize| {
+            if !link.axes[axis] {
+                return 0.;
+            }
+            let value = self.dom.scroll_metric(node, (1 - axis) as u8).unwrap_or(0.);
+            super::clamp_scroll_axis(value, f64::from(extra), reverse[axis]) as f32
+        };
+        let offset = CssPoint::new(offset(0), offset(1));
+        self.add_scroll_container(ScrollContainer {
+            node,
+            actor: self.scroll_actor(node),
+            viewport,
+            content,
+            offset,
+            horizontal: link.axes[0],
+            vertical: link.axes[1],
+            fixed,
+            ..Default::default()
+        });
+        true
     }
 
     fn collect_textarea_scrollport(
@@ -2680,16 +2729,23 @@ fn paint_fragment_in_scope(
             // the same clip and scroll transform as element fragments.
             let form_piece = matches!(piece.item.kind, super::ItemKind::Form);
             let textarea = form_piece && builder.dom.tag_name(node) == Some("textarea");
-            let piece_scroll_depth =
-                if fragment.paint.outside_marker || (anonymous_line && textarea) {
-                    // The textarea lays out the visible part of its value at
-                    // its own scroll position. Its surface stays in place.
-                    builder.push_scroll_ancestors(paint_node)
-                } else if anonymous_line {
-                    builder.push_scroll_content_chain(paint_node)
-                } else {
-                    0
-                };
+            let input_scroll = form_piece
+                && builder.scroll_indices.contains_key(&node)
+                && builder
+                    .scroll_tree
+                    .scrollport(node)
+                    .is_some_and(|link| link.input_range.is_some());
+            let piece_scroll_depth = if fragment.paint.outside_marker
+                || (anonymous_line && (textarea || input_scroll))
+            {
+                // Only a text control's value scrolls. Its border,
+                // background and hit region stay in place.
+                builder.push_scroll_ancestors(paint_node)
+            } else if anonymous_line {
+                builder.push_scroll_content_chain(paint_node)
+            } else {
+                0
+            };
             // CSS Overflow 3 #scrolling: move a descendant's own overflow
             // clip with the descendant, through the stationary scrollport.
             // Scope the whole piece, including its hit region, after the
@@ -2996,13 +3052,36 @@ fn paint_fragment_in_scope(
                 // #scrolling: value, selection and caret share these scopes.
                 // Own one marquee scope around the whole slot, so replacing
                 // its paint can keep the transforms and hits intact.
-                let label_marquee = textarea
+                let label_marquee = (textarea || input_scroll)
                     .then(|| builder.marquee_scope(node, true))
                     .flatten();
                 if let Some(scope) = label_marquee.clone() {
                     builder.push_marquee_scope(scope);
                 }
-                let label_owner = if textarea { NO_NODE } else { node };
+                let label_owner = if textarea || input_scroll {
+                    NO_NODE
+                } else {
+                    node
+                };
+                // Clip the input value at the stationary field edge
+                // before translating its glyphs. Scroll offsets use
+                // physical axes outside any line-writing rotation.
+                let scroll_clip = input_scroll.then(|| clip.take()).flatten();
+                if let Some(bounds) = scroll_clip {
+                    let physical = if let Some(matrix) = writing_transform {
+                        builder.commands.push(DisplayCommand::PopTransform);
+                        super::transform::bounds(matrix, bounds)
+                    } else {
+                        bounds
+                    };
+                    builder
+                        .commands
+                        .push(DisplayCommand::PushClip(PaintShape::Rect(physical)));
+                    builder.commands.push(DisplayCommand::BeginScroll(node));
+                    if let Some(matrix) = writing_transform {
+                        builder.commands.push(DisplayCommand::PushTransform(matrix));
+                    }
+                }
                 if textarea && let Some(clip) = clip {
                     let scroll = piece
                         .control_text
@@ -3134,6 +3213,16 @@ fn paint_fragment_in_scope(
                 }
                 if label_layer {
                     builder.push_marquee_content(label_owner, DisplayCommand::PopLayer);
+                }
+                if scroll_clip.is_some() {
+                    if writing_transform.is_some() {
+                        builder.commands.push(DisplayCommand::PopTransform);
+                    }
+                    builder.commands.push(DisplayCommand::EndScroll);
+                    builder.commands.push(DisplayCommand::PopClip);
+                    if let Some(matrix) = writing_transform {
+                        builder.commands.push(DisplayCommand::PushTransform(matrix));
+                    }
                 }
                 if textarea && clip.is_some() {
                     builder.commands.push(DisplayCommand::EndTextareaText(node));
@@ -7307,6 +7396,17 @@ pub(crate) fn control_text_paint(dom: &Dom, node: NodeId) -> (PaintColor, PaintC
     (fill(PaintStyle::Element(node)), fill(placeholder), opacity)
 }
 
+pub(super) fn control_indent(dom: &Dom, style_node: NodeId, piece: &Piece, vp: Vp) -> f32 {
+    // CSS Text 3 #text-indent-property: the control's
+    // inner line inherits indentation, including
+    // negative lengths. Move its text, never its
+    // content clip or hit target.
+    dom.computed_value_resolved(style_node, "text-indent")
+        .and_then(|v| Len::parse(&v, Units::used(dom, style_node), vp))
+        .and_then(|v| v.resolve(Some(piece.paint_width)))
+        .unwrap_or(0.0)
+}
+
 pub(super) fn control_text_inset(
     dom: &Dom,
     style_node: NodeId,
@@ -7315,16 +7415,14 @@ pub(super) fn control_text_inset(
     placeholder: bool,
     vp: Vp,
 ) -> f32 {
-    // CSS Text 3 #text-indent-property: the control's
-    // inner line inherits indentation, including
-    // negative lengths. Move its text, never its
-    // content clip or hit target.
-    let indent = dom
-        .computed_value_resolved(style_node, "text-indent")
-        .and_then(|v| Len::parse(&v, Units::used(dom, style_node), vp))
-        .and_then(|v| v.resolve(Some(piece.paint_width)))
-        .unwrap_or(0.0);
-
+    let indent = control_indent(dom, style_node, piece, vp);
+    if advance + indent > piece.paint_width
+        && let Some(axis) = super::overflow::input_axis(dom, style_node)
+        && super::overflow::scroll_reverse(dom, style_node)[axis]
+    {
+        // A reversed scroll area starts at the right or bottom edge.
+        return piece.paint_width - advance - indent;
+    }
     let spare = (piece.paint_width - indent - advance).max(0.0);
     let align = if placeholder {
         super::style::placeholder_align(dom, style_node)

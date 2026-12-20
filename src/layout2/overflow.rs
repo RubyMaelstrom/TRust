@@ -134,6 +134,31 @@ pub(super) fn overflow_axes(dom: &Dom, node: NodeId) -> [Overflow; 2] {
     dom.overflow_axes(node)
 }
 
+/// HTML Rendering #the-input-element-as-a-text-entry-widget. The
+/// one-line editor has its own inline-axis scrollport, even though the
+/// CSS outer box clips its contents. The block axis never scrolls.
+pub(super) fn input_axis(dom: &Dom, node: NodeId) -> Option<usize> {
+    if node == NO_NODE
+        || dom.tag_name(node) != Some("input")
+        || !matches!(
+            dom.input_type(node).as_str(),
+            "text" | "search" | "tel" | "url" | "email" | "password"
+        )
+    {
+        return None;
+    }
+    let vertical = dom
+        .computed_value_resolved(node, "writing-mode")
+        .is_some_and(|mode| mode.starts_with("vertical-") || mode.starts_with("sideways-"));
+    Some(usize::from(vertical))
+}
+
+pub(super) fn input_overflow(axis: usize) -> [Overflow; 2] {
+    let mut axes = [Overflow::Clip; 2];
+    axes[axis] = Overflow::Hidden;
+    axes
+}
+
 /// HTML Rendering #the-textarea-element-2: the multiline widget scrolls its
 /// value even when the surrounding CSS box uses the default visible overflow.
 pub(super) fn textarea_overflow(dom: &Dom, node: NodeId) -> [Overflow; 2] {

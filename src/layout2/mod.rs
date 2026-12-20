@@ -7240,6 +7240,57 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn single_line_input_scroll_only_translates_glyphs_in_inline_block_and_flex() {
+        use crate::render::DisplayCommand;
+        let value = "abcd".repeat(50);
+        let mut dom = Dom::parse_document(&format!(
+            r#"<!doctype html>
+            <style>input{{width:90px; font:16px monospace; padding:4px; border:2px solid}}</style>
+            <input id=inline value="{value}">
+            <input id=block style=display:block value="{value}">
+            <div style=display:flex><input id=flex value="{value}"></div>"#
+        ));
+        let nodes = ["inline", "block", "flex"].map(|id| dom.get_by_id(id).unwrap());
+        let base = Url::parse("https://example.test/").unwrap();
+        let lay = |dom: &Dom| {
+            let (forms, controls) = crate::http::extract_forms_arena(dom, &base, None);
+            lay_out_graphical(
+                dom,
+                &base,
+                Viewport::new(800., 600.),
+                &forms,
+                &controls,
+                &HashMap::new(),
+            )
+        };
+        let before = lay(&dom);
+        for node in nodes {
+            assert!(dom.set_scroll_pos(node, 0., 33., false));
+        }
+        let scrolled = lay(&dom);
+        for node in nodes {
+            assert_eq!(before.boxes[&node], scrolled.boxes[&node]);
+            let commands = &scrolled.paint.primitives;
+            let start = commands
+                .iter()
+                .position(|cmd| matches!(cmd, DisplayCommand::BeginScroll(id) if *id==node))
+                .expect("input scroll");
+            assert!(matches!(commands[start - 1], DisplayCommand::PushClip(_)));
+            let run = &commands[start + 1..];
+            let end = run
+                .iter()
+                .position(|cmd| matches!(cmd, DisplayCommand::EndScroll))
+                .unwrap();
+            assert!(run[..end].iter().any(|cmd|matches!(cmd,DisplayCommand::GlyphRun{node:id,shaped,..} if *id==node && shaped.text==value)));
+            assert!(
+                !run[..end]
+                    .iter()
+                    .any(|cmd| matches!(cmd, DisplayCommand::FillRect { .. }))
+            );
+        }
+    }
+
+    #[test]
     fn textarea_scroll_moves_only_the_laid_value_in_each_formatting_context() {
         // HTML #the-textarea-element-2 and CSS Overflow 3 #scrolling: the
         // control scrolls its value independently of its outer box and
