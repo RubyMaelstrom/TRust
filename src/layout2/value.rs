@@ -799,7 +799,9 @@ fn leaf(v: &str, u: Units, vp: Vp) -> Option<Term> {
         "fr" => (FLEX, n),
         unit => (
             LENGTH,
-            viewport_length(n, unit, vp).or_else(|| css_length_px(v, u))?,
+            viewport_length(n, unit, vp)
+                .map(|px| px * u.zoom)
+                .or_else(|| css_length_px(v, u))?,
         ),
     };
     Some(Term::constant(dims, value))

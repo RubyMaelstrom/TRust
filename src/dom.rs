@@ -949,6 +949,10 @@ pub struct Dom {
     parsed_sheets: RefCell<sheet_cache::Cache>,
     /// Layout-provided query-container content sizes, in untransformed CSS px.
     container_sizes: RefCell<FxHashMap<NodeId, [f32; 2]>>,
+    /// Scale from the same completed layout as container_sizes. Only
+    /// frames with a non-unit scale occupy a slot. Building the style
+    /// index cannot ask for a new computed style on a container.
+    frame_scales: RefCell<FxHashMap<NodeId, f32>>,
     contain_intrinsic_sizes: RefCell<contain_intrinsic::Observations>,
     /// HTML #the-img-element: last auto-sizes width, plus whether
     /// the element had a concrete object in the last observed layout.
@@ -1542,6 +1546,7 @@ impl Dom {
             slot_assignments,
             parsed_sheets,
             container_sizes,
+            frame_scales,
             contain_intrinsic_sizes,
             auto_image_sizes,
             container_dependencies,
@@ -1885,6 +1890,12 @@ impl Dom {
             Err(_) => unavailable += 1,
         }
 
+        match frame_scales.try_borrow() {
+            Ok(scales) => {
+                fixed_map!(scales, (NodeId, f32));
+            }
+            Err(_) => unavailable += 1,
+        }
         match container_sizes.try_borrow() {
             Ok(sizes) => {
                 fixed_map!(sizes, (NodeId, [f32; 2]));
@@ -2266,6 +2277,7 @@ impl Dom {
             slot_assignments: RefCell::new(SlotAssignments::default()),
             parsed_sheets: RefCell::new(sheet_cache::Cache::default()),
             container_sizes: RefCell::new(FxHashMap::default()),
+            frame_scales: RefCell::new(FxHashMap::default()),
             contain_intrinsic_sizes: Default::default(),
             auto_image_sizes: Default::default(),
             container_dependencies: RefCell::new(container_queries::Dependencies::default()),
@@ -4344,13 +4356,28 @@ impl Dom {
         (w, h)
     }
 
+    /// MQ4 #resolution and CSS Viewport 1 #zoom-om. A zoomed
+    /// navigable container changes its document's output resolution
+    /// even if its width and height in CSS pixels both stay unchanged.
+    fn sheet_pixel_ratio(&self, node: NodeId) -> f32 {
+        let scales = self.frame_scales.borrow();
+        if scales.is_empty() {
+            return self.device_pixel_ratio;
+        }
+        self.device_pixel_ratio
+            * scales
+                .get(&self.registration_document(node))
+                .copied()
+                .unwrap_or(1.)
+    }
+
     pub(crate) fn media_matches_for(&self, node: NodeId, query: &str) -> bool {
         self.media_matches_for_device(
             node,
             query,
             self.document_viewport(node),
             self.viewport_px,
-            self.device_pixel_ratio,
+            self.sheet_pixel_ratio(node),
         )
     }
 
@@ -9313,7 +9340,10 @@ impl Dom {
         }
         let border_box = layout
             .and_then(|layout| layout.layout_border_box(self, id))
-            .map_or([0.0; 2], |rect| [rect.width as f32, rect.height as f32]);
+            .map_or([0.0; 2], |rect| {
+                let zoom = self.effective_zoom(id);
+                [(rect.width / zoom) as f32, (rect.height / zoom) as f32]
+            });
         let content_box = self
             .computed_value_resolved(id, "transform-box")
             .is_some_and(|v| matches!(v.trim(), "content-box" | "fill-box"));
@@ -9359,7 +9389,7 @@ impl Dom {
         use crate::layout2::value::{Len, Vp};
         let used = layout.used_basis(id)?;
         let (w, h) = self.viewport_px();
-        let units = crate::layout2::Units::of(self, id);
+        let units = crate::layout2::Units::used(self, id);
         let length = |property: &str| {
             let value = self
                 .computed_value_resolved(id, property)
@@ -9405,7 +9435,7 @@ impl Dom {
         } else {
             return None;
         };
-        Some(cssom::css_used_px(px))
+        Some(cssom::css_used_px(px / units.zoom))
     }
 
     /// The size of the scrollport a sticky box's insets refer to (CSS
@@ -9657,7 +9687,9 @@ impl Dom {
         };
         // CSS Values 4 #calc-range: a calc() line width clamps to the
         // property's non-negative range.
-        let px = crate::layout2::snap_line_width(px.max(0.0), self.device_pixel_ratio);
+        let zoom = self.effective_zoom(id) as f32;
+        let px =
+            crate::layout2::snap_line_width(px.max(0.0) * zoom, self.device_pixel_ratio) / zoom;
         cssom::css_px(px)
     }
 
@@ -13117,7 +13149,7 @@ impl Dom {
         MediaEnvironment {
             viewport: self.document_viewport(node),
             screen: self.viewport_px,
-            density: self.device_pixel_ratio,
+            density: self.sheet_pixel_ratio(node),
             quirks: self.in_quirks_mode(node),
             scripting: self.scripting_enabled_for(node),
         }
@@ -15866,7 +15898,7 @@ impl Dom {
             if !crate::responsive_image::allows_auto_sizes(self, id) {
                 return false;
             }
-            match layout.image_object_width(id) {
+            match layout.image_object_width(self, id) {
                 Some(width) => {
                     if !*rendered || *last != Some(width) {
                         *last = Some(width);
@@ -23756,6 +23788,7 @@ pub(crate) fn font_size_px_at(
         return Some(size);
     }
     let units = crate::layout2::Units {
+        zoom: 1.,
         fs: parent,
         root,
         ch: parent * 0.5,
@@ -24255,6 +24288,7 @@ fn expand_box_shorthand(prop: &str, value: &str) -> Vec<(String, String)> {
             if text_stroke_width_px(
                 token,
                 crate::layout2::Units {
+                    zoom: 1.,
                     fs: 16.,
                     root: 16.,
                     ch: 8.,
@@ -28029,6 +28063,7 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
         && text_stroke_width_px(
             &grammar_lengths(&value),
             crate::layout2::Units {
+                zoom: 1.,
                 fs: 16.,
                 root: 16.,
                 ch: 8.,
@@ -28283,6 +28318,7 @@ fn valid_font_size(value: &str) -> bool {
         && crate::layout2::value::Len::parse(
             &value,
             crate::layout2::Units {
+                zoom: 1.,
                 fs: 16.,
                 root: 16.,
                 ch: 8.,

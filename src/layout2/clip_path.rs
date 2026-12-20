@@ -348,7 +348,7 @@ impl ClipPath {
             self.source = Source::Svg(Arc::new(external.dom.svg_clip_source(target)?));
             return Some(self);
         }
-        let units = Units::of(dom, node);
+        let units = Units::used(dom, node);
         let (w, h) = dom.viewport_px();
         let vp = Vp { w, h };
         let parse = |property: &str| {
@@ -1277,6 +1277,7 @@ pub(crate) fn supports(value: &str) -> bool {
     ClipPath::parse(
         value,
         Units {
+            zoom: 1.,
             fs: 16.,
             root: 16.,
             ch: 8.,
@@ -1575,6 +1576,7 @@ mod tests {
         ClipPath::parse(
             value,
             Units {
+                zoom: 1.,
                 fs: 16.,
                 root: 16.,
                 ch: 8.,

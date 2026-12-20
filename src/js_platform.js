@@ -12467,7 +12467,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const offsetStyle = __dom_offset_style;
     function cssomOffsetParent(element) {
         const document = element.ownerDocument;
-        if (!document || !offsetBoxRect(element)) return null;
+        const own=offsetBoxRect(element);
+        if (!document || !own) return null;
         const root = document.documentElement, body = document.body;
         if (element === root || element === body) return null;
 
@@ -12475,7 +12476,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const fixed = position === 1;
         let ancestor = flatTreeParentElement(element);
         while (ancestor && ancestor.ownerDocument === document) {
-            if (offsetBoxRect(ancestor)) {
+            const box=offsetBoxRect(ancestor);
+            if (box) {
+                // CSSOM View #dom-htmlelement-offsetparent.
+                if (own[4] !== box[4]) return ancestor;
                 const flags = offsetStyle(nodeIds.get(ancestor));
                 if ((flags & (fixed ? 4 : 7)) ||
                     (!fixed && ancestor === body) ||
@@ -12492,7 +12496,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const document = element.ownerDocument;
         if (!rect || !document || element === document.body) return 0;
         const parent = cssomOffsetParent(element);
-        if (!parent) return Math.round(axis === "top" ? rect[1] : rect[0]);
+        if (!parent) return Math.round((axis === "top" ? rect[1] : rect[0]) / rect[4]);
         // CSSWG resolution 2024-10-30, csswg-drafts#10549: a static BODY
         // directly under the root remains offsetParent, but its children's
         // offset origin is the root's BORDER edge. Positioned bodies still
@@ -12500,19 +12504,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (parent === document.body && parent.parentNode === document.documentElement &&
             (offsetStyle(nodeIds.get(parent)) & 3) === 0) {
             const rootRect = offsetBoxRect(document.documentElement);
-            if (rootRect) return Math.round(axis === "top" ? rect[1] - rootRect[1] : rect[0] - rootRect[0]);
+            if (rootRect) return Math.round((axis === "top" ? rect[1] - rootRect[1] : rect[0] - rootRect[0]) / rect[4]);
         }
         const parentRect = offsetBoxRect(parent);
-        if (!parentRect) return Math.round(axis === "top" ? rect[1] : rect[0]);
+        if (!parentRect) return Math.round((axis === "top" ? rect[1] : rect[0]) / rect[4]);
         // The padding edge lies inside the parent's USED border: a collapsed
         // table's is half its outer collapsed border (CSS 2.2 §17.6.2), not
         // its computed border-width. Inline boxes have no client metrics.
         let border = __dom_scroll_get(nodeIds.get(parent), axis === "top" ? 8 : 9);
         if (typeof border !== "number") {
-            border = parseFloat(__dom_computed(nodeIds.get(parent),
+            border = parentRect[4] * parseFloat(__dom_computed(nodeIds.get(parent),
                 axis === "top" ? "border-top-width" : "border-left-width")) || 0;
         }
-        return Math.round((axis === "top" ? rect[1] - parentRect[1] : rect[0] - parentRect[0]) - border);
+        return Math.round(((axis === "top" ? rect[1] - parentRect[1] : rect[0] - parentRect[0]) - border) / rect[4]);
     }
 
     function elementSnapInlinePosition(natural, direction) {

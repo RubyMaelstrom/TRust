@@ -1627,7 +1627,7 @@ fn build_sc(fragment: &Frag, builder: &mut Builder<'_>) {
             style.value(builder.dom, "clip-path").and_then(|value| {
                 super::clip_path::ClipPath::parse(
                     &value,
-                    Units::of(builder.dom, style.node()),
+                    Units::used(builder.dom, style.node()),
                     super::value::Vp {
                         w: builder.viewport_w,
                         h: builder.viewport_h,
@@ -1760,7 +1760,7 @@ fn paint_animation_scope(fragment: &Frag, builder: &Builder<'_>) -> Option<CssAn
         // fall back to an independent, raw-keyframe paint animation.
         return None;
     }
-    let units = Units::of(builder.dom, fragment.node);
+    let units = Units::used(builder.dom, fragment.node);
     let viewport = Vp {
         w: builder.viewport_w,
         h: builder.viewport_h,
@@ -2841,7 +2841,7 @@ fn paint_fragment_in_scope(
                                 .and_then(|v| {
                                     Len::parse(
                                         &v,
-                                        Units::of(builder.dom, style_node),
+                                        Units::used(builder.dom, style_node),
                                         Vp {
                                             w: builder.viewport_w,
                                             h: builder.viewport_h,
@@ -2929,6 +2929,7 @@ fn paint_fragment_in_scope(
                         crate::dom::text_stroke_width_px(
                             value,
                             super::Units {
+                                zoom: 1.,
                                 fs: label.runs.first().map_or(16., |run| run.font_size),
                                 root: builder.dom.root_font_px(),
                                 ch: label.runs.first().map_or(8., |run| run.font_size * 0.5),
@@ -3413,7 +3414,7 @@ fn legacy_clip_rect(dom: &Dom, node: NodeId, border_box: CssRect) -> Option<CssR
     let [top, right, bottom, left] = parts.as_slice() else {
         return None;
     };
-    let units = Units::of(dom, node);
+    let units = Units::used(dom, node);
     let edge = |value: &str, auto: f32| {
         value
             .trim()
@@ -3523,7 +3524,7 @@ fn paint_atomic_box(
         builder,
         PaintStyle::Element(node),
         rect,
-        outline_of(builder.dom, node, Units::of(builder.dom, node)),
+        outline_of(builder.dom, node, Units::used(builder.dom, node)),
     );
     if pushed_clip {
         builder.pop_hard_clip();
@@ -4442,7 +4443,7 @@ fn backdrop_filter(
 ) -> Option<std::sync::Arc<crate::render::BackdropFilter>> {
     let dom = builder.dom;
     let value = style.value(dom, "backdrop-filter")?;
-    let units = Units::of(dom, style.node());
+    let units = Units::used(dom, style.node());
     let viewport = builder.viewport();
     let length = |text: &str| Len::parse(text, units, viewport)?.resolve(None);
     let filters = super::filter::filters(&value, &length, text_color_for_style(dom, style))?;
@@ -7077,7 +7078,7 @@ fn text_shadows(dom: &Dom, node: NodeId, current_color: PaintColor) -> Vec<TextS
     text_shadows_for_style(
         dom,
         PaintStyle::Element(node),
-        Units::of(dom, node),
+        Units::used(dom, node),
         current_color,
     )
 }
@@ -7175,7 +7176,7 @@ impl PlaceholderPaint {
             .as_deref()
             .and_then(|color| resolve_color_for_style(dom, style, color))
             .filter(|color| !color.is_transparent());
-        let mut units = Units::of(dom, node);
+        let mut units = Units::used(dom, node);
         if let PaintStyle::Pseudo(_, which) = style
             && dom.pseudo_declares(node, which, "font-size")
             && let Some(size) = value("font-size").as_deref().and_then(|size| {
@@ -7955,7 +7956,7 @@ fn border_radii(dom: &Dom, style: PaintStyle, rect: CssRect) -> CornerRadii {
         let Some(first) = parts.first() else {
             continue;
         };
-        let units = *units.get_or_insert_with(|| Units::of(dom, style.node()));
+        let units = *units.get_or_insert_with(|| Units::used(dom, style.node()));
         let radius = |text: &str, basis| Len::parse(text, units, Vp { w, h })?.resolve(Some(basis));
         let x = radius(first, rect.width).unwrap_or(0.0);
         // A single percentage is copied as a value, not as its used horizontal
@@ -8785,7 +8786,7 @@ fn decoration_metric(dom: &Dom, node: NodeId, property: &str, viewport: Vp) -> O
     if value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("from-font") {
         return None;
     }
-    Len::parse(value, Units::of(dom, node), viewport)?
+    Len::parse(value, Units::used(dom, node), viewport)?
         .resolve(Some(dom.font_px(node)))
         .filter(|value| value.is_finite())
 }
@@ -9514,7 +9515,7 @@ impl LengthBasis {
             units: if node == NO_NODE {
                 Units::default()
             } else {
-                Units::of(dom, node)
+                Units::used(dom, node)
             },
             viewport,
         }

@@ -2102,7 +2102,7 @@ impl Flow<'_> {
             container_style(
                 self.dom,
                 b.node,
-                super::Units::of(self.dom, b.node),
+                super::Units::used(self.dom, b.node),
                 self.vp,
             )
         });
@@ -2870,8 +2870,10 @@ impl Flow<'_> {
                 || super::tree::embedded_representation(self.dom, b.node)
                     == Some(super::tree::Embedded::Replaced)))
         .then(|| {
-            s.contained_intrinsic_height()
-                .or_else(|| self.height_px(&Len::px(150.0), s, bt, bb, Some(150.0)))
+            s.contained_intrinsic_height().or_else(|| {
+                let height = 150. * self.dom.effective_zoom(b.node) as f32;
+                self.height_px(&Len::px(height), s, bt, bb, Some(height))
+            })
         })
         .flatten()
     }
@@ -3245,7 +3247,7 @@ impl Flow<'_> {
         inl: &InlineStyle,
         anchors: &mut Vec<(NodeId, f32)>,
     ) -> (Vec<Frag>, f32) {
-        let u = crate::layout2::Units::of(self.dom, b.node);
+        let u = crate::layout2::Units::used(self.dom, b.node);
         let fs = container_style(self.dom, b.node, u, self.vp);
         // Gap percentages resolve against the container's content box in
         // the gap's own axis (indefinite → zero).
@@ -4973,12 +4975,15 @@ impl Flow<'_> {
         // A canvas's bitmap and a playing video's frames have natural
         // dimensions of their own (`replaced::size` sizes by the same):
         // `object-fit` fits them, not a poster's or a missing image's.
-        let natural = super::replaced::embedded_natural(self.dom, node).or_else(|| {
-            crate::responsive_image::density_corrected_size(
-                url.and_then(|url| super::memo::image_size(self.dom, self.images, url)),
-                density,
-            )
-        });
+        let zoom = self.dom.effective_zoom(node) as f32;
+        let natural = super::replaced::embedded_natural(self.dom, node)
+            .or_else(|| {
+                crate::responsive_image::density_corrected_size(
+                    url.and_then(|url| super::memo::image_size(self.dom, self.images, url)),
+                    density,
+                )
+            })
+            .map(|(w, h)| (w * zoom, h * zoom));
         // CSS Flexbox 1 #algo-cross-item: without a definite height the
         // hypothetical cross size comes through the natural ratio, which for
         // a ratio-only SVG is its viewBox's, not the default object size's.
@@ -4993,9 +4998,9 @@ impl Flow<'_> {
                 {
                     // SVG 2 #SizingSVGInCSS: absent a sizing property or
                     // viewport ratio, no raster size may supply this axis.
-                    super::replaced::DEFAULT_OBJECT_SIZE.1
+                    super::replaced::DEFAULT_OBJECT_SIZE.1 * zoom
                 } else {
-                    natural.map_or_else(|| (content_w / 2.0).min(150.0), |(_, nh)| nh)
+                    natural.map_or_else(|| (content_w / 2.0).min(150.0 * zoom), |(_, nh)| nh)
                 }
             });
         let r = super::replaced::apply_fit(
@@ -6487,7 +6492,7 @@ impl Flow<'_> {
         if id == NO_NODE {
             return None;
         }
-        let vunits = crate::layout2::Units::of(self.dom, id);
+        let vunits = crate::layout2::Units::used(self.dom, id);
         let count = self
             .dom
             .computed_value_resolved(id, "column-count")
@@ -6510,10 +6515,10 @@ impl Flow<'_> {
             .as_deref()
             .map(str::trim)
         {
-            None | Some("") | Some("normal") => vunits.fs,
+            None | Some("") | Some("normal") => vunits.used_font_size(),
             Some(v) => Len::parse(v, vunits, self.vp)
                 .and_then(|l| l.resolve(Some(u)))
-                .unwrap_or(vunits.fs),
+                .unwrap_or(vunits.used_font_size()),
         }
         .max(0.0);
         Some((count, width, gap))
@@ -6965,10 +6970,14 @@ impl Flow<'_> {
             Some("thin") => 1.0,
             Some("thick") => 5.0,
             None | Some("medium") => 3.0,
-            Some(value) => Len::parse(value, crate::layout2::Units::of(self.dom, b.node), self.vp)
-                .and_then(|length| length.resolve(None))
-                .unwrap_or(3.0)
-                .max(0.0),
+            Some(value) => Len::parse(
+                value,
+                crate::layout2::Units::used(self.dom, b.node),
+                self.vp,
+            )
+            .and_then(|length| length.resolve(None))
+            .unwrap_or(3.0)
+            .max(0.0),
         };
         let width = if width > 0.0 && width < 1.0 {
             1.0
@@ -7392,7 +7401,7 @@ impl Flow<'_> {
             && !container_style(
                 self.dom,
                 ab.node,
-                crate::layout2::Units::of(self.dom, ab.node),
+                crate::layout2::Units::used(self.dom, ab.node),
                 self.vp,
             )
             .row;

@@ -1785,7 +1785,7 @@ impl Flow<'_> {
         def_ch: Option<f32>,
     ) -> GridSetup<'t> {
         let node = b.node;
-        let u = Units::of(self.dom, node);
+        let u = Units::used(self.dom, node);
         let cv = |p: &str| self.dom.computed_value_resolved(node, p);
         let inherited = self.subgrid_rows.borrow().inputs.get(&node).cloned();
         let inherited_columns = self.subgrid_columns.borrow().inputs.get(&node).cloned();
@@ -3200,6 +3200,7 @@ mod tests {
     #[test]
     fn indefinite_flexible_tracks_use_spanning_max_content() {
         let u = Units {
+            zoom: 1.,
             fs: 16.0,
             root: 16.0,
             ch: 8.0,

@@ -32,7 +32,7 @@ pub(super) fn paint(
         PaintColor::Rgba(0, 0, 0, _) => PaintColor::Rgba(67, 74, 82, 255),
         _ => PaintColor::Rgba(218, 223, 229, 255),
     };
-    let em = Units::of(dom, node).fs.max(1.);
+    let em = Units::used(dom, node).used_font_size().max(1.);
     let mut bar = content;
     if track.vertical {
         bar.width = bar.width.min(0.6 * em);

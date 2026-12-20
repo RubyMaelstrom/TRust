@@ -16,7 +16,7 @@ pub(super) fn paint(
 ) {
     let dom = builder.dom;
     let vp = builder.viewport();
-    let em = Units::of(dom, node).fs.max(1.0);
+    let em = Units::used(dom, node).used_font_size().max(1.0);
     let track_default = if range.vertical {
         [content.width.min(em * 0.25), content.height]
     } else {

@@ -159,7 +159,7 @@ impl Flow<'_> {
                 let raw = self.dom.computed_value_resolved(node, "width");
                 let width = Len::parse_or(
                     raw.as_deref(),
-                    Units::of(self.dom, node),
+                    Units::used(self.dom, node),
                     self.vp,
                     Len::Auto,
                 );
@@ -787,7 +787,7 @@ impl Flow<'_> {
         let mut parts = raw.split_whitespace();
         let first = parts.next().unwrap_or("0");
         let second = parts.next().unwrap_or(first);
-        let u = Units::of(self.dom, table);
+        let u = Units::used(self.dom, table);
         let length = |value: &str| {
             css_length_px(value, u)
                 .or_else(|| value.parse::<f32>().ok())
@@ -803,7 +803,7 @@ impl Flow<'_> {
         let value = self.dom.computed_value_resolved(row, "height")?;
         let length = super::value::Len::parse_or(
             Some(&value),
-            Units::of(self.dom, row),
+            Units::used(self.dom, row),
             self.vp,
             super::value::Len::Auto,
         );

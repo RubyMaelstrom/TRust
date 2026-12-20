@@ -310,7 +310,7 @@ impl TerminalPaintModel {
                             let (w, h) = dom.viewport_px();
                             super::clip_path::ClipPath::parse(
                                 &value,
-                                super::Units::of(dom, node),
+                                super::Units::used(dom, node),
                                 super::value::Vp { w, h },
                             )
                             .and_then(|clip| clip.resolve(dom, node, Some(base)))
@@ -373,7 +373,7 @@ impl TerminalPaintModel {
                                 .then(|| dom.scroll_metric(node, 1).map(|value| value as f32))
                                 .flatten()
                         }),
-                    outline: outline_of(dom, node, super::Units::of(dom, node)),
+                    outline: outline_of(dom, node, super::Units::used(dom, node)),
                     editing_barrier: dom
                         .attr(node, "contenteditable")
                         .is_some_and(|v| v.eq_ignore_ascii_case("false")),

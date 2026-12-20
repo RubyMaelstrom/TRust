@@ -1247,6 +1247,7 @@ fn clip_path_inset_rounding_math_and_validation() {
         Inset::parse(
             s,
             Units {
+                zoom: 1.,
                 fs: 16.,
                 root: 16.,
                 ch: 8.,

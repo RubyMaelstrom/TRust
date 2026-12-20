@@ -115,7 +115,7 @@ fn collect_in<'f, 's>(
                 cb.height = end - cb.y;
             }
         }
-        let units = Units::of(dom, fragment.node);
+        let units = Units::used(dom, fragment.node);
         let margin = ["top", "right", "bottom", "left"].map(|side| {
             dom.computed_value_resolved(fragment.node, &format!("margin-{side}"))
                 .as_deref()

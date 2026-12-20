@@ -1314,6 +1314,7 @@ pub(super) fn accepts_longhand(property: &str, value: &str) -> bool {
         "-webkit-text-stroke-width" => text_stroke_width_px(
             value,
             crate::layout2::Units {
+                zoom: 1.,
                 fs: 16.,
                 root: 16.,
                 ch: 8.,
@@ -1404,6 +1405,7 @@ pub(super) fn accepts_longhand(property: &str, value: &str) -> bool {
                     match Len::parse(
                         token,
                         crate::layout2::Units {
+                            zoom: 1.,
                             fs: 16.,
                             root: 16.,
                             ch: 8.,

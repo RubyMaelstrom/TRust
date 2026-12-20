@@ -568,7 +568,11 @@ pub(super) fn call<'s>(
                 .as_ref()
                 .and_then(|f| f.image_content_size(&dom.borrow(), id));
             return Ok(size.map_or(Value::Null, |s| {
-                Value::Num(f64::from(s[axis]).clamp(0., f64::from(u32::MAX)).trunc())
+                Value::Num(
+                    (f64::from(s[axis]) / dom.borrow().effective_zoom(id))
+                        .clamp(0., f64::from(u32::MAX))
+                        .trunc(),
+                )
             }));
         }
         "supports" => {

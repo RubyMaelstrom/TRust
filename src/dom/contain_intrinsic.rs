@@ -103,6 +103,8 @@ impl Dom {
             let Some((vertical, observed)) = measured.get_mut(&id) else {
                 return;
             };
+            let zoom = self.effective_zoom(id) as f32;
+            size = size.map(|px| px / zoom);
             if *vertical {
                 size.swap(0, 1);
             }

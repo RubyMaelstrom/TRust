@@ -474,7 +474,7 @@ impl Flow<'_> {
             Content::Atomic(atom) => self.atom_intrinsic_w(atom, mode, &here, basis),
             Content::Grid(items) => self.grid_intrinsic_width(b, items, mode, &here),
             Content::Flex(items) => {
-                let u = Units::of(self.dom, b.node);
+                let u = Units::used(self.dom, b.node);
                 let fs = super::flex::container_style(self.dom, b.node, u, self.vp);
                 let gap = fs.gap_main.resolve(None).unwrap_or(0.0).max(0.0);
                 if fs.row {
@@ -623,7 +623,9 @@ impl Flow<'_> {
             .or_else(ratio_width)
             .unwrap_or_else(|| {
                 if frame {
-                    s.contained_intrinsic_width().unwrap_or(FRAME_DEFAULT_WIDTH)
+                    s.contained_intrinsic_width().unwrap_or_else(|| {
+                        FRAME_DEFAULT_WIDTH * self.dom.effective_zoom(b.node) as f32
+                    })
                 } else {
                     self.intrinsic_w_in(b, mode, inl, cb_h)
                 }

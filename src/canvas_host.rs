@@ -172,6 +172,7 @@ impl<'a> Environment<'a> {
             ),
             _ => (
                 crate::layout2::Units {
+                    zoom: 1.,
                     fs: 10.,
                     root: dom.root_font_px(),
                     ch: crate::text::shape_canvas(

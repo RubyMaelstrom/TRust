@@ -988,11 +988,14 @@ impl Builder<'_> {
         let root = self.dom.frame_root(id);
         let mut style = BoxStyle::of(self.dom, id, self.vp);
         style.child_viewport = self.dom.is_child_viewport(id);
+        // CSS Viewport 1 #zoom-property magnifies default object sizes,
+        // even when only one dimension was explicitly specified.
+        let zoom = self.dom.effective_zoom(id) as f32;
         let intrinsic = root
             .filter(|&root| super::replaced::is_inline_svg(self.dom, root))
             .filter(|_| matches!(self.dom.tag_name(id), Some("object" | "embed")))
             .map(|root| super::replaced::svg_document_size(self.dom, root, &style, self.vp))
-            .unwrap_or((300., 150.));
+            .unwrap_or((300. * zoom, 150. * zoom));
         let dimension = |name: &str, fallback: f32| {
             // Iframe, embed and object dimension attributes already
             // participate in the cascade. An authored auto must use the
@@ -1005,6 +1008,7 @@ impl Builder<'_> {
                 .attr(id, name)
                 .and_then(|value| value.trim().parse::<f32>().ok())
                 .filter(|value| value.is_finite() && *value >= 0.0)
+                .map(|px| px * zoom)
                 .unwrap_or(fallback)
         };
         if matches!(style.width, super::value::Len::Auto) {
@@ -1239,13 +1243,13 @@ impl Builder<'_> {
         }
         if !self.dom.author_declares(id, "width")
             && let Some(width) =
-                super::replaced::dimension_attribute(self.dom, *dimension_source, "width")
+                super::replaced::dimension_attribute(self.dom, id, *dimension_source, "width")
         {
             style.width = width;
         }
         if !self.dom.author_declares(id, "height")
             && let Some(height) =
-                super::replaced::dimension_attribute(self.dom, *dimension_source, "height")
+                super::replaced::dimension_attribute(self.dom, id, *dimension_source, "height")
         {
             style.height = height;
         }
@@ -1293,7 +1297,7 @@ impl Builder<'_> {
         for (property, slot) in [("width", &mut style.width), ("height", &mut style.height)] {
             if !self.dom.author_declares(id, property)
                 && let Some(value) =
-                    super::replaced::dimension_attribute(self.dom, *dimension_source, property)
+                    super::replaced::dimension_attribute(self.dom, id, *dimension_source, property)
             {
                 *slot = value;
             }
@@ -2648,7 +2652,7 @@ pub(super) fn declared_track_width(dom: &Dom, id: NodeId) -> Option<ColSpec> {
     {
         return Some(ColSpec::Pct(p / 100.0));
     }
-    let u = Units::of(dom, id);
+    let u = Units::used(dom, id);
     if let Some(px) = css_length_px(raw, u) {
         return Some(ColSpec::Px(px.max(0.0)));
     }

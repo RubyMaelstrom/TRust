@@ -194,6 +194,7 @@ pub(crate) fn svg_dimension_hint(value: &str) -> Option<String> {
         return (number.is_finite() && number >= 0.).then(|| format!("{number}px"));
     }
     let units = Units {
+        zoom: 1.,
         fs: 16.,
         root: 16.,
         ch: 8.,

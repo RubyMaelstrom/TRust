@@ -417,6 +417,10 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
 
 impl crate::layout2::UnitSource for Dom {
     #[inline]
+    fn effective_zoom(&self, id: NodeId) -> f64 {
+        Dom::effective_zoom(self, id)
+    }
+    #[inline]
     fn font_px(&self, id: NodeId) -> f32 {
         Dom::font_px(self, id)
     }
@@ -443,6 +447,10 @@ impl crate::layout2::UnitSource for Dom {
 }
 
 impl<B: StyleBackend + ?Sized> crate::layout2::UnitSource for ComputeView<'_, B> {
+    #[inline]
+    fn effective_zoom(&self, id: NodeId) -> f64 {
+        ComputeView::effective_zoom(self, id)
+    }
     #[inline]
     fn font_px(&self, id: NodeId) -> f32 {
         ComputeView::font_px(self, id)

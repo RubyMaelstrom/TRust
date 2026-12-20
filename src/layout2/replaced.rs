@@ -114,7 +114,7 @@ pub(crate) fn size(
     let contained_w = style.contained_intrinsic_width();
     let contained_h = style.contained_intrinsic_height();
     let size_contained = contained_w.is_some() || contained_h.is_some();
-    let u = Units::of(dom, node);
+    let u = Units::used(dom, node);
     // The HTML width/height attributes are presentational hints for the
     // specified size (and, as a pair, the modern pre-decode ratio source).
     // HTML #maps-to-the-dimension-property: a percentage is of the
@@ -126,7 +126,7 @@ pub(crate) fn size(
         .attr(dimension_source, name)
         .and_then(html_dimension)?
     {
-        HtmlDimension::Pixels(px) => (px >= 0.0).then_some(px),
+        HtmlDimension::Pixels(px) => (px >= 0.0).then_some(px * u.zoom),
         HtmlDimension::Percentage(percent) => basis.map(|basis| basis * percent / 100.0),
     };
     // HTML Rendering §14.3.3 maps width/height attributes to presentational
@@ -248,10 +248,14 @@ pub(crate) fn size(
         None
     };
     let svg_ratio = vector.and_then(|v| v.ratio_only());
+    // CSS Viewport 1 #zoom-property: magnify the density-corrected
+    // natural size once. An aspect ratio has no length dimension.
+    let scale = |(w, h): (f32, f32)| (w * u.zoom, h * u.zoom);
     let natural = match (vector, natural) {
         (Some(v), Some(_)) => Some(v.corrected(density)),
         _ => natural,
-    };
+    }
+    .map(scale);
     // Prefer the exact viewBox ratio for a ratio-only image. A decoder may
     // supply a rasterized fallback size whose ratio differs slightly from the
     // vector's author-provided viewBox.
@@ -264,7 +268,7 @@ pub(crate) fn size(
     let sizing_natural = if size_contained {
         let (w, h) = natural
             .filter(|_| !inline_svg)
-            .unwrap_or(DEFAULT_OBJECT_SIZE);
+            .unwrap_or_else(|| scale(DEFAULT_OBJECT_SIZE));
         Some((contained_w.unwrap_or(w), contained_h.unwrap_or(h)))
     } else if inline_svg {
         None
@@ -295,7 +299,7 @@ pub(crate) fn size(
     // #the-video-element. Without an intrinsic dimension or aspect ratio,
     // the missing axis takes its own default. The default rectangle's
     // proportions do not establish an aspect ratio for the resource.
-    let (default_w, default_h) = DEFAULT_OBJECT_SIZE;
+    let (default_w, default_h) = scale(DEFAULT_OBJECT_SIZE);
     // HTML Rendering #images-3: while waiting for an image the UA may
     // show its compact loading indicator. Keep that placeholder policy
     // local to images, independent of the video's default object size.
@@ -348,7 +352,7 @@ pub(crate) fn size(
                     let w = default_w.min(default_h * r);
                     (w, w / r)
                 }
-                (None, None, Some(r)) if r > 0.0 => (300.0, 300.0 / r),
+                (None, None, Some(r)) if r > 0.0 => (default_w, default_w / r),
                 // CSS Images 3 #default-object-size applies to an SVG with
                 // neither intrinsic dimensions nor a ratio, or a video with
                 // neither a video frame nor a poster to size it.
@@ -462,7 +466,7 @@ pub(crate) fn represents_alt_text(
     if !quirks {
         return true;
     }
-    let u = Units::of(dom, node);
+    let u = Units::used(dom, node);
     let sized = |prop: &str| {
         if dom.author_declares(node, prop) {
             matches!(
@@ -558,9 +562,16 @@ pub(crate) fn apply_fit(
 /// HTML #maps-to-the-dimension-property: an img dimension attribute as the
 /// `width`/`height` value it maps to, a pixel length or a percentage of the
 /// containing block (the rules for parsing dimension values accept zero).
-pub(crate) fn dimension_attribute(dom: &Dom, dimension_source: NodeId, name: &str) -> Option<Len> {
+pub(crate) fn dimension_attribute(
+    dom: &Dom,
+    node: NodeId,
+    dimension_source: NodeId,
+    name: &str,
+) -> Option<Len> {
     match dom.attr(dimension_source, name).and_then(html_dimension)? {
-        HtmlDimension::Pixels(px) => (px >= 0.0).then(|| Len::px(px)),
+        HtmlDimension::Pixels(px) => {
+            (px >= 0.0).then(|| Len::px(px * dom.effective_zoom(node) as f32))
+        }
         HtmlDimension::Percentage(percent) => Some(Len::Val(super::value::Node::Lin {
             k: percent / 100.0,
             b: 0.0,
@@ -603,7 +614,7 @@ pub(super) fn svg_document_size(
     outer: &super::style::BoxStyle,
     vp: Vp,
 ) -> (f32, f32) {
-    let units = Units::of(dom, svg);
+    let units = Units::used(dom, svg);
     let length = |name| {
         dom.author_cascades(svg, name)
             .then(|| dom.computed_value_resolved(svg, name))
@@ -631,9 +642,15 @@ pub(super) fn svg_document_size(
         if let Some(h) = h {
             return (h * ratio, h);
         }
-        return ((150. * ratio).min(300.), (300. / ratio).min(150.));
+        return (
+            (150. * ratio).min(300.) * units.zoom,
+            (300. / ratio).min(150.) * units.zoom,
+        );
     }
-    (w.unwrap_or(300.), h.unwrap_or(150.))
+    (
+        w.unwrap_or(300. * units.zoom),
+        h.unwrap_or(150. * units.zoom),
+    )
 }
 
 /// SVG 2 §8.12: an inline `svg` retains its exact `viewBox` ratio.

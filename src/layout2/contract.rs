@@ -207,6 +207,9 @@ impl Default for UsedBasis {
 /// Terminal metrics deliberately do not appear here.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct Units {
+    /// CSS Viewport 1 #zoom-property. One in computed-value contexts.
+    /// Only layout and paint opt in to scaling the resulting length.
+    pub zoom: f32,
     /// The element's computed font-size, CSS px.
     pub fs: f32,
     /// The root element's computed font-size, CSS px (the `rem` basis).
@@ -219,6 +222,7 @@ impl Default for Units {
     fn default() -> Self {
         let style = crate::text::TextStyle::default();
         Units {
+            zoom: 1.,
             fs: style.size,
             root: style.size,
             ch: crate::text::zero_advance(&style),
@@ -229,6 +233,7 @@ impl Default for Units {
 /// What resolving relative lengths reads (CSS Values 4 #relative-lengths):
 /// the DOM, or a style computation's view of it.
 pub(crate) trait UnitSource {
+    fn effective_zoom(&self, id: NodeId) -> f64;
     fn font_px(&self, id: NodeId) -> f32;
     fn root_font_px(&self) -> f32;
     fn computed_value_resolved(&self, id: NodeId, name: &str) -> Option<String>;
@@ -237,6 +242,19 @@ pub(crate) trait UnitSource {
 }
 
 impl Units {
+    /// CSS Viewport 1 #zoom-property scales every length but leaves
+    /// percentages symbolic. Keep the reference font sizes unscaled:
+    /// they are computed values shared with CSSOM and inheritance.
+    pub(crate) fn used<D: UnitSource + ?Sized>(dom: &D, id: NodeId) -> Self {
+        Self {
+            zoom: dom.effective_zoom(id) as f32,
+            ..Self::of(dom, id)
+        }
+    }
+    pub(crate) fn used_font_size(self) -> f32 {
+        self.fs * self.zoom
+    }
+
     /// The resolution context for `id` in `dom`.
     pub(crate) fn of<D: UnitSource + ?Sized>(dom: &D, id: NodeId) -> Units {
         dom.cached_font_units(id, || Self::uncached(dom, id))
@@ -277,6 +295,7 @@ impl Units {
             ..crate::text::TextStyle::default()
         });
         Units {
+            zoom: 1.,
             fs,
             root: dom.root_font_px(),
             ch,
@@ -1620,22 +1639,24 @@ pub(crate) fn css_length_px(value: &str, u: Units) -> Option<f32> {
     } else {
         unit
     };
-    Some(match unit {
-        "em" => n * u.fs,
-        "rem" => n * u.root,
-        "px" | "" => n,
-        "pt" => n * 4.0 / 3.0,
-        "pc" => n * 16.0,
-        "in" => n * 96.0,
-        "cm" => n * 96.0 / 2.54,
-        "mm" => n * 96.0 / 25.4,
-        "q" => n * 96.0 / 101.6,
-        // One glyph advance per count (see above).
-        "ch" => n * u.ch,
-        // x-height: the spec's no-metrics fallback, half the em.
-        "ex" => n * 0.5 * u.fs,
-        _ => return None,
-    })
+    Some(
+        match unit {
+            "em" => n * u.fs,
+            "rem" => n * u.root,
+            "px" | "" => n,
+            "pt" => n * 4.0 / 3.0,
+            "pc" => n * 16.0,
+            "in" => n * 96.0,
+            "cm" => n * 96.0 / 2.54,
+            "mm" => n * 96.0 / 25.4,
+            "q" => n * 96.0 / 101.6,
+            // One glyph advance per count (see above).
+            "ch" => n * u.ch,
+            // x-height: the spec's no-metrics fallback, half the em.
+            "ex" => n * 0.5 * u.fs,
+            _ => return None,
+        } * u.zoom,
+    )
 }
 
 /// CSS Syntax 3 §4.3.9/§4.3.12: consume one number, leaving its unit.
@@ -1677,6 +1698,7 @@ pub(crate) fn css_number_prefix(value: &str) -> Option<(f32, &str)> {
 #[test]
 fn css_dimensions_consume_exponents_without_eating_font_units() {
     let u = Units {
+        zoom: 1.,
         fs: 20.,
         root: 16.,
         ch: 10.,

@@ -3273,7 +3273,11 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             .dom
             .computed_value_resolved(node, "text-indent")
             .and_then(|value| {
-                super::value::Len::parse(&value, crate::layout2::Units::of(self.dom, node), self.vp)
+                super::value::Len::parse(
+                    &value,
+                    crate::layout2::Units::used(self.dom, node),
+                    self.vp,
+                )
             })
             .and_then(|length| length.resolve(Some(width)))
             .unwrap_or(0.0);
@@ -5613,7 +5617,7 @@ fn gauge_geometry(
     let [w, h] = super::style::natural_gauge_size(
         dom.tag_name(node).unwrap_or("progress"),
         style.vertical.is_some(),
-        crate::layout2::Units::of(dom, node).fs,
+        crate::layout2::Units::used(dom, node).used_font_size(),
     );
     let resolve =
         |preferred: Option<f32>, min: Option<f32>, max: Option<f32>, natural: f32, edge: f32| {

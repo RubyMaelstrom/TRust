@@ -17921,6 +17921,65 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn css_zoom_scroll_metrics_and_frame_queries_use_each_viewports_pixels() {
+            let mut env = PageEnv::bare("https://example.test/zoom-scroll");
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><button>hold</button><output></output>
+              <div style="zoom:2"><div id=s style="width:70px;height:50px;overflow:auto">
+              <div style="width:246px;height:230px"></div></div>
+              <iframe id=f style="border:none"></iframe></div><script>
+              const log=[s.scrollWidth,s.scrollHeight,s.clientWidth,s.clientHeight];
+              s.scrollTo(23,42);
+              log.push(s.scrollLeft,s.scrollTop);
+              f.onload=()=>{
+                 const w=f.contentWindow,p=f.contentDocument.querySelector('p');
+                 if(!p)return;
+                 const read=()=>log.push(w.innerWidth,w.innerHeight,w.devicePixelRatio,
+                   w.matchMedia('(resolution: 2dppx)').matches,w.getComputedStyle(p).width,
+                   p.getBoundingClientRect().width,p.offsetWidth);
+                 read();
+                 f.style.zoom='50%';
+                 read();
+                 document.querySelector('output').textContent='done'+' '+log.join('|');
+              };
+              f.srcdoc='<!doctype html><style>p{width:15px}@media(width:300px) and (resolution:2dppx){p{width:40vw}}</style><p>x';
+              </script>"#;
+            assert_eq!(
+                page_result(html, env).await,
+                "246|230|70|50|23|42|300|150|2|true|120px|120|120|300|150|1|false|15px|15|15"
+            );
+        }
+
+        #[tokio::test]
+        async fn css_zoom_scaling_preserves_cssom_dimensions_and_relative_offsets() {
+            let env = PageEnv::bare("https://example.test/zoom");
+            let html = include_str!("fixtures/css_zoom.html");
+            assert_eq!(
+                page_result(html, env).await,
+                "2,1,20,228,110,114,100px,5px,10px,12px,90,90,20px,true,30,40,30,60,24,32|1,0.5,10,114,110,114,100px,5px,10px,12px,45,90,20px,true,30,20,30,30,24,32"
+            );
+        }
+
+        #[tokio::test]
+        async fn css_zoom_magnifies_natural_pixels_while_preserving_html_dimensions() {
+            let mut env = PageEnv::bare("https://example.test/zoom-image");
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><button>hold</button><main style="zoom:2">
+              <img id=i alt="sample" style="display:block">
+              <img id=j alt="sample" width="21" height="27" style="display:block">
+              <output></output></main>
+              <script>
+              i.onload=()=>{
+                const parts=[i.naturalWidth,i.width,i.offsetWidth,i.getBoundingClientRect().width,
+                             j.width,j.height,j.offsetWidth,j.getBoundingClientRect().height];
+                document.querySelector("output").textContent="done"+" "+parts.join(",");
+              };
+              j.src=i.src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+              </script>"#;
+            assert_eq!(page_result(html, env).await, "1,1,1,2,21,27,21,54");
+        }
+
+        #[tokio::test]
         async fn css_zoom_exposes_rendered_ancestry_and_reselects_only_across_frames() {
             let mut env = PageEnv::bare("https://example.test/zoom");
             env.net = Some(tokio::runtime::Handle::current());
@@ -30224,11 +30283,12 @@ fn host_preload_link<'s>(
     };
     if let Some(frame) = frame {
         let geometry = ensure_host_geometry_for(ctx, "link-preload", None, false);
+        let zoom = dom.borrow().effective_zoom(frame) as f32;
         viewport = geometry.borrow().frame_viewports.get(&frame).map_or_else(
             || crate::layout2::Viewport::new(0., 0.),
-            |r| crate::layout2::Viewport::new(r.width, r.height),
+            |r| crate::layout2::Viewport::new(r.width / zoom, r.height / zoom),
         );
-        density *= dom.borrow().effective_zoom(frame) as f32;
+        density *= zoom;
     }
     let (href, destination, type_matches) = {
         let dom = dom.borrow();
@@ -41448,6 +41508,9 @@ fn host_resolved_box_size<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>], name: &str)
     } else {
         rect.css_height?
     };
+    // CSS Viewport 1 #zoom-om. A computed style read returns a
+    // non-percentage length in the element's unscaled CSS pixels.
+    let value = value / host_dom(ctx).borrow().effective_zoom(id);
     // CSSOM #resolved-values serializes a used size in canonical CSS pixels.
     let mut number = format!("{:.4}", value.max(0.0));
     while number.ends_with('0') {
@@ -41751,16 +41814,17 @@ fn host_image_current_src<'s>(
         let geometry = ensure_host_geometry_for(ctx, "responsive-image", None, false);
         let geometry = geometry.borrow();
         if let Some(frame) = frame {
+            let zoom = dom.borrow().effective_zoom(frame) as f32;
             viewport = geometry.frame_viewports.get(&frame).map_or_else(
                 || crate::layout2::Viewport::new(0., 0.),
-                |r| crate::layout2::Viewport::new(r.width, r.height),
+                |r| crate::layout2::Viewport::new(r.width / zoom, r.height / zoom),
             );
         }
         if auto {
             let width = geometry
                 .fragments
                 .as_ref()
-                .and_then(|f| f.image_object_width(id));
+                .and_then(|f| f.image_object_width(&dom.borrow(), id));
             dom.borrow_mut().observe_image_width(id, width);
         }
     }
@@ -42015,8 +42079,8 @@ fn host_rect<'s>(
         };
         let zoom = dom_handle.borrow().effective_zoom(frame);
         return Ok(ctx.make_array(vec![
-            Value::Num(f64::from(view.width)),
-            Value::Num(f64::from(view.height)),
+            Value::Num(f64::from(view.width) / zoom),
+            Value::Num(f64::from(view.height) / zoom),
             Value::Num(zoom),
         ]));
     }
@@ -42049,9 +42113,10 @@ fn host_rect<'s>(
             *cached.boxes.get(&id)?
         };
         let dom = dom_handle.borrow();
+        let document_zoom = dom.document_zoom(id);
         let viewport_scroll = crate::core::CssPoint::new(
-            args.get(2).and_then(Value::as_num_opt).unwrap_or(0.) as f32,
-            args.get(3).and_then(Value::as_num_opt).unwrap_or(0.) as f32,
+            args.get(2).and_then(Value::as_num_opt).unwrap_or(0.) as f32 * document_zoom as f32,
+            args.get(3).and_then(Value::as_num_opt).unwrap_or(0.) as f32 * document_zoom as f32,
         );
         let (scroll_offset, viewport_fixed) = cached.fragments.as_ref().map_or(
             (crate::core::CssPoint::default(), false),
@@ -42104,10 +42169,10 @@ fn host_rect<'s>(
                     parts.push(Value::Bool(viewport_fixed));
                     for r in boxes {
                         parts.extend([
-                            Value::Num(f64::from(r.x) + dx),
-                            Value::Num(f64::from(r.y) + dy),
-                            Value::Num(f64::from(r.width)),
-                            Value::Num(f64::from(r.height)),
+                            Value::Num((f64::from(r.x) + dx) / document_zoom),
+                            Value::Num((f64::from(r.y) + dy) / document_zoom),
+                            Value::Num(f64::from(r.width) / document_zoom),
+                            Value::Num(f64::from(r.height) / document_zoom),
                         ]);
                     }
                     parts
@@ -42115,6 +42180,14 @@ fn host_rect<'s>(
         } else {
             None
         };
+        // Rects include local CSS zoom but use the owning viewport's
+        // pixels. Preserve offset positions until after subtraction.
+        if args.get(1).and_then(Value::as_num_opt) != Some(2.) {
+            rect.left /= document_zoom;
+            rect.top /= document_zoom;
+            rect.width /= document_zoom;
+            rect.height /= document_zoom;
+        }
         Some((rect, viewport_fixed, parts))
     });
     if args.get(1).and_then(Value::as_num_opt) == Some(4.) {
@@ -42124,6 +42197,19 @@ fn host_rect<'s>(
             node.filter(|_| rect.is_some())
                 .map_or(1., |node| dom_handle.borrow().effective_zoom(node)),
         ));
+    }
+    if args.get(1).and_then(Value::as_num_opt) == Some(2.) {
+        let (Some(id), Some((rect, _, _))) = (id, rect) else {
+            return Ok(Value::Null);
+        };
+        let zoom = dom_handle.borrow().effective_zoom(id);
+        return Ok(ctx.make_array(vec![
+            Value::Num(rect.left),
+            Value::Num(rect.top),
+            Value::Num(rect.width / zoom),
+            Value::Num(rect.height / zoom),
+            Value::Num(zoom),
+        ]));
     }
     Ok(match rect {
         Some((_, _, Some(parts))) => ctx.make_array(parts),
@@ -42295,11 +42381,10 @@ fn host_scroll_get<'s>(
         if let Some((id, textarea)) = scrolled {
             if textarea {
                 if let Some(used) = resolve_textarea_scroll(ctx, id) {
-                    return Ok(Value::Num(f64::from(if which == 0 {
-                        used.y
-                    } else {
-                        used.x
-                    })));
+                    let zoom = dom_handle.borrow().effective_zoom(id);
+                    return Ok(Value::Num(
+                        f64::from(if which == 0 { used.y } else { used.x }) / zoom,
+                    ));
                 }
             } else {
                 let cache = ensure_host_geometry(ctx, "element-scroll-offset", Some(id));
@@ -42337,7 +42422,8 @@ fn host_scroll_get<'s>(
         else {
             return Ok(missing);
         };
-        let value = if which <= 5 && dom.cssom_client_viewport(id) {
+        let viewport = which <= 5 && dom.cssom_client_viewport(id);
+        let value = if viewport {
             if let Some(frame) = dom.frame_owner(id) {
                 cached.frame_viewports.get(&frame).map_or(0., |viewport| {
                     if which == 4 {
@@ -42362,7 +42448,19 @@ fn host_scroll_get<'s>(
                 _ => 0,
             }]
         };
-        let value = if which >= 8 { value } else { value.round() };
+        // CSSOM View #dom-element-clientwidth. Viewport metrics
+        // ignore zoom on the root element. The two internal border
+        // reads for offsetTop/Left stay in layout coordinates.
+        let value = if which >= 8 {
+            value
+        } else {
+            let zoom = if viewport {
+                dom.document_zoom(id)
+            } else {
+                dom.effective_zoom(id)
+            };
+            (value / zoom as f32).round()
+        };
         return Ok(Value::Num(f64::from(value)));
     }
     let dom_handle = host_dom(ctx);
@@ -42394,7 +42492,8 @@ fn host_scroll_get<'s>(
         // CSSOM View #dom-element-scrollheight / #dom-element-scrollwidth
         // use the larger of the viewport and its scrolling area. A frame
         // has an independent, untransformed content-box viewport.
-        let extent = if dom.viewport_scroll_extent(id, usize::from(which == 2)) {
+        let viewport_scroll = dom.viewport_scroll_extent(id, usize::from(which == 2));
+        let extent = if viewport_scroll {
             let viewport = if let Some(frame) = dom.frame_owner(id) {
                 cache
                     .borrow()
@@ -42411,12 +42510,24 @@ fn host_scroll_get<'s>(
         } else {
             extent
         };
-        return Ok(Value::Num(extent.round()));
+        // CSS Viewport 1 #zoom-om and CSSOM View #dom-element-scrollwidth.
+        // The scrolling area and scroll position live in layout pixels.
+        // Convert before rounding, except for a root's propagated viewport.
+        let zoom = if viewport_scroll {
+            dom.document_zoom(id)
+        } else {
+            dom.effective_zoom(id)
+        };
+        return Ok(Value::Num((extent / zoom).round()));
     }
-    Ok(dom_handle
-        .borrow()
-        .scroll_metric(id, which)
-        .map_or(Value::Null, Value::Num))
+    let dom = dom_handle.borrow();
+    Ok(dom.scroll_metric(id, which).map_or(Value::Null, |value| {
+        Value::Num(if value == 0. {
+            value
+        } else {
+            value / dom.effective_zoom(id)
+        })
+    }))
 }
 
 fn resolve_textarea_scroll(
@@ -42439,8 +42550,8 @@ fn queue_element_scroll(ctx: &mut Ctx<'_>, node: crate::dom::NodeId) {
             (
                 document,
                 Some((
-                    dom.scroll_metric(node, 1).unwrap_or(0.),
-                    dom.scroll_metric(node, 0).unwrap_or(0.),
+                    dom.scroll_metric(node, 1).unwrap_or(0.) / dom.effective_zoom(node),
+                    dom.scroll_metric(node, 0).unwrap_or(0.) / dom.effective_zoom(node),
                 )),
             )
         } else {
@@ -42517,6 +42628,8 @@ fn host_scroll_set<'s>(
     };
     let cache = ensure_host_geometry(ctx, "scroll-position", ordinary.then_some(id));
     let dom = dom_handle.borrow();
+    let zoom = dom.effective_zoom(id);
+    let (top, left) = (top * zoom, left * zoom);
     if ordinary && cache.borrow().fragments.is_some() {
         let clamped = cache
             .borrow()

@@ -230,6 +230,7 @@ impl Dom {
             self.document_orders.get_mut().clear();
             self.canvases.get_mut().remove(&id);
             self.container_sizes.get_mut().remove(&id);
+            self.frame_scales.get_mut().remove(&id);
             self.contain_intrinsic_sizes.get_mut().forget(id);
             self.auto_image_sizes.remove(&id);
             self.container_dependencies.get_mut().remove_node(id);
@@ -381,6 +382,7 @@ impl Dom {
         }
         shrink_ref_map!(self.canvases.get_mut());
         shrink_ref_map!(self.container_sizes.get_mut());
+        shrink_ref_map!(self.frame_scales.get_mut());
         self.computed_cache.get_mut().1.shrink_spare();
         shrink_ref_map!(&mut self.custom_prop_cache.get_mut().1);
         shrink_ref_map!(&mut self.serialization_cache.get_mut().1);
@@ -489,6 +491,7 @@ impl Dom {
         }
         let container_sizes = self.container_sizes.get_mut();
         container_sizes.retain(|&id, _| valid(id));
+        self.frame_scales.get_mut().retain(|&id, _| valid(id));
         if container_sizes.capacity() > container_sizes.len().saturating_mul(4).max(64) {
             container_sizes.shrink_to(container_sizes.len().saturating_mul(2));
         }

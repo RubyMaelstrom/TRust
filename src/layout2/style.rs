@@ -253,6 +253,20 @@ pub(crate) fn pseudo_units(dom: &Dom, id: NodeId, which: PseudoEl) -> Units {
     u
 }
 
+pub(crate) fn used_pseudo_units(dom: &Dom, id: NodeId, which: PseudoEl) -> Units {
+    let mut units = pseudo_units(dom, id, which);
+    units.zoom = dom.effective_zoom(id) as f32;
+    if dom.pseudo_declares(id, which, "zoom")
+        && let Some(factor) = dom
+            .pseudo_layout_value(id, which, "zoom")
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.)
+    {
+        units.zoom *= factor;
+    }
+    units
+}
+
 /// The box-model snapshot of one element, in parse-once [`Len`]s (percentages
 /// resolve against the containing block at layout). Border widths are already
 /// used values in px (0 when the side's style is `none`/`hidden`); whether
@@ -533,7 +547,7 @@ impl BoxStyle {
 
     /// Snapshot `id`'s box style: author cascade first, else the UA default.
     pub fn of<D: StyleSource + ?Sized>(dom: &D, id: NodeId, vp: Vp) -> BoxStyle {
-        let u = Units::of(dom, id);
+        let u = Units::used(dom, id);
         let tag = dom.tag_name(id).unwrap_or("");
         let context = Self::context(dom, id, vp, u);
         let containment = context.containment;
@@ -548,7 +562,7 @@ impl BoxStyle {
             style.vertical.is_some(),
         ) {
             for (size, remembered) in style.contain_intrinsic.iter_mut().zip(remembered) {
-                *size = remembered.or(*size);
+                *size = remembered.map(|px| px * u.zoom).or(*size);
             }
         }
         style
@@ -561,7 +575,7 @@ impl BoxStyle {
         id: NodeId,
         vp: Vp,
     ) -> crate::dom::BoxContext {
-        let u = Units::of(dom, id);
+        let u = Units::used(dom, id);
         Self::context(dom, id, vp, u)
     }
 
@@ -572,7 +586,7 @@ impl BoxStyle {
         u: Units,
     ) -> crate::dom::BoxContext {
         crate::dom::BoxContext {
-            dimensions: [u.fs, u.root, u.ch, vp.w, vp.h].map(f32::to_bits),
+            dimensions: [u.fs, u.root, u.ch, u.zoom, vp.w, vp.h].map(f32::to_bits),
             document_element: dom.is_document_element(id),
             containment: Containment::for_element(dom, id),
             display: dom.computed_display(id),
@@ -619,7 +633,7 @@ impl BoxStyle {
         let gauge_size = matches!(tag, "progress" | "meter").then(|| {
             let vertical = cv("writing-mode")
                 .is_some_and(|mode| mode.starts_with("vertical-") || mode.starts_with("sideways-"));
-            natural_gauge_size(tag, vertical, u.fs)
+            natural_gauge_size(tag, vertical, u.used_font_size())
         });
         let size = |prop: &str| {
             let value = Len::parse_or(cv(prop).as_deref(), u, vp, Len::Auto);
@@ -730,7 +744,7 @@ impl BoxStyle {
     /// live snapshot.
     pub fn of_pseudo(dom: &Dom, id: NodeId, which: PseudoEl, vp: Vp) -> BoxStyle {
         let cv = |prop: &str| dom.pseudo_layout_value(id, which, prop);
-        let u = pseudo_units(dom, id, which);
+        let u = used_pseudo_units(dom, id, which);
         let len = |prop: &str, default: Len| Len::parse_or(cv(prop).as_deref(), u, vp, default);
         let border = |side: &str| match cv(&format!("border-{side}-style"))
             .as_deref()
@@ -1258,17 +1272,17 @@ fn border_side<D: StyleSource + ?Sized>(dom: &D, id: NodeId, side: &str, u: Unit
 pub(super) fn border_edge(dom: &Dom, id: NodeId, side: usize) -> (Option<String>, f32) {
     let name = ["top", "right", "bottom", "left"][side];
     let style = dom.computed_value_resolved(id, &format!("border-{name}-style"));
-    (style, border_side(dom, id, name, Units::of(dom, id)))
+    (style, border_side(dom, id, name, Units::used(dom, id)))
 }
 
 /// A computed `<line-width>` in CSS px, snapped as a line width (CSS
 /// Backgrounds 3 #border-width, CSS UI 4 #outline-width).
 fn line_width<D: StyleSource + ?Sized>(dom: &D, value: Option<&str>, u: Units) -> f32 {
     let px = match value.map(str::trim) {
-        None | Some("medium") => 3.0,
-        Some("thin") => 1.0,
-        Some("thick") => 5.0,
-        Some(width) => css_length_px(width, u).unwrap_or(3.0).max(0.0),
+        None | Some("medium") => 3.0 * u.zoom,
+        Some("thin") => u.zoom,
+        Some("thick") => 5.0 * u.zoom,
+        Some(width) => css_length_px(width, u).unwrap_or(3.0 * u.zoom).max(0.0),
     };
     super::snap_line_width(px, dom.device_pixel_ratio())
 }
@@ -1296,7 +1310,7 @@ pub(crate) fn outline_of<D: StyleSource + ?Sized>(dom: &D, id: NodeId, u: Units)
     // CSS UI 4 #outline-style: the automatic indicator's width is chosen
     // by the UA and ignores the outline-width property.
     let width = if style == OutlineStyle::Auto {
-        super::snap_line_width(2.0, dom.device_pixel_ratio())
+        super::snap_line_width(2.0 * u.zoom, dom.device_pixel_ratio())
     } else {
         line_width(
             dom,
@@ -1380,8 +1394,8 @@ impl TextSource {
     /// The font-relative units its lengths resolve against.
     pub(crate) fn units(self, dom: &Dom) -> Units {
         match self.pseudo {
-            Some(which) => pseudo_units(dom, self.node, which),
-            None => Units::of(dom, self.node),
+            Some(which) => used_pseudo_units(dom, self.node, which),
+            None => Units::used(dom, self.node),
         }
     }
 
@@ -1838,7 +1852,7 @@ impl InlineStyle {
         parent: &InlineStyle,
         base: &Url,
     ) -> InlineStyle {
-        let u = Units::of(dom, id);
+        let u = Units::used(dom, id);
         let mut s = parent.clone();
         s.node = id;
         s.pseudo = None;
@@ -1907,7 +1921,7 @@ impl InlineStyle {
             .unwrap_or_else(|| s.font_family.clone());
         s.font_set = dom.document_font_set(id);
         s.language = dom.inherited_lang(id).map(str::to_string);
-        s.font_size = dom.font_px(id);
+        s.font_size = u.used_font_size();
         s.font_weight = dom
             .computed_value_resolved(id, "font-weight")
             .as_deref()
@@ -2065,23 +2079,46 @@ impl InlineStyle {
         // their originating element, then apply their own declarations.
         let declared = |p| dom.pseudo_declares(id, which, p);
         let value = |p| dom.pseudo_layout_value(id, which, p);
+        let parent_zoom = dom.effective_zoom(id) as f32;
+        let factor = if declared("zoom") {
+            value("zoom")
+                .and_then(|s| s.parse().ok())
+                .filter(|v: &f32| v.is_finite() && *v > 0.)
+                .unwrap_or(1.)
+        } else {
+            1.
+        };
+        let zoom = parent_zoom * factor;
+        if factor != 1. {
+            s.font_size *= factor;
+            s.letter *= factor;
+            s.word *= factor;
+            if let crate::text::CssLineHeight::Length(ref mut px) = s.line_height {
+                *px *= factor;
+            }
+            if let TabSize::Length(ref mut px) = s.tab {
+                *px *= factor;
+            }
+        }
         if declared("font-size") {
             s.font_size = value("font-size")
                 .as_deref()
                 .and_then(|v| {
                     crate::dom::font_size_px_at(
                         v,
-                        self.font_size,
+                        self.font_size / parent_zoom,
                         dom.root_font_px(),
                         dom.viewport_px(),
                     )
                 })
-                .unwrap_or(crate::dom::FONT_SIZE_INITIAL);
+                .unwrap_or(crate::dom::FONT_SIZE_INITIAL)
+                * zoom;
         }
         let u = Units {
-            fs: s.font_size,
+            zoom,
+            fs: s.font_size / zoom,
             root: dom.root_font_px(),
-            ch: s.font_size * 0.5,
+            ch: s.font_size / zoom * 0.5,
         };
         if declared("font-family") {
             s.font_family = value("font-family").unwrap_or_else(|| "sans-serif".into());

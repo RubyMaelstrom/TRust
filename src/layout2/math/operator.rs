@@ -90,7 +90,7 @@ pub(super) fn length(dom: &Dom, id: NodeId, attr: &str, vp: Vp, basis: Option<f3
     if value.parse::<f64>().is_ok_and(|v| v != 0.) {
         return None;
     }
-    Len::parse(value, Units::of(dom, id), vp)?.resolve(basis)
+    Len::parse(value, Units::used(dom, id), vp)?.resolve(basis)
 }
 
 fn bool_attr(dom: &Dom, node: NodeId, attr: &str, default: bool) -> bool {
@@ -135,7 +135,7 @@ impl Operator {
             b'M' => (0., 3.),
             _ => (5., 5.),
         };
-        let unit = Units::of(dom, id).fs / 18.;
+        let unit = Units::used(dom, id).used_font_size() / 18.;
         let space = |name, default| length(dom, id, name, vp, Some(default)).unwrap_or(default);
         let mut chars = text.chars();
         Self {

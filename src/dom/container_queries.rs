@@ -700,21 +700,37 @@ impl Dom {
     }
 
     pub(crate) fn update_container_sizes(&self, sizes: FxHashMap<NodeId, [f32; 2]>) -> bool {
-        if *self.container_sizes.borrow() == sizes {
+        let mut scales = FxHashMap::default();
+        for &node in sizes.keys() {
+            if self.style_view().nodes.is_document(node)
+                && let Some(frame) = self.frame_owner(node)
+            {
+                let zoom = self.effective_zoom(frame) as f32;
+                if zoom != 1. {
+                    scales.insert(node, zoom);
+                }
+            }
+        }
+        if *self.container_sizes.borrow() == sizes && *self.frame_scales.borrow() == scales {
             return false;
         }
+        let previous_scales = std::mem::replace(&mut *self.frame_scales.borrow_mut(), scales);
+
         let previous = std::mem::replace(&mut *self.container_sizes.borrow_mut(), sizes);
         let mut affected = FxHashSet::default();
         let mut media_changed = false;
         let broad = {
             let sizes = self.container_sizes.borrow();
+            let scales = self.frame_scales.borrow();
             // Parsed sheets are keyed by their viewport. Expire the
             // assembled index only on a relevant child resize and reuse
             // the other parsed sheets. Invalidate the resized document's
             // style readers through the ordinary flat-tree propagation.
             if let Some((epoch, index)) = self.style_cache.borrow_mut().as_mut() {
                 for &document in &index.media_documents {
-                    if previous.get(&document) != sizes.get(&document) {
+                    if previous.get(&document) != sizes.get(&document)
+                        || previous_scales.get(&document) != scales.get(&document)
+                    {
                         affected.insert(document);
                         media_changed = true;
                         *epoch = self.style_epoch.wrapping_sub(1);
@@ -888,6 +904,34 @@ mod tests {
         dependencies.remove_node(40);
         assert_eq!(dependencies.edges, 0);
         assert!(dependencies.subjects.is_empty());
+    }
+
+    #[test]
+    fn css_zoom_on_a_frame_updates_resolution_stylesheets_at_a_constant_css_width() {
+        let mut dom =
+            Dom::parse_document("<!doctype html><main id=m><iframe id=f></iframe></main>");
+        let root = dom.get_by_id("m").unwrap();
+        let frame = dom.get_by_id("f").unwrap();
+        dom.install_frame_document(
+            frame,
+            "<!doctype html><style>@media (width: 120px) and (resolution >= 2dppx){ p{display:flex} }</style><p>item</p>",
+            "https://example.test/",
+        ).unwrap();
+        let doc = dom.frame_document(frame).unwrap();
+        let p = dom
+            .composed_descendants(doc)
+            .into_iter()
+            .find(|&n| dom.tag_name(n) == Some("p"))
+            .unwrap();
+        for (zoom, matches) in [("2", true), ("1", false), ("200%", true), ("0.5", false)] {
+            dom.set_attr(root, "style", &format!("zoom:{zoom}"));
+            assert!(dom.style_depends_on_layout());
+            let sizes = || [(doc, [120., 80.])].into_iter().collect();
+            assert!(dom.update_container_sizes(sizes()));
+            assert_eq!(dom.computed_display(p).as_deref() == Some("flex"), matches);
+            assert_eq!(dom.media_matches_for(p, "(resolution >= 2dppx)"), matches);
+            assert!(!dom.update_container_sizes(sizes()));
+        }
     }
 
     #[test]

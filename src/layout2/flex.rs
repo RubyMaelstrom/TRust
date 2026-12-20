@@ -13,7 +13,7 @@
 use crate::dom::{Dom, NodeId, PseudoEl};
 use crate::layout2::Units;
 
-use super::style::{box_value, pseudo_units};
+use super::style::{box_value, used_pseudo_units};
 use super::value::{Len, Vp};
 
 /// Container-level flex style, resolved once per container.
@@ -330,9 +330,9 @@ pub(super) fn item_flex(
     // a width alone = 1 1 <basis>.
     let (mut grow, mut shrink, mut basis) = (0.0f32, 1.0f32, Len::Auto);
     let u = match pseudo {
-        Some((node, which)) => pseudo_units(dom, node, which),
+        Some((node, which)) => used_pseudo_units(dom, node, which),
         None if id == super::NO_NODE => return (grow, shrink, basis),
-        None => Units::of(dom, id),
+        None => Units::used(dom, id),
     };
     let cv = |prop: &str| box_value(dom, id, pseudo, prop);
     if let Some(sh) = cv("flex") {

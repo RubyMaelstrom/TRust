@@ -643,6 +643,7 @@ mod tests {
             crate::layout2::css_length_px(
                 value,
                 crate::layout2::Units {
+                    zoom: 1.,
                     fs: 20.,
                     ..crate::layout2::Units::default()
                 },

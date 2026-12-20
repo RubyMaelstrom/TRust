@@ -212,7 +212,7 @@ impl LayoutFragments {
     /// HTML #parsing-a-sizes-attribute uses the CSS Images 3 concrete
     /// object width after object-fit, before transforms and clipping.
     /// Build at most once per retained layout, even for large galleries.
-    pub(crate) fn image_object_width(&self, node: NodeId) -> Option<f32> {
+    pub(crate) fn image_object_width(&self, dom: &Dom, node: NodeId) -> Option<f32> {
         self.image_widths
             .get_or_init(|| {
                 let mut widths = rustc_hash::FxHashMap::default();
@@ -232,6 +232,7 @@ impl LayoutFragments {
             })
             .get(&node)
             .copied()
+            .map(|width| width / dom.effective_zoom(node) as f32)
     }
 
     /// The untransformed content sizes of principal box fragments. Atomic
@@ -667,6 +668,11 @@ fn collect_container_sizes(
     sizes: &mut rustc_hash::FxHashMap<NodeId, [f32; 2]>,
 ) {
     if let Some(mut size) = frag.content_size {
+        let kind = dom.size_container_kind(frag.node);
+        if frag.paint.child_viewport || kind != 0 {
+            let zoom = dom.effective_zoom(frag.node) as f32;
+            size = size.map(|length| length / zoom);
+        }
         if frag.paint.child_viewport
             && let Some(document) = dom.frame_document(frag.node)
         {
@@ -674,7 +680,6 @@ fn collect_container_sizes(
             // own query-container size and any inline-only containment.
             sizes.insert(document, size);
         }
-        let kind = dom.size_container_kind(frag.node);
         if kind != 0 {
             if kind == 1 {
                 size[1] = 0.0;
