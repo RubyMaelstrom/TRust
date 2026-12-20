@@ -169,6 +169,67 @@ impl Dom {
         changed
     }
 
+    /// HTML #dom-select-value. Reuse the result of the selectedness
+    /// setting algorithm whenever it is known. A direct state edit can
+    /// invalidate that result. Multiple selects always use tree order.
+    pub(crate) fn first_selected_option(&self, select: NodeId) -> Option<NodeId> {
+        if let Some(selected) = self.selects.single.get(&select) {
+            return *selected;
+        }
+        self.live_options(select)
+            .iter()
+            .copied()
+            .find(|&option| self.option_selectedness(option))
+    }
+
+    /// HTML #set-the-selected-index and #dom-select-value. The chosen
+    /// option is dirty even if it was already selected. Other options
+    /// retain their dirty flags. No script runs within these steps.
+    pub(crate) fn set_select_choice(&mut self, select: NodeId, picked: Option<NodeId>) {
+        let single = self.get_attribute_ns(select, None, "multiple").is_none();
+        if single && let Some(old) = self.selects.single.get(&select).copied() {
+            if let Some(old) = old
+                && Some(old) != picked
+            {
+                self.set_option_selectedness(old, Some(false), None);
+            }
+        } else {
+            for &option in &*self.live_options(select) {
+                if Some(option) != picked && self.option_selectedness(option) {
+                    self.set_option_selectedness(option, Some(false), None);
+                }
+            }
+        }
+        if let Some(option) = picked {
+            self.set_option_selectedness(option, Some(true), Some(true));
+        }
+        if single {
+            self.selects.single.insert(select, picked);
+        }
+    }
+
+    /// HTML #dom-option-selected and #concept-select-pick. Preserve
+    /// the previous exclusive choice across the option state write.
+    pub(crate) fn set_live_option(&mut self, option: NodeId, selected: bool) -> bool {
+        let before = self.option_selectedness(option);
+        if selected
+            && let Some(select) = self.option_nearest_select(option)
+            && self.get_attribute_ns(select, None, "multiple").is_none()
+        {
+            self.set_select_choice(select, Some(option));
+        } else {
+            self.set_option_selectedness(option, Some(selected), Some(true));
+        }
+        selected != before
+    }
+
+    pub(crate) fn reset_after_option_edit(&mut self, select: NodeId) -> bool {
+        // In a single select with a known choice neither a second
+        // selected option nor the empty-selection fallback is possible.
+        !matches!(self.selects.single.get(&select), Some(Some(_)))
+            && self.reset_selectedness(select)
+    }
+
     /// A newly selected option wins even when it precedes the old
     /// selection in tree order (#the-select-element, snapshot line 57906).
     pub(crate) fn select_exclusively(&mut self, select: NodeId, option: NodeId) {

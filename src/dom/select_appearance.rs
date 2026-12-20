@@ -105,9 +105,7 @@ impl Dom {
     /// copied for the fallback text. An explicit <selectedcontent> instead
     /// uses the real cloned descendants maintained by dom::select.
     pub(crate) fn select_button_text(&self, select: NodeId) -> String {
-        self.select_options(select)
-            .into_iter()
-            .find(|&option| self.option_selectedness(option))
+        self.first_selected_option(select)
             .map_or_else(String::new, |option| self.option_label_value(option).0)
     }
 

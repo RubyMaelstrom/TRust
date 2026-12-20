@@ -2,8 +2,8 @@
 //! #concept-getelementsbytagname, #concept-getelementsbytagnamens,
 //! #concept-getelementsbyclassname and #concept-collection-live.
 //! Every observation reflects the current tree: membership is reused only
-//! while the DOM epoch (bumped by every tree and attribute mutation) is
-//! unchanged. Node identities are never recycled (see `arena`), so a cached
+//! while the DOM epoch is unchanged or the only intervening mutations
+//! cannot affect this filter. Node identities are never recycled, so a cached
 //! root cannot designate a different node.
 
 use super::*;
@@ -95,6 +95,7 @@ struct Entry {
     key: Box<str>,
     epoch: u64,
     members: Rc<[NodeId]>,
+    options: bool,
 }
 
 #[derive(Default)]
@@ -104,6 +105,18 @@ pub(super) struct State {
 }
 
 impl State {
+    /// HTML #concept-select-option-list depends on tree order, element
+    /// names and namespaces. Neither a character-data edit nor an attribute
+    /// mutation (including selectedness) can affect membership. Only carry
+    /// forward *current* entries, never revive an older tree.
+    pub(super) fn keep_options(&mut self, old: u64, new: u64) {
+        for entry in &mut self.entries {
+            if entry.options && entry.epoch == old {
+                entry.epoch = new;
+            }
+        }
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
         self.entries.capacity() * std::mem::size_of::<Entry>()
             + self
@@ -115,6 +128,10 @@ impl State {
 }
 
 impl Dom {
+    pub(crate) fn live_options(&self, id: NodeId) -> Rc<[NodeId]> {
+        self.query_collection(&CollectionQuery::Options.key(id))
+    }
+
     /// The current members of the collection view named by `key` (see
     /// [`CollectionQuery::key`]), in tree order. An unparsable key or an
     /// invalid root has no members.
@@ -128,7 +145,8 @@ impl Dom {
                 return members;
             }
         }
-        let members: Rc<[NodeId]> = match CollectionQuery::parse(key) {
+        let parsed = CollectionQuery::parse(key);
+        let members: Rc<[NodeId]> = match parsed {
             Some((
                 root,
                 CollectionQuery::Tag {
@@ -173,6 +191,7 @@ impl Dom {
         }
         state.entries.push(Entry {
             key: key.into(),
+            options: matches!(parsed, Some((_, CollectionQuery::Options))),
             epoch: self.epoch,
             members: members.clone(),
         });
@@ -228,6 +247,34 @@ mod tests {
         }
         assert_eq!(CollectionQuery::parse("x:t:a"), None);
         assert_eq!(CollectionQuery::parse("1:n9:short"), None);
+    }
+
+    #[test]
+    fn live_options_reuse_members_after_edit_but_never_after_a_move() {
+        let mut dom = Dom::parse_document(
+            "<select id=s><option>one<option>two</select><select id=t></select>",
+        );
+        let s = dom.get_by_id("s").unwrap();
+        let t = dom.get_by_id("t").unwrap();
+        let original = dom.live_options(s);
+        assert_eq!(original.len(), 2);
+        let [a, b] = [original[0], original[1]];
+        dom.set_attr(b, "value", "changed");
+        dom.set_live_option(b, true);
+        assert_eq!(dom.first_selected_option(s), Some(b));
+        assert!(Rc::ptr_eq(&dom.live_options(s), &original));
+        dom.append(t, b);
+        // Do not accidentally revive entries from before a tree change.
+        dom.set_attr(a, "title", "changed");
+        assert_eq!(dom.live_options(s).as_ref(), &[a]);
+        assert_eq!(dom.live_options(t).as_ref(), &[b]);
+        assert_eq!(dom.first_selected_option(s), Some(a));
+        assert_eq!(dom.first_selected_option(t), Some(b));
+        dom.append(s, b);
+        assert_eq!(dom.first_selected_option(s), Some(b));
+        dom.append(s, a);
+        assert_eq!(dom.live_options(s).as_ref(), &[b, a]);
+        assert_eq!(dom.first_selected_option(s), Some(b));
     }
 
     #[test]

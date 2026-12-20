@@ -38857,7 +38857,7 @@ fn host_input<'s>(
             return Ok(Value::Null);
         };
         let current = host_arg_node(&dom, args, 2);
-        let options = dom.select_options(id);
+        let options = dom.live_options(id);
         let index = current.and_then(|node| options.iter().position(|&id| id == node));
         let eligible = |&&option: &&usize| dom.element_can_focus(option);
         let target = match (op.as_str(), index) {
@@ -39174,7 +39174,9 @@ fn host_input<'s>(
             let fragment = dom.clone_selected_children(id);
             return Ok(Value::Num(fragment as f64));
         }
-        ("select-algorithm", Some("select")) => return Ok(Value::Bool(dom.reset_selectedness(id))),
+        ("select-algorithm", Some("select")) => {
+            return Ok(Value::Bool(dom.reset_after_option_edit(id)));
+        }
         ("select-reset", Some("select")) => {
             for option in dom.select_options(id) {
                 let selected = dom.get_attribute_ns(option, None, "selected").is_some();
@@ -39188,51 +39190,37 @@ fn host_input<'s>(
             return Ok(ctx.string_from_engine_text(v));
         }
         ("select-index-get" | "select-value-get", Some("select")) => {
-            let selected = dom
-                .select_options(id)
-                .into_iter()
-                .enumerate()
-                .find(|(_, option)| dom.option_selectedness(*option));
+            let selected = dom.first_selected_option(id);
             if op == "select-index-get" {
-                return Ok(Value::Num(selected.map_or(-1., |(index, _)| index as f64)));
+                let index = selected
+                    .and_then(|selected| dom.live_options(id).iter().position(|&n| n == selected));
+                return Ok(Value::Num(index.map_or(-1., |n| n as f64)));
             }
-            let v = selected
-                .map(|(_, option)| dom.option_text(option, "value"))
-                .unwrap_or_default();
-            return Ok(ctx.string_from_engine_text(v));
+            let value =
+                selected.map_or_else(String::new, |selected| dom.option_text(selected, "value"));
+            return Ok(ctx.string_from_engine_text(value));
         }
         ("select-index" | "select-value", Some("select")) => {
-            let choose = arg.as_num_opt().unwrap_or(-1.);
-            let value = (op == "select-value").then(|| host_arg_string(ctx, args, 2));
-            let mut picked = None;
-            for (index, option) in dom.select_options(id).into_iter().enumerate() {
-                if picked.is_none()
-                    && (index as f64 == choose
-                        || value.as_ref().is_some_and(|value| {
-                            dom.get_attribute_ns(option, None, "value").map_or_else(
-                                || dom.option_text(option, "value") == *value,
-                                |v| v == value,
-                            )
-                        }))
-                {
-                    picked = Some(option);
-                }
-                if dom.option_selectedness(option) {
-                    dom.set_option_selectedness(option, Some(false), None);
-                }
-            }
-            if let Some(option) = picked {
-                dom.set_option_selectedness(option, Some(true), Some(true));
-            }
+            let options = dom.live_options(id);
+            let picked = if op == "select-value" {
+                let value = host_arg_string(ctx, args, 2);
+                options.iter().copied().find(|&option| {
+                    dom.get_attribute_ns(option, None, "value")
+                        .map_or_else(|| dom.option_text(option, "value") == value, |v| v == value)
+                })
+            } else {
+                arg.as_num_opt()
+                    .filter(|&n| n >= 0. && n.fract() == 0.)
+                    .and_then(|n| options.get(n as usize))
+                    .copied()
+            };
+            dom.set_select_choice(id, picked);
             return Ok(Value::Undefined);
         }
         ("select-option", Some("option")) => {
-            let selected = matches!(arg.kind(), ValueKind::Bool(true));
-            let changed = dom.set_option_selectedness(id, Some(selected), Some(true));
-            if selected && let Some(select) = dom.option_nearest_select(id) {
-                dom.select_exclusively(select, id);
-            }
-            return Ok(Value::Bool(changed));
+            return Ok(Value::Bool(
+                dom.set_live_option(id, matches!(arg.kind(), ValueKind::Bool(true))),
+            ));
         }
         ("nearest-select", Some("option")) => {
             return Ok(dom
@@ -90620,6 +90608,30 @@ mod tests {
         "#
             ),
             "false true true a false b"
+        );
+    }
+
+    #[test]
+    fn live_options_choices_match_selection_after_duplicate_values_edits_and_reset() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            document.body.innerHTML='<form><select><option value=x>A<option value=x selected>B<option disabled>C</select></form>';
+            const s=document.querySelector('select'), opts=s.options, a=opts[0], b=opts[1], c=opts[2], out=[];
+            function record() {out.push([s.selectedIndex, s.value, ...Array.from(s.selectedOptions,o=>o.text)].join(':'))}
+            record();s.value='x';record();a.defaultSelected=false;record();
+            s.selectedIndex=-1;record();s.selectedIndex=2;record();
+            s.multiple=true;b.selected=true;record();s.value='x';record();
+            s.options[1].selected=true;s.prepend(b);record();s.multiple=false;record();
+            s.selectedIndex=-1;s.value='missing';record();
+            s.form.reset();record();b.remove();record();s.prepend(c);record();
+            a.selected=false;record();c.disabled=false;a.selected=false;record();
+            out.join(' ');
+        "#
+            ),
+            "1:x:B 0:x:A 0:x:A -1: 2:C:C 1:x:B:C 0:x:A 0:x:B:A 0:x:B -1: 0:x:B 0:x:A 1:x:A 1:x:A 0:C:C"
         );
     }
 

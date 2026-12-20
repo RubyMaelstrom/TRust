@@ -3603,7 +3603,9 @@ impl Dom {
     /// valid. The caller notes what it changed in the paint journal.
     fn mark_dom_revision_keeping_slots_attributed(&mut self, preserve_inline_styles: bool) {
         let slots = self.slot_directory.take();
+        let old = self.epoch;
         self.mark_dom_revision_core(preserve_inline_styles);
+        self.query_lists.get_mut().keep_options(old, self.epoch);
         if let Some(slots) = slots {
             let _ = self.slot_directory.set(slots);
         }
