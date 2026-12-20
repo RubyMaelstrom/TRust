@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Custom select controls</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; font: 16px/1.4 sans-serif; color: #173641; background: #f2f6f4 }
+main { position: relative; margin: 24px; height: 410px; max-width: 640px }
+h1 { margin: 0; font-size: 24px }
+p { margin: 5px 0 0 }
+label { display: block; font-weight: bold; margin-bottom: 6px }
+section { position: absolute; top: 80px; width: 250px }
+#choice { left: 0; height: 84px; overflow: hidden }
+#topics { left: 288px }
+select, ::picker(select) { appearance: base-select }
+select { width: 250px; border: 1px solid #8ca49e; border-radius: 6px; background: white; color: inherit }
+select:focus-visible, option:focus-visible { outline: 2px solid #176754; outline-offset: -2px }
+#color { height: 44px; padding: 10px 12px; align-items: center }
+#color:open { border-color: #176754 }
+#color::picker-icon { color: #176754 }
+#color::picker(select) { border: 1px solid #6e8e84; border-radius: 6px; background: white }
+option { height: 40px; padding: 8px 12px; align-items: center }
+option:checked { background: #e4f3ee; color: #165348 }
+option:disabled { color: #768783 }
+option:hover:enabled { background: #c9eae0 }
+option::checkmark { color: #176754 }
+i { display: inline-block; width: 12px; height: 12px; border-radius: 50% }
+#interest { height: 162px }
+output { position: absolute; top: 320px; width: 538px; background: #e1ede8; border-left: 4px solid #267965; padding: 12px }
+@media (max-width: 579px) {
+  #topics { top: 194px; left: 0 }
+  output { top: 417px; width: 250px }
+}
+</style>
+<main>
+<h1>Reading preferences</h1>
+<p>Pick a color and any topics. Gray options are disabled.</p>
+<form>
+<section id="choice">
+<label for="color">Highlight color</label>
+<select id="color" name="color">
+  <button><selectedcontent></selectedcontent></button>
+  <option value="green"><i style="background:#176754"></i> Pine</option>
+  <option value="blue"><i style="background:#315ca6"></i> Ocean</option>
+  <option value="red" disabled><i style="background:#c86a57"></i> Brick</option>
+  <option value="gold"><i style="background:#c98712"></i> Honey</option>
+</select>
+</section>
+<section id="topics">
+<label for="interest">Topics</label>
+<select id="interest" name="topic" multiple size="4">
+  <option selected>Science</option>
+  <option>Travel</option>
+  <option disabled>Music</option>
+  <option>History</option>
+</select>
+</section>
+</form>
+<output aria-live="polite"></output>
+</main>
+<script>
+const form = document.querySelector("form"), output = document.querySelector("output");
+let inputs = 0, changes = 0;
+function report() {
+  const data = new FormData(form);
+  output.textContent = data.get("color") + " · " + (data.getAll("topic").join(", ") || "No topics")
+    + " · input " + inputs + " · change " + changes;
+}
+form.addEventListener("input", () => { inputs++; report(); });
+form.addEventListener("change", () => { changes++; report(); });
+report();
+</script>
+</html>
