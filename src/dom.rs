@@ -2894,12 +2894,15 @@ impl Dom {
     }
 
     /// Whether any node can be inert (`StyleView::is_inert`) through an
-    /// `inert` attribute, a closing display transition, a blocking modal
+    /// `inert` attribute, a display effect, a blocking modal
     /// dialog or presentation markers. Paint and hit testing ask
     /// for every box, and the answer otherwise walks all flat-tree
     /// ancestors; the attribute scan runs once per DOM revision.
     fn may_be_inert(&self) -> bool {
-        if !self.modal_dialogs.is_empty() || !self.transitions.exiting_display.is_empty() {
+        if !self.modal_dialogs.is_empty()
+            || !self.transitions.exiting_display.is_empty()
+            || !self.animations.exiting_display.is_empty()
+        {
             return true;
         }
         let (epoch, found) = self.inert_attributes.get();
@@ -7809,6 +7812,12 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     }
 
     fn computed_display_uncached(&self, id: NodeId) -> Option<String> {
+        self.display_with_effects(id, true)
+    }
+
+    /// CSS Animations 2 #owning-element-section checks both values.
+    /// Bypass retained display when suppressing the presentation origins.
+    fn display_with_effects(&self, id: NodeId, effects: bool) -> Option<String> {
         let hidden = match self.tag_name(id) {
             Some("noscript") => self.style_view().scripting_enabled_for(id),
             Some("input") => self
@@ -7833,9 +7842,10 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         }
         // CSS Cascade 5 #cascade-sort. The fast display path bypasses
         // computed_value but the same presentation origins apply.
-        if let Some(display) = self
-            .transition_value(id, "display")
-            .or_else(|| self.animation_value(id, "display"))
+        if effects
+            && let Some(display) = self
+                .transition_value(id, "display")
+                .or_else(|| self.animation_value(id, "display"))
         {
             return Some(display);
         }
@@ -14968,7 +14978,9 @@ impl Dom {
         {
             out.push_str(&format!(" data-trust-top-layer=\"{order}\""));
         }
-        if self.transitions.exiting_display.contains(&id) {
+        if self.transitions.exiting_display.contains(&id)
+            || self.animations.exiting_display.contains(&id)
+        {
             out.push_str(r#" data-trust-inert-exit="""#);
         }
         if self.popover_open.contains(&id) {
@@ -18899,6 +18911,7 @@ impl<'a> StyleView<'a> {
             } else if self.nodes.is_element(node) && !escaped {
                 if self.attr(node, "inert").is_some()
                     || self.state.exiting_display.contains(&node)
+                    || self.state.animated_display.contains(&node)
                     || self.presentation_marker(node, "data-trust-inert-exit")
                 {
                     return true;
@@ -23703,6 +23716,9 @@ fn cssom_initial_value(name: &str) -> Option<&'static str> {
         "writing-mode" => Some("horizontal-tb"),
         "text-orientation" => Some("mixed"),
         "text-combine-upright" => Some("none"),
+        // CSS Display 4 #the-display-properties and CSS Pseudo 4
+        // #generated-content. The UA can set a different value on elements.
+        "display" => Some("inline"),
         // CSS Display 4 #visibility: inherited, initial visible.
         "visibility" | "content-visibility" => Some("visible"),
         // CSS Overflow 3 #overflow-control and CSSOM #resolved-values:

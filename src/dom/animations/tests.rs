@@ -416,6 +416,84 @@ fn background_position_keyframes_interpolate_logical_edge_offsets() {
 }
 
 #[test]
+fn display_keyframes_preserve_a_visible_underlying_owner_even_at_none() {
+    let mut dom = setup(
+        "@keyframes pop { from {display:var(--start)} to {display:inline} }
+         @keyframes hidden { from {display:none} to {display:none} }
+         #a {--start:none; animation:pop 2s linear infinite}
+         #b {animation:hidden 2s infinite}
+         #a::after {content:'marker'}
+         #a.active::after {animation:pop 1s backwards}",
+        "<div id=a></div><div id=b></div>",
+    );
+    let a = dom.get_by_id("a").unwrap();
+    let b = dom.get_by_id("b").unwrap();
+    dom.update_css_animations(0.);
+    assert_eq!(
+        dom.cssom_pseudo_resolved_value(a, PseudoEl::After, "display")
+            .as_deref(),
+        Some("inline")
+    );
+    assert_eq!(dom.effective_display(a).as_deref(), Some("none"));
+    assert_eq!(dom.effective_display(b).as_deref(), Some("none"));
+    assert_eq!(dom.take_css_animation_events().len(), 2);
+    // A new style pass at the hidden sample must not cancel/restart.
+    dom.set_attr(a, "style", "border:1px solid");
+    dom.set_attr(b, "style", "color:blue");
+    dom.update_css_animations(0.5);
+    assert_eq!(dom.effective_display(a).as_deref(), Some("inline"));
+    assert_eq!(dom.effective_display(b).as_deref(), Some("none"));
+    assert!(dom.take_css_animation_events().is_empty());
+    dom.update_css_animations(2.5);
+    assert_eq!(
+        dom.take_css_animation_events()
+            .iter()
+            .filter(|e| e.2 == "animationiteration")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn display_keyframes_close_a_subtree_after_the_last_visible_sample() {
+    let mut dom = setup(
+        "@keyframes keep { from {display:grid; margin-top:10px} to {display:grid; margin-top:30px} }
+         @keyframes spin { to {rotate:180deg} }
+         #a.closing {display:none; animation:keep 2s linear}
+         #b {animation:spin 10s linear}
+         #c {display:none !important;animation:keep 1s infinite}",
+        "<div id=a><button id=b>Close</button></div><div id=c></div>"
+    );
+    let a = dom.get_by_id("a").unwrap();
+    let b = dom.get_by_id("b").unwrap();
+    let c = dom.get_by_id("c").unwrap();
+    dom.update_css_animations(0.);
+    assert!(!dom.is_inert(b));
+    assert!(!dom.animations.elements.contains_key(&(c, None)));
+    dom.set_attr(a, "class", "closing");
+    dom.update_css_animations(1.);
+    dom.update_css_animations(2.);
+    assert_eq!(dom.effective_display(a).as_deref(), Some("grid"));
+    assert_eq!(value(&dom, "a", "margin-top").as_deref(), Some("20px"));
+    assert!(dom.is_inert(b));
+    assert!(dom.animations.elements.contains_key(&(b, None)));
+    dom.take_css_animation_events();
+    dom.update_css_animations(3.);
+    assert_eq!(dom.effective_display(a).as_deref(), Some("none"));
+    let events = dom.take_css_animation_events();
+    assert!(
+        events.iter().any(|e| e.0 == a && e.2 == "animationend"),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e.0 == b && e.2 == "animationcancel"),
+        "{events:?}"
+    );
+    assert!(dom.animations.elements.is_empty());
+    assert!(!dom.css_animations_keep_alive());
+}
+
+#[test]
 fn display_none_cancels_and_events_follow_phases() {
     let mut dom = setup(
         "#a{animation:w 1s linear 0.5s 2}.gone{display:none}

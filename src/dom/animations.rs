@@ -70,7 +70,7 @@ pub(super) fn keyframe_property(property: &str) -> bool {
 
 /// Properties whose animation the style origin applies on an element, or
 /// (`pseudo`) a pseudo-element, whose compositor properties it samples too.
-/// Web Animations #animating-properties: `display`, `direction`,
+/// Web Animations #animating-properties: `direction`,
 /// `unicode-bidi` and the animation/transition properties are not
 /// animatable.
 fn sampled_property(property: &str, sample_compositor: bool) -> bool {
@@ -78,8 +78,7 @@ fn sampled_property(property: &str, sample_compositor: bool) -> bool {
         && (sample_compositor || !COMPOSITOR.contains(&property))
         && !matches!(
             property,
-            "display"
-                | "direction"
+            "direction"
                 | "unicode-bidi"
                 | "will-change"
                 | "touch-action"
@@ -757,6 +756,9 @@ pub(super) struct State {
     excluded_variables: Cell<Option<StyleTarget>>,
     /// Animation-origin values by target, then `PROPS` index.
     values: FxHashMap<StyleTarget, Vec<(u16, String)>>,
+    /// CSS Display 4 #display-animation. Only a visible effect over a
+    /// hidden underlying display needs special inertness and cleanup.
+    pub(super) exiting_display: FxHashSet<NodeId>,
     /// Animated elements compute their own (unshared) style rows.
     private: FxHashSet<NodeId>,
     invalid: RefCell<FxHashSet<NodeId>>,
@@ -919,6 +921,7 @@ impl State {
             self.values.remove(&target);
         }
         self.private.remove(&node);
+        self.exiting_display.remove(&node);
     }
 
     /// CSS Animations 1 #animations: an element that left this arena for
@@ -971,6 +974,7 @@ impl State {
         self.variables.retain(|&(id, _), _| live(id));
         self.values.retain(|&(id, _), _| live(id));
         self.private.retain(|&id| live(id));
+        self.exiting_display.retain(|&id| live(id));
         self.events.retain(|event| live(event.event.0));
     }
 
@@ -1019,7 +1023,9 @@ impl State {
                 .map(|effect| effect.bytes() + track_bytes(&effect.tracks))
                 .sum::<usize>()
             + self.elements.capacity() * std::mem::size_of::<(StyleTarget, Element)>()
-            + (self.composited.borrow().capacity() + self.compositor_geometry_dirty.capacity())
+            + (self.composited.borrow().capacity()
+                + self.compositor_geometry_dirty.capacity()
+                + self.exiting_display.capacity())
                 * std::mem::size_of::<NodeId>()
             + self
                 .elements
@@ -1820,7 +1826,6 @@ impl Dom {
             .collect()
     }
 
-    /// Sample every CSS animation at `seconds` on the document timeline.
     /// CSS Transitions 1 #starting. When a seek or cancellation and
     /// a restyle share a sample, an endpoint must see the previous
     /// declarative stack at its current time, without a retired script
@@ -1835,6 +1840,7 @@ impl Dom {
         }
     }
 
+    /// Sample every CSS animation on the document timeline.
     pub(crate) fn update_css_animations(&mut self, seconds: f64) {
         self.flush_css_removals();
         if !self.animations.defer_compositor_layout {
@@ -1905,7 +1911,8 @@ impl Dom {
             }
         }
         self.advance_animations(&mut elements, &mut events, now);
-        let values = self.sample_animations(&elements, now);
+        let mut values = self.sample_animations(&elements, now);
+        self.update_animation_display(&mut elements, &mut events, &mut values, now);
         self.animations.elements = elements;
         self.animations.events = events;
         self.animations.now = now;
@@ -1964,16 +1971,115 @@ impl Dom {
                         .into_iter()
                         .filter(|spec| index.keyframes.contains_key(&spec.name))
                         .collect::<Vec<_>>();
-                    // CSS Animations 1 #animations: `display: none` on the
-                    // element or an ancestor terminates its animations.
+                    // CSS Animations 2 #owning-element-section. An
+                    // effect hiding an otherwise rendered box must not
+                    // cancel itself. Conversely a display keyframe can
+                    // keep an exit visible over display:none. Check its
+                    // actual sample once all tracks have been built.
                     if !specs.is_empty()
-                        && !transitions::participates(ComputeView(&*self), id, &mut participation)
+                        && !transitions::participates_with(
+                            ComputeView(&*self),
+                            id,
+                            &mut participation,
+                            |node| {
+                                if self.animations.value(node, "display").is_some()
+                                    && !self.underlying_display_none(node)
+                                {
+                                    return true;
+                                }
+                                let supplies_display = |spec: &Spec| {
+                                    index
+                                        .keyframes
+                                        .get(&spec.name)
+                                        .is_some_and(|r| r.properties.contains_key("display"))
+                                        && spec.timing.progress(0.).is_some()
+                                };
+                                let candidate = if node == id && target.1.is_none() {
+                                    specs.iter().any(supplies_display)
+                                } else {
+                                    self.animation_specs((node, None))
+                                        .iter()
+                                        .any(supplies_display)
+                                };
+                                candidate
+                                    && !self.important_properties((node, None)).contains("display")
+                            },
+                        )
                     {
                         specs.clear();
                     }
                 }
                 self.rescan_target(elements, events, target, specs, &mut tree_order, now);
             }
+        }
+    }
+
+    fn underlying_display_none(&self, id: NodeId) -> bool {
+        ComputeView(self).display_with_effects(id, false).as_deref() == Some("none")
+    }
+
+    /// CSS Display 4 #display-animation. The common visible case needs
+    /// no ancestor invalidations. At an exit boundary retire the subtree
+    /// after all its animations have advanced to the same sample, so
+    /// completed effects keep their end events.
+    fn update_animation_display(
+        &mut self,
+        elements: &mut FxHashMap<StyleTarget, Element>,
+        events: &mut Vec<PendingEvent>,
+        values: &mut FxHashMap<StyleTarget, Vec<(u16, String)>>,
+        now: f64,
+    ) {
+        let display = prop_index("display").expect("tracked property") as u16;
+        let mut previous = std::mem::take(&mut self.animations.exiting_display);
+        let mut roots = Vec::new();
+        for (&(id, pseudo), props) in values.iter() {
+            if pseudo.is_some() {
+                continue;
+            }
+            let Some((_, value)) = props.iter().find(|(p, _)| *p == display) else {
+                continue;
+            };
+            previous.remove(&id);
+            if self.underlying_display_none(id) {
+                if value != "none" {
+                    self.animations.exiting_display.insert(id);
+                } else if elements.contains_key(&(id, None)) {
+                    roots.push(id);
+                }
+            }
+        }
+        roots.extend(
+            previous
+                .into_iter()
+                .filter(|&id| self.is_valid(id) && self.underlying_display_none(id)),
+        );
+        roots.retain(|&id| {
+            self.transitions
+                .value(id, "display")
+                .is_none_or(|v| v == "none")
+        });
+        if roots.is_empty() {
+            return;
+        }
+        let mut hidden = FxHashSet::default();
+        while let Some(id) = roots.pop() {
+            if hidden.insert(id) {
+                self.push_composed_children(id, &mut roots);
+                self.transitions.invalidate(id);
+            }
+        }
+        let retired = elements
+            .keys()
+            .copied()
+            .filter(|(id, _)| hidden.contains(id))
+            .collect::<Vec<_>>();
+        if !retired.is_empty() {
+            for target in retired {
+                self.rescan_target(elements, events, target, Vec::new(), &mut None, now);
+            }
+            // Script-created effects survive a CSS animation leaving
+            // its owner. Recompose without the canceled declarations.
+            *values = self.sample_animations(elements, now);
         }
     }
 

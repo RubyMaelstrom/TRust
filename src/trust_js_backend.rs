@@ -47495,6 +47495,49 @@ mod tests {
     }
 
     #[test]
+    fn web_animation_display_keyframes_finish_and_leave_pseudo_fill_in_effect() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const sheet=document.head.appendChild(document.createElement("style"));
+            sheet.textContent="@keyframes hide { from {display:block;opacity:1} to {display:block;opacity:0} }"+
+                "@keyframes icon { from {display:block;margin-left:100px} to {display:none;margin-left:200px} }"+
+                ".closing{display:none;animation:hide 10s linear}"+
+                "p::after{content:'*'}p.go::after{animation:icon 10s linear forwards}";
+            const el=document.body.appendChild(document.createElement("div"));
+            const button=el.appendChild(document.createElement("button"));
+            const p=document.body.appendChild(document.createElement("p"));
+            const cs=getComputedStyle(el),icon=getComputedStyle(p,"::after");
+            const out=[cs.display,icon.display];
+            const events=[];
+            el.addEventListener("animationend",e=>events.push(e.type));
+            el.addEventListener("animationcancel",e=>events.push(e.type));
+            el.className="closing";
+            const a=el.getAnimations()[0];
+            a.onfinish=e=>events.push(e.type);
+            a.oncancel=e=>events.push(e.type);
+            __trust.runRenderingFrame(10);
+            a.currentTime=5000;
+            button.focus();
+            out.push(a.animationName,cs.display,cs.opacity,document.activeElement!==button);
+            a.currentTime=10000;
+            out.push(cs.display);
+            __trust.runRenderingFrame(30);
+            __trust.runRenderingFrame(50);
+            p.className="go";
+            const effect=p.getAnimations({subtree:true})[0];
+            effect.finish();
+            return out.concat(a.playState,events.sort(),icon.display,icon.marginLeft,
+                    p.getAnimations({subtree:true}).length).join();
+        })()"#
+            ),
+            "block,inline,hide,block,0.5,true,none,finished,animationend,finish,none,200px,1"
+        );
+    }
+
+    #[test]
     fn web_animation_display_exit_only_cancels_unfinished_transitions() {
         let mut engine = platform_engine_with_body();
         assert_eq!(

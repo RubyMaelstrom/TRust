@@ -1077,6 +1077,7 @@ impl State {
             let mut visited = FxHashSet::default();
             while let Some(id) = roots.pop() {
                 if dom.is_valid(id) && visited.insert(id) {
+                    dom.animations.invalidate(id);
                     dom.push_composed_children(id, &mut roots);
                 }
             }
@@ -1543,7 +1544,7 @@ pub(super) fn participates<B: StyleBackend + ?Sized>(
     participates_with(dom, node, memo, |_| false)
 }
 
-fn participates_with<B: StyleBackend + ?Sized>(
+pub(super) fn participates_with<B: StyleBackend + ?Sized>(
     dom: ComputeView<'_, B>,
     node: NodeId,
     memo: &mut FxHashMap<NodeId, bool>,

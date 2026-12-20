@@ -990,6 +990,10 @@ function installWebAnimations(g, api) {
                 css.source=record.source;
                 css.defaultEasing=record.defaultEasing;
                 e.frames=declaredFrames(record.source ? parse(record.source) : record.frames);
+                css.displays=false;
+                if (css.kind!==0) for (let i=0;i<e.frames.length;++i) {
+                    if (e.frames[i].properties.display!==undefined) { css.displays=true; break; }
+                }
             }
         }
         if (initial) {
@@ -1074,7 +1078,7 @@ function installWebAnimations(g, api) {
                 // CSS Transitions 1 #starting: complete transitions that
                 // reached their end before canceling running transitions
                 // on an element that has stopped generating boxes.
-                if (a.css.kind===0 && playState(a)==="finished") styleFrame(a);
+                if ((a.css.kind===0 || a.css.displays) && playState(a)==="finished") styleFrame(a);
                 else cancel(a);
                 a.css.owner=null;
                 a.css=null;
@@ -1128,7 +1132,7 @@ function installWebAnimations(g, api) {
         if (css.progress !== progress || css.substitute!==custom) {
             host((custom ? "substitute:" : "drive:")+css.pseudo,nodeIds.get(css.owner),css.uid,
                  css.kind===0 ? css.name : "",progress);
-            if (css.kind===0 && (css.name==="display" || css.name==="overlay") &&
+            if ((css.displays || css.kind===0 && (css.name==="display" || css.name==="overlay")) &&
                 css.progress!==undefined && (progress===null || progress>=1 || css.progress===null || css.progress>=1))
                 boxBoundary=true;
             css.progress=progress;
