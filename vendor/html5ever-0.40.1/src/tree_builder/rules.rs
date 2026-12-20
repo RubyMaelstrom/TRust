@@ -293,7 +293,16 @@ where
                                 }
                             }
                         } else {
-                            self.insert_element_for(tag);
+                            let template = self.insert_element_for(tag);
+                            // #parsing-main-inhead. A successful foreign
+                            // patch replaces just this template's mode.
+                            if self.template_content_namespace.is_some_and(|namespace| {
+                                namespace(&self.sink, &template) != ns!(html)
+                            }) && self.sink.same_node(&self.current_node(), &template) {
+                                let mut modes = self.template_modes.borrow_mut();
+                                *modes.last_mut().unwrap() = InsertionMode::InBody;
+                                self.mode.set(InsertionMode::InBody);
+                            }
                         }
 
                         ProcessResult::Done
@@ -1682,12 +1691,23 @@ where
                     }
 
                     let html;
+                    let template;
                     let eq;
                     {
                         let open_elems = self.open_elems.borrow();
                         let node_name = self.sink.elem_name(&open_elems[stack_idx]);
                         html = *node_name.ns() == ns!(html);
+                        template = html && *node_name.local_name() == local_name!("template");
                         eq = node_name.local_name().eq_ignore_ascii_case(&tag.name);
+                    }
+                    // An end tag cannot escape the template. Closing
+                    // the template itself must still remove its markers.
+                    if template {
+                        return if eq {
+                            self.step(InsertionMode::InHead, Token::Tag(tag))
+                        } else {
+                            ProcessResult::Done
+                        };
                     }
                     if !first && html {
                         let mode = self.mode.get();

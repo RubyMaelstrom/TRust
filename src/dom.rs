@@ -4922,6 +4922,7 @@ impl Dom {
         opts.tree_builder.sink_checks_form_attribute = true;
         let mut parser = html5ever::parse_document(sink, opts);
         parser.tokenizer.sink.before_template_close = Some(Sink::finish_patch);
+        parser.tokenizer.sink.template_content_namespace = Some(Sink::template_content_namespace);
         if parser.tokenizer.sink.sink.filter.is_some() {
             parser.tokenizer.sink.after_formatting_reconstruction =
                 Some(Sink::retarget_replacements);
@@ -15776,6 +15777,7 @@ impl Dom {
                 Some(Sink::retarget_replacements);
         }
         parser.tokenizer.sink.before_template_close = Some(Sink::finish_patch);
+        parser.tokenizer.sink.template_content_namespace = Some(Sink::template_content_namespace);
         let frag: Dom = parser.one(StrTendril::from(html)).into_inner();
         // The fragment's children land under <html> under the document.
         let html_el = frag

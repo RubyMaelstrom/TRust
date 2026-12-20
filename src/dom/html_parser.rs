@@ -329,6 +329,7 @@ impl DocumentParser {
         };
         let mut tree = TreeBuilder::new(sink, options.tree_builder);
         tree.before_template_close = Some(Sink::finish_patch);
+        tree.template_content_namespace = Some(Sink::template_content_namespace);
         Self(Builder::Html(Box::new(Tokenizer::new(
             BoundaryTree(tree),
             options.tokenizer,
@@ -392,6 +393,7 @@ impl DocumentParser {
         };
         let mut tree = TreeBuilder::new_for_fragment(sink, context, form, options.tree_builder);
         tree.before_template_close = Some(Sink::finish_patch);
+        tree.template_content_namespace = Some(Sink::template_content_namespace);
         if tree.sink.filter.is_some() {
             tree.after_formatting_reconstruction = Some(Sink::retarget_replacements);
         }

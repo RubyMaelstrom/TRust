@@ -51472,6 +51472,36 @@ mod tests {
     }
 
     #[test]
+    fn streamed_html_patches_preserve_the_parser_namespace_across_writes_and_adoption() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            const root=document.body.appendChild(document.createElement('div'));
+            root.innerHTML='<svg><g><?marker name="x"></g></svg>';
+            const target=root.querySelector("g"), log=[];
+            const writer=root.streamAppendHTMLUnsafe().getWriter();
+            writer.write('<template for="x"><lineargr').then(()=>{
+                const other=document.implementation.createHTMLDocument();
+                other.body.appendChild(target);
+                return writer.write('adient id="a"/><circle/></template><b>tail</b>');
+            }).then(()=>writer.close()).then(()=>{
+                log.push(target.firstChild.localName,target.lastChild.localName,
+                  target.firstChild.namespaceURI,target.childNodes.length,
+                  target.lastChild.ownerDocument===target.ownerDocument,root.lastChild.nodeName);
+            });
+        "#,
+            "patch moved SVG target",
+        )
+        .unwrap();
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(&mut engine, "log.join('|')"),
+            "linearGradient|circle|http://www.w3.org/2000/svg|2|true|B"
+        );
+    }
+
+    #[test]
     fn streamed_html_patch_gates_markup_in_removal_steps_and_restores_the_document() {
         let mut engine = platform_engine_with_body();
         eval(&mut engine,r#"

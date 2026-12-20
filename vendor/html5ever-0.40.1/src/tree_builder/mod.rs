@@ -158,6 +158,10 @@ pub struct TreeBuilder<Handle, Sink> {
     /// end tag, not on an implicit pop such as abort or EOF.
     pub before_template_close: Option<fn(&Sink, &Handle)>,
 
+    /// HTML #parser-namespace. A template can redirect its contents into
+    /// a foreign subtree. Its own namespace and stack identity stay HTML.
+    pub template_content_namespace: Option<fn(&Sink, &Handle) -> Namespace>,
+
     /// Insertion mode.
     mode: Cell<InsertionMode>,
 
@@ -227,6 +231,7 @@ where
             element_creation_hook: Cell::new(None),
             after_formatting_reconstruction: None,
             before_template_close: None,
+            template_content_namespace: None,
             mode: Cell::new(InsertionMode::Initial),
             orig_mode: Cell::new(None),
             template_modes: Default::default(),
@@ -270,6 +275,7 @@ where
             element_creation_hook: Cell::new(None),
             after_formatting_reconstruction: None,
             before_template_close: None,
+            template_content_namespace: None,
             mode: Cell::new(InsertionMode::Initial),
             orig_mode: Cell::new(None),
             template_modes,
@@ -731,7 +737,7 @@ where
 
     fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
         !self.open_elems.borrow().is_empty()
-            && *self.sink.elem_name(&self.adjusted_current_node()).ns() != ns!(html)
+            && self.parser_namespace(&self.adjusted_current_node()) != ns!(html)
     }
 }
 
@@ -1870,6 +1876,16 @@ where
         self.remove_from_stack(&node);
     }
 
+    fn parser_namespace(&self, element: &Handle) -> Namespace {
+        let name = self.sink.elem_name(element);
+        if let expanded_name!(html "template") = name.expanded() {
+            if let Some(namespace) = self.template_content_namespace {
+                return namespace(&self.sink, element);
+            }
+        }
+        name.ns().clone()
+    }
+
     //§ tree-construction
     fn is_foreign(&self, token: &Token) -> bool {
         if let Token::Eof = *token {
@@ -1884,7 +1900,10 @@ where
         let elem_name = self.sink.elem_name(&current);
         let name = elem_name.expanded();
         if let ns!(html) = *name.ns {
-            return false;
+            return *name.local == local_name!("template")
+                && self.template_content_namespace.is_some_and(|namespace| {
+                    namespace(&self.sink, &current) != ns!(html)
+                });
         }
 
         if mathml_text_integration_point(name) {
@@ -2104,11 +2123,7 @@ where
     }
 
     fn foreign_start_tag(&self, mut tag: Tag) -> ProcessResult<Handle> {
-        let current_ns = self
-            .sink
-            .elem_name(&self.adjusted_current_node())
-            .ns()
-            .clone();
+        let current_ns = self.parser_namespace(&self.adjusted_current_node());
         match current_ns {
             ns!(mathml) => self.adjust_mathml_attributes(&mut tag),
             ns!(svg) => {
@@ -2155,11 +2170,28 @@ where
 
     fn unexpected_start_tag_in_foreign_content(&self, tag: Tag) -> ProcessResult<Handle> {
         self.unexpected(&tag);
-        while !self.current_node_in(|n| {
-            *n.ns == ns!(html) || mathml_text_integration_point(n) || svg_html_integration_point(n)
-        }) {
-            self.pop();
-        }
+        // #parsing-main-inforeign must find the boundary *before*
+        // changing the stack. In a foreign patch a breakout token is
+        // ignored, including when there are open descendants above it.
+        let boundary = {
+            let stack = self.open_elems.borrow();
+            let index = stack.iter().rposition(|node| {
+                let name = self.sink.elem_name(node);
+                let n = name.expanded();
+                *n.ns == ns!(html)
+                    || mathml_text_integration_point(n)
+                    || svg_html_integration_point(n)
+                    || (n == expanded_name!(mathml "annotation-xml")
+                        && self.sink.is_mathml_annotation_xml_integration_point(node))
+            }).expect("HTML root on the stack");
+            if self.html_elem_named(&stack[index], local_name!("template"))
+                && self.parser_namespace(&stack[index]) != ns!(html)
+            {
+                return ProcessResult::Done;
+            }
+            index
+        };
+        self.pop_to_length(boundary + 1);
         self.step(self.mode.get(), Token::Tag(tag))
     }
 }

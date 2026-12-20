@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct Patch {
     template: NodeId,
     contents: NodeId,
+    namespace: Namespace,
     target: NodeId,
     start: NodeId,
     end: Option<NodeId>,
@@ -63,6 +64,53 @@ impl Dom {
 }
 
 impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
+    pub(super) fn template_content_namespace(&self, template: &NodeId) -> Namespace {
+        self.patches
+            .borrow()
+            .iter()
+            .rev()
+            .find(|patch| patch.template == *template)
+            .map_or(ns!(html), |patch| patch.namespace.clone())
+    }
+
+    /// HTML #prepare-content-patching and #resolve-a-parser-context-namespace.
+    /// The insertion target keeps this namespace even if the scope moves
+    /// before the parser receives the rest of the template.
+    fn patch_namespace(&self, dom: &Dom, target: NodeId) -> Option<Namespace> {
+        let context = if matches!(dom.nodes[target].data, NodeData::Fragment) {
+            dom.fragment_host(target)
+                .or_else(|| {
+                    self.fragment().map(|fragment| {
+                        dom.fragment_host(fragment.target)
+                            .unwrap_or(fragment.target)
+                    })
+                })
+                .unwrap_or(target)
+        } else {
+            target
+        };
+        let NodeData::Element { name, .. } = &dom.nodes[context].data else {
+            return Some(ns!(html));
+        };
+        let local = name.local.as_ref();
+        if name.ns == ns!(mathml) {
+            if matches!(
+                local,
+                "annotation-xml" | "mi" | "mo" | "mn" | "ms" | "mtext"
+            ) {
+                return None;
+            }
+            return Some(ns!(mathml));
+        }
+        if name.ns == ns!(svg) && !matches!(local, "desc" | "title" | "foreignObject") {
+            return Some(ns!(svg));
+        }
+        if name.ns == ns!(html) && local == "template" {
+            return Some(self.template_content_namespace(&context));
+        }
+        Some(ns!(html))
+    }
+
     pub(super) fn patch_location(
         &self,
         dom: &Dom,
@@ -134,10 +182,14 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
             return false;
         };
         let target = dom.nodes[start].parent.expect("marker in scope");
+        let Some(namespace) = self.patch_namespace(dom, target) else {
+            return false;
+        };
         let contents = dom.content_target(template);
         self.patches.borrow_mut().push(template_patch::Patch {
             template,
             contents,
+            namespace,
             target,
             start,
             end,
@@ -180,6 +232,100 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn template_for_parses_foreign_content_at_the_marker_and_restores_the_html_mode() {
+        let dom = Dom::parse_document(
+            r##"<!doctype html><body>
+            <svg><g id="g"><?start name="graph">old<?end></g><desc><?marker name="d"></desc></svg>
+            <math><mrow><?marker name="eq"></mrow></math>
+            <template for="graph"><![CDATA[a<b]]><lineargradient id="fill" viewbox="1 2 3 4"/>
+              <g id="nest"><div id="breakout"><circle id="circle" xlink:href="#fill"/></div></g>
+              <foreignobject id="host"><p id="html">inner</p></foreignobject></template>
+            <template for="d"><b id="desc">description</b></template>
+            <template for="eq"><mi id="name">x</mi><mfrac id="frac"><mn>2</mn></mfrac></template>
+            <div id="end">tail</div>"##,
+        );
+        let find = |name: &str| {
+            dom.descendants(dom.document())
+                .find(|&id| dom.attr(id, "id") == Some(name))
+        };
+        let id = |name: &str| find(name).unwrap_or_else(|| panic!("missing {name}"));
+        for name in ["fill", "circle", "nest", "host"] {
+            assert_eq!(dom.namespace_uri(id(name)), Some(SVG_NAMESPACE), "{name}");
+        }
+        assert_eq!(dom.tag_name(id("fill")), Some("linearGradient"));
+        assert_eq!(
+            dom.get_attribute_ns(id("fill"), None, "viewBox"),
+            Some("1 2 3 4")
+        );
+        assert_eq!(
+            dom.get_attribute_ns(id("circle"), Some("http://www.w3.org/1999/xlink"), "href"),
+            Some("#fill")
+        );
+        assert_eq!(dom.nodes[id("circle")].parent, Some(id("nest")));
+        assert!(find("breakout").is_none());
+        assert!(dom.text_content(id("g")).starts_with("a<b"));
+        assert!(!dom.text_content(id("g")).contains("old"));
+        assert!(
+            !dom.descendants(id("g"))
+                .any(|i| matches!(dom.nodes[i].data, NodeData::ProcessingInstruction { .. }))
+        );
+        for name in ["name", "frac"] {
+            assert_eq!(
+                dom.namespace_uri(id(name)),
+                Some("http://www.w3.org/1998/Math/MathML"),
+                "{name}"
+            );
+        }
+        for name in ["html", "desc", "end"] {
+            assert_eq!(dom.namespace_uri(id(name)), Some(HTML_NAMESPACE), "{name}");
+        }
+        assert_eq!(
+            dom.tag_name(dom.nodes[id("end")].parent.unwrap()),
+            Some("body")
+        );
+    }
+
+    #[test]
+    fn template_for_refuses_mathml_text_and_annotation_targets_without_touching_the_marker() {
+        for tag in ["mi", "mo", "mn", "ms", "mtext", "annotation-xml"] {
+            let dom = Dom::parse_document(&format!(
+                r#"<!doctype html><body><math><{tag}><?marker name="x"></{tag}></math><template for=x><i>data</i></template>"#
+            ));
+            assert!(
+                dom.descendants(dom.document())
+                    .any(|i| dom.tag_name(i) == Some("template")),
+                "{tag}"
+            );
+            assert!(
+                dom.descendants(dom.document())
+                    .any(|i| matches!(dom.nodes[i].data, NodeData::ProcessingInstruction { .. })),
+                "{tag}"
+            );
+            assert!(
+                !dom.descendants(dom.document())
+                    .any(|i| dom.tag_name(i) == Some("i")),
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn template_for_closes_open_svg_children_at_template_end_and_ignores_unrelated_end_tags() {
+        let dom = Dom::parse_document(
+            r#"<!doctype html><body><svg><?marker name="x"></svg><template for=x></div><g><path></template><p>after</p>"#,
+        );
+        let p = dom
+            .descendants(dom.document())
+            .find(|&i| dom.tag_name(i) == Some("p"))
+            .unwrap();
+        assert_eq!(dom.tag_name(dom.nodes[p].parent.unwrap()), Some("body"));
+        assert!(
+            !dom.descendants(dom.document())
+                .any(|i| matches!(dom.nodes[i].data, NodeData::ProcessingInstruction { .. }))
+        );
+    }
+
     #[test]
     fn template_for_matches_exact_names_balances_nested_ranges_and_respects_inert_scopes() {
         for (markup, want) in [
