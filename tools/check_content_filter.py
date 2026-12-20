@@ -5,6 +5,7 @@ A loopback page uses TRust's silent one-second AV1 test pattern for both
 the sponsor and the program, then tries beacons and a pair of popups.
 No live ad service or user profile is involved.
 Each pair alternates which run has filtering enabled.
+Use --scripts instead to measure a chain of parser-blocking scripts.
 """
 
 import argparse
@@ -82,6 +83,22 @@ TAG = b"""<VAST version="3.0"><Ad><InLine><Creatives><Creative><Linear>
 </Linear></Creative></Creatives></InLine></Ad></VAST>"""
 
 
+# Keep the parser workload deterministic. Every external ad tag is a
+# distinct 16 KiB script. The page's own script must always execute.
+SCRIPT_COUNT = 16
+SCRIPT_TAG = b"ads++;/*" + b"-" * (16 * 1024 - 10) + b"*/"
+SCRIPT_PAGE = (b"""<!doctype html><meta charset="utf-8">
+<title>Local script check</title><output id=ready>Loading</output>
+<script>const start=performance.now();let ads=0,site=0;</script>
+""" + b"\n".join(b'<script src="/ads/serve?placement=%d"></script>' % i
+                for i in range(SCRIPT_COUNT)) + b"""
+<script src="/feature.js"></script>
+<script>
+const ms = Math.round((performance.now() - start) * 10);
+document.getElementById("ready").textContent="Ready "+ads+" / "+site+" in "+ms;
+</script>""")
+
+
 class Page(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -114,6 +131,9 @@ class Page(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
             return
+        self.respond(data, mime)
+
+    def respond(self, data, mime):
         self.send_response(200)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
@@ -123,8 +143,27 @@ class Page(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def run(binary, enabled):
-    with ThreadingHTTPServer(("127.0.0.1", 0), Page) as server, tempfile.TemporaryDirectory() as tmp:
+class Scripts(Page):
+    # Reuse one connection. Sending the headers and body separately
+    # with Nagle enabled can add a delayed ACK to every response.
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def do_GET(self):
+        with self.server.lock:
+            self.server.seen[self.path] += 1
+        if self.path == "/":
+            self.respond(SCRIPT_PAGE, "text/html")
+        elif self.path == "/feature.js":
+            self.respond(b"site++;", "application/javascript")
+        elif self.path.startswith("/ads/serve?placement="):
+            self.respond(SCRIPT_TAG, "application/javascript")
+        else:
+            self.send_error(404)
+
+
+def visit(binary, enabled, handler):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server, tempfile.TemporaryDirectory() as tmp:
         server.seen = Counter()
         server.lock = threading.Lock()
         env = {k: v for k, v in os.environ.items() if not k.startswith("TRUST_")}
@@ -134,54 +173,82 @@ def run(binary, enabled):
             env["XDG_" + suffix] = tmp
         if not enabled:
             env["TRUST_CONTENT_BLOCKING"] = "off"
-        env["TRUST_PAINT_VERIFY"] = "1"
-        # EasyList exempts bare localhost and 127.0.0.1 from generic
-        # hiding. A named loopback site exercises the ordinary policy.
-        url = f"http://player-check.localhost:{server.server_port}/"
+        args = [str(binary), "--focused", "--js-diagnostics", "--timeout", "20", "--settle", "0.45"]
+        host = "127.0.0.1"
+        if handler is Page:
+            env["TRUST_PAINT_VERIFY"] = "1"
+            # EasyList exempts bare localhost and 127.0.0.1 from generic
+            # hiding. A named loopback site exercises the ordinary policy.
+            host = "player-check.localhost"
+            args.extend(["--allow-autoplay", "--popup-limit", "1", "--click", "75,40",
+                         "--click-settle", "3"])
+        args.append(f"http://{host}:{server.server_port}/")
         thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         try:
-            proc = subprocess.run(
-                [str(binary), "--focused", "--allow-autoplay", "--js-diagnostics",
-                 "--popup-limit", "1",
-                 "--timeout", "20", "--settle", "0.45", "--click", "75,40",
-                 "--click-settle", "3", url],
-                env=env, capture_output=True, text=True, timeout=35,
-            )
+            proc = subprocess.run(args, env=env, capture_output=True, text=True, timeout=35)
         finally:
             server.shutdown()
             thread.join()
-        expected = "0 none block" if enabled else "200 block block"
-        popups = "false,true" if enabled else "true,false"
-        match = re.search(r"playback " + expected + r" (\d+) ms true," + popups, proc.stdout)
         with server.lock:
             seen = server.seen.copy()
-        ads = ("/do2/fresh-zone/vast", "/sponsor.mp4", "/ads/advert.jpg",
-               "/api/ad-track", "/offer")
-        if (proc.returncode or not match or "panicked=true" in proc.stderr
-                or not seen["/program.mp4"] or not seen["/next"]
-                or not seen["/saved"] or bool(seen["/reader"]) != enabled
-                or any(bool(seen[path]) == enabled for path in ads)):
-            raise SystemExit(f"Check failed with filtering={enabled}, requests={dict(seen)}\n"
-                             f"{proc.stdout}\n{proc.stderr}")
-        elapsed = int(match[1])
-        mode = "default" if enabled else "off"
-        print(f"{mode:>7}  {elapsed:5d} ms to program playback  {dict(seen)}", flush=True)
-        return elapsed
+        if proc.returncode or "panicked=true" in proc.stderr or "INCOMPLETE" in proc.stderr:
+            raise SystemExit(f"Browser failed with filtering={enabled}\n{proc.stdout}\n{proc.stderr}")
+        return proc, seen
+
+
+def run(binary, enabled):
+    proc, seen = visit(binary, enabled, Page)
+    expected = "0 none block" if enabled else "200 block block"
+    popups = "false,true" if enabled else "true,false"
+    match = re.search(r"playback " + expected + r" (\d+) ms true," + popups, proc.stdout)
+    ads = ("/do2/fresh-zone/vast", "/sponsor.mp4", "/ads/advert.jpg",
+           "/api/ad-track", "/offer")
+    if (not match
+            or not seen["/program.mp4"] or not seen["/next"]
+            or not seen["/saved"] or bool(seen["/reader"]) != enabled
+            or any(bool(seen[path]) == enabled for path in ads)):
+        raise SystemExit(f"Check failed with filtering={enabled}, requests={dict(seen)}\n"
+                         f"{proc.stdout}\n{proc.stderr}")
+    elapsed = int(match[1])
+    mode = "default" if enabled else "off"
+    print(f"{mode:>7}  {elapsed:5d} ms to program playback  {dict(seen)}", flush=True)
+    return elapsed
+
+
+def run_scripts(binary, enabled):
+    proc, seen = visit(binary, enabled, Scripts)
+    expected = 0 if enabled else SCRIPT_COUNT
+    match = re.search(rf"Ready {expected} / 1 in (\d+)", proc.stdout)
+    requests = Counter(["/", "/feature.js"] +
+                       [f"/ads/serve?placement={i}" for i in range(expected)])
+    if not match or requests != seen:
+        raise SystemExit(f"Check failed with filtering={enabled}, requests={dict(seen)}\n"
+                         f"{proc.stdout}\n{proc.stderr}")
+    elapsed = int(match[1]) / 10
+    mode = "default" if enabled else "off"
+    print(f"{mode:>7}  {elapsed:6.1f} ms for scripts  {seen.total()} requests  "
+          f"{expected * len(SCRIPT_TAG)} ad bytes", flush=True)
+    return elapsed
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/trust-headless")
     parser.add_argument("--pairs", type=int, default=1)
+    parser.add_argument("--scripts", action="store_true",
+                        help="compare the parser script workload instead of playback")
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
     timings = {True: [], False: []}
+    measure = run_scripts if args.scripts else run
+    label = "script time" if args.scripts else "click to program playback"
     for index in range(args.pairs):
         for enabled in ((False, True) if index % 2 else (True, False)):
-            timings[enabled].append(run(args.binary.resolve(), enabled))
-    print(f"Median click to program playback over {args.pairs} pairs was "
+            timings[enabled].append(measure(args.binary.resolve(), enabled))
+    pairs = "pair" if args.pairs == 1 else "pairs"
+    print(f"Median {label} over {args.pairs} {pairs} was "
           f"{median(timings[True]):g} ms by default and {median(timings[False]):g} ms with filtering off.")
 
 

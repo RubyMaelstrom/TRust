@@ -1198,11 +1198,18 @@ headless processes.
 
 ```sh
 python3 tools/check_content_filter.py --pairs 3
+python3 tools/check_content_filter.py --scripts --pairs 9
 ```
 
 The printed time runs from the click to the program’s `playing` event.
 Skipping one second of simulated advertising is part of the difference.
 Interpret the number as a playback check on this fixture.
+
+The second command times a chain of 16 external 16 KiB ad tags and one
+page script. It requires the normal script to execute once in both modes
+and checks each URL against the server log. The server uses persistent
+HTTP/1.1 connections with TCP_NODELAY and adds no delays. The timer starts
+in the page before the first external tag and ends after the page script.
 
 ### HTML functionality audit
 
