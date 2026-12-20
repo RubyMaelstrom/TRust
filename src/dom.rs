@@ -1338,11 +1338,9 @@ struct CascadedMaps {
 #[derive(Clone, Default, PartialEq, Eq)]
 struct ExtraCascadeData {
     body_background: bool,
-    first_line: FxHashMap<String, String>,
-    details: FxHashMap<String, String>,
-    thumb: FxHashMap<String, String>,
-    track: FxHashMap<String, String>,
-    fill: FxHashMap<String, String>,
+    // Only allocate the styles actually matched by an uncommon
+    // pseudo. Additional form parts cost nothing on ordinary elements.
+    styles: FxHashMap<PseudoEl, FxHashMap<String, String>>,
 }
 
 impl CascadedMaps {
@@ -1380,13 +1378,9 @@ impl CascadedMaps {
             PseudoEl::FirstLetter => &self.first_letter,
             PseudoEl::Marker => &self.marker,
             PseudoEl::Placeholder => &self.placeholder,
-            PseudoEl::FirstLine => &self.parts.as_ref()?.first_line,
-            PseudoEl::DetailsContent => &self.parts.as_ref()?.details,
             PseudoEl::Backdrop => &self.backdrop,
             PseudoEl::Selection => &self.selection,
-            PseudoEl::SliderThumb => &self.parts.as_ref()?.thumb,
-            PseudoEl::SliderTrack => &self.parts.as_ref()?.track,
-            PseudoEl::SliderFill => &self.parts.as_ref()?.fill,
+            other => self.parts.as_ref()?.styles.get(&other)?,
         })
     }
 
@@ -1398,13 +1392,14 @@ impl CascadedMaps {
             Some(PseudoEl::FirstLetter) => &mut self.first_letter,
             Some(PseudoEl::Marker) => &mut self.marker,
             Some(PseudoEl::Placeholder) => &mut self.placeholder,
-            Some(PseudoEl::FirstLine) => &mut self.parts.get_or_insert_default().first_line,
-            Some(PseudoEl::DetailsContent) => &mut self.parts.get_or_insert_default().details,
             Some(PseudoEl::Backdrop) => &mut self.backdrop,
             Some(PseudoEl::Selection) => &mut self.selection,
-            Some(PseudoEl::SliderThumb) => &mut self.parts.get_or_insert_default().thumb,
-            Some(PseudoEl::SliderTrack) => &mut self.parts.get_or_insert_default().track,
-            Some(PseudoEl::SliderFill) => &mut self.parts.get_or_insert_default().fill,
+            Some(other) => self
+                .parts
+                .get_or_insert_default()
+                .styles
+                .entry(other)
+                .or_default(),
         }
     }
 }
@@ -2057,6 +2052,9 @@ impl Dom {
                     if value.parts.is_some() {
                         bytes = bytes.saturating_add(std::mem::size_of::<ExtraCascadeData>());
                     }
+                    if let Some(parts) = &value.parts {
+                        fixed_map!(parts.styles, (PseudoEl, FxHashMap<String, String>));
+                    }
                     for map in [
                         &value.elem,
                         &value.before,
@@ -2068,15 +2066,8 @@ impl Dom {
                         &value.selection,
                     ]
                     .into_iter()
-                    .chain(value.parts.iter().flat_map(|parts| {
-                        [
-                            &parts.thumb,
-                            &parts.track,
-                            &parts.fill,
-                            &parts.details,
-                            &parts.first_line,
-                        ]
-                    })) {
+                    .chain(value.parts.iter().flat_map(|parts| parts.styles.values()))
+                    {
                         fixed_map!(map, (String, String));
                         for (name, value) in map {
                             bytes = bytes
@@ -11336,11 +11327,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             mut placeholder,
             mut backdrop,
             mut selection,
-            mut slider_thumb,
-            mut slider_track,
-            mut first_line,
-            mut details_content,
-            mut slider_fill,
+            mut other_pseudos,
             conditional: conditional_pseudos,
             ..
         } = winners;
@@ -11382,12 +11369,8 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                     Some(PseudoEl::Placeholder) => &mut placeholder,
                     Some(PseudoEl::Backdrop) => &mut backdrop,
                     Some(PseudoEl::Selection) => &mut selection,
-                    Some(PseudoEl::SliderThumb) => &mut slider_thumb,
-                    Some(PseudoEl::SliderTrack) => &mut slider_track,
-                    Some(PseudoEl::FirstLine) => &mut first_line,
-                    Some(PseudoEl::DetailsContent) => &mut details_content,
-                    Some(PseudoEl::SliderFill) => &mut slider_fill,
-                    _ => &mut after,
+                    Some(PseudoEl::After) | None => &mut after,
+                    Some(which) => other_pseudos.entry(which).or_default(),
                 };
                 for (pk, (imp, value)) in &r.decls {
                     consider_into(
@@ -11412,21 +11395,24 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 }
             }
         }
-        let targets = [
-            (None, &elem),
-            (Some(PseudoEl::Before), &before),
-            (Some(PseudoEl::After), &after),
-            (Some(PseudoEl::FirstLetter), &first_letter),
-            (Some(PseudoEl::Marker), &marker),
-            (Some(PseudoEl::Placeholder), &placeholder),
-            (Some(PseudoEl::Backdrop), &backdrop),
-            (Some(PseudoEl::Selection), &selection),
-            (Some(PseudoEl::SliderThumb), &slider_thumb),
-            (Some(PseudoEl::SliderTrack), &slider_track),
-            (Some(PseudoEl::FirstLine), &first_line),
-            (Some(PseudoEl::DetailsContent), &details_content),
-            (Some(PseudoEl::SliderFill), &slider_fill),
-        ];
+        let targets = || {
+            [
+                (None, &elem),
+                (Some(PseudoEl::Before), &before),
+                (Some(PseudoEl::After), &after),
+                (Some(PseudoEl::FirstLetter), &first_letter),
+                (Some(PseudoEl::Marker), &marker),
+                (Some(PseudoEl::Placeholder), &placeholder),
+                (Some(PseudoEl::Backdrop), &backdrop),
+                (Some(PseudoEl::Selection), &selection),
+            ]
+            .into_iter()
+            .chain(
+                other_pseudos
+                    .iter()
+                    .map(|(&pseudo, map)| (Some(pseudo), map)),
+            )
+        };
         let mut maps = CascadedMaps::default();
         if self.tag_name(id) == Some("body")
             && let Some(winner) = elem.get("background-image")
@@ -11434,24 +11420,31 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             maps.set_body_background_origin(winner.resolve_with_key(|_| false));
         }
 
-        let mut rollbacks = targets.map(|_| LayerRollbackCandidates::default());
-        for ((pseudo, winners), candidates) in targets.into_iter().zip(&mut rollbacks) {
-            if !winners.is_empty() {
-                *maps.target_mut(pseudo) =
-                    strip_winners(winners, preserve_layers.then_some(candidates));
+        // Most cascades have neither layer rollback nor a logical
+        // property. Traverse the matched targets once, retaining only
+        // those that actually need the additional pass.
+        let mut rollbacks = Vec::new();
+        let mut has_logical = false;
+        for (pseudo, winners) in targets() {
+            if winners.is_empty() {
+                continue;
+            }
+            has_logical |= winners.keys().any(|key| logical_to_physical(key).is_some());
+            let mut candidates = LayerRollbackCandidates::default();
+            *maps.target_mut(pseudo) =
+                strip_winners(winners, preserve_layers.then_some(&mut candidates));
+            if !candidates.winners.is_empty() {
+                rollbacks.push((pseudo, candidates));
             }
         }
         if !index.rule_bases.is_empty() {
-            for (pseudo, name, order) in declaration_base_sources(targets) {
+            for (pseudo, name, order) in declaration_base_sources(targets()) {
                 if let Some(base) = index.rule_bases.get(&order) {
                     maps.declaration_bases.insert((pseudo, name), base.clone());
                 }
             }
         }
-        for ((pseudo, _), candidates) in targets.into_iter().zip(rollbacks) {
-            if candidates.winners.is_empty() {
-                continue;
-            }
+        for (pseudo, candidates) in rollbacks {
             // With no custom declaration to substitute, the provisional
             // custom map is already settled when ordinary winners need it.
             let first_pass = if candidates.has_custom {
@@ -11471,24 +11464,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         // CSS Logical 1 #box: compute axes before pairing declarations.
         // Keep every layer candidate, including a physical fallback below a
         // logical revert-layer. Source order includes declaration order.
-        if [
-            &elem,
-            &before,
-            &after,
-            &first_letter,
-            &marker,
-            &placeholder,
-            &backdrop,
-            &selection,
-            &slider_thumb,
-            &slider_track,
-            &first_line,
-            &details_content,
-            &slider_fill,
-        ]
-        .iter()
-        .any(|map| map.keys().any(|key| logical_to_physical(key).is_some()))
-        {
+        if has_logical {
             self.cascaded_cache().borrow_mut().put(
                 id,
                 self.style_value_epoch(),
@@ -11503,12 +11479,13 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 (Some(PseudoEl::Placeholder), &mut placeholder),
                 (Some(PseudoEl::Backdrop), &mut backdrop),
                 (Some(PseudoEl::Selection), &mut selection),
-                (Some(PseudoEl::SliderThumb), &mut slider_thumb),
-                (Some(PseudoEl::SliderTrack), &mut slider_track),
-                (Some(PseudoEl::FirstLine), &mut first_line),
-                (Some(PseudoEl::DetailsContent), &mut details_content),
-                (Some(PseudoEl::SliderFill), &mut slider_fill),
-            ] {
+            ]
+            .into_iter()
+            .chain(
+                other_pseudos
+                    .iter_mut()
+                    .map(|(&pseudo, map)| (Some(pseudo), map)),
+            ) {
                 let logical: Vec<_> = winners
                     .keys()
                     .filter(|key| logical_to_physical(key).is_some())
@@ -12324,9 +12301,8 @@ impl Dom {
             || (self.has_line_rules()
                 && self
                     .cascaded_maps(id)
-                    .parts
-                    .as_ref()
-                    .is_some_and(|p| !p.first_line.is_empty()))
+                    .pseudo(PseudoEl::FirstLine)
+                    .is_some_and(|styles| !styles.is_empty()))
     }
     /// A rendered text read only needs laid source spans where a
     /// typographic pseudo-element can change the casing of part of a run.
@@ -26702,11 +26678,7 @@ struct CascadeWinners<'r> {
     placeholder: FxHashMap<String, CascadeWinner>,
     backdrop: FxHashMap<String, CascadeWinner>,
     selection: FxHashMap<String, CascadeWinner>,
-    slider_thumb: FxHashMap<String, CascadeWinner>,
-    slider_track: FxHashMap<String, CascadeWinner>,
-    first_line: FxHashMap<String, CascadeWinner>,
-    details_content: FxHashMap<String, CascadeWinner>,
-    slider_fill: FxHashMap<String, CascadeWinner>,
+    other_pseudos: FxHashMap<PseudoEl, FxHashMap<String, CascadeWinner>>,
     /// Pseudo-element rules whose container conditions need layout sizes.
     conditional: Vec<&'r StyleRule>,
     preserve_layers: bool,
@@ -26838,8 +26810,8 @@ fn url_property(name: &str) -> bool {
     )
 }
 
-fn declaration_base_sources<'m, const N: usize>(
-    maps: [(Option<PseudoEl>, &'m FxHashMap<String, CascadeWinner>); N],
+fn declaration_base_sources<'m>(
+    maps: impl IntoIterator<Item = (Option<PseudoEl>, &'m FxHashMap<String, CascadeWinner>)> + 'm,
 ) -> impl Iterator<Item = (Option<PseudoEl>, String, usize)> + 'm {
     maps.into_iter().flat_map(|(pseudo, winners)| {
         winners
@@ -27032,11 +27004,7 @@ impl StyleView<'_> {
         let mut placeholder = Winners::default();
         let mut backdrop = Winners::default();
         let mut selection = Winners::default();
-        let mut slider_thumb = Winners::default();
-        let mut slider_track = Winners::default();
-        let mut first_line = Winners::default();
-        let mut details_content = Winners::default();
-        let mut slider_fill = Winners::default();
+        let mut other_pseudos = FxHashMap::default();
         let mut conditional_pseudos = Vec::new();
         // CSS Cascade 5 #cascade-context: the element's own tree context.
         let own = |important: bool| cascade_context(sources.depth, important);
@@ -27111,11 +27079,7 @@ impl StyleView<'_> {
                 Some(PseudoEl::Placeholder) => &mut placeholder,
                 Some(PseudoEl::Backdrop) => &mut backdrop,
                 Some(PseudoEl::Selection) => &mut selection,
-                Some(PseudoEl::SliderThumb) => &mut slider_thumb,
-                Some(PseudoEl::SliderTrack) => &mut slider_track,
-                Some(PseudoEl::FirstLine) => &mut first_line,
-                Some(PseudoEl::DetailsContent) => &mut details_content,
-                Some(PseudoEl::SliderFill) => &mut slider_fill,
+                Some(which) => other_pseudos.entry(which).or_default(),
             };
             let weight = r.weight(self, id, scoped_host(r));
             for (pk, (imp, v)) in &r.decls {
@@ -27186,11 +27150,7 @@ impl StyleView<'_> {
                 Some(PseudoEl::Placeholder) => &mut placeholder,
                 Some(PseudoEl::Backdrop) => &mut backdrop,
                 Some(PseudoEl::Selection) => &mut selection,
-                Some(PseudoEl::SliderThumb) => &mut slider_thumb,
-                Some(PseudoEl::SliderTrack) => &mut slider_track,
-                Some(PseudoEl::FirstLine) => &mut first_line,
-                Some(PseudoEl::DetailsContent) => &mut details_content,
-                Some(PseudoEl::SliderFill) => &mut slider_fill,
+                Some(which) => other_pseudos.entry(which).or_default(),
             };
             let r = part.rule;
             let weight = r.weight(self, id, scoped_host(r));
@@ -27316,11 +27276,7 @@ impl StyleView<'_> {
             placeholder,
             backdrop,
             selection,
-            slider_thumb,
-            slider_track,
-            first_line,
-            details_content,
-            slider_fill,
+            other_pseudos,
             conditional: conditional_pseudos,
             preserve_layers,
             declarations: declaration_order.get(),
