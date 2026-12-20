@@ -282,26 +282,27 @@ fn linear_points(text: &str) -> Option<Vec<ControlPoint>> {
     Some(points)
 }
 
-fn sample_linear(points: &[ControlPoint], t: f32) -> f32 {
-    // A repeated input selects its last output. Outside the domain use
-    // the first/last segment, including the vertical segment exception.
-    if points.len() == 1 {
-        return points[0].output as f32;
+fn sample_linear(points: &[ControlPoint], t: f64, before: bool) -> f64 {
+    // CSS Easing 2 #linear-easing-function-output. A repeated
+    // input selects its last output, except at the first point
+    // with the before flag. Extend the first/last segment outside.
+    let x = t * 100.;
+    if points.len() == 1 || before && x == points[0].input {
+        return points[0].output;
     }
-    let x = f64::from(t) * 100.;
     let i = points.partition_point(|p| p.input <= x);
     if i > 0 && x == points[i - 1].input {
-        return points[i - 1].output as f32;
+        return points[i - 1].output;
     }
     let j = i.clamp(1, points.len() - 1);
     let (a, b) = (points[j - 1], points[j]);
     if a.input == b.input {
-        return if i == 0 { a.output } else { b.output } as f32;
+        return if i == 0 { a.output } else { b.output };
     }
-    (a.output + (b.output - a.output) * ((x - a.input) / (b.input - a.input))) as f32
+    a.output + (b.output - a.output) * ((x - a.input) / (b.input - a.input))
 }
 
-fn normalized_easing(value: &str) -> Option<String> {
+pub(super) fn normalized_easing(value: &str) -> Option<String> {
     let value = value.trim().to_ascii_lowercase();
     if value.starts_with("linear(") {
         let points = linear_points(&value)?;
@@ -320,6 +321,10 @@ fn normalized_easing(value: &str) -> Option<String> {
         return Some(format!("linear({})", points.join(", ")));
     }
     match Easing::parse(&value)? {
+        Easing::Bezier(x1, y1, x2, y2) if value.starts_with("cubic-bezier(") => {
+            let [x1, y1, x2, y2] = [x1, y1, x2, y2].map(cssom::css_number);
+            Some(format!("cubic-bezier({x1}, {y1}, {x2}, {y2})"))
+        }
         Easing::Steps(n, start, delta) => {
             let suffix = match delta {
                 1 => ", jump-both",
@@ -397,56 +402,77 @@ impl Easing {
                     .strip_prefix("cubic-bezier(")
                     .and_then(|s| s.strip_suffix(')'))
                 {
-                    let mut numbers = s.split(',').map(|part| {
-                        part.trim()
-                            .parse::<f64>()
-                            .ok()
-                            .filter(|n| n.is_finite() && n.abs() <= f64::from(f32::MAX))
-                    });
-                    let [x1, y1, x2, y2] = [
-                        numbers.next()??,
-                        numbers.next()??,
-                        numbers.next()??,
-                        numbers.next()??,
-                    ];
-                    if numbers.next().is_some()
-                        || !(0. ..=1.).contains(&x1)
-                        || !(0. ..=1.).contains(&x2)
-                    {
+                    let parts = split_top_level_commas(s);
+                    let [a, b, c, d] = parts.as_slice() else {
                         return None;
-                    }
-                    Self::Bezier(x1, y1, x2, y2)
+                    };
+                    let number = |raw: &str, input: bool| {
+                        let text = raw.trim();
+                        let (n, pct) = properties::numeric::easing_coordinate(text)?;
+                        if pct || !n.is_finite() || n.abs() > f64::from(f32::MAX) {
+                            return None;
+                        }
+                        if input && !(0.0..=1.0).contains(&n) {
+                            return crate::layout2::value::is_math_function(text)
+                                .then_some(n.clamp(0., 1.));
+                        }
+                        Some(n)
+                    };
+                    Self::Bezier(
+                        number(a, true)?,
+                        number(b, false)?,
+                        number(c, true)?,
+                        number(d, false)?,
+                    )
                 } else {
                     let s = value.strip_prefix("steps(")?.strip_suffix(')')?;
-                    let parts = s.split(',').map(str::trim).collect::<Vec<_>>();
-                    let n = parts.first()?.parse::<u32>().ok().filter(|n| *n > 0)?;
+                    let parts = split_top_level_commas(s);
                     if parts.len() > 2 {
                         return None;
                     }
-                    let (start, delta) = match parts.get(1).copied().unwrap_or("end") {
+                    let (start, delta) = match parts.get(1).map_or("end", |p| p.trim()) {
                         "start" | "jump-start" => (true, 0),
                         "end" | "jump-end" => (false, 0),
                         "jump-both" => (true, 1),
-                        "jump-none" if n > 1 => (false, -1),
+                        "jump-none" => (false, -1),
                         _ => return None,
                     };
+                    let n = properties::numeric::step_count(
+                        parts.first()?.trim(),
+                        if delta == -1 { 2 } else { 1 },
+                    )?;
                     Self::Steps(n, start, delta)
                 }
             }
         })
     }
     pub(super) fn sample(&self, x: f32) -> f32 {
+        self.sample_at(f64::from(x), false)
+            .clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+    }
+
+    /// Web Animations #calculating-the-transformed-progress uses double
+    /// precision and the CSS Easing 1 before flag at step boundaries.
+    pub(super) fn sample_at(&self, x: f64, before: bool) -> f64 {
         match *self {
-            Self::Piecewise(ref points) => sample_linear(points, x),
+            Self::Piecewise(ref points) => sample_linear(points, x, before),
             Self::Linear => x,
             Self::Steps(n, start, delta) => {
-                ((x * n as f32).floor() + if start { 1. } else { 0. })
-                    .clamp(0., n as f32 + delta as f32)
-                    / (n as f32 + delta as f32)
+                let scaled = x * f64::from(n);
+                let mut step = scaled.floor() + if start { 1. } else { 0. };
+                if before && scaled.fract() == 0. {
+                    step -= 1.;
+                }
+                let jumps = f64::from(n) + f64::from(delta);
+                if x >= 0. {
+                    step = step.max(0.);
+                }
+                if x <= 1. {
+                    step = step.min(jumps);
+                }
+                step / jumps
             }
-            Self::Bezier(x1, y1, x2, y2) => cubic_bezier(f64::from(x), [x1, y1, x2, y2])
-                .clamp(f64::from(f32::MIN), f64::from(f32::MAX))
-                as f32,
+            Self::Bezier(x1, y1, x2, y2) => cubic_bezier(x, [x1, y1, x2, y2]),
         }
     }
 }
@@ -2816,6 +2842,43 @@ mod tests {
         assert!(dom.in_top_layer(id));
         dom.detach(id);
         assert!(!dom.in_top_layer(id));
+    }
+
+    #[test]
+    fn web_animation_easing_resolves_typed_numbers_and_before_flags() {
+        let step = Easing::parse("steps(calc(2 * 2), jump-both)").unwrap();
+        assert_eq!(step.sample_at(0.5, true), 2. / 5.);
+        assert_eq!(step.sample_at(0.5, false), 3. / 5.);
+        assert_eq!(step.sample_at(0.51, true), 3. / 5.);
+        assert_eq!(step.sample_at(0., true), 0.);
+        assert_eq!(step.sample_at(1., false), 1.);
+        assert_eq!(
+            normalized_easing("steps(calc(0), jump-none)").as_deref(),
+            Some("steps(2, jump-none)")
+        );
+        assert_eq!(
+            normalized_easing("cubic-bezier(.2, calc(max(1, 2)), 1, -0)").as_deref(),
+            Some("cubic-bezier(0.2, 2, 1, 0)")
+        );
+        assert_eq!(
+            Easing::parse("cubic-bezier(calc(2), 0, calc(-1), 1)"),
+            Some(Easing::Bezier(1., 0., 0., 1.))
+        );
+        for bad in [
+            "steps(0)",
+            "steps(1,jump-none)",
+            "steps(2.,start)",
+            "steps(1px)",
+            "cubic-bezier(0.,1,0,1)",
+            "cubic-bezier(1,2%,1,1)",
+            "cubic-bezier(-0.1,0,1,1)",
+        ] {
+            assert_eq!(Easing::parse(bad), None, "{bad}");
+        }
+        let repeated = Easing::parse("linear(1 0%, 2 0%, 4 100%)").unwrap();
+        assert_eq!(repeated.sample_at(0., true), 1.);
+        assert_eq!(repeated.sample_at(0., false), 2.);
+        assert_eq!(repeated.sample_at(0.123456789, false), 2.246913578);
     }
 
     #[test]

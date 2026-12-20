@@ -593,6 +593,16 @@ pub(in crate::dom) fn easing_coordinate(token: &str) -> Option<(f64, bool)> {
     n.is_finite().then_some((n, percentage))
 }
 
+/// CSS Easing #funcdef-steps. The minimum applies after rounding a
+/// calculation. An out-of-range literal integer is a syntax error.
+pub(in crate::dom) fn step_count(text: &str, minimum: u32) -> Option<u32> {
+    if crate::layout2::value::is_math_function(text) {
+        return standalone(text, production(Type::Integer, f64::from(minimum), ANY))
+            .map(|v| v as u32);
+    }
+    text.parse::<u32>().ok().filter(|n| *n >= minimum)
+}
+
 /// A math function resolving to <time>, in seconds.
 pub(in crate::dom) fn math_seconds(text: &str) -> Option<f64> {
     standalone(text, TIME)
