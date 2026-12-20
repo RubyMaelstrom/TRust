@@ -405,8 +405,7 @@
     function enableMessages(){
         if(state.messagesEnabled)return;
         state.messagesEnabled=true;
-        native("enableMessages",create(null));
-        adapter.queue(drainMessage);
+        if(native("enableMessages",create(null)))adapter.queue(drainMessage);
     }
     function drainMessage(){
         if(!state.messagesEnabled)return;
@@ -422,7 +421,7 @@
             // Release any holders left unclaimed by a failed deserialize.
             // The host keeps this ownership if the recipient ends mid-task.
             native("finishMessage",create(null));
-            adapter.queue(drainMessage);
+            if(taken.more)adapter.queue(drainMessage);
         }
     }
     remember(container,state);adapter.navigatorAttribute("serviceWorker",container);
@@ -501,7 +500,8 @@
     // dedicated/shared workers. onmessage/startMessages enable above.
     if(adapter.documentLoaded)adapter.documentLoaded(enableMessages);
     if(!adapter.window&&!adapter.service)enableMessages();
-    if(state.messagesEnabled)adapter.queue(drainMessage);
+    // A reattached enabled container is woken by native init when it has
+    // messages. An empty queue contributes no task to the page load.
     if(adapter.service) {
         // HTML/Web IDL exposure sets omit these interfaces in a service
         // worker; the shared worker bootstrap runs before this final layer.

@@ -1741,10 +1741,13 @@ fn operation_inner<'s>(
         return Ok(Json::Null);
     }
     if op == "enableMessages" {
-        if let Some(endpoint) = state.service_workers.endpoints.get(&context) {
-            endpoint.client.enable_messages();
-        }
-        return Ok(Json::Null);
+        return Ok(Json::Bool(
+            state
+                .service_workers
+                .endpoints
+                .get(&context)
+                .is_some_and(|endpoint| endpoint.client.enable_messages()),
+        ));
     }
     if op == "finishMessage" {
         if let Some(endpoint) = state.service_workers.endpoints.get_mut(&context) {
@@ -1757,13 +1760,12 @@ fn operation_inner<'s>(
             return Ok(Json::Null);
         };
         endpoint.message.take();
-        let Some(pending) = endpoint.client.take_message() else {
+        let Some((pending, more)) = endpoint.client.take_message() else {
             return Ok(Json::Null);
         };
         endpoint.remember_worker(&pending.source);
         let packet = MessagePacket::new(endpoint.profile.ports.clone(), pending.packet);
-        let result =
-            json!({"packet":packet.text, "origin":pending.origin, "source":pending.source});
+        let result = json!({"packet":packet.text, "origin":pending.origin, "source":pending.source, "more":more});
         endpoint.message = Some(packet);
         return Ok(result);
     }

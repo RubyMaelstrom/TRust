@@ -1529,7 +1529,13 @@ impl Client {
             } else {
                 state.message_bytes += pending.packet.len();
                 state.messages.push_back(pending);
-                (state.messages_enabled && state.notify.is_some(), None)
+                // Service Workers #dfn-client-message-queue. One wake for
+                // the transition from empty is enough. A successful take
+                // schedules the next packet as a separate delivery task.
+                (
+                    state.messages.len() == 1 && state.messages_enabled && state.notify.is_some(),
+                    None,
+                )
             }
         };
         if let Some(discard) = discard {
@@ -1538,17 +1544,21 @@ impl Client {
             self.send(Notice::Messages);
         }
     }
-    pub(crate) fn take_message(&self) -> Option<PendingMessage> {
+    pub(crate) fn take_message(&self) -> Option<(PendingMessage, bool)> {
         let mut state = self.state.lock().unwrap();
         if state.discarded || !state.messages_enabled {
             return None;
         }
         let pending = state.messages.pop_front()?;
         state.message_bytes -= pending.packet.len();
-        Some(pending)
+        Some((pending, !state.messages.is_empty()))
     }
-    pub(crate) fn enable_messages(&self) {
-        self.state.lock().unwrap().messages_enabled = true;
+    /// Atomically enable delivery and check for packets queued before
+    /// DOMContentLoaded or startMessages(). Later arrivals send a notice.
+    pub(crate) fn enable_messages(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.messages_enabled = true;
+        !state.messages.is_empty()
     }
     /// Re-wake a (re)attached container that already enabled its queue.
     pub(crate) fn wake_messages(&self) {
@@ -2571,16 +2581,27 @@ mod tests {
         client.enqueue_message(pending(1));
         assert!(client.take_message().is_none(), "queue starts disabled");
         assert_eq!(wakes.load(Ordering::Acquire), 0);
-        client.enable_messages();
+        client.enqueue_message(pending(0));
+        assert!(
+            client.enable_messages(),
+            "an existing queue needs a delivery task"
+        );
         assert!(client.messages_enabled());
-        assert_eq!(client.take_message().unwrap().packet, "packet1");
+        let (first, more) = client.take_message().unwrap();
+        assert!(more);
+        assert_eq!(first.packet, "packet1");
+        let (second, more) = client.take_message().unwrap();
+        assert!(!more);
+        assert_eq!(second.packet, "packet0");
+        assert!(!client.enable_messages(), "empty queues need no poll");
         client.enqueue_message(pending(2));
         assert_eq!(wakes.load(Ordering::Acquire), 1, "enabled enqueue wakes");
-        assert_eq!(client.take_message().unwrap().packet, "packet2");
+        assert_eq!(client.take_message().unwrap().0.packet, "packet2");
 
         for value in 0..MAX_QUEUED_MESSAGES + 5 {
             client.enqueue_message(pending(value));
         }
+        assert_eq!(wakes.load(Ordering::Acquire), 2, "one wake for a burst");
         let mut taken = 0;
         while client.take_message().is_some() {
             taken += 1;
