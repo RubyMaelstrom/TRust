@@ -237,6 +237,32 @@ pub(super) fn resolve_contextual_font_units(
     })
 }
 
+fn initial_unit_scale(unit: &str, (w, h): (f32, f32)) -> Option<f64> {
+    let viewport = match unit
+        .strip_prefix(['s', 'l', 'd'])
+        .filter(|_| unit.len() >= 3)
+        .unwrap_or(unit)
+    {
+        "vw" | "vi" | "cqw" | "cqi" => w,
+        "vh" | "vb" | "cqh" | "cqb" => h,
+        "vmin" | "cqmin" => w.min(h),
+        "vmax" | "cqmax" => w.max(h),
+        _ => {
+            let style = crate::text::TextStyle::default;
+            return Some(f64::from(match unit {
+                "em" | "rem" => FONT_SIZE_INITIAL,
+                "ex" | "rex" => crate::text::x_height(&style()),
+                "cap" | "rcap" => crate::text::cap_height(&style()),
+                "lh" | "rlh" => crate::text::initial_normal_line_height(),
+                "ch" | "rch" => crate::text::zero_advance(&style()),
+                "ic" | "ric" => crate::text::shape("水", &style()).advance,
+                _ => return None,
+            }));
+        }
+    };
+    Some(f64::from(viewport) / 100.)
+}
+
 /// MQ4 #units, CSS Values 4 #font-relative-lengths. Queries and
 /// sizes are evaluated outside an element. Initial font metrics and
 /// the actual viewport apply, including in nested math expressions.
@@ -246,31 +272,7 @@ pub(super) fn media_number(
     (w, h): (f32, f32),
     minimum: f64,
 ) -> Option<f64> {
-    let scale = |unit: &str| {
-        let viewport = match unit
-            .strip_prefix(['s', 'l', 'd'])
-            .filter(|_| unit.len() >= 3)
-            .unwrap_or(unit)
-        {
-            "vw" | "vi" | "cqw" | "cqi" => w,
-            "vh" | "vb" | "cqh" | "cqb" => h,
-            "vmin" | "cqmin" => w.min(h),
-            "vmax" | "cqmax" => w.max(h),
-            _ => {
-                let style = crate::text::TextStyle::default;
-                return Some(f64::from(match unit {
-                    "em" | "rem" => FONT_SIZE_INITIAL,
-                    "ex" | "rex" => crate::text::x_height(&style()),
-                    "cap" | "rcap" => crate::text::cap_height(&style()),
-                    "lh" | "rlh" => crate::text::initial_normal_line_height(),
-                    "ch" | "rch" => crate::text::zero_advance(&style()),
-                    "ic" | "ric" => crate::text::shape("水", &style()).advance,
-                    _ => return None,
-                }));
-            }
-        };
-        Some(f64::from(viewport) / 100.)
-    };
+    let scale = |unit: &str| initial_unit_scale(unit, (w, h));
     let ctx = Context {
         inline_unit: Some(&scale),
         ..Context::validation()
@@ -611,6 +613,102 @@ pub(in crate::dom) fn computed_length_percentage<B: StyleBackend + ?Sized>(
     .ok()?;
     parser.expect_exhausted().ok()?;
     Some(computed)
+}
+
+impl Dom {
+    /// SVG 2 #InterfaceSVGLength. The JS binding handles ordinary scalars
+    /// directly. Use the CSS token stream for escaped units, comments and
+    /// functions. None in the numeric slot denotes a non-scalar length.
+    pub(crate) fn svg_parse_length(text: &str) -> Option<(Option<f64>, String)> {
+        let mut p = Parser::new(text);
+        let scalar = match p.next().ok()? {
+            Token::Number { value, .. } if value.is_finite() => {
+                (Some(f64::from(*value)), String::new())
+            }
+            Token::Dimension { unit, value, .. } if value.is_finite() => {
+                let unit = values::length_unit(&unit.to_ascii_lowercase())?;
+                (
+                    Some(f64::from(*value)),
+                    if unit == "q" { "Q" } else { unit }.into(),
+                )
+            }
+            Token::Percentage { unit_value, .. } if unit_value.is_finite() => {
+                (Some(f64::from(*unit_value) * 100.), String::from("%"))
+            }
+            Token::Function(_) => {
+                let css = math::specified_math(text, &Kind::LengthPercentage)
+                    .or_else(|| math::specified_math(text, &Kind::Number))?;
+                return Some((None, css));
+            }
+            _ => return None,
+        };
+        p.expect_exhausted().ok()?;
+        Some(scalar)
+    }
+
+    /// Resolve a CSS unit or a previously parsed math function for
+    /// SVGLength.value. A detached value uses the initial font, and the
+    /// caller supplies its percentage basis of 100. Keep the viewport
+    /// percentage units separate from SVG's current user coordinate space.
+    pub(crate) fn svg_length_value(
+        &self,
+        id: Option<NodeId>,
+        text: &str,
+        basis: f64,
+    ) -> Option<f64> {
+        let view = ComputeView(self);
+        let viewport = id.map_or_else(|| self.viewport_px(), |id| self.document_viewport(id));
+        let initial = |unit: &str| initial_unit_scale(unit, viewport);
+        let ctx = Context {
+            dom: id.map(|_| &view as &dyn Host),
+            id: id.unwrap_or(0),
+            inline_unit: if id.is_none() { Some(&initial) } else { None },
+            ..Context::validation()
+        };
+        if !text.contains('(') {
+            return values::length_scale(text, &ctx);
+        }
+        let mut p = Parser::new(text);
+        let Ok(computed) = math::parse(&mut p, &Kind::LengthPercentage, &ctx, 0) else {
+            let mut p = Parser::new(text);
+            let n = math::computed_number(
+                &mut p,
+                &Kind::Number,
+                &ctx,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+            )
+            .ok()??;
+            p.expect_exhausted().ok()?;
+            return Some(n);
+        };
+        p.expect_exhausted().ok()?;
+        if let Some(px) = computed.strip_suffix("px").and_then(|n| n.parse().ok()) {
+            return Some(px);
+        }
+        if let Some(percent) = computed
+            .strip_suffix('%')
+            .and_then(|n| n.parse::<f64>().ok())
+        {
+            return Some(percent / 100. * basis);
+        }
+        // After the CSS math pass only absolute units and percentages
+        // remain. Resolve the latter against the correct SVG axis.
+        let units = crate::layout2::Units {
+            zoom: 1.,
+            fs: 16.,
+            root: 16.,
+            ch: 8.,
+        };
+        let vp = crate::layout2::value::Vp {
+            w: viewport.0,
+            h: viewport.1,
+        };
+        crate::layout2::value::Len::parse(&computed, units, vp)?
+            .resolve(Some(basis as f32))
+            .filter(|n| n.is_finite())
+            .map(f64::from)
+    }
 }
 
 /// CSS Transforms 1 #transform-property. Compute lengths and numbers

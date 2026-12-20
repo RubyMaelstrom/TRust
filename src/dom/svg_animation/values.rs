@@ -155,7 +155,7 @@ impl Kind {
             };
             let reference = if text.contains('%') {
                 let outer = dom.svg_initial_size(target);
-                let [w, h, _] = dom.svg_length_context(target, outer);
+                let [w, h] = dom.svg_length_context(target, outer);
                 (w, h)
             } else {
                 (0., 0.)

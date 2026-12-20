@@ -31304,7 +31304,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         SVG_GEOMETRY_TOTAL_LENGTH = 3, SVG_GEOMETRY_POINT_AT_LENGTH = 4,
         SVG_GEOMETRY_IN_FILL = 5, SVG_GEOMETRY_IN_STROKE = 6, SVG_GEOMETRY_CHARS = 7,
         SVG_GEOMETRY_TEXT_LENGTH = 8, SVG_GEOMETRY_SUBSTRING_LENGTH = 9,
-        SVG_GEOMETRY_LENGTH_CONTEXT = 10, SVG_GEOMETRY_CHAR_EXTENT = 11;
+        SVG_GEOMETRY_LENGTH_CONTEXT = 10, SVG_GEOMETRY_CHAR_EXTENT = 11,
+        SVG_GEOMETRY_PARSE_LENGTH = 13, SVG_GEOMETRY_LENGTH_VALUE = 14;
     const svgGetAttribute = Element.prototype.getAttribute;
     const svgSetAttribute = Element.prototype.setAttribute;
     const svgSetAttributeNS = Element.prototype.setAttributeNS;
@@ -32076,38 +32077,37 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
 
     // SVG 2 #InterfaceSVGLength unit types and CSS Values 4 units. Lengths
     // with another unit are valid values of SVG_LENGTHTYPE_UNKNOWN.
-    const SVG_LENGTH_UNIT_TYPES = {"": 1, "%": 2, em: 3, ex: 4, px: 5, cm: 6, mm: 7, in: 8, pt: 9, pc: 10};
+    const SVG_LENGTH_UNIT_TYPES = {__proto__:null, "": 1, "%": 2, em: 3, ex: 4, px: 5, cm: 6, mm: 7, in: 8, pt: 9, pc: 10};
     const SVG_LENGTH_UNIT_NAMES = ["", "", "%", "em", "ex", "px", "cm", "mm", "in", "pt", "pc"];
-    const SVG_OTHER_LENGTH_UNITS = {ch: "ch", rem: "rem", vw: "vw", vh: "vh", vmin: "vmin", vmax: "vmax", q: "Q"};
-    // A [ <number> | <length> | <percentage> ] value: {type, factor, unit}.
+    // SVG 2 #InterfaceSVGLength. Keep a simple decimal scalar cheap.
+    // The CSS parser handles escaped units, comments, calculations and
+    // all CSS lengths without a corresponding SVG unit type constant.
     function svgParseLength(text) {
-        const match = text === null || text === undefined ? null : SVG_DIMENSION.exec(`${text}`);
-        if (!match) return null;
-        const factor = +match[1];
-        if (!Number.isFinite(factor)) return null;
-        const unit = match[2] === undefined ? "" : match[2].toLowerCase();
-        const type = SVG_LENGTH_UNIT_TYPES[unit];
-        if (type !== undefined) return {type, factor, unit: SVG_LENGTH_UNIT_NAMES[type]};
-        const other = SVG_OTHER_LENGTH_UNITS[unit];
-        return other === undefined ? null : {type: 0, factor, unit: other};
+        if (text === null || text === undefined) return null;
+        const match = SVG_DIMENSION.exec(text);
+        if (match) {
+            const factor = +match[1];
+            if (!Number.isFinite(factor)) return null;
+            const unit = match[2] === undefined ? "" : asciiLower(match[2]);
+            const type = SVG_LENGTH_UNIT_TYPES[unit];
+            if (type !== undefined) return {type, factor, unit: SVG_LENGTH_UNIT_NAMES[type]};
+        }
+        const parsed = __svg_geometry(null, SVG_GEOMETRY_PARSE_LENGTH, text);
+        if (!parsed) return null;
+        if (parsed[0] === null) return {type:0, factor:0, unit:null, css:parsed[1]};
+        const unit=parsed[1];
+        return {type:SVG_LENGTH_UNIT_TYPES[unit] ?? 0, factor:parsed[0], unit};
     }
     function svgLengthString(length) {
+        if (length.unit === null) return length.css;
         return svgNumberString(length.factor) + length.unit;
     }
-    // The bases SVG 2 #__svg__SVGLength__value resolves relative units
-    // against: the associated element's SVG viewport (its nearest viewport's
-    // user space) and computed font size, or 100 and the initial font size
-    // (medium, 16px) without an associated element.
+    // SVG 2 #__svg__SVGLength__value. Only the percentage basis
+    // needs the SVG viewport. Other units use CSS metrics directly.
     function svgLengthContext(element) {
-        if (!element) return {width: 100, height: 100, fontSize: 16, rootFontSize: 16};
-        const id = elementIdentity(element);
-        const context = id === undefined ? null : __svg_geometry(id, SVG_GEOMETRY_LENGTH_CONTEXT);
-        // CSS Values 4 #rem: the root element's font size.
-        const document = element.ownerDocument;
-        const root = document && document.documentElement ? elementIdentity(document.documentElement) : undefined;
-        const rootFontSize = root === undefined ? 16 : parseFloat(__dom_computed(root, "font-size")) || 16;
-        return context ? {width: context[0], height: context[1], fontSize: context[2], rootFontSize}
-            : {width: 0, height: 0, fontSize: 16, rootFontSize};
+        if (!element) return null;
+        const context = __svg_geometry(elementIdentity(element), SVG_GEOMETRY_LENGTH_CONTEXT);
+        return context ? {width:context[0],height:context[1]} : {width:0,height:0};
     }
     function svgPercentBasis(context, direction, detached) {
         if (detached) return 100;
@@ -32127,18 +32127,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             case "pt": return factor * 4 / 3;
             case "pc": return factor * 16;
         }
-        const context = svgLengthContext(element);
-        switch (length.unit) {
-            case "%": return factor / 100 * svgPercentBasis(context, direction, !element);
-            case "em": return factor * context.fontSize;
-            // CSS Values 4 #ex and #ch: 0.5em when the font metric is not measurable.
-            case "ex": case "ch": return factor * context.fontSize / 2;
-            case "rem": return factor * context.rootFontSize;
-            case "vw": return factor * g.innerWidth / 100;
-            case "vh": return factor * g.innerHeight / 100;
-            case "vmin": return factor * Math.min(g.innerWidth, g.innerHeight) / 100;
-            default: return factor * Math.max(g.innerWidth, g.innerHeight) / 100;
+        if (length.unit === "%")
+            return factor / 100 * svgPercentBasis(svgLengthContext(element), direction, !element);
+        const id = element ? elementIdentity(element) : null;
+        if (length.unit === null) {
+            const basis = length.css.includes("%")
+                ? svgPercentBasis(svgLengthContext(element), direction, !element) : 0;
+            const value = __svg_geometry(id, SVG_GEOMETRY_LENGTH_VALUE, length.css, basis) ?? 0;
+            return length.clamp ? Math.max(0,value) : value;
         }
+        return factor * (__svg_geometry(id, SVG_GEOMETRY_LENGTH_VALUE, length.unit, 0) ?? 0);
     }
     // A user-unit value converted to unit type `type`.
     function svgLengthFromUserUnits(value, type, element, direction) {
@@ -32213,13 +32211,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         set value(value) {
             const state = svgValueState(this, "svgLength");
             svgWritable(state);
-            state.value = {type: 1, factor: svgFloat(value), unit: ""};
+            // Preserve the current known unit. A math expression or a
+            // length with no SVG unit constant becomes a number.
+            const absolute = svgFloat(value);
+            state.value = svgLengthFromUserUnits(absolute, state.value.type || 1, state.element, state.direction);
             svgValueChanged(state);
         },
         get valueInSpecifiedUnits() { return Math.fround(svgValueState(this, "svgLength").value.factor); },
         set valueInSpecifiedUnits(value) {
             const state = svgValueState(this, "svgLength");
             svgWritable(state);
+            if (state.value.unit === null) {
+                state.value = {type:1, factor:svgFloat(value), unit:""};
+                svgValueChanged(state);
+                return;
+            }
             state.value = {type: state.value.type, factor: svgFloat(value), unit: state.value.unit};
             svgValueChanged(state);
         },
@@ -32765,7 +32771,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function svgLengthReflection(state, animated = false) {
         return {
             read() {
-                return svgParseLength(svgAttr(state, animated)) || svgParseLength(svgInitial(state));
+                // SVG 2 #InvalidValues. Writing -5 to a nonnegative
+                // attribute reserializes "-5". Its live reflection reads
+                // the initial value. A calculation is clamped at use time.
+                const length = svgParseLength(svgAttr(state, animated));
+                if (!length || (state.nonnegative && length.factor < 0))
+                    return svgParseLength(svgInitial(state));
+                if (length.unit === null) length.clamp = state.nonnegative;
+                return length;
             },
             write(value) { svgSetAttr(state, svgLengthString(value)); },
         };
@@ -33083,6 +33096,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         } else {
             object = Object.create(SVG_ANIMATED_INTERFACES[kind].prototype);
             internalsFor(object).svgAnimated = {element, attribute, kind, objects: {},
+                nonnegative: options.nonnegative === true,
                 direction: options.direction || "other", keywords: options.keywords, initial: options.initial,
                 pair: options.pair, integer: kind === "integer", percent: !!options.percent,
                 orient: !!options.orient, xlink: !!options.xlink, known: !!options.known};
@@ -33094,6 +33108,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const C = g[name];
         const members = {};
         for (const [idl, kind, attribute, options] of SVG_REFLECTIONS[name]) {
+            if (kind === "length") {
+                // Mask and filter region widths have their own negative
+                // value behavior. Do not infer range just from the name.
+                options.nonnegative = ["r","rx","ry","fr","markerHeight","markerWidth"].includes(attribute) ||
+                    ((attribute === "width" || attribute === "height") &&
+                        ["SVGRectElement","SVGImageElement","SVGForeignObjectElement","SVGSVGElement",
+                         "SVGUseElement","SVGPatternElement"].includes(name));
+            }
             Object.defineProperty(members, idl, {enumerable: true, configurable: true,
                 get: {[idl]() {
                     if (C !== SVGElement) svgElementId(this, svgNamesFor(C));

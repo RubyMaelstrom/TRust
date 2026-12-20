@@ -495,7 +495,7 @@ impl Dom {
         }
         let viewport = || {
             let outer = self.svg_initial_size(id);
-            let [w, h, _] = self.svg_length_context(id, outer);
+            let [w, h] = self.svg_length_context(id, outer);
             (w, h)
         };
         let length = |text: &str| {
@@ -629,14 +629,13 @@ impl Dom {
 
     /// SVG 2 types.html#__svg__SVGLength__value: an element's SVG viewport
     /// (the user space of its nearest `svg` ancestor, or the outermost
-    /// viewport for an outermost `svg` element) and its computed font size,
-    /// as `[width, height, font size]`.
-    pub(crate) fn svg_length_context(&self, id: NodeId, outer: (f64, f64)) -> [f64; 3] {
+    /// viewport for an outermost `svg` element) as `[width, height]`.
+    pub(crate) fn svg_length_context(&self, id: NodeId, outer: (f64, f64)) -> [f64; 2] {
         let (width, height) = match self.svg_nearest_viewport(id) {
             Some(svg) => self.svg_user_space_size(svg, outer),
             None => outer,
         };
-        [width, height, self.svg_font_size(id)]
+        [width, height]
     }
 
     /// Resolve an SVG `<length>` or `<percentage>` to user units (SVG 2
@@ -662,7 +661,14 @@ impl Dom {
             use crate::layout2::value::{Len, Vp};
             let (w, h) = self.document_viewport(id);
             let units = crate::layout2::Units::of(self, id);
-            let len = Len::parse(value, units, Vp { w, h })?;
+            let css = super::properties::computed_length_percentage(
+                &super::ComputeView(self),
+                id,
+                None,
+                value,
+                f64::NEG_INFINITY,
+            );
+            let len = Len::parse(css.as_deref().unwrap_or(value), units, Vp { w, h })?;
             return len
                 .resolve(Some(basis() as f32))
                 .filter(|n| n.is_finite())
@@ -672,7 +678,7 @@ impl Dom {
         let value = match length.unit {
             LengthUnit::None | LengthUnit::Px => number,
             LengthUnit::Em => number * self.svg_font_size(id),
-            LengthUnit::Ex => number * self.svg_font_size(id) / 2.0,
+            LengthUnit::Ex => number * self.svg_length_value(Some(id), "ex", 0.)?,
             LengthUnit::In => number * 96.0,
             LengthUnit::Cm => number * 96.0 / 2.54,
             LengthUnit::Mm => number * 96.0 / 25.4,
@@ -836,7 +842,7 @@ impl Dom {
 
     /// Positioning rectangle of embedded CSS content (SVG 2 #Placement).
     pub(crate) fn svg_foreign_origin(&self, id: NodeId, outer: (f64, f64)) -> (f64, f64) {
-        let [w, h, _] = self.svg_length_context(id, outer);
+        let [w, h] = self.svg_length_context(id, outer);
         (
             self.svg_length_attr(id, "x", 0., Axis::X, (w, h)),
             self.svg_length_attr(id, "y", 0., Axis::Y, (w, h)),
@@ -1547,17 +1553,30 @@ impl Dom {
         rendered
     }
 
-    /// A length attribute as usvg reads it: an SVG `<length>` (whose `em`
-    /// and `ex` use the computed font size the copy states) unchanged; any
+    /// Keep native SVG lengths except `ex`, for which usvg assumes
+    /// half the font size even when the face has metrics. Convert any
     /// other CSS length that needs no viewport percentage (`rem`, `ch`,
     /// viewport units, math functions) resolved to px with the element's
     /// font and the CSS viewport (SVG 2 types.html#presentation-attribute-css-value).
     pub(super) fn usvg_length<'v>(&self, id: NodeId, value: &'v str) -> Cow<'v, str> {
-        if value.trim().parse::<svgtypes::Length>().is_ok() {
+        if let Ok(length) = value.trim().parse::<svgtypes::Length>()
+            && length.unit != svgtypes::LengthUnit::Ex
+        {
             return Cow::Borrowed(value);
         }
         let units = crate::layout2::Units::of(self, id);
-        match crate::layout2::absolute_length_px(value.trim(), units, self.document_viewport(id)) {
+        let css = super::properties::computed_length_percentage(
+            &super::ComputeView(self),
+            id,
+            None,
+            value,
+            f64::NEG_INFINITY,
+        );
+        match crate::layout2::absolute_length_px(
+            css.as_deref().unwrap_or(value).trim(),
+            units,
+            self.document_viewport(id),
+        ) {
             Some(px) => Cow::Owned(crate::dom::cssom::css_number(f64::from(px))),
             None => Cow::Borrowed(value),
         }

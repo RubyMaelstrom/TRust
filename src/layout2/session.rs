@@ -290,7 +290,7 @@ impl LayoutFragments {
             w: self.viewport.width,
             h: self.viewport.height,
         };
-        let [vw, vh, _] = dom.svg_length_context(container, outer);
+        let [vw, vh] = dom.svg_length_context(container, outer);
         let units = Units::used(dom, container);
         let axis = |name: &str, basis: f64| {
             let value = dom.computed_value_resolved(container, name)?;

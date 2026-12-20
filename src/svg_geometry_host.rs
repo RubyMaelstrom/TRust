@@ -24,13 +24,15 @@ const POINT_IN_STROKE: u8 = 6;
 const NUMBER_OF_CHARS: u8 = 7;
 const COMPUTED_TEXT_LENGTH: u8 = 8;
 const SUBSTRING_LENGTH: u8 = 9;
-/// SVG 2 types.html#__svg__SVGLength__value: the bases relative lengths of
-/// an element resolve against, `[viewport width, viewport height, font size]`.
+/// SVG 2 types.html#__svg__SVGLength__value: the percentage bases
+/// for an element, `[viewport width, viewport height]`.
 const LENGTH_CONTEXT: u8 = 10;
 /// SVG 2 text.html#__svg__SVGTextContentElement__getExtentOfChar.
 const CHAR_EXTENT: u8 = 11;
 /// SVG Paths #InterfaceSVGPathData. Reads the attribute without layout.
 const BASE_PATH_SEGMENTS: u8 = 12;
+const PARSE_LENGTH: u8 = 13;
+const LENGTH_VALUE: u8 = 14;
 
 fn number<'s>(args: &[Value<'s>], index: usize) -> f64 {
     args.get(index)
@@ -164,6 +166,42 @@ pub(super) fn call<'s>(
     } else {
         return Ok(Value::Null);
     };
+    // Parsing and initial font metrics need no element, DOM lookup,
+    // layout or styling. Only the explicit null sentinel is detached.
+    if operation == PARSE_LENGTH {
+        let Some(text) = args.get(2).and_then(Value::as_text) else {
+            return Ok(Value::Null);
+        };
+        let Some((factor, unit)) = crate::dom::Dom::svg_parse_length(&text) else {
+            return Ok(Value::Null);
+        };
+        let text = ctx.string_from_engine_text(unit);
+        return Ok(ctx.make_array(vec![factor.map_or(Value::Null, Value::Num), text]));
+    }
+    if operation == LENGTH_VALUE {
+        let dom = host_dom(ctx);
+        let id = if matches!(args.first().map(Value::kind), Some(super::ValueKind::Null)) {
+            None
+        } else {
+            let document = dom.borrow();
+            let Some(id) = host_arg_node(&document, args, 0)
+                .filter(|&id| document.namespace_uri(id) == Some("http://www.w3.org/2000/svg"))
+            else {
+                return Ok(Value::Null);
+            };
+            Some(id)
+        };
+        let Some(text) = args.get(2).and_then(Value::as_text) else {
+            return Ok(Value::Null);
+        };
+        if id.is_some() {
+            super::sync_css_transitions(ctx);
+        }
+        return Ok(dom
+            .borrow()
+            .svg_length_value(id, &text, number(args, 3))
+            .map_or(Value::Null, Value::Num));
+    }
     let Some(id) = ({
         let dom = host_dom(ctx);
         let dom = dom.borrow();
@@ -194,11 +232,15 @@ pub(super) fn call<'s>(
     {
         return Ok(ctx.make_array(matrix.into_iter().map(Value::Num).collect()));
     }
-    let outer = outer_viewport(
-        ctx,
-        id,
-        matches!(operation, CTM | SCREEN_CTM | LENGTH_CONTEXT),
-    );
+    // Only a percentage on the outermost svg itself can need its CSS
+    // box in spite of a viewBox. Descendants use the SVG user space.
+    let needs_box = matches!(operation, CTM | SCREEN_CTM)
+        || (operation == LENGTH_CONTEXT && {
+            let dom = host_dom(ctx);
+            let dom = dom.borrow();
+            dom.tag_name(id) == Some("svg") && dom.svg_outermost(id) == Some(id)
+        });
+    let outer = outer_viewport(ctx, id, needs_box);
     let dom = host_dom(ctx);
     let dom = dom.borrow();
     Ok(match operation {
@@ -253,12 +295,8 @@ pub(super) fn call<'s>(
             }
         }
         LENGTH_CONTEXT => {
-            let [width, height, font_size] = dom.svg_length_context(id, outer);
-            ctx.make_array(vec![
-                Value::Num(width),
-                Value::Num(height),
-                Value::Num(font_size),
-            ])
+            let [width, height] = dom.svg_length_context(id, outer);
+            ctx.make_array(vec![Value::Num(width), Value::Num(height)])
         }
         CHAR_EXTENT => {
             let charnum = number(args, 2);

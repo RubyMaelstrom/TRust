@@ -35,7 +35,8 @@
     circle.setAttribute('r', '10%');
     check(Math.abs(circle.r.baseVal.value - Math.sqrt((200 * 200 + 100 * 100) / 2) / 10) < 1e-3, 'diagonal percentage ' + circle.r.baseVal.value);
     x.baseVal.value = 5;
-    check(rect.getAttribute('x') === '5', 'value setter ' + rect.getAttribute('x'));
+    check(rect.getAttribute('x') === '2.5%' && x.baseVal.unitType === SVGLength.SVG_LENGTHTYPE_PERCENTAGE &&
+        x.baseVal.value === 5, 'value setter retains percentage ' + rect.getAttribute('x'));
     x.baseVal.newValueSpecifiedUnits(SVGLength.SVG_LENGTHTYPE_CM, 2.54);
     check(rect.getAttribute('x') === '2.54cm' && Math.abs(x.baseVal.value - 96) < 1e-3, 'newValueSpecifiedUnits ' + rect.getAttribute('x'));
     x.baseVal.convertToSpecifiedUnits(SVGLength.SVG_LENGTHTYPE_MM);
@@ -55,6 +56,55 @@
     const detached = svg.createSVGLength();
     detached.valueAsString = '50%';
     check(detached.value === 50, 'detached percentage basis is 100');
+    detached.value = 23;
+    check(detached.valueAsString === '23%', 'detached percentage setter');
+    detached.valueAsString = '1in';
+    detached.value = 48;
+    check(detached.valueAsString === '0.5in' && detached.unitType === 8, 'absolute setter keeps inches');
+    detached.valueAsString = '1em';
+    detached.value = 32;
+    check(detached.valueAsString === '2em', 'detached em basis');
+    detached.valueAsString = 'calc(30% + 1em)';
+    check(detached.unitType === 0 && detached.value === 46 &&
+        detached.valueInSpecifiedUnits === 0, 'detached scalar conversion ' + detached.valueAsString);
+    detached.valueInSpecifiedUnits = -7;
+    check(detached.valueAsString === '-7' && detached.unitType === 1, 'non-scalar becomes user units');
+    check(thrown(() => { detached.valueAsString='4constructor'; }) === 'SyntaxError', 'no inherited unit');
+    rect.rx.baseVal.value=-20;
+    check(rect.getAttribute('rx')==='-20' && rect.rx.baseVal.value===0 && rect.rx.animVal.value===0,
+        'invalid dimension writes remain visible in markup');
+    rect.ry.baseVal.valueAsString='-9px';
+    check(rect.getAttribute('ry')==='-9px' && rect.ry.baseVal.valueAsString==='0','out-of-range string');
+    circle.setAttribute('r','-10%');
+    check(circle.r.baseVal.value===0 && circle.r.baseVal.unitType===1,'negative percentage radius');
+    rect.x.baseVal.valueAsString='-2em';
+    rect.x.baseVal.value=-10;
+    check(rect.getAttribute('x')==='-0.5em','negative offset preserves em');
+    rect.x.baseVal.valueAsString='calc(50% + 1em)';
+    check(rect.x.baseVal.value===120 && rect.x.baseVal.unitType===0 && rect.x.baseVal.valueInSpecifiedUnits===0,
+        'mixed calculation ' + rect.x.baseVal.valueAsString);
+    rect.setAttribute('x','5\\70 x/**/');
+    check(rect.x.baseVal.value===5 && rect.x.baseVal.valueAsString==='5px','escaped CSS unit');
+    const ref=document.createElement('div');
+    ref.style.fontSize='20px';
+    document.body.appendChild(ref);
+    for (const unit of ['ex','ch','cap','lh','rem','rch','ic','dvw','vb']) {
+        ref.style.marginLeft='10'+unit;
+        rect.x.baseVal.valueAsString='10'+unit;
+        const want=parseFloat(getComputedStyle(ref).marginLeft);
+        check(Math.abs(rect.x.baseVal.value-want)<.01,unit+' length '+rect.x.baseVal.value+' versus '+want);
+    }
+    ref.remove();
+    rect.x.baseVal.valueAsString='2ch';
+    rect.x.baseVal.value=18;
+    check(rect.x.baseVal.unitType===1 && rect.getAttribute("x")==="18", 'unknown unit becomes a number');
+    rect.x.baseVal.valueAsString='2ch';
+    rect.x.baseVal.valueInSpecifiedUnits=4;
+    check(rect.getAttribute("x")==="4ch", 'specified factor preserves unknown scalar unit');
+    rect.x.baseVal.valueAsString='2ex';
+    const ex = rect.x.baseVal.value;
+    rect.x.baseVal.value=ex*3;
+    check(Math.abs(rect.x.baseVal.valueInSpecifiedUnits-6)<.001, 'ex round trip');
 
     // viewBox: SVGAnimatedRect's DOMRects reflect and reserialize.
     svg.setAttribute('viewBox', '0 0 400 200');
