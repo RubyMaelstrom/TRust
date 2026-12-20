@@ -2,6 +2,7 @@
 //! A navigation proposes a new group. Only a committed Document can
 //! change the traversable's policy or historical agent cluster keys.
 
+pub(crate) mod access;
 use super::reporting::{OpenerTarget, response_url};
 use super::{
     Response,

@@ -42187,6 +42187,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     internalsFor(g.document).originDomain = activeDomain;
     const messageWindowState = {
         __proto__: null, window: g,
+        openerReports: __window_access_report() === true,
+        openerState() {
+            const record = traversableRecord;
+            return record && !record.disowned && record.opener ?
+                windowMessageState(record.opener) : null;
+        },
+        activeForOpenerReports() {
+            return !navigableRecord.closed && publicBinding && publicBinding.window === g;
+        },
         // Borrowed Window event handler accessors use the receiver's map
         // and listener list, including its active logical navigable.
         readHandler: getEventHandlerAttribute,
@@ -42441,10 +42450,67 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         messageApply(messageWeakSet, locationViews, [target, view]);
         return view;
     };
-    function crossOriginWindowView(target) {
+    // HTML #coop-check-access-report. Only WindowProxy [[Get]] and
+    // [[Set]] participate, including array indices. Never consult a
+    // shadowed public opener property or document.domain override.
+    function reportWindowAccess(from, to, key) {
+        if (!from || !to || (!from.openerReports && !to.openerReports) ||
+            typeof key !== "string" || key.length > 11 || (!isCrossOriginWindowName(key) &&
+              (key === "4294967295" || "" + (key >>> 0) !== key))) return;
+        function top(state) {
+            for (;;) {
+                if (!state.activeForOpenerReports()) return null;
+                const parent = state.parent();
+                if (!parent) return state;
+                if (state.originKey !== parent.originKey) return null;
+                state = parent;
+            }
+        }
+        const a = top(from), b = top(to);
+        if (!a || !b || a === b) return;
+        function includes(state, opener) {
+            if (!opener) return false;
+            for (; state; state = state.parent()) {
+                if (state === opener || state.publicWindow === opener.publicWindow) return true;
+            }
+            return false;
+        }
+        const role = includes(to, a.openerState()) ? 2 : includes(from, b.openerState()) ? 1 : 0;
+        __window_access_report(from.settingsContext, to.settingsContext, role, key);
+    }
+    // The selector is also called for descriptor, enumeration and
+    // prototype operations. A lazy view keeps those operations silent.
+    // Ordinary non-reporting Windows retain the direct forwarding path.
+    const ReportWeakMap = WeakMap;
+    let reportingWindowViews;
+    function reportedWindowView(from, indexed) {
+        const target = indexed ? indexedWindow : g;
+        if (!from || (!from.openerReports && !messageWindowState.openerReports)) return target;
+        reportingWindowViews ||= new ReportWeakMap();
+        let pair = messageApply(messageWeakGet, reportingWindowViews, [from]);
+        if (!pair) {
+            pair = {__proto__:null};
+            messageApply(messageWeakSet, reportingWindowViews, [from, pair]);
+        }
+        const slot = indexed ? "indices" : "named";
+        return pair[slot] ||= new ProxyConstructor(target, {
+            __proto__: null,
+            get(object, key, receiver) {
+                reportWindowAccess(from, messageWindowState, key);
+                return proxyGet(object, key, receiver);
+            },
+            set(object, key, value, receiver) {
+                reportWindowAccess(from, messageWindowState, key);
+                return setForwardedAttribute(object, key, value, receiver);
+            }
+        });
+    }
+    function crossOriginWindowView(target, state) {
         let view = messageApply(messageWeakGet, crossOriginViews, [target]);
         if (view) return view;
-        const state = () => windowMessageState(target);
+        // The selector passes the private Window, never its retargetable
+        // WindowProxy. A new Window on navigation gets its own view.
+        const reports = messageWindowState.openerReports || state.openerReports;
         const methods = {
             // HTML #dom-window-close through a cross-origin WindowProxy: the
             // target Window's steps, with the caller as the incumbent.
@@ -42455,7 +42521,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             focus() {},
             blur() {},
             postMessage(message) {
-                return messageApply(state().postMessage, target, arguments);
+                return messageApply(state.postMessage, target, arguments);
             },
         };
         let location;
@@ -42467,7 +42533,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         function indexedValue(key) {
             const index = childIndex(key);
-            const child = index === null ? undefined : state().indexedChild(index);
+            const child = index === null ? undefined : state.indexedChild(index);
             return child ? windowProxyFor(child) : undefined;
         }
         function value(key) {
@@ -42479,7 +42545,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (typeof key === "string" && !isCrossOriginWindowName(key)) {
                 // HTML #windowproxy-getownproperty: a cross-origin Window still
                 // exposes its document-tree child navigable target names.
-                const child = state().namedChild(key);
+                const child = state.namedChild(key);
                 if (child) return windowProxyFor(child);
             }
             switch (key) {
@@ -42493,16 +42559,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     // HTML CrossOriginGetOwnPropertyHelper runs the
                     // original IDL getter in the target Window. Never
                     // consult an author replacement of window.opener.
-                    const control = trustOf(state().window);
+                    const control = trustOf(state.window);
                     return control ? control.windowOpener() : null;
                 }
-                case "length": return state().childCount();
+                case "length": return state.childCount();
                 case "parent": {
-                    const parent = state().parent();
+                    const parent = state.parent();
                     return windowProxyFor(parent ? parent.window : target);
                 }
                 case "top": {
-                    let current = state();
+                    let current = state;
                     for (let next = current.parent(); next; next = next.parent()) current = next;
                     return windowProxyFor(current.window);
                 }
@@ -42527,13 +42593,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 }
                 return entry;
             }
-            if (typeof key === "string" && state().namedChild(key))
+            if (typeof key === "string" && state.namedChild(key))
                 return {value:value(key), writable:false, enumerable:false, configurable:true};
             return crossOriginFallbackDescriptor(key);
         }
         view = new ProxyConstructor(createObject(null), {
-            get(_, key) { return value(key); },
+            get(_, key) {
+                if (reports) reportWindowAccess(messageWindowState, state, key);
+                return value(key);
+            },
             set(_, key, newValue, receiver) {
+                if (reports) reportWindowAccess(messageWindowState, state, key);
                 if (key !== "location") throw crossOriginSecurityError();
                 messageApply(descriptor(key).set, receiver === view ? target : receiver, [newValue]);
                 return true;
@@ -42546,7 +42616,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // HTML #windowproxy-ownpropertykeys puts child indices first;
                 // named access exists without adding those names to this list.
                 const keys = [];
-                for (let i = 0; i < state().childCount(); i++) keys.push(String(i));
+                for (let i = 0; i < state.childCount(); i++) keys.push(String(i));
                 return keys.concat(crossOriginWindowNames,crossOriginFallbackKeys);
             },
             getPrototypeOf() { return null; },
@@ -42560,12 +42630,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     trust.crossOriginWindowView = crossOriginWindowView;
     function selectWindowView(observer, indexed) {
-        if (observer !== g && !sameOriginDomain(windowMessageState(observer), messageWindowState)) {
-            const owner = trustOf(observer);
-            if (!owner) throw crossOriginSecurityError();
-            return owner.crossOriginWindowView(g);
-        }
-        return indexed ? indexedWindow : g;
+        if (observer === g) return indexed ? indexedWindow : g;
+        const from = windowMessageState(observer);
+        if (sameOriginDomain(from, messageWindowState)) return reportedWindowView(from, indexed);
+        const owner = trustOf(observer);
+        if (!owner) throw crossOriginSecurityError();
+        return owner.crossOriginWindowView(g, messageWindowState);
     }
     function installWindowProxy() {
         const record = realmRootFrame

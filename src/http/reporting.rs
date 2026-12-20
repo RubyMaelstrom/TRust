@@ -5,6 +5,8 @@
 mod endpoints;
 use super::cross_origin::EmbedderPolicy;
 use crate::service_worker::Client;
+#[cfg(test)]
+pub(crate) use endpoints::tests::receive as receive_test_report;
 use endpoints::{Endpoint, Endpoints};
 use std::sync::{Arc, Weak};
 use url::Url;
@@ -29,11 +31,10 @@ impl OpenerTarget {
         names.map(|name| endpoints.named(&name?).map(Self))
     }
 
-    pub(super) fn enqueue(&self, url: &Url, body: serde_json::Value) -> String {
+    pub(super) fn enqueue(&self, url: &Url, body: serde_json::Value) {
         let report = serde_json::json!({"type":"coop","url":strip_url(url),"body":body});
-        let text = report.to_string();
-        self.0.enqueue(report, text.len());
-        text
+        let size = report.to_string().len();
+        self.0.enqueue(report, size);
     }
 }
 

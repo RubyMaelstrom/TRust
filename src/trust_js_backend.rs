@@ -58,6 +58,7 @@ mod media_host;
 mod message_port_host;
 mod module_graph;
 mod module_policy;
+mod opener_reporting;
 mod permissions_policy;
 use permissions_policy::host_permissions_policy;
 #[path = "page_spare.rs"]
@@ -23769,6 +23770,7 @@ host_functions! {
     ("__trace_challenge_message", 6, challenge_message_trace::call, []),
     ("__window_screen_coordinate", 1, host_window_screen_coordinate, []),
     ("__bind_window_proxy", 2, host_bind_window_proxy, []),
+    ("__window_access_report", 4, opener_reporting::call, []),
     ("__bind_location", 2, host_bind_location, []),
     ("__callback_api", 3, host_callback_api, []),
     ("__listener_realm", 1, host_listener_realm, []),
@@ -61114,7 +61116,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 339, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 340, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

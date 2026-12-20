@@ -7751,6 +7751,119 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn coop_access_reports_property_direction_and_protects_nested_frames() {
+        use crate::http::{referer_server::Server, reporting::receive_test_report};
+        use tokio::net::TcpListener;
+        for cross in [false, true] {
+            let collector = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = format!("http://{}/reports", collector.local_addr().unwrap());
+            let collect = tokio::spawn(async move {
+                let mut reports = Vec::new();
+                loop {
+                    let wait = if reports.is_empty() { 6_000 } else { 350 };
+                    let Ok((head, body)) = tokio::time::timeout(
+                        std::time::Duration::from_millis(wait),
+                        receive_test_report(&collector, "204 No Content"),
+                    )
+                    .await
+                    else {
+                        break;
+                    };
+                    if head.starts_with("post ") {
+                        let batch: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+                        reports.extend(batch);
+                    }
+                }
+                reports
+            });
+            let other = Server::start(|_| {
+                (
+                    "text/html".to_owned(),
+                    String::new(),
+                    br#"<!doctype html><script>opener?.postMessage("ready","*")</script>"#.to_vec(),
+                )
+            })
+            .await;
+            let other_url = other.base.clone();
+            let popup = if cross {
+                format!("{other_url}/private#hidden")
+            } else {
+                "/first#private".to_owned()
+            };
+            let server=Server::start(move|path|{
+                let(fields,markup)=match path{
+                  "/opener"=>(format!("Cross-Origin-Opener-Policy-Report-Only: same-origin;report-to=\"sink\"\r\nReporting-Endpoints: sink=\"{target}\"\r\n"),
+                     r#"<!doctype html><script>
+                         const peer=open("POPUP","aux");
+                         let count=0;
+                         const watch=new ReportingObserver(batch=>count+=batch.length,{types:["coop"]});
+                         watch.observe();
+                         onmessage=e=>{
+                             if(e.data!=="ready")return;
+                             try{
+                                 Object.getOwnPropertyDescriptor(peer, "closed");
+                                 peer.blur();
+                                 if(!CROSS){
+                                    peer.metadata=22;
+                                    void peer.frames[0].closed;
+                                    if(peer.metadata!==22)throw Error("ordinary forwarding");
+                                 }
+                                 setTimeout(()=>fetch("/observed/"+(count+watch.takeRecords().length)),50);
+                             }catch(err){fetch("/observed/"+err.name);}
+                         };
+                     </script>"#.replace("POPUP",&popup).replace("CROSS",if cross{"true"}else{"false"})),
+                  "/first"=>(String::new(),format!(r#"<!doctype html><iframe src="{other_url}/embedded"></iframe><script>onload=()=>opener.postMessage("ready","*")</script>"#)),
+                  _=>(String::new(),String::new()),
+                };
+                ("text/html".into(),fields,markup.into_bytes())
+            }).await;
+            let (result, _) = observe_popup_result(&server, "COOP access").await;
+            assert_eq!(result, "/observed/0", "cross={cross}");
+            let reports = collect.await.unwrap();
+            let report = |property: &str| {
+                reports
+                    .iter()
+                    .find(|r| r["body"]["property"] == property)
+                    .unwrap_or_else(|| panic!("cross={cross} missing {property}, got {reports:?}"))
+            };
+            let blur = report("blur");
+            assert_eq!(blur["url"], format!("{}/opener", server.base));
+            assert_eq!(
+                blur["body"]["sourceFile"],
+                format!("{}/opener", server.base),
+                "{blur}"
+            );
+            assert!(
+                blur["body"]["lineNumber"].as_u64().is_some_and(|n| n > 0),
+                "{blur}"
+            );
+            assert_eq!(blur["body"]["effectivePolicy"], "same-origin");
+            let address = if cross {
+                format!("{}/private", other.base)
+            } else {
+                format!("{}/first", server.base)
+            };
+            assert_eq!(blur["body"]["openedWindowInitialURL"], address);
+            if cross {
+                assert!(blur["body"]["openedWindowURL"].is_null());
+            } else {
+                assert_eq!(blur["body"]["openedWindowURL"], address);
+                report("frames");
+                report("0");
+            }
+            let incoming = report("postMessage");
+            assert!(incoming["body"].get("sourceFile").is_none());
+            assert!(
+                reports
+                    .iter()
+                    .all(|r| r["body"]["property"] != "closed"
+                        && r["body"]["property"] != "metadata"),
+                "{reports:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn coop_report_only_popup_keeps_its_opener_and_uploads_the_switch_report() {
         let server=crate::http::referer_server::Server::start(|path|{
             let(fields,html)=match path{

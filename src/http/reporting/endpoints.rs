@@ -207,7 +207,7 @@ impl Endpoint {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
@@ -265,7 +265,10 @@ mod tests {
         }
     }
 
-    async fn receive(listener: &tokio::net::TcpListener, status: &str) -> (String, Vec<u8>) {
+    pub(crate) async fn receive(
+        listener: &tokio::net::TcpListener,
+        status: &str,
+    ) -> (String, Vec<u8>) {
         let (socket, _) = listener.accept().await.unwrap();
         let mut input = BufReader::new(socket);
         let mut headers = String::new();
