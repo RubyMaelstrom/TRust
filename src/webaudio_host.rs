@@ -582,7 +582,7 @@ pub(super) fn binding<'s>(
                 },
                 "stream-source" | "stream-track" => match stream_track {
                     Some(track) => Box::new(nodes::StreamSource(
-                        crate::media::audio::stream::Reader::new(track),
+                        crate::media::audio::stream::Reader::realtime(track),
                     )),
                     None => Box::new(nodes::Silent { channels: 1 }),
                 },

@@ -75,8 +75,8 @@ impl Feed {
     }
 }
 
-// Distinguish disabled or muted (same channel count, all zeros) from
-// ended (Web Audio requires one silent output channel).
+// Both states stop active processing. A muted or disabled track can
+// become active again. Ending a track is permanent.
 const SILENT: u64 = 1;
 const ENDED: u64 = 2;
 
@@ -122,6 +122,8 @@ pub(crate) struct Reader {
     samples: Vec<f32>,
     converter: Option<Stream>,
     target_rate: f32,
+    reserve_seconds: f32,
+    wait_seconds: f32,
 }
 
 impl Reader {
@@ -144,12 +146,26 @@ impl Reader {
             samples: Vec::new(),
             converter: None,
             target_rate: 0.,
+            reserve_seconds: 0.,
+            wait_seconds: 0.,
+        }
+    }
+
+    // Media devices and audio contexts run on independent clocks and
+    // commonly wake in 10 ms bursts. A synchronous caller needs no lead.
+    pub(crate) fn realtime(track: Track) -> Self {
+        Self {
+            reserve_seconds: 0.015,
+            ..Self::new(track)
         }
     }
 
     pub(crate) fn render(&mut self, rate: f32, frames: usize, out: &mut Bus) -> bool {
         let gate = self.track.gate.load(Ordering::Acquire);
-        if gate & ENDED != 0 {
+        // Web Audio §AudioNode, actively processing. The distinction
+        // matters to downstream processors: an inactive source supplies
+        // no input channels to an AudioWorklet, even with buffered data.
+        if gate & (ENDED | SILENT) != 0 {
             out.reset(1, frames);
             return false;
         }
@@ -164,7 +180,7 @@ impl Reader {
         };
         let channels = usize::from(format.channels);
         out.reset(channels, frames);
-        if gate != self.gate || gate & SILENT != 0 || source.opaque.load(Ordering::Acquire) {
+        if gate != self.gate || source.opaque.load(Ordering::Acquire) {
             self.gate = gate;
             self.cursor = ring.written;
             self.converter = None;
@@ -176,19 +192,33 @@ impl Reader {
             self.cursor = self.cursor.max(first);
             self.generation = ring.generation;
             self.target_rate = rate;
+            self.wait_seconds = self.reserve_seconds;
             self.converter = (format.rate as f32 != rate)
                 .then(|| Stream::new(f64::from(format.rate), f64::from(rate), channels));
         }
         let mut count = self.converter.as_ref().map_or(frames, |c| c.needed(frames)) * channels;
         let available = ring.written.saturating_sub(self.cursor) as usize;
-        // A consumer that paused must resume at current media, not
-        // replay the full history. Leave one extra quantum for jitter.
-        if available > count.saturating_mul(2).max(channels * 2048) {
+        let reserve = ((format.rate as f32 * self.reserve_seconds) as usize) * channels;
+        // Keep a small lead on the consumer's clock. Limit the wait as
+        // well as the sample count so even a short sound is delivered.
+        if self.wait_seconds > 0. && available < count + reserve {
+            if available != 0 {
+                self.wait_seconds -= frames as f32 / rate;
+            }
+            return true;
+        }
+        self.wait_seconds = 0.;
+        // Jump to recent data after a long pause. Retain the same lead
+        // across an overrun instead of immediately underrunning again.
+        if available > (count + reserve).saturating_mul(2).max(channels * 2048) {
             if let Some(c) = &mut self.converter {
                 *c = Stream::new(f64::from(format.rate), f64::from(rate), channels);
                 count = c.needed(frames) * channels;
             }
-            self.cursor = ring.written.saturating_sub(count as u64).max(first);
+            self.cursor = ring
+                .written
+                .saturating_sub((count + reserve) as u64)
+                .max(first);
         }
         let take = (ring.written - self.cursor).min(count as u64) as usize;
         let index = (self.cursor - first) as usize;
@@ -212,12 +242,22 @@ impl Reader {
                 }
             }
         }
+        // A completely empty quantum drains the filter. Prime again
+        // after a suspension instead of emitting alternating gaps.
+        if take == 0 && count > 0 && self.reserve_seconds > 0. {
+            self.target_rate = 0.;
+            self.converter = None;
+        }
         // Also gate after processing, including the resampler tail.
-        if source.opaque.load(Ordering::Acquire) || self.track.gate.load(Ordering::Acquire) != gate
-        {
+        let current = self.track.gate.load(Ordering::Acquire);
+        if current != gate || source.opaque.load(Ordering::Acquire) {
             out.reset(channels, frames);
             self.converter = None;
             self.target_rate = 0.;
+            if current & (ENDED | SILENT) != 0 {
+                out.reset(1, frames);
+                return false;
+            }
         }
         true
     }
@@ -332,7 +372,7 @@ impl Output {
             let tracks = ids
                 .iter()
                 .filter_map(|&id| lookup(id))
-                .map(Reader::new)
+                .map(Reader::realtime)
                 .collect();
             self.render
                 .mix
@@ -368,12 +408,13 @@ mod tests {
         assert_eq!(out.channel(1), &[-1., -0.5]);
         a.update(false, false);
         feed.push(format, &[0.6; 4]);
-        assert!(first.render(48000., 2, &mut out));
+        assert!(!first.render(48000., 2, &mut out));
+        assert_eq!(out.channels(), 1);
         assert!(out.is_silent());
         assert!(other.render(48000., 2, &mut out));
         assert_eq!(out.channel(1), &[0.6; 2]);
         a.update(true, false);
-        first.render(48000., 2, &mut out);
+        assert!(first.render(48000., 2, &mut out));
         assert!(out.is_silent());
         feed.push(format, &[0.3; 1024]);
         assert!(first.render(44100., 128, &mut out));
@@ -385,6 +426,96 @@ mod tests {
         assert!(!other.render(48000., 2, &mut out));
         assert_eq!(out.channels(), 1);
         assert!(out.is_silent());
+    }
+
+    #[test]
+    fn stream_capture_inactive_tracks_release_worklet_inputs_even_without_a_feed_lock() {
+        let feed = Feed::new(Arc::default());
+        let track = Track::new(feed.clone());
+        let mut reader = Reader::new(track.clone());
+        let mut out = Bus::default();
+        let format = Format {
+            rate: 48000,
+            channels: 2,
+        };
+        feed.push(format, &[0.75; 1024]);
+        assert!(reader.render(32000., 128, &mut out));
+        assert!(!out.is_silent());
+        track.update(false, false);
+        {
+            let _writing = feed.0.samples.lock().unwrap();
+            assert!(!reader.render(32000., 128, &mut out));
+            assert_eq!(out.channels(), 1);
+            assert!(out.is_silent());
+        }
+        track.update(true, false);
+        assert!(reader.render(32000., 128, &mut out));
+        assert!(out.is_silent(), "no buffered audio across a disable");
+        feed.push(format, &[0.25; 1024]);
+        assert!(reader.render(32000., 128, &mut out));
+        assert!(!out.is_silent());
+        track.update(false, true);
+        track.update(true, false);
+        assert!(!reader.render(32000., 128, &mut out));
+    }
+
+    #[test]
+    fn stream_capture_realtime_readers_bridge_clock_skew_and_drain_after_suspension() {
+        let format = Format {
+            rate: 48_000,
+            channels: 2,
+        };
+        for rate in [32_000, 44_100, 48_000, 96_000] {
+            let feed = Feed::new(Arc::default());
+            let mut reader = Reader::realtime(Track::new(feed.clone()));
+            let mut out = Bus::default();
+            let mut started = false;
+            let (mut produced, mut rendered) = (0, 0);
+            // Independent 10 ms device periods with producer wakes a
+            // quantum early or late. The clocks agree in the long run.
+            for tick in 0..35 {
+                let shift = [0, 128, 0, -128][tick % 4];
+                if tick < 30 {
+                    while produced < (tick as i32 + 1) * 480 + shift {
+                        feed.push(format, &[0.5; 256]);
+                        produced += 128;
+                    }
+                }
+                while rendered < (tick + 1) * rate / 100 {
+                    assert!(reader.render(rate as f32, 128, &mut out));
+                    started |= !out.is_silent();
+                    if started && tick < 30 {
+                        assert!(out.channel(0).iter().all(|x| *x > 0.1), "gap at {rate}Hz");
+                    }
+                    rendered += 128;
+                }
+                if tick == 2 {
+                    assert!(started, "delayed start at {rate}Hz");
+                }
+            }
+            assert!(out.is_silent(), "suspended producer at {rate}Hz");
+        }
+    }
+
+    #[test]
+    fn stream_capture_realtime_short_sound_survives_preroll_and_an_idle_source() {
+        let feed = Feed::new(Arc::default());
+        let mut reader = Reader::realtime(Track::new(feed.clone()));
+        let format = Format {
+            rate: 48_000,
+            channels: 1,
+        };
+        let mut out = Bus::default();
+        for _ in 0..2 {
+            feed.push(format, &[0.25; 32]);
+            let mut frames = 0;
+            for _ in 0..12 {
+                reader.render(48_000., 128, &mut out);
+                frames += out.channel(0).iter().filter(|f| **f == 0.25).count();
+            }
+            assert_eq!(frames, 32);
+            assert!(out.is_silent());
+        }
     }
 
     #[test]
