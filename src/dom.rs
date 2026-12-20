@@ -5051,6 +5051,8 @@ impl Dom {
     fn new_node(&mut self, data: NodeData) -> NodeId {
         if let NodeData::Element { name, attrs, .. } = &data {
             self.has_base_elements |= name.local == local_name!("base") && name.ns == ns!(html);
+            self.media_tracks.has_media |= name.ns == ns!(html)
+                && (name.local == local_name!("video") || name.local == local_name!("audio"));
             self.observe_wheel_attributes(attrs);
         }
         if let NodeData::Element { name, .. } = &data
@@ -14395,11 +14397,11 @@ impl Dom {
     /// to a separate traversal. Replace-all visits the old children, leaving
     /// the target's own shadow tree alone. Defer only the following siblings
     /// along this path, so a wide subtree requires no width-sized buffer.
-    fn visit_frame_containers(
+    fn visit_html_subtree(
         &self,
         root: NodeId,
         children_only: bool,
-        mut visit: impl FnMut(NodeId) -> bool,
+        mut visit: impl FnMut(NodeId, &str) -> bool,
     ) {
         if !self.is_valid(root) {
             return;
@@ -14414,8 +14416,7 @@ impl Dom {
                 if include
                     && let NodeData::Element { name, .. } = &node.data
                     && name.ns == ns!(html)
-                    && matches!(name.local.as_ref(), "iframe" | "frame" | "object" | "embed")
-                    && !visit(id)
+                    && !visit(id, name.local.as_ref())
                 {
                     return;
                 }
@@ -14437,6 +14438,17 @@ impl Dom {
             }
             current = next.or_else(|| pending.pop());
         }
+    }
+
+    fn visit_frame_containers(
+        &self,
+        root: NodeId,
+        children_only: bool,
+        mut visit: impl FnMut(NodeId) -> bool,
+    ) {
+        self.visit_html_subtree(root, children_only, |id, name| {
+            !matches!(name, "iframe" | "frame" | "object" | "embed") || visit(id)
+        });
     }
 
     pub(crate) fn frame_containers(&self, root: NodeId, children_only: bool) -> Vec<NodeId> {

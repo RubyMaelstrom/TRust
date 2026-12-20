@@ -10451,8 +10451,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // arena removal one query tells which remaining steps have work; with a
     // navigable container in the subtree, whose destruction can run author
     // code, each later step asks again as before.
-    const REMOVE_FRAMES = 1, REMOVE_LISTENERS = 2, REMOVE_SLOTS = 4, REMOVE_FORM_STATE = 8, REMOVE_TRACK = 16, REMOVE_PICTURE = 64,
-        REMOVE_MEDIA = 32;
+    const REMOVE_FRAMES = 1, REMOVE_LISTENERS = 2, REMOVE_SLOTS = 4, REMOVE_FORM_STATE = 8, REMOVE_TRACK = 16, REMOVE_PICTURE = 64;
     function removeChildSteps(parent, c, silent = false) {
         rangesRemove(c, parent, c);
         if (internalsOf(c).trustLN === "base") baseHrefCache = null;
@@ -10476,7 +10475,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (effects & REMOVE_FORM_STATE) processSelectChanges(id);
         if (effects & REMOVE_TRACK) processTrackChanges();
         if (effects & REMOVE_PICTURE) pictureChildChanged(null, parent, c);
-        if (effects & REMOVE_MEDIA) mediaSubtreeRemoved(c);
         // HTML #cereactions: disconnectedCallback runs once the removal is
         // complete (after an enclosing operation's, when one is deferring).
         if (ceAgent.active) ceReactions(() => {
@@ -14613,20 +14611,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return;
         }
     }
-    // DOM removal steps for media elements.
-    function mediaSubtreeRemoved(node) {
-        const elements = node instanceof HTMLMediaElement ? [node]
-            : typeof node.querySelectorAll === "function" ? Array.from(node.querySelectorAll("video, audio")) : [];
-        for (const element of elements) {
-            const state = mediaState(element);
-            // #playing-the-media-resource: removal from a document runs the
-            // internal pause steps once in a stable state.
-            imageMicrotask(function () {
-                if (!element.isConnected) internalPauseSteps(element, state);
-            });
-        }
-    }
-
     class HTMLMediaElement extends HTMLElement {
         canPlayType(type) {
             requireElementKind(this, "HTMLMediaElement");
@@ -16504,6 +16488,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // dom::media_tracks::Change preserves the ordering of track
             // and source mutations, including those made by the parser.
             if (kind >= 2) {
+                if (kind === 6) {
+                    // HTML #playing-the-media-resource. Await a stable state
+                    // before deciding whether a synchronous move kept the
+                    // media connected. No page selectors or wrapper hooks.
+                    imageMicrotask(() => {
+                        if (!__dom_is_connected(nodeIds.get(media)))
+                            internalPauseSteps(media,mediaState(media));
+                    });
+                    continue;
+                }
                 if (inlineMedia && kind === 5) updateVideoPoster(media);
                 else if (inlineMedia) mediaChildChanged(media, kind);
                 continue;

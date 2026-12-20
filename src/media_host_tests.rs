@@ -394,6 +394,110 @@ fn computed_inline_replaced_sizes_track_box_sizing_and_media_metadata() {
 }
 
 #[test]
+fn media_removal_before_resource_selection_rejects_pending_play_after_pause() {
+    let runtime = runtime();
+    let (mut engine, _tasks) = page(&runtime, "https://media.example/test");
+    eval(
+        &mut engine,
+        r#"
+        const v=document.body.appendChild(document.createElement("video"));
+        v.muted=true;
+        v.ontimeupdate=()=>log.push("time");
+        v.onpause=()=>log.push("pause");
+        v.play().then(()=>log.push("resolved"),e=>log.push(e.name));
+    "#,
+        "play with no source",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(
+        string_value(&mut engine, "[v.networkState,v.paused].join(',')"),
+        "0,false"
+    );
+    eval(
+        &mut engine,
+        "v.remove();log.push(v.paused);",
+        "remove pending player",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[v.paused,v.networkState,log.join()].join(',')"
+        ),
+        "true,0,false"
+    );
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "while(__trust.hasPlatformTask())__trust.runPlatformTask();log.join()"
+        ),
+        "false,time,pause"
+    );
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(
+        string_value(&mut engine, "log.join()"),
+        "false,time,pause,AbortError"
+    );
+}
+
+#[test]
+fn media_removal_snapshots_shadow_descendants_and_skips_reinserted_players() {
+    let runtime = runtime();
+    let (mut engine, _tasks) = page(&runtime, "https://media.example/test");
+    eval(
+        &mut engine,
+        r#"
+        const outer=document.body.appendChild(document.createElement('div'));
+        const child=outer.appendChild(document.createElement('div'));
+        const root=child.attachShadow({mode:'closed'});
+        const shadow=root.appendChild(document.createElement('audio'));
+        const video=child.appendChild(document.createElement('video'));
+        const keep=child.appendChild(document.createElement('audio'));
+        const detached=document.createElement('span');
+        for (const [i,element] of [shadow,video,keep].entries()) {
+            element.muted=true;
+            element.onpause=()=>log.push(i);
+            element.play().catch(()=>{});
+        }
+        child.querySelectorAll=()=>{throw Error('page selector called');};
+        Object.defineProperty(video,'isConnected',{value:true});
+    "#,
+        "no-source players in host and shadow tree",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    eval(
+        &mut engine,
+        r#"
+        outer.replaceChildren();
+        // A new detached parent must not hide this removal. Synchronous
+        // reinsertion into a connected parent must prevent the pause.
+        detached.append(video);
+        document.body.append(keep);
+    "#,
+        "detached subtree mutation and same-turn reinsertion",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[shadow.paused,video.paused,keep.paused].join()"
+        ),
+        "true,true,false"
+    );
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "while(__trust.hasPlatformTask())__trust.runPlatformTask();log.join()"
+        ),
+        "0,1"
+    );
+}
+
+#[test]
 fn media_selectors_follow_play_pause_seek_and_pending_loads() {
     let runtime = runtime();
     let base = serve(&runtime);

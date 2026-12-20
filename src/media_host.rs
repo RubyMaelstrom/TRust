@@ -190,6 +190,7 @@ impl MediaHost {
     }
 
     /// The media elements that have players.
+    #[cfg(test)]
     pub(super) fn player_nodes(&self) -> impl Iterator<Item = usize> + '_ {
         self.players.values().map(|entry| entry.node)
     }

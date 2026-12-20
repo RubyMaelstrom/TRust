@@ -34,6 +34,9 @@ pub(crate) enum Change {
     CreatedWithSrc,
     Advance,
     Poster,
+    /// HTML #playing-the-media-resource, including pending play()
+    /// before a source URL or native decoder exists.
+    RemoveMedia,
 }
 
 /// HTML #concept-media-load-algorithm, mode children. The candidate
@@ -46,6 +49,7 @@ pub(super) struct Cursor {
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(super) has_media: bool,
     changes: Vec<(NodeId, NodeId, Change)>,
 }
 
@@ -59,6 +63,7 @@ impl State {
     /// stay with their media element, whose Realm runs their steps; a track
     /// element among them that moved is still their target.
     pub(super) fn transplant(&mut self, into: &mut State, moved: &FxHashSet<NodeId>) {
+        into.has_media |= self.has_media;
         if !self
             .changes
             .iter()
@@ -92,6 +97,25 @@ impl Dom {
         child: NodeId,
         entered: bool,
     ) {
+        // DOM #concept-node-remove runs removing steps for *every*
+        // shadow-including descendant. Record the exact elements now:
+        // a reaction can move one out of the removed tree before the
+        // stable-state pause, and a frame's Document is a separate tree.
+        if !entered
+            && self.media_tracks.has_media
+            && self.inline_media
+            && self.is_connected(parent)
+            && matches!(self.nodes[child].data, NodeData::Element { .. })
+        {
+            let mut removed = Vec::new();
+            self.visit_html_subtree(child, false, |id, name| {
+                if matches!(name, "video" | "audio") {
+                    removed.push((id, id, Change::RemoveMedia));
+                }
+                true
+            });
+            self.media_tracks.changes.extend(removed);
+        }
         if !self.is_html_element_named(parent, &["audio", "video"]) {
             return;
         }

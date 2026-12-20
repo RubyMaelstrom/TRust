@@ -40092,7 +40092,7 @@ fn host_removal_effects<'s>(
     if dom.shadow_including_subtree_has_frames(node) {
         effects |= 1;
     }
-    // A track element left a media element (see `host_track_changes`).
+    // Media and track removal steps are recorded together by the DOM.
     if dom.has_track_changes() {
         effects |= 16;
     }
@@ -40105,27 +40105,6 @@ fn host_removal_effects<'s>(
     // HTML option removing steps (the old select's selectedness).
     if dom.has_select_changes() {
         effects |= 8;
-    }
-    // HTML #playing-the-media-resource: a removed media element with a
-    // player pauses once it stays out of the document.
-    let media_removed = state.media.player_nodes().any(|media| {
-        // Players span all traversables of the agent. Only a local
-        // element can belong to the removed subtree. A child Document's
-        // presentation edge does not connect its media to that subtree.
-        let mut current = dom.is_valid(media).then_some(media);
-        while let Some(id) = current {
-            if id == node {
-                return true;
-            }
-            if matches!(dom.node(id).data, NodeData::Document) {
-                break;
-            }
-            current = dom.parent_composed(id);
-        }
-        false
-    });
-    if media_removed {
-        effects |= 32;
     }
     Ok(Value::Num(effects as f64))
 }
