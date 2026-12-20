@@ -28,6 +28,7 @@ use super::demux::{self, ByteSource, Demuxer};
 use super::track::{Packet, TrackInfo, TrackKind};
 
 mod audio_sink;
+pub(crate) use audio_sink::rate_is_audible;
 mod clock;
 mod video_sink;
 

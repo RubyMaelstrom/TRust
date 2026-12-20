@@ -394,6 +394,77 @@ fn computed_inline_replaced_sizes_track_box_sizing_and_media_metadata() {
 }
 
 #[test]
+fn media_selectors_follow_play_pause_seek_and_pending_loads() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page.html"));
+    eval(&mut engine,r#"
+        document.body.innerHTML = '<style>video:playing { opacity:.4 } video:paused { opacity:.6 } main:has(> video:playing) { opacity:.8 }</style><main><video muted></video></main>';
+        globalThis.v = document.querySelector("video");
+        globalThis.playState = () => [v.matches(':paused'),v.matches(':playing'),getComputedStyle(v).opacity,
+            getComputedStyle(v.parentElement).opacity].join();
+        globalThis.seeks=[];
+        v.onseeking=()=>seeks.push(v.matches(':seeking'));
+        v.onseeked=()=>seeks.push(v.matches(':seeking'));
+    "#,"setup").unwrap();
+    assert_eq!(string_value(&mut engine, "playState()"), "true,false,0.6,1");
+    watch(&mut engine, "v");
+    eval(&mut engine, &format!("v.src='{base}/av1_mp3.mp4';"), "load").unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "v.readyState===4");
+    assert_eq!(
+        string_value(&mut engine, "v.play().catch(()=>{});playState()"),
+        "false,true,0.4,0.8"
+    );
+    assert_eq!(
+        string_value(&mut engine, "v.pause();playState()"),
+        "true,false,0.6,1"
+    );
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "v.currentTime=0.4;v.matches(':seeking:paused')"
+        ),
+        "true"
+    );
+    run_until(&runtime, &mut engine, &mut tasks, "seeks.length===2");
+    assert_eq!(string_value(&mut engine, "seeks.join()"), "true,false");
+    assert_eq!(
+        string_value(&mut engine, "v.play().catch(()=>{});v.load();playState()"),
+        "true,false,0.6,1"
+    );
+}
+
+#[test]
+fn media_selectors_and_muted_getter_follow_the_sink_rate_range() {
+    let runtime = runtime();
+    let (mut engine, _tasks) = page(&runtime, "https://example.test/");
+    let result = string_value(
+        &mut engine,
+        r#"(()=>{
+        const v=document.createElement('audio');
+        document.body.append(v);
+        const out=[];
+        for(const rate of [0,0.01,0.25,1,4,4.01,1e100,1]){
+            v.playbackRate=rate;
+            out.push(+v.muted,+v.matches(':muted'));
+        }
+        v.defaultMuted=true;
+        out.push(+v.muted,+v.matches(':muted'));
+        v.playbackRate=10;
+        v.muted=false;
+        out.push(+v.muted,+v.matches(':muted'));
+        v.load();
+        out.push(+v.muted,+v.matches(':muted'));
+        v.defaultPlaybackRate=0.01;
+        v.load();
+        out.push(+v.muted,+v.matches(':muted'));
+        return out.join('');
+    })()"#,
+    );
+    assert_eq!(result, "111100000011110011110011");
+}
+
+#[test]
 fn a_video_loads_plays_and_ends() {
     let runtime = runtime();
     let base = serve(&runtime);

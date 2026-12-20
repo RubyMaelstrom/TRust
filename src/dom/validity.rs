@@ -13,7 +13,7 @@
 //! `data-trust-*` attributes.
 
 use super::input::{
-    ElementState, MUTED_DEPENDENCY, OPEN_DEPENDENCY, VALIDITY_DEPENDENCY,
+    ElementState, MEDIA_DEPENDENCY, OPEN_DEPENDENCY, VALIDITY_DEPENDENCY,
     parse_non_negative_integer,
 };
 use super::invalidation::LiveState;
@@ -664,26 +664,28 @@ impl StyleView<'_> {
 
     /// HTML #selector-playing, #selector-paused, #selector-seeking,
     /// #selector-buffering, #selector-stalled, #selector-muted and
-    /// #selector-volume-locked for a media element. TRust plays no media
-    /// inline (a media element's `paused` stays true and it never seeks or
-    /// buffers) and has no volume lock.
+    /// #selector-volume-locked. The page actor supplies only changes
+    /// to selector truth values (see publishMediaSelectors). Unscripted
+    /// elements and the external player start paused with no volume lock.
     pub(super) fn matches_media_state(&self, id: NodeId, tag: &str, state: MediaState) -> bool {
         if !matches!(tag, "audio" | "video") || !self.is_html_element(id) {
             return false;
         }
+        let live = self.state.element_states.get(&id);
+        let flags = live.map_or(0, |s| s.media_flags);
         match state {
-            MediaState::Paused => true,
-            MediaState::Muted => self
-                .state
-                .element_states
-                .get(&id)
-                .and_then(|state| state.muted)
-                .unwrap_or_else(|| self.attr(id, "muted").is_some()),
-            MediaState::Playing
-            | MediaState::Seeking
-            | MediaState::Buffering
-            | MediaState::Stalled
-            | MediaState::VolumeLocked => false,
+            MediaState::Playing => flags & 1 != 0,
+            MediaState::Paused => flags & 1 == 0,
+            MediaState::Seeking => flags & 2 != 0,
+            MediaState::Buffering => flags & 4 != 0,
+            MediaState::Stalled => flags & 8 != 0,
+            MediaState::Muted => {
+                flags & 16 != 0
+                    || live
+                        .and_then(|state| state.muted)
+                        .unwrap_or_else(|| self.attr(id, "muted").is_some())
+            }
+            MediaState::VolumeLocked => false,
         }
     }
 
@@ -830,13 +832,22 @@ impl Dom {
         }
     }
 
+    pub(crate) fn set_media_flags(&mut self, id: NodeId, flags: u8) {
+        if !self.is_valid(id) || self.element_states.get(&id).map_or(0, |s| s.media_flags) == flags
+        {
+            return;
+        }
+        self.update_control_state(id, |state| state.media_flags = flags);
+        self.touch_attr(id, MEDIA_DEPENDENCY);
+    }
+
     /// HTML #dom-media-muted: script set a media element's muted state.
     pub(crate) fn set_media_muted(&mut self, id: NodeId, muted: bool) {
         if !self.is_valid(id) || self.element_states.get(&id).and_then(|s| s.muted) == Some(muted) {
             return;
         }
         self.update_control_state(id, |state| state.muted = Some(muted));
-        self.touch_attr(id, MUTED_DEPENDENCY);
+        self.touch_attr(id, MEDIA_DEPENDENCY);
     }
 
     /// HTML #dom-cva-willvalidate.

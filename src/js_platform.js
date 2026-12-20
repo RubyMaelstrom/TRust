@@ -13476,6 +13476,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!state) {
             state = {generation: 0, network: NETWORK_EMPTY, error: null, currentSrc: "", provider: null,
                 volume: 1, mutedState: "default", playbackRate: 1, defaultPlaybackRate: 1,
+                selectorFlags: 0, stalled: false, rateMuted: false,
                 preservesPitch: true, defaultStart: 0, showPoster: true, canAutoplay: true,
                 textTrackChangePending: false, textTracks: null, audioTracks: null, videoTracks: null,
                 tracks: [], inBand: null, element, blockedOnParser: false, didPerformTrackSelection: false,
@@ -13537,10 +13538,40 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (state.player < 0) return undefined;
         return __media_control(nodeIds.get(element), state.player, op, a, b);
     }
+    // HTML #selector-playing through #selector-volume-locked. Publish
+    // before firing events or returning to script. Unchanged flags (e.g.
+    // ordinary progress notifications) do not cross the native boundary.
+    // Keep this mask in sync with Dom::matches_media_state.
+    function publishMediaSelectors(state) {
+        const buffering = !state.paused && state.network === NETWORK_LOADING &&
+            state.readyState <= HAVE_CURRENT_DATA;
+        const flags = (state.paused ? 0 : 1) | (state.seeking ? 2 : 0) |
+            (buffering ? 4 : 0) | (buffering && state.stalled ? 8 : 0) |
+            (state.rateMuted ? 16 : 0);
+        if (flags === state.selectorFlags) return;
+        state.selectorFlags = flags;
+        __dom_input(elementIdentity(state.element), "media-flags", flags);
+    }
+    function setMediaNetwork(state, network) {
+        state.network = network;
+        publishMediaSelectors(state);
+    }
+    function setMediaRate(element, state, value) {
+        state.playbackRate = value;
+        const muted = __media_control(nodeIds.get(element), -1, "rateMuted", value);
+        if (state.rateMuted === muted) return;
+        state.rateMuted = muted;
+        publishMediaSelectors(state);
+        sendVolume(element, state);
+        updateControls(element, state);
+        if (!muted && !state.paused && !allowedToPlay(element, state))
+            internalPauseSteps(element, state);
+    }
     // The effective media volume (#effective-media-volume) goes to the
     // player with the muted state; the player applies it to the audio.
     function mediaMuted(element, state) {
-        return state.mutedState === true || (state.mutedState === "default" && element.hasAttribute("muted"));
+        return state.rateMuted || state.mutedState === true ||
+            (state.mutedState === "default" && contentAttribute(nodeIds.get(element), "muted") !== null);
     }
     function sendVolume(element, state) {
         mediaControl(element, state, "volume", state.volume, mediaMuted(element, state));
@@ -13754,7 +13785,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // #concept-media-load-algorithm (the resource selection algorithm).
     function selectMediaResource(element, state) {
         const generation = state.generation;
-        state.network = NETWORK_NO_SOURCE;
+        setMediaNetwork(state, NETWORK_NO_SOURCE);
         setShowPoster(element, state, true);
         // Await a stable state. Reuse the private, captured microtask primitive,
         // which is initialized before any author script can invoke this path.
@@ -13767,11 +13798,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const first = state.provider === null && src === null ? __dom_media_candidate(id, "first") : null;
             const firstSource = first === null ? null : wrap(first);
             if (state.provider === null && src === null && firstSource === null) {
-                state.network = NETWORK_EMPTY;
+                setMediaNetwork(state, NETWORK_EMPTY);
                 setMediaDelay(state, false);
                 return;
             }
-            state.network = NETWORK_LOADING;
+            setMediaNetwork(state, NETWORK_LOADING);
             queueFire(element, state, "loadstart");
             if (state.provider !== null) {
                 state.currentSrc = "";
@@ -13833,7 +13864,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             processCandidate(element, state);
             return;
         }
-        state.network = NETWORK_NO_SOURCE;
+        setMediaNetwork(state, NETWORK_NO_SOURCE);
         setShowPoster(element, state, true);
         state.waitingForSource = true;
         queueMediaTask(element, state, function () {
@@ -13854,7 +13885,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         imageMicrotask(function () {
             if (state.generation !== generation) return;
             setMediaDelay(state, !willLazyLoad(element));
-            state.network = NETWORK_LOADING;
+            setMediaNetwork(state, NETWORK_LOADING);
             nextMediaCandidate(element, state);
         });
     }
@@ -13912,7 +13943,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (candidate) return failedWithElements(element, state, candidate);
             queueMediaEvent(element, state, state.generation, "error", function () {
                 state.error = mediaError(4);
-                state.network = NETWORK_NO_SOURCE;
+                setMediaNetwork(state, NETWORK_NO_SOURCE);
                 rememberMediaFailure(nodeIds.get(element), true);
                 setMediaDelay(state, false);
             });
@@ -13948,7 +13979,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!deferred) return;
         const fetch = {queued: true, requested: false};
         state.deferredFetch = fetch;
-        state.network = NETWORK_IDLE;
+        setMediaNetwork(state, NETWORK_IDLE);
         queueMediaTask(element, state, function () {
             if (state.deferredFetch === fetch) fireMediaEvent(element, "suspend");
         });
@@ -13977,7 +14008,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (fetch.queued) { fetch.requested = true; return; }
         state.deferredFetch = null;
         setMediaDelay(state, true);
-        state.network = NETWORK_LOADING;
+        setMediaNetwork(state, NETWORK_LOADING);
         mediaControl(element, state, "start");
     }
     function mediaPreloadChanged(element) {
@@ -14004,7 +14035,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function mediaSourceFailure(element, state, promises) {
         state.error = mediaError(4);
         forgetMediaTracks(element, state);
-        state.network = NETWORK_NO_SOURCE;
+        setMediaNetwork(state, NETWORK_NO_SOURCE);
         setShowPoster(element, state, true);
         closePlayer(element, state);
         const generation = state.generation;
@@ -14017,6 +14048,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const state = mediaState(element);
         const generation = ++state.generation;
         state.pendingMediaTasks = 0;
+        state.stalled = false;
         if (state.lazyFetch) {
             state.lazyFetch = null;
             if (!state.lazyPoster) lazyRemove(lazyTargets, element);
@@ -14043,9 +14075,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             resetTextTrackClock(element, state);
             if (!state.paused) {
                 state.paused = true;
+                publishMediaSelectors(state);
                 rejectPlayPromises(takePlayPromises(state), "AbortError", "The play() request was interrupted by a new load request");
             }
             state.seeking = false;
+            publishMediaSelectors(state);
             state.ended = false;
             const changed = state.position !== 0;
             state.position = 0;
@@ -14057,7 +14091,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             state.loadedData = false;
         }
         if (state.playbackRate !== state.defaultPlaybackRate) {
-            state.playbackRate = state.defaultPlaybackRate;
+            setMediaRate(element, state, state.defaultPlaybackRate);
             queueMediaEvent(element, state, generation, "ratechange");
         }
         state.error = null;
@@ -14084,6 +14118,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!state.paused) {
             const time = atCue ? state.position : currentPosition(element, state);
             state.paused = true;
+            publishMediaSelectors(state);
             notePlayed(state, state.playedFrom === null ? time : state.playedFrom, time);
             state.playedFrom = null;
             const promises = takePlayPromises(state);
@@ -14102,6 +14137,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (state.ended && state.playbackRate >= 0) seekMedia(element, state, 0, false);
         if (state.paused) {
             state.paused = false;
+            publishMediaSelectors(state);
             if (state.showPoster) {
                 setShowPoster(element, state, false);
                 timeMarchesOn(element, state);
@@ -14124,6 +14160,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         setShowPoster(element, state, false);
         if (state.readyState === HAVE_NOTHING) return;
         state.seeking = true;
+        publishMediaSelectors(state);
         if (!state.paused) {
             notePlayed(state, state.playedFrom === null ? state.position : state.playedFrom, currentPosition(element, state));
             state.playedFrom = null;
@@ -14152,6 +14189,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             fireMediaEvent(element, "timeupdate");
             if (state.ended && !state.paused) {
                 state.paused = true;
+                publishMediaSelectors(state);
                 fireMediaEvent(element, "pause");
                 rejectPlayPromises(takePlayPromises(state), "AbortError", "The media ended");
             }
@@ -14177,6 +14215,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const previous = state.readyState;
         if (previous === next) return;
         state.readyState = next;
+        publishMediaSelectors(state);
         if (next === HAVE_NOTHING) resetTextTrackClock(element, state);
         if (state.network === NETWORK_EMPTY) return;
         if (previous === HAVE_NOTHING && next === HAVE_METADATA) {
@@ -14214,6 +14253,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             queueFire(element, state, "canplaythrough");
             if (!eligibleForAutoplay(element, state) || !allowedToPlay(element, state)) return;
             state.paused = false;
+            publishMediaSelectors(state);
             if (state.showPoster) {
                 setShowPoster(element, state, false);
                 timeMarchesOn(element, state);
@@ -14351,6 +14391,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         case "seeked":
             if (!state.seeking) return;
             state.seeking = false;
+            publishMediaSelectors(state);
             state.position = a;
             state.armedCue = Infinity;
             if (!state.paused) state.playedFrom = a;
@@ -14378,19 +14419,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             // #fatal-network-error / #media-data-is-corrupted.
             state.error = mediaError(a, b);
-            state.network = NETWORK_IDLE;
+            setMediaNetwork(state, NETWORK_IDLE);
             setMediaDelay(state, false);
             fireMediaEvent(element, "error");
             return;
         case "network":
             if (a === "progress") {
-                if (state.network === NETWORK_IDLE) state.network = NETWORK_LOADING;
+                state.stalled = false;
+                publishMediaSelectors(state);
+                if (state.network === NETWORK_IDLE) setMediaNetwork(state, NETWORK_LOADING);
                 fireMediaEvent(element, "progress");
             } else if (a === "suspend" || a === "complete") {
-                if (state.network === NETWORK_LOADING) state.network = NETWORK_IDLE;
+                if (state.network === NETWORK_LOADING) setMediaNetwork(state, NETWORK_IDLE);
                 if (a === "suspend") setMediaDelay(state, false);
                 fireMediaEvent(element, "suspend");
             } else if (a === "stalled") {
+                state.stalled = true;
+                publishMediaSelectors(state);
                 fireMediaEvent(element, "stalled");
             }
             return;
@@ -14577,10 +14622,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (state.volume === value) return;
             state.volume = value;
             sendVolume(this, state);
-            const element = this;
-            queueMediaTask(element, state, () => fireMediaEvent(element, "volumechange"));
             // An element that is no longer allowed to play pauses.
             if (!state.paused && !allowedToPlay(this, state)) internalPauseSteps(this, state);
+            const element = this;
+            queueMediaTask(element, state, () => fireMediaEvent(element, "volumechange"));
         }
         // #dom-media-muted and #set-the-muted-state: the muted state is
         // initially "default", which follows the muted content attribute.
@@ -14597,9 +14642,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             __dom_input(elementIdentity(this), "media-muted", value);
             sendVolume(this, state);
             updateControls(this, state);
+            if (!state.paused && !allowedToPlay(this, state)) internalPauseSteps(this, state);
             const element = this;
             queueMediaTask(element, state, () => fireMediaEvent(element, "volumechange"));
-            if (!state.paused && !allowedToPlay(this, state)) internalPauseSteps(this, state);
         }
         // #dom-media-defaultplaybackrate, #dom-media-playbackrate and
         // #rateUpdate. Negative rates (backwards playback) are not supported
@@ -14611,7 +14656,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (inlineMedia && value < 0)
                 throw new DOMException("Backwards playback is not supported", "NotSupportedError");
             if (state.playbackRate === value) return;
-            state.playbackRate = value;
+            setMediaRate(this, state, value);
             mediaControl(this, state, "rate", value, state.preservesPitch);
             const element = this;
             queueMediaTask(element, state, () => fireMediaEvent(element, "ratechange"));
@@ -16508,7 +16553,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // "Interrupted" (network) or "corrupted" (decode).
         state.error = mediaError(error === "network" ? 2 : 3);
-        state.network = NETWORK_IDLE;
+        setMediaNetwork(state, NETWORK_IDLE);
         setMediaDelay(state, false);
         queueFire(element, state, "error");
     }

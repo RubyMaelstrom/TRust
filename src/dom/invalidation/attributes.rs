@@ -697,7 +697,7 @@ impl Dependencies {
                     self.add_source(Source::State(LiveState::Active), tag, path, broad);
                     continue;
                 }
-                StatePseudo::Media(_) => (&[super::super::input::MUTED_DEPENDENCY, "muted"], false),
+                StatePseudo::Media(_) => (&[super::super::input::MEDIA_DEPENDENCY, "muted"], false),
                 StatePseudo::Heading(Some(_)) => (&["headingoffset", "headingreset"], true),
             };
             for name in names {

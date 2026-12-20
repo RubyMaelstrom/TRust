@@ -38558,6 +38558,7 @@ fn host_input<'s>(
             | "focus-visible"
             | "focus-visible-get"
             | "media-muted"
+            | "media-flags"
     ) {
         let Some(id) = host_arg_node(&dom, args, 0).filter(|id| dom.tag_name(*id).is_some()) else {
             return Ok(Value::Null);
@@ -38585,6 +38586,10 @@ fn host_input<'s>(
             }
             "form-user-validity" => {
                 dom.set_form_user_validity(id);
+                Value::Undefined
+            }
+            "media-flags" => {
+                dom.set_media_flags(id, arg.as_num_opt().unwrap_or(0.) as u8 & 31);
                 Value::Undefined
             }
             "media-muted" => {

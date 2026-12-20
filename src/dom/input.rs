@@ -188,6 +188,8 @@ pub(super) struct ElementState {
     /// A media element's muted IDL attribute once script set it
     /// (HTML #dom-media-muted); `None` keeps the `muted` content attribute's.
     pub(super) muted: Option<bool>,
+    /// Live media selector flags. Zero describes a newly created element.
+    pub(super) media_flags: u8,
 }
 
 /// The selector-dependency names under which custom element state changes
@@ -203,8 +205,8 @@ pub(super) const VALIDITY_DEPENDENCY: &str = "\0validity";
 /// The dependency name of a select's drop-down box or an input's picker
 /// opening or closing (`:open`).
 pub(super) const OPEN_DEPENDENCY: &str = "\0open";
-/// The dependency name of a media element's muted state.
-pub(super) const MUTED_DEPENDENCY: &str = "\0muted";
+/// The dependency name of a media element's playback and sound states.
+pub(super) const MEDIA_DEPENDENCY: &str = "\0media";
 
 impl ElementState {
     fn is_default(&self) -> bool {
@@ -239,6 +241,7 @@ impl ElementState {
             && !self.pointer_modality
             && !self.active
             && self.muted.is_none()
+            && self.media_flags == 0
     }
     pub(super) fn retained_bytes(&self) -> usize {
         self.nonce.as_ref().map_or(0, String::capacity)
