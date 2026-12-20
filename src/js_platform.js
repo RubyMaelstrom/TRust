@@ -23512,30 +23512,41 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // layout boundary returns arena ids for hit-testable boxes in paint order;
     // this WebIDL-facing layer owns conversion, viewport checks, stable wrappers,
     // nested-Document scoping, and the mandatory root-element fallback.
-    function documentElementsFromPoint(doc, x, y, argumentCount) {
-        if (argumentCount < 2) throw new TypeError("2 arguments required");
-        x = Number(x); y = Number(y);
-        if (!Number.isFinite(x) || !Number.isFinite(y))
-            throw new TypeError("coordinates must be finite doubles");
-
-        const frame = doc && internalsOf(doc).frame || null;
-        // DOMParser-created/detached Documents have no associated viewport.
-        if (!frame && nodeIds.get(doc) !== topDocumentId) return [];
+    function pointDocument(receiver) {
+        return isDocumentReceiver(receiver) ? receiver : nodeDocumentForRegistry(receiver);
+    }
+    function pointViewport(doc, x, y) {
+        if (!doc || x < 0 || y < 0) return null;
+        const frame = internalsOf(doc).frame || null;
+        const id = nodeIds.get(doc);
+        if (!frame && id !== topDocumentId) {
+            const view = intersectionWindow(id);
+            if (!view) return null;
+            const dimensions = view.intersectionViewport();
+            if (x > dimensions[2] || y > dimensions[3]) return null;
+            return [view.frameId || id, dimensions[0], dimensions[1]];
+        }
         const width = frame ? frameViewportDimension(frame, "width") : windowViewportDimension("width");
         const height = frame ? frameViewportDimension(frame, "height") : windowViewportDimension("height");
-        if (x < 0 || y < 0 || x > width || y > height) return [];
-
-        const ids = __dom_elements_from_point(
-            frame ? nodeIds.get(frame) : topDocumentId, x, y, +windowAttributes.scrollX, +windowAttributes.scrollY
-        );
+        if (x > width || y > height) return null;
+        return [frame ? nodeIds.get(frame) : topDocumentId, windowAttributes.scrollX, windowAttributes.scrollY];
+    }
+    function documentElementsFromPoint(receiver, x, y, argumentCount, first = false) {
+        if (argumentCount < 2) throw new ReceiverTypeError("2 arguments required");
+        x = idlDouble(x);
+        y = idlDouble(y);
+        const doc = pointDocument(receiver);
+        const view = pointViewport(doc, x, y);
         const result = [];
-        for (const id of ids || []) {
-            const element = wrap(id);
-            if (element && element.nodeType === 1 && result.indexOf(element) < 0)
-                result.push(element);
+        if (!view) return result;
+        const ids = __dom_elements_from_point(view[0], x, y, view[1], view[2], nodeIds.get(receiver), first);
+        for (let i = 0; ids && i < ids.length; i++) {
+            const element = wrapForDocument(doc, ids[i]);
+            if (elementIdentity(element) !== undefined) listAppend(result, element);
         }
-        const root = doc.documentElement;
-        if (root && result[result.length - 1] !== root) result.push(root);
+        if (first && result.length) return result;
+        const root = documentPart(doc, 0);
+        if (root && result[result.length - 1] !== root) listAppend(result, root);
         return result;
     }
     // UI Events #hit-test for a native pointer button in this Realm's
@@ -23553,7 +23564,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return ids && ids.length ? ids[0] : fallback;
     }
     function documentElementFromPoint(doc, x, y, argumentCount) {
-        const elements = documentElementsFromPoint(doc, x, y, argumentCount);
+        const elements = documentElementsFromPoint(doc, x, y, argumentCount, true);
         return elements.length ? elements[0] : null;
     }
 
@@ -25148,6 +25159,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         constructor() { throw new ReceiverTypeError("Illegal constructor"); }
         get [Symbol.toStringTag]() { return "ShadowRoot"; }
         get host() { shadowReceiver(this); return internalsFor(this).host || null; }
+        // Shadow DOM WD (2017) §7.1 compatibility extensions. The
+        // document supplies viewport and paint order, this root is
+        // the context for the DOM retarget algorithm.
+        elementFromPoint(x, y) {
+            return documentElementFromPoint(shadowReceiver(this), x, y, arguments.length);
+        }
+        elementsFromPoint(x, y) {
+            return documentElementsFromPoint(shadowReceiver(this), x, y, arguments.length);
+        }
         get mode() { shadowReceiver(this); return internalsFor(this).mode || "open"; }
         get delegatesFocus() { shadowReceiver(this); return !!internalsFor(this).delegatesFocus; }
         get serializable() { shadowReceiver(this); return !!internalsFor(this).serializable; }
@@ -25171,6 +25191,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // NonElementParentNode members are DocumentFragment's (DOM
         // #interface-shadowroot inherits them).
     }
+    for (const name of ["elementFromPoint", "elementsFromPoint"])
+        Object.defineProperty(ShadowRoot.prototype, name, {enumerable:true});
 
     // WHATWG DOM §4.2.2.3 "Finding slots and slottables". Direct assignment is
     // computed by the arena so it follows tree order and the host/shadow-root

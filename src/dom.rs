@@ -7414,6 +7414,22 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
 }
 
 impl Dom {
+    /// DOM #retarget resolves a painted node through shadow hosts
+    /// against a Document or ShadowRoot. Slotted nodes keep their
+    /// original tree. Never traverse the implementation's iframe edge
+    /// to decide a DOM root.
+    pub(crate) fn point_target(&self, mut id: NodeId, receiver: NodeId) -> Option<NodeId> {
+        if self.tag_name(id).is_none() {
+            id = self.parent_composed(id)?;
+            if self.tag_name(id).is_none() {
+                id = self.shadow_hosts.get(&id).copied()?;
+            }
+        }
+        if self.shadow_hosts.is_empty() {
+            return Some(id);
+        }
+        Some(self.style_view().retarget_node(id, receiver))
+    }
     /// Whether this element's generated boxes may participate in point hit
     /// testing. CSS UI 4 §6.2 removes `pointer-events:none` boxes, CSS Display
     /// 4 §5 excludes invisible boxes, and HTML/CSS UI inertness suppresses the
@@ -18535,16 +18551,17 @@ impl<'a> StyleView<'a> {
         let Some(fullscreen) = self.fullscreen_element(self.nodes.owner_document(id)) else {
             return false;
         };
-        // DOM #retarget: climb from the fullscreen element's shadow root to its
-        // host until that root is a shadow-including inclusive ancestor of `id`.
-        let mut candidate = fullscreen;
+        self.retarget_node(fullscreen, id) == id
+    }
+
+    fn retarget_node(&self, mut candidate: NodeId, against: NodeId) -> NodeId {
         loop {
-            let root = self.tree_root(candidate);
+            let root = self.tree_scope(candidate);
             let Some(&host) = self.state.shadow_hosts.get(&root) else {
-                return candidate == id;
+                return candidate;
             };
-            if self.is_shadow_including_inclusive_ancestor(root, id) {
-                return candidate == id;
+            if self.is_shadow_including_inclusive_ancestor(root, against) {
+                return candidate;
             }
             candidate = host;
         }

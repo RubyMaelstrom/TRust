@@ -23967,7 +23967,7 @@ host_functions! {
     ("__geometry_bind", 2, geometry_host::bind, []),
     ("__geometry_parse_matrix", 1, geometry_host::parse_matrix, []),
     ("__svg_geometry", 5, guarded_svg_geometry, [0]),
-    ("__dom_elements_from_point", 5, guarded_elements_from_point, [0]),
+    ("__dom_elements_from_point", 7, guarded_elements_from_point, [0, 5]),
     ("__dom_image_map", 5, guarded_image_map, [0]),
     ("__dom_download_link", 2, guarded_download_link, [0]),
     ("__dom_scroll_get", 2, guarded_scroll_get, [0]),
@@ -25260,7 +25260,7 @@ node_access_guards! {
     guarded_doctype = host_doctype, [0], Invalidate;
     guarded_document_domain = document_domain::set, [0], Invalidate;
     guarded_create_fragment = host_create_fragment, [0], Throw;
-    guarded_elements_from_point = host_elements_from_point, [0], Throw;
+    guarded_elements_from_point = host_elements_from_point, [0, 5], Throw;
     guarded_image_map = host_image_map, [0], Throw;
     guarded_download_link = hyperlink_download::request, [0], Throw;
     guarded_append = host_append, [0, 1], Invalidate;
@@ -41604,9 +41604,10 @@ fn host_elements_from_point<'s>(
         .iter()
         .find(|container| container.node == scope)
     {
+        let zoom = host_dom(ctx).borrow().effective_zoom(scope) as f32;
         crate::core::CssPoint::new(
-            frame.viewport.x - scroll_x + x,
-            frame.viewport.y - scroll_y + y,
+            frame.viewport.x - scroll_x + x * zoom,
+            frame.viewport.y - scroll_y + y * zoom,
         )
     } else {
         return Ok(ctx.make_array(Vec::new()));
@@ -41631,11 +41632,34 @@ fn host_elements_from_point<'s>(
     let wanted_frame = (scope != document).then_some(scope);
     // A reused top-level paint may name since-collected nodes of a nested
     // Document; those are never top-level hits.
-    let nodes = hits
-        .into_iter()
-        .filter(|hit| dom.is_valid(hit.node) && dom.frame_owner(hit.node) == wanted_frame)
-        .map(|hit| Value::Num(hit.node as f64))
-        .collect();
+    // Public CSSOM queries retarget before wrapping nodes. Native
+    // pointer dispatch deliberately asks for the raw target and handles
+    // retargeting along the event path instead.
+    let receiver = host_arg_node(&dom, args, 5);
+    let first = matches!(args.get(6).map(Value::kind), Some(ValueKind::Bool(true)));
+    let mut nodes = Vec::new();
+    let mut seen = rustc_hash::FxHashSet::default();
+    for hit in hits {
+        if !dom.is_valid(hit.node) || dom.frame_owner(hit.node) != wanted_frame {
+            continue;
+        }
+        let id = if let Some(receiver) = receiver {
+            let Some(node) = dom.point_target(hit.node, receiver) else {
+                continue;
+            };
+            if !first && !seen.insert(node) {
+                continue;
+            }
+            node
+        } else {
+            hit.node
+        };
+        nodes.push(Value::Num(id as f64));
+        if first {
+            break;
+        }
+    }
+    drop(dom);
     Ok(ctx.make_array(nodes))
 }
 
@@ -82708,6 +82732,60 @@ mod tests {
             string_value(&mut engine, "frameTraversalResult"),
             "true|true|true|A,B|A,B|B|true"
         );
+    }
+
+    #[test]
+    fn shadow_point_queries_retarget_closed_roots_and_preserve_hit_order() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            document.body.innerHTML='<div id=host style="position:absolute;width:120px;height:80px;left:0;top:0"></div>';
+            const host=document.getElementById('host');
+            const outer=host.attachShadow({mode:"closed"});
+            outer.innerHTML='<article style="position:absolute;inset:0"></article>';
+            const innerHost=outer.querySelector('article'),inner=innerHost.attachShadow({mode:'closed'});
+            inner.innerHTML='<section style="position:absolute;inset:0"></section>';
+            const target=inner.querySelector('section');
+            const out=[];
+            Object.defineProperty(target,'getRootNode',{value:()=>{throw Error('hook')}});
+            Object.defineProperty(target,'nodeType',{get(){throw Error('hook')}});
+            Object.defineProperty(host,'shadowRoot',{get(){throw Error('hook')}});
+            for(const [scope,front] of [[document,host],[outer,innerHost],[inner,target]]){
+               const hits=scope.elementsFromPoint(10,10);
+               out.push(scope.elementFromPoint(10,10)===front,hits[0]===front,
+                   hits.filter(el=>el===host).length===1,hits.at(-1)===document.documentElement);
+            }
+            const detached=document.createElement('div').attachShadow({mode:'closed'});
+            out.push(detached.elementFromPoint(10,10)===host,detached.elementFromPoint(-1,1)===null);
+            for(const fn of [()=>document.elementFromPoint(1n,0),()=>inner.elementFromPoint(1),
+               ()=>inner.elementsFromPoint(Infinity,1),()=>inner.elementFromPoint.call(document,0,0),
+               ()=>document.elementsFromPoint.call(outer,0,0)]){
+                try{fn();out.push(false);}catch(e){out.push(e instanceof TypeError);}
+            }
+            return out.join(',');
+        })()"#,
+        );
+        assert_eq!(result, ["true"; 19].join(","));
+    }
+
+    #[test]
+    fn shadow_point_queries_keep_assigned_elements_and_deduplicate_hosts() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            document.body.innerHTML='<div id=host style="position:absolute;left:0;top:0;width:170px;height:70px">'+
+             '<section style="width:120px;height:70px"></section></div>';
+            const host=document.getElementById('host'),child=host.firstChild;
+            const shadow=host.attachShadow({mode:'closed'});
+            shadow.innerHTML='<article style="width:130px;height:70px"><slot></slot></article>';
+            const inside=shadow.elementsFromPoint(10,10),outside=document.elementsFromPoint(10,10);
+            return [inside[0]===child,outside[0]===child,inside.includes(shadow.firstChild),
+                !outside.includes(shadow.firstChild),outside.filter(n=>n===host).length].join('/');
+        })()"#,
+        );
+        assert_eq!(result, "true/true/true/true/1");
     }
 
     #[test]

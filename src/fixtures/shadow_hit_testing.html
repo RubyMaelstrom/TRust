@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Hit testing across nested shadow roots</title>
+<style>
+html, body { margin: 0 }
+#shell { display: block; width: 170px; height: 80px }
+output { display: block; margin-top: 10px }
+</style>
+<section id="shell"></section>
+<output>Waiting for layout</output>
+<script>
+const shell = document.getElementById("shell");
+const first = shell.attachShadow({mode: "closed"});
+first.innerHTML = '<article style="display:block;width:160px;height:75px"></article>';
+const host = first.querySelector("article");
+const second = host.attachShadow({mode: "closed"});
+second.innerHTML = '<button style="width:150px;height:70px">Test hit</button>';
+const button = second.querySelector("button");
+const output = document.querySelector("output");
+const log = [];
+for (const [scope, expected] of [[document, shell], [first, host], [second, button]]) {
+    const hits = scope.elementsFromPoint(24, 18);
+    log.push(scope.elementFromPoint(24, 18) === expected,
+             hits[0] === expected,
+             hits[hits.length - 1] === document.documentElement,
+             new Set(hits).size === hits.length);
+}
+output.textContent = "done " + log.join("|");
+button.onclick = event => { output.textContent += event.isTrusted ? " button hit" : " synthetic"; };
+document.addEventListener("click", event => {
+    output.textContent += event.target === shell ? " outside host" : " unexpected outside target";
+});
+</script>
