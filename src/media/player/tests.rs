@@ -132,6 +132,35 @@ fn seeks_land_accurately() {
 }
 
 #[test]
+fn paused_seek_reaches_end_without_playing_audio_padding() {
+    for name in ["av1_mp3.mp4", "av1.mp4"] {
+        let (player, events) = open(name);
+        let mut seen = Vec::new();
+        wait_for(&events, &mut seen, Duration::from_secs(10), |e| {
+            *e == Event::ReadyState(ReadyState::EnoughData)
+        });
+        let end = player.duration().unwrap();
+        player.seek(end, false);
+        wait_for(&events, &mut seen, Duration::from_secs(6), |e| {
+            *e == Event::Ended
+        });
+        assert!(seen.contains(&Event::SeekDone(end)));
+        assert_eq!(player.current_time(), end);
+        assert_eq!(player.ready_state(), ReadyState::CurrentData);
+        player.seek(200_000, false);
+        wait_for(&events, &mut seen, Duration::from_secs(6), |e| {
+            matches!(
+                e,
+                Event::ReadyState(ReadyState::FutureData | ReadyState::EnoughData)
+            )
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(player.current_time(), 200_000);
+        assert!(!seen.contains(&Event::Waiting));
+    }
+}
+
+#[test]
 fn double_rate_plays_twice_as_fast() {
     let (player, events) = open("av1_mp3.mp4");
     let mut seen = Vec::new();
@@ -238,6 +267,17 @@ fn frames_and_ends_from_before_a_seek_do_not_stand_for_it() {
     }
     assert!(sink.seek_ready());
     assert_eq!(surface.current().unwrap().0.pts, 700_000);
+    // The displayed frame is still usable even when there is no
+    // queued successor. Only its boundary can cause an underflow.
+    sink.flush(Some(0));
+    assert!(sink.push(frame(10_000), &generation, 1));
+    assert_eq!(sink.buffer(90_000).state, ReadyState::FutureData);
+    let last = sink.buffer(110_000);
+    assert_eq!(last.boundary, Some(110_000));
+    assert_eq!(last.state, ReadyState::CurrentData);
+    assert!(sink.push(frame(110_000), &generation, 1));
+    assert_eq!(sink.buffer(110_000).state, ReadyState::FutureData);
+    assert!(sink.buffer(110_000).boundary.is_none());
 }
 
 #[test]
@@ -271,55 +311,8 @@ fn paused_video_only_seek_prerolls_more_than_one_packet_queue() {
     // timeline. The demuxer always seeks to the first frame. The decoder
     // consumes several queues of packets with no presentation to wake
     // the control loop. No audio sink, playback timer or interaction.
-    struct LongPreroll {
-        tracks: Vec<TrackInfo>,
-        sample: Packet,
-        position: Micros,
-    }
-    impl Demuxer for LongPreroll {
-        fn tracks(&self) -> &[TrackInfo] {
-            &self.tracks
-        }
-        fn duration(&self) -> Option<Micros> {
-            Some(2_000_000)
-        }
-        fn seekable(&self) -> bool {
-            true
-        }
-        fn seek(&mut self, _: Micros) -> Result<Micros, demux::Error> {
-            self.position = 0;
-            Ok(0)
-        }
-        fn read(&mut self, _: u32) -> Result<Option<Packet>, demux::Error> {
-            if self.position >= 2_000_000 {
-                return Ok(None);
-            }
-            let mut packet = self.sample.clone();
-            packet.pts = self.position;
-            packet.dts = self.position;
-            packet.duration = 20_000;
-            self.position += packet.duration;
-            Ok(Some(packet))
-        }
-    }
-    let mut source = demux::open(Box::new(MemorySource::new(fixture("av1.mp4"))), None).unwrap();
-    let tracks = source.tracks().to_vec();
-    let sample = source.read(tracks[0].id).unwrap().unwrap();
-    assert!(sample.keyframe);
-    let (sender, receiver) = channel();
-    let player = Player::new(
-        Input::Demuxer(Box::new(LongPreroll {
-            tracks,
-            sample,
-            position: 0,
-        })),
-        Options {
-            audio: AudioMode::Silent,
-        },
-        move |event| {
-            let _ = sender.send(event);
-        },
-    );
+    let (player, receiver) =
+        synthetic_video(2_000_000, 20_000, Arc::new(AtomicUsize::new(usize::MAX)));
     let mut seen = Vec::new();
     wait_for(&receiver, &mut seen, Duration::from_secs(10), |e| {
         matches!(
@@ -335,4 +328,124 @@ fn paused_video_only_seek_prerolls_more_than_one_packet_queue() {
         let frame = player.surface().current().unwrap().0;
         assert_eq!(frame.pts, target / 20_000 * 20_000);
     }
+}
+
+fn synthetic_video(
+    duration: Micros,
+    frame_duration: Micros,
+    available: Arc<AtomicUsize>,
+) -> (Player, Receiver<Event>) {
+    struct SyntheticVideo {
+        tracks: Vec<TrackInfo>,
+        sample: Packet,
+        position: Micros,
+        duration: Micros,
+        frame_duration: Micros,
+        available: Arc<AtomicUsize>,
+    }
+    impl Demuxer for SyntheticVideo {
+        fn tracks(&self) -> &[TrackInfo] {
+            &self.tracks
+        }
+        fn duration(&self) -> Option<Micros> {
+            Some(self.duration)
+        }
+        fn seekable(&self) -> bool {
+            true
+        }
+        fn seek(&mut self, _: Micros) -> Result<Micros, demux::Error> {
+            self.position = 0;
+            Ok(0)
+        }
+        fn read(&mut self, _: u32) -> Result<Option<Packet>, demux::Error> {
+            if self.position >= self.duration {
+                return Ok(None);
+            }
+            if self.position as usize >= self.available.load(Ordering::Acquire) {
+                return Err(demux::Error::Pending);
+            }
+            let mut packet = self.sample.clone();
+            packet.pts = self.position;
+            packet.dts = self.position;
+            packet.duration = self.frame_duration;
+            self.position += packet.duration;
+            Ok(Some(packet))
+        }
+    }
+    let mut source = demux::open(Box::new(MemorySource::new(fixture("av1.mp4"))), None).unwrap();
+    let tracks = source.tracks().to_vec();
+    let sample = source.read(tracks[0].id).unwrap().unwrap();
+    assert!(sample.keyframe);
+    let (sender, receiver) = channel();
+    let player = Player::new(
+        Input::Demuxer(Box::new(SyntheticVideo {
+            tracks,
+            sample,
+            position: 0,
+            duration,
+            frame_duration,
+            available,
+        })),
+        Options {
+            audio: AudioMode::Silent,
+        },
+        move |event| {
+            let _ = sender.send(event);
+        },
+    );
+    (player, receiver)
+}
+
+#[test]
+fn a_single_frame_plays_its_full_interval_then_loses_future_data() {
+    let (player, receiver) =
+        synthetic_video(400_000, 400_000, Arc::new(AtomicUsize::new(usize::MAX)));
+    let mut seen = Vec::new();
+    player.set_rate(0., true);
+    player.play();
+    wait_for(&receiver, &mut seen, Duration::from_secs(10), |e| {
+        *e == Event::ReadyState(ReadyState::EnoughData)
+    });
+    assert!(!seen.contains(&Event::Waiting), "{seen:?}");
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(player.current_time(), 0);
+    player.set_rate(1., true);
+    let start = Instant::now();
+    wait_for(&receiver, &mut seen, Duration::from_secs(3), |e| {
+        *e == Event::Ended
+    });
+    assert!(start.elapsed() >= Duration::from_millis(350));
+    assert_eq!(player.current_time(), 400_000);
+    assert_eq!(player.ready_state(), ReadyState::CurrentData);
+    assert!(!seen.contains(&Event::Waiting), "{seen:?}");
+}
+
+#[test]
+fn video_exhaustion_holds_the_clock_and_resumes_once_on_new_data() {
+    let available = Arc::new(AtomicUsize::new(600_000));
+    let (player, events) = synthetic_video(1_200_000, 20_000, Arc::clone(&available));
+    let mut seen = Vec::new();
+    wait_for(&events, &mut seen, Duration::from_secs(6), |e| {
+        *e == Event::ReadyState(ReadyState::EnoughData)
+    });
+    player.play();
+    wait_for(&events, &mut seen, Duration::from_secs(4), |e| {
+        *e == Event::Waiting
+    });
+    assert_eq!(player.ready_state(), ReadyState::CurrentData);
+    let hold = player.current_time();
+    assert!((100_000..=600_000).contains(&hold), "{hold}");
+    std::thread::sleep(Duration::from_millis(115));
+    assert_eq!(player.current_time(), hold);
+    available.store(1_200_000, Ordering::Release);
+    wait_for(&events, &mut seen, Duration::from_secs(3), |e| {
+        *e == Event::Ended
+    });
+    assert_eq!(
+        seen.iter().filter(|e| **e == Event::Playing).count(),
+        1,
+        "{seen:?}"
+    );
+    assert!(!seen.contains(&Event::Waiting), "{seen:?}");
+    assert_eq!(player.current_time(), 1_200_000);
 }

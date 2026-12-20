@@ -14284,6 +14284,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return;
         }
         state.ended = true;
+        // HTML #ready-states. Ended playback has no future data.
+        // Set ended first so the drop cannot queue a spurious waiting.
+        setReadyState(element, state, HAVE_CURRENT_DATA);
         noteMediaAudible(element, state);
         timeMarchesOn(element, state, true);
         if (!state.paused) notePlayed(state, state.playedFrom === null ? state.position : state.playedFrom, state.position);
@@ -14293,6 +14296,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (state.ended && !state.paused) {
                 state.paused = true;
                 publishMediaSelectors(state);
+                // A later seek while paused must not restart the sinks.
+                syncPlaying(element, state);
                 fireMediaEvent(element, "pause");
                 rejectPlayPromises(takePlayPromises(state), "AbortError", "The media ended");
             }

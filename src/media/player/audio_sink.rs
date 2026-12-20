@@ -62,7 +62,10 @@ struct Queue {
     /// Frames queued in total.
     queued_frames: usize,
     end_of_stream: bool,
-    /// The device ran dry (and the clock froze) since the last data.
+    /// Index just past the last frame with media submitted to the
+    /// device. Trailing silence does not extend the stream.
+    submitted: u64,
+    /// A callback could not fill its entire output buffer.
     starved: bool,
     stretch: Stretch,
     /// Fraction of a source frame already traversed at an inaudible rate.
@@ -94,6 +97,7 @@ impl AudioSink {
                 next_pts: None,
                 queued_frames: 0,
                 end_of_stream: false,
+                submitted: 0,
                 starved: false,
                 stretch: Stretch::new(format),
                 silent_fraction: 0.,
@@ -175,19 +179,41 @@ impl AudioSink {
         queue.queued_frames as i64 * MICROS_PER_SECOND / i64::from(self.format.rate)
     }
 
-    /// Whether the queue holds everything up to the end of the stream.
-    pub(crate) fn finished_queueing(&self) -> bool {
-        self.lock().end_of_stream
-    }
-
-    /// The device has played everything, end of stream included.
-    pub(crate) fn drained(&self) -> bool {
+    /// Sample once per control update. An empty source queue need
+    /// not mean a gap, as the last samples can still be on the device.
+    pub(super) fn buffer(&self) -> (super::ReadyState, bool) {
+        use super::ReadyState::*;
         let queue = self.lock();
-        queue.end_of_stream && queue.queued_frames == 0
+        let eos = queue.end_of_stream;
+        let ahead = frames_to_micros(queue.queued_frames, self.format.rate);
+        if ahead > 0 || !queue.stretch.pending.is_empty() {
+            return (
+                if eos || ahead >= LOW_WATER {
+                    EnoughData
+                } else {
+                    FutureData
+                },
+                false,
+            );
+        }
+        let submitted = queue.submitted;
+        let starved = queue.starved;
+        drop(queue);
+        let pending = submitted > 0
+            && self
+                .heard(Instant::now())
+                .is_some_and(|heard| heard < submitted);
+        if eos {
+            (EnoughData, !pending)
+        } else if pending || (submitted > 0 && !starved) {
+            (FutureData, false)
+        } else {
+            (Metadata, false)
+        }
     }
 
-    /// The queue ran dry before the end of the stream.
-    pub(crate) fn starved(&self) -> bool {
+    #[cfg(test)]
+    fn starved(&self) -> bool {
         self.lock().starved
     }
 
@@ -198,6 +224,7 @@ impl AudioSink {
         queue.consumed = 0;
         queue.queued_frames = 0;
         queue.next_pts = None;
+        queue.submitted = 0;
         queue.end_of_stream = false;
         queue.starved = false;
         queue.stretch.reset();
@@ -236,18 +263,24 @@ impl AudioSink {
         }
     }
 
-    /// Media time of the audio heard at `now`, or `None` before any audio
-    /// was rendered.
-    pub(crate) fn media_time(&self, now: Instant) -> Option<Micros> {
+    fn heard(&self, now: Instant) -> Option<u64> {
         let position = self
             .output
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()?
             .position();
-        let heard = position
-            .frames_at(now, self.format.rate)
-            .min(self.rendered.load(Ordering::Acquire));
+        Some(
+            position
+                .frames_at(now, self.format.rate)
+                .min(self.rendered.load(Ordering::Acquire)),
+        )
+    }
+
+    /// Media time of the audio heard at `now`, or `None` before any audio
+    /// was rendered.
+    pub(crate) fn media_time(&self, now: Instant) -> Option<Micros> {
+        let heard = self.heard(now)?;
         let checkpoints = self.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
         let checkpoint = checkpoints
             .iter()
@@ -394,6 +427,9 @@ impl Render for AudioSink {
         let next_pts = queue.next_pts;
         let low = queue.queued_frames
             < (self.format.rate as usize * LOW_WATER as usize / MICROS_PER_SECOND as usize);
+        if produced > 0 {
+            queue.submitted = start.saturating_add(produced as u64);
+        }
         if starved_now {
             queue.starved = true;
         } else if produced > 0 {
@@ -778,7 +814,7 @@ mod tests {
             let mut out = [1.; 256];
             assert_eq!(sink.render(&mut out), 128);
             assert!(out.iter().all(|&n| n == 0.));
-            assert!(sink.drained());
+            assert!(sink.buffer().1);
             assert_eq!(sink.lock().stretch.input.capacity(), 0);
             let checkpoints = sink.checkpoints.lock().unwrap();
             let last = checkpoints.back().unwrap();

@@ -760,6 +760,7 @@ fn a_video_loads_plays_and_ends() {
         "play|playing|resolved|pause|ended"
     );
     assert_eq!(string_value(&mut engine, "v.paused && v.ended"), "true");
+    assert_eq!(string_value(&mut engine, "v.readyState"), "2");
     assert_eq!(string_value(&mut engine, "v.currentTime"), "1");
     assert_eq!(
         string_value(
@@ -776,10 +777,39 @@ fn a_video_loads_plays_and_ends() {
     );
     // Seeking back, accurately.
     eval(&mut engine, "log.length = 0; v.currentTime = 0.25;", "seek").unwrap();
-    run_until(&runtime, &mut engine, &mut tasks, "log.includes('seeked')");
-    assert_eq!(string_value(&mut engine, "log.join('|')"), "seeking|seeked");
+    run_until(
+        &runtime,
+        &mut engine,
+        &mut tasks,
+        "log.includes('seeked')&&log.includes('canplay')",
+    );
+    assert_eq!(
+        string_value(&mut engine, "log.filter(e=>e!=='canplaythrough').join('|')"),
+        "seeking|seeked|canplay"
+    );
     assert_eq!(string_value(&mut engine, "v.currentTime"), "0.25");
     assert_eq!(string_value(&mut engine, "v.ended || v.seeking"), "false");
+    // Moving away from the end must not restart native playback.
+    std::thread::sleep(Duration::from_millis(65));
+    assert_eq!(
+        string_value(&mut engine, "[v.paused,v.currentTime].join()"),
+        "true,0.25"
+    );
+    // HTML #reaches-the-end also applies to a paused seek.
+    eval(
+        &mut engine,
+        "log.length=0; v.currentTime = v.duration;",
+        "seek-end",
+    )
+    .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.includes('ended')");
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[v.currentTime,v.ended,v.readyState,v.paused,log.includes('waiting')].join()"
+        ),
+        "1,true,2,true,false"
+    );
 }
 
 /// HTML #concept-media-load-resource, mode remote: a user agent that will

@@ -25,8 +25,8 @@ struct State {
     running: bool,
     /// The last value reported, for monotonicity until the next reset.
     last: Micros,
-    /// Video-only playback waits while frames are missing.
-    stalled: bool,
+    /// The last position reachable without new data.
+    limit: Option<Micros>,
 }
 
 pub(crate) struct Clock {
@@ -44,7 +44,7 @@ impl Clock {
                 rate: 1.0,
                 running: false,
                 last: 0,
-                stalled: false,
+                limit: None,
             }),
         }
     }
@@ -70,17 +70,17 @@ impl Clock {
     }
 
     fn raw(state: &State, now: Instant) -> Micros {
-        match &state.source {
+        if !state.running {
+            return state.last;
+        }
+        let value = match &state.source {
             Source::Audio(sink) => sink.media_time(now).unwrap_or(state.last),
             Source::System { instant, media } => {
-                if !state.running || state.stalled {
-                    *media
-                } else {
-                    let elapsed = now.saturating_duration_since(*instant).as_secs_f64();
-                    media.saturating_add((elapsed * state.rate * 1_000_000.0) as Micros)
-                }
+                let elapsed = now.saturating_duration_since(*instant).as_secs_f64();
+                media.saturating_add((elapsed * state.rate * 1_000_000.0) as Micros)
             }
-        }
+        };
+        value.min(state.limit.unwrap_or(Micros::MAX))
     }
 
     /// The current playback position.
@@ -114,20 +114,24 @@ impl Clock {
         self.lock().running
     }
 
-    /// Video-only playback: hold the clock while no frame is available.
-    pub(crate) fn set_stalled(&self, stalled: bool) {
+    /// Stop exactly at the end of the buffered interval, even between
+    /// control-thread wakeups. When extending that interval discard any
+    /// wall time spent waiting for the next frame.
+    pub(crate) fn set_limit(&self, limit: Option<Micros>) {
         let mut state = self.lock();
-        if state.stalled == stalled {
+        if state.limit == limit {
             return;
         }
-        let now = Instant::now();
-        let value = Self::raw(&state, now).max(state.last);
-        state.last = value;
-        if let Source::System { instant, media } = &mut state.source {
-            *instant = now;
-            *media = value;
+        if state.limit.is_some() {
+            let now = Instant::now();
+            let value = Self::raw(&state, now).max(state.last);
+            state.last = value;
+            if let Source::System { instant, media } = &mut state.source {
+                *instant = now;
+                *media = value;
+            }
         }
-        state.stalled = stalled;
+        state.limit = limit;
     }
 
     pub(crate) fn set_rate(&self, rate: f64) {
@@ -197,11 +201,18 @@ mod tests {
         assert_eq!(clock.now(), paused);
         clock.reset(5_000_000);
         assert_eq!(clock.now(), 5_000_000);
+        clock.set_limit(Some(5_000_000));
         clock.set_running(true);
-        clock.set_stalled(true);
         let stalled = clock.now();
         assert!(stalled - 5_000_000 < 5_000);
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(clock.now(), stalled);
+        clock.set_limit(None);
+        let state = clock.lock();
+        let Source::System { instant, .. } = state.source else {
+            unreachable!()
+        };
+        let resumed = Clock::raw(&state, instant + std::time::Duration::from_millis(10));
+        assert_eq!(resumed - stalled, 20_000);
     }
 }

@@ -86,15 +86,19 @@ impl VideoSurface {
     /// Show `frame` as a player would (tests of the presentation paths).
     #[cfg(test)]
     pub(crate) fn show_for_test(&self, frame: VideoFrame) {
-        self.show(Arc::new(frame));
+        self.publish(Arc::new(frame));
+        self.notify();
     }
 
-    fn show(&self, frame: Arc<VideoFrame>) {
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.frame = Some(frame);
-            state.serial += 1;
-        }
+    // Publish the frame and update its timing under the same queue
+    // lock. Wake arbitrary frontend code only after releasing that lock.
+    fn publish(&self, frame: Arc<VideoFrame>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.frame = Some(frame);
+        state.serial += 1;
+    }
+
+    fn notify(&self) {
         let waker = waker().lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(waker) = waker {
             waker(self.id);
@@ -136,6 +140,14 @@ struct Queue {
     /// No frame has been shown since the last flush.
     first_pending: bool,
     capacity: usize,
+}
+
+pub(super) struct VideoBuffer {
+    pub state: super::ReadyState,
+    pub drained: bool,
+    /// Without a queued successor the system clock must stop at the
+    /// end of the current frame until the decoder reports data or EOF.
+    pub boundary: Option<Micros>,
 }
 
 pub(crate) struct VideoSink {
@@ -226,20 +238,23 @@ impl VideoSink {
             // frame, when the target precedes the first frame) is the one
             // to show at the target.
             let shown = queue.seek_candidate.take().unwrap_or_else(|| frame.clone());
-            let same = Arc::ptr_eq(&shown, &frame);
+            // The first successor belongs to the same transaction.
+            // A wakeup between showing the candidate and enqueuing that
+            // successor would transiently expose a gap on a sparse track.
+            if !Arc::ptr_eq(&shown, &frame) {
+                queue.frames.push_back(frame);
+            }
             queue.seek_target = None;
             queue.seek_ready = true;
-            queue.presented_until = Some(shown.pts + shown.duration.max(1));
+            queue.presented_until = Some(shown.pts.saturating_add(shown.duration.max(1)));
             queue.first_pending = false;
-            drop(queue);
-            self.surface.show(shown);
+            self.surface.publish(shown);
             self.presented.fetch_add(1, Ordering::Relaxed);
+            drop(queue);
+            self.surface.notify();
+            self.changed.notify_all();
             self.wake_control();
-            queue = self.lock();
-            if same {
-                self.changed.notify_all();
-                return true;
-            }
+            return true;
         }
         while queue.frames.len() >= queue.capacity {
             if self.stop.load(Ordering::Acquire) || generation.load(Ordering::Acquire) != expected {
@@ -270,17 +285,23 @@ impl VideoSink {
             return;
         }
         queue.end_of_stream = true;
+        // A seek at or beyond the final frame shows its last candidate.
+        let mut notify = false;
         if queue.seek_target.take().is_some() {
-            // The target is past the last frame: show the last one.
             if let Some(candidate) = queue.seek_candidate.take() {
-                queue.presented_until = Some(candidate.pts + candidate.duration.max(1));
-                drop(queue);
-                self.surface.show(candidate);
-                queue = self.lock();
+                queue.presented_until =
+                    Some(candidate.pts.saturating_add(candidate.duration.max(1)));
+                queue.first_pending = false;
+                self.surface.publish(candidate);
+                self.presented.fetch_add(1, Ordering::Relaxed);
+                notify = true;
             }
             queue.seek_ready = true;
         }
         drop(queue);
+        if notify {
+            self.surface.notify();
+        }
         self.changed.notify_all();
         self.wake_control();
     }
@@ -306,31 +327,33 @@ impl VideoSink {
         queue.seek_ready
     }
 
-    /// Whether a frame is available at the current position (HAVE_CURRENT_DATA).
-    pub(crate) fn has_current(&self) -> bool {
-        if self.surface.serial() == 0 {
-            return false;
+    /// HTML #ready-states. Displaying a frame transfers the unplayed
+    /// part of its duration out of the queue. Sample both together, so
+    /// that this handoff cannot manufacture a transient underflow.
+    pub(super) fn buffer(&self, now: Micros) -> VideoBuffer {
+        use super::ReadyState::*;
+        let queue = self.lock();
+        let empty = queue.frames.is_empty();
+        let drained = queue.end_of_stream && empty;
+        let boundary = if empty && !drained {
+            queue.presented_until
+        } else {
+            None
+        };
+        let state = if queue.presented_until.is_none() && !drained {
+            Metadata
+        } else if queue.end_of_stream || queue.frames.len() + 1 >= queue.capacity {
+            EnoughData
+        } else if boundary.is_some_and(|until| until <= now) {
+            CurrentData
+        } else {
+            FutureData
+        };
+        VideoBuffer {
+            state,
+            drained,
+            boundary,
         }
-        let queue = self.lock();
-        queue.presented_until.is_some() || !queue.frames.is_empty()
-    }
-
-    pub(crate) fn queued(&self) -> usize {
-        self.lock().frames.len()
-    }
-
-    pub(crate) fn capacity(&self) -> usize {
-        self.lock().capacity
-    }
-
-    pub(crate) fn end_of_stream(&self) -> bool {
-        self.lock().end_of_stream
-    }
-
-    /// Everything decoded has been shown.
-    pub(crate) fn drained(&self) -> bool {
-        let queue = self.lock();
-        queue.end_of_stream && queue.frames.is_empty()
     }
 
     /// The presenter: publish frames as the clock reaches them.
@@ -348,9 +371,10 @@ impl VideoSink {
                 && let Some(frame) = queue.frames.pop_front()
             {
                 queue.first_pending = false;
-                queue.presented_until = Some(frame.pts + frame.duration.max(1));
+                queue.presented_until = Some(frame.pts.saturating_add(frame.duration.max(1)));
+                self.surface.publish(frame);
                 drop(queue);
-                self.surface.show(frame);
+                self.surface.notify();
                 self.presented.fetch_add(1, Ordering::Relaxed);
                 self.wake_control();
                 queue = self.lock();
@@ -369,10 +393,11 @@ impl VideoSink {
             let next = queue.frames[0].pts;
             if next <= now {
                 let frame = queue.frames.pop_front().expect("non-empty");
-                queue.presented_until = Some(frame.pts + frame.duration.max(1));
+                queue.presented_until = Some(frame.pts.saturating_add(frame.duration.max(1)));
                 let low = queue.frames.len() < queue.capacity / 2 + 1;
+                self.surface.publish(frame);
                 drop(queue);
-                self.surface.show(frame);
+                self.surface.notify();
                 self.presented.fetch_add(1, Ordering::Relaxed);
                 if low {
                     self.wake_control();
@@ -385,7 +410,7 @@ impl VideoSink {
             // current rate), re-checking at least every 50 ms in case the
             // clock moved.
             let rate = self.clock.rate().max(0.01);
-            let wait = Duration::from_micros(((next - now) as f64 / rate) as u64)
+            let wait = Duration::from_micros((next.saturating_sub(now) as f64 / rate) as u64)
                 .min(Duration::from_millis(50));
             queue = self
                 .changed

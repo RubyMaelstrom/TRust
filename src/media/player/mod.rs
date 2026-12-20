@@ -537,7 +537,12 @@ struct Control {
     /// Audio before this time is discarded (a seek target, or the start).
     discard_before: Micros,
     seeking: Option<Micros>,
-    waiting: bool,
+    /// The clock and sinks can advance only with HAVE_FUTURE_DATA.
+    can_advance: bool,
+    /// An audio track can finish before the timeline (or the video).
+    audio_done: bool,
+    /// Next position requiring a readiness or end-of-playback check.
+    boundary: Option<Micros>,
     ended: bool,
     volume: (f32, bool),
     rate: (f64, bool),
@@ -617,7 +622,9 @@ impl Control {
             playing: false,
             discard_before: 0,
             seeking: None,
-            waiting: false,
+            can_advance: false,
+            audio_done: false,
+            boundary: None,
             ended: false,
             volume: (1.0, false),
             rate: (1.0, true),
@@ -788,12 +795,30 @@ impl Control {
         }
     }
 
-    fn set_ready(&self, state: ReadyState) {
+    fn set_ready(&mut self, state: ReadyState) {
         let mut ready = self.shared.ready.lock().unwrap_or_else(|e| e.into_inner());
         if *ready != state {
             *ready = state;
             drop(ready);
+            let advancing = state >= ReadyState::FutureData;
+            let changed = self.can_advance != advancing;
+            self.can_advance = advancing;
+            if changed {
+                self.update_running();
+            }
+            if self.ended {
+                // #reaches-the-end is atomic for consumers. A looping
+                // element immediately seeks and never enters ended playback.
+                return;
+            }
             self.emit(Event::ReadyState(state));
+            if changed && self.playing {
+                self.emit(if advancing {
+                    Event::Playing
+                } else {
+                    Event::Waiting
+                });
+            }
         }
     }
 
@@ -842,7 +867,7 @@ impl Control {
                     // The device's unplayed buffer is dropped; the clock goes
                     // on from what was rendered.
                     let output = Output::tap(sink.format(), sink.clone(), &tap, sink.rendered());
-                    output.set_paused(!self.shared.clock.running());
+                    output.set_paused(!self.shared.clock.running() || self.audio_done);
                     sink.attach(output);
                 }
                 self.options.audio = AudioMode::Tap(tap);
@@ -851,12 +876,15 @@ impl Control {
                 rate,
                 preserves_pitch,
             } => {
+                let was_stopped = self.rate.0 == 0.;
                 self.rate = (rate, preserves_pitch);
                 self.shared.clock.set_rate(rate);
                 if let Some(sink) = self.audio.as_ref().and_then(|a| a.sink.as_ref()) {
                     sink.set_rate(rate, preserves_pitch);
                 }
-                if let Some(video) = &self.video {
+                if was_stopped != (rate == 0.) {
+                    self.update_running();
+                } else if let Some(video) = &self.video {
                     video.sink.poke();
                 }
             }
@@ -866,9 +894,13 @@ impl Control {
     /// Run the clock and output only while playing, not seeking, not
     /// stalled and not ended (HTML: "potentially playing").
     fn update_running(&mut self) {
-        let running = self.playing && self.seeking.is_none() && !self.ended && self.rate.0 > 0.0;
+        let running = self.playing
+            && self.can_advance
+            && self.seeking.is_none()
+            && !self.ended
+            && self.rate.0 > 0.0;
         if let Some(sink) = self.audio.as_ref().and_then(|a| a.sink.as_ref()) {
-            sink.set_paused(!running);
+            sink.set_paused(!running || self.audio_done);
         }
         self.shared.clock.set_running(running);
         if let Some(video) = &self.video {
@@ -879,7 +911,9 @@ impl Control {
     fn seek(&mut self, time: Micros, fast: bool) {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.ended = false;
-        self.waiting = false;
+        self.seeking = Some(time);
+        self.update_running();
+        self.set_boundary(None);
         self.waiting_for_key = false;
         let landed = match self.demuxer.seek(time.max(0)) {
             Ok(landed) => landed,
@@ -900,6 +934,9 @@ impl Control {
             audio.next_dts = landed;
             if let Some(sink) = &audio.sink {
                 sink.flush(target);
+                if self.audio_done {
+                    self.shared.clock.use_audio(sink.clone());
+                }
             }
         }
         if let Some(video) = self.video.as_mut() {
@@ -913,8 +950,8 @@ impl Control {
             // was reported already.
             let _ = video.messages.send(VideoMessage::Flush(generation));
         }
+        self.audio_done = false;
         self.shared.clock.reset(target);
-        self.update_running();
     }
 
     /// The seek finishes once the frame for the target is showing and
@@ -930,13 +967,28 @@ impl Control {
             a.end_of_stream
                 || a.sink
                     .as_ref()
-                    .is_some_and(|s| s.queued() >= 100_000 || s.finished_queueing())
+                    .is_some_and(|s| s.queued() >= if a.starved { 1 } else { 100_000 })
         });
         if video_ready && audio_ready {
             self.seeking = None;
             self.shared.clock.reset(target);
             self.emit(Event::SeekDone(target));
-            self.update_running();
+            // HTML #seeking, #reaches-the-end. Seeking reaches the
+            // resource end even while paused. Codec padding beyond that
+            // position need never be consumed by the audio device.
+            let duration = *self
+                .shared
+                .duration
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(end) = duration
+                && end > 0
+                && target >= end
+            {
+                self.finish_playback(end);
+            } else {
+                self.update_running();
+            }
         }
     }
 
@@ -1243,9 +1295,23 @@ impl Control {
         self.shared.stop.store(true, Ordering::Release);
     }
 
+    fn finish_playback(&mut self, end: Micros) {
+        self.ended = true;
+        self.set_ready(ReadyState::CurrentData);
+        self.shared.clock.reset(end);
+        self.emit(Event::Ended);
+    }
+
+    fn set_boundary(&mut self, boundary: Option<Micros>) {
+        if self.boundary != boundary {
+            self.boundary = boundary;
+            self.shared.clock.set_limit(boundary);
+        }
+    }
+
     /// Ready state, underflow and end of playback.
     fn update_state(&mut self) {
-        if self.seeking.is_some() {
+        if self.seeking.is_some() || self.ended {
             return;
         }
         let now = self.shared.clock.now();
@@ -1253,105 +1319,60 @@ impl Control {
             self.cue_deadline = None;
             self.emit(Event::Cue(now));
         }
-        let audio_eos = self.audio.as_ref().is_none_or(|a| a.end_of_stream);
-        let video_eos = self.video.as_ref().is_none_or(|v| v.end_of_stream);
-        let audio_queued = self
-            .audio
-            .as_ref()
-            .and_then(|a| a.sink.as_ref())
-            .map_or(0, |s| s.queued());
-        let audio_current = self
-            .audio
-            .as_ref()
-            .is_none_or(|a| audio_queued > 0 || a.end_of_stream);
-        // Video state comes from the sink: the demuxer running out of
-        // packets says nothing about frames being decoded.
-        let video_current = self
-            .video
-            .as_ref()
-            .is_none_or(|v| v.sink.has_current() || v.sink.drained());
-        let audio_future = self.audio.as_ref().is_none_or(|a| {
-            audio_queued >= 200_000
-                || a.sink.as_ref().is_some_and(|s| s.finished_queueing())
-                || a.end_of_stream
-        });
-        let video_future = self
-            .video
-            .as_ref()
-            .is_none_or(|v| v.sink.queued() >= 1 || v.sink.end_of_stream());
-        let audio_enough = self
-            .audio
-            .as_ref()
-            .is_none_or(|a| audio_queued >= audio_sink::LOW_WATER || a.end_of_stream);
-        let video_enough = self
-            .video
-            .as_ref()
-            .is_none_or(|v| v.sink.queued() + 1 >= v.sink.capacity() || v.sink.end_of_stream());
-        let state = if !(audio_current && video_current) {
-            ReadyState::Metadata
-        } else if !(audio_future && video_future) {
-            ReadyState::CurrentData
-        } else if audio_enough && video_enough {
-            ReadyState::EnoughData
-        } else {
-            ReadyState::FutureData
-        };
-        // The end of playback: everything queued has been played.
-        let audio_done = self
-            .audio
-            .as_ref()
-            .is_none_or(|a| a.end_of_stream && a.sink.as_ref().is_none_or(|s| s.drained()));
-        let video_done = self.video.as_ref().is_none_or(|v| v.sink.drained());
-        if audio_eos && video_eos && audio_done && video_done && self.playing && !self.ended {
+        // HTML #ready-states, #media-playback. Take one coherent
+        // observation per track. A shorter, exhausted track places no
+        // restriction on advancing the other one.
+        let mut state = ReadyState::EnoughData;
+        let mut boundary = None;
+        if !self.audio_done
+            && let Some(audio) = &self.audio
+        {
+            let (ready, drained) = match &audio.sink {
+                Some(sink) => sink.buffer(),
+                None if audio.end_of_stream => (ReadyState::EnoughData, true),
+                None => (ReadyState::Metadata, false),
+            };
+            state = ready;
+            if drained {
+                self.audio_done = true;
+                if let Some(sink) = &audio.sink {
+                    sink.set_paused(true);
+                }
+                self.shared.clock.use_system();
+            }
+        }
+        let mut drained = self.audio.is_none() || self.audio_done;
+        if let Some(video) = &self.video {
+            let buffer = video.sink.buffer(now);
+            state = state.min(buffer.state);
+            drained &= buffer.drained;
+            boundary = buffer.boundary;
+        }
+        if drained {
+            // The last frame is presented at its *start*, not its end.
+            // Let the remaining interval elapse even for a single image.
             let duration = *self
                 .shared
                 .duration
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let end = duration.unwrap_or(self.end_seen).max(now);
-            if duration.is_none() {
-                *self
-                    .shared
-                    .duration
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(end);
-                self.emit(Event::Duration(Some(end)));
-            }
-            self.ended = true;
-            self.shared.clock.reset(end);
-            self.update_running();
-            self.set_ready(ReadyState::EnoughData);
-            self.emit(Event::Ended);
-            return;
-        }
-        // Underflow while playing: wait for data (HTML fires `waiting`).
-        let starved = self.playing
-            && !self.ended
-            && match (&self.audio, &self.video) {
-                (Some(audio), _) => {
-                    audio.sink.as_ref().is_some_and(|s| s.starved()) && !audio.end_of_stream
+            let end = duration.unwrap_or(self.end_seen).max(0);
+            boundary = Some(end);
+            if now >= end && self.playing {
+                if duration.is_none() {
+                    *self
+                        .shared
+                        .duration
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(end);
+                    self.emit(Event::Duration(Some(end)));
                 }
-                (None, Some(video)) => video.sink.queued() == 0 && !video.sink.end_of_stream(),
-                (None, None) => false,
-            };
-        if self.audio.is_none() {
-            self.shared.clock.set_stalled(starved);
+                self.finish_playback(end);
+                return;
+            }
         }
-        if starved && !self.waiting && state < ReadyState::FutureData {
-            self.waiting = true;
-            self.set_ready(state.min(ReadyState::CurrentData));
-            self.emit(Event::Waiting);
-            return;
-        }
-        if self.waiting && state >= ReadyState::FutureData {
-            self.waiting = false;
-            self.set_ready(state);
-            self.emit(Event::Playing);
-            return;
-        }
-        if !self.waiting {
-            self.set_ready(state);
-        }
+        self.set_boundary(boundary);
+        self.set_ready(state);
         if self.shared.clock.running()
             && self.last_time_event.elapsed() >= Duration::from_millis(250)
         {
@@ -1399,12 +1420,12 @@ impl Control {
             let (flag, condvar) = &*self.shared.wake;
             let mut woken = flag.lock().unwrap_or_else(|e| e.into_inner());
             if !*woken {
-                let timeout = if self.playing && !self.ended {
+                let timeout = if self.playing && !self.ended && self.rate.0 > 0. {
                     // Aim for the 20ms cue accuracy of HTML #time-marches-on.
                     // A frozen audio clock must not turn the deadline into
                     // a spin loop while the output device is catching up.
                     let mut wait = Duration::from_millis(100);
-                    if let Some(at) = self.cue_deadline
+                    if let Some(at) = self.cue_deadline.into_iter().chain(self.boundary).min()
                         && self.shared.clock.running()
                         && self.rate.0 > 0.
                     {
