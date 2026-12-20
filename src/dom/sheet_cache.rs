@@ -129,6 +129,7 @@ impl Cache {
                 &mut after,
                 "",
                 None,
+                None,
             );
             let mut fresh = Entry {
                 hash,
@@ -160,6 +161,7 @@ impl Cache {
             entry.parsed.scopes[&DOCUMENT_SCOPE]
                 .iter()
                 .map(|rule| StyleRule {
+                    scope: rule.scope.clone(),
                     order: *order + rule.order,
                     data: rule.data.clone(),
                 }),

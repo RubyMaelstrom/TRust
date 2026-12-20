@@ -351,6 +351,10 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         // values while finishing it. Keep their existing computation intact.
         !index.has_revert_layer
             && !index.has_container_queries
+            // Equal rule IDs need not have equal scope proximity. Keep
+            // sharing enabled for the rest of the document.
+            && !(index.has_scoped_rules && index.scopes.get(&self.tree_scope(id)).is_some_and(|rules|
+                self.matched_rules(id).iter().any(|&ri|rules[ri as usize].scope.is_some())))
             && !index.has_container_units
             && !self
                 .inline_style_attr(id)

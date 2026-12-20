@@ -119,6 +119,7 @@ pub(crate) fn css_transform_list_matrix(text: &str) -> Option<([f64; 16], bool)>
 mod animations;
 pub(crate) use animations::CompositorStack;
 pub(crate) use animations::script as web_animations;
+mod css_scope;
 pub(crate) mod icons;
 mod media_queries;
 pub use media_queries::set_grid_output;
@@ -11368,7 +11369,11 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                             cascade_context(depth, *imp),
                             false,
                             r.layer_key(*imp),
-                            r.specificity,
+                            r.weight(
+                                &self.style_view(),
+                                id,
+                                self.style_view().state.shadow_hosts.get(&scope).copied(),
+                            ),
                             r.order,
                             0,
                         ),
@@ -13387,6 +13392,15 @@ impl Dom {
                 self.sheet_environment(id),
                 layer_regs.entry(scope).or_default(),
             );
+            // The owner of an implicit scope is local to this use of a
+            // stylesheet. Never put its DOM identity in the parsed cache.
+            if let Some(parent) = self.nodes[id]
+                .parent
+                .filter(|&p| self.tag_name(p).is_some())
+                && let Some(rules) = index.scopes.get_mut(&scope)
+            {
+                css_scope::Scope::bind(&mut rules[first..], parent);
+            }
             if let Some(base) = base
                 && self.tag_name(id) == Some("link")
             {
@@ -13553,6 +13567,7 @@ impl Dom {
                 .any(|(_, (_, value))| declaration_may_revert_layer(value))
         });
         index.has_container_queries = unique.iter().copied().any(|r| !r.containers.is_empty());
+        index.has_scoped_rules = unique.iter().any(|r| r.scope.is_some());
         index.has_container_units = unique.iter().copied().any(|r| {
             r.decls
                 .iter()
@@ -13711,7 +13726,7 @@ impl Dom {
                     candidate_count = view.match_rules(
                         id,
                         b,
-                        |ri| &rules[ri as usize].selector,
+                        |ri| &rules[ri as usize],
                         self.shadow_hosts.get(&scope).copied(),
                         ClassMemo::Document(&self.class_cache),
                         |required| {
@@ -19007,6 +19022,24 @@ impl<'a> StyleView<'a> {
         r: &StyleRule,
         classes: ClassMemo<'_>,
     ) -> bool {
+        if let Some(scope) = &r.scope {
+            return scope
+                .distance(
+                    self,
+                    host,
+                    &r.selector,
+                    SelectorContext {
+                        scope: None,
+                        shadow_host: Some(host),
+                        relative_anchor: None,
+                        memo: None,
+                        memo_prefixes: false,
+                        ancestors: None,
+                        classes,
+                    },
+                )
+                .is_some();
+        }
         let parts = &r.selector.0;
         let [(_, c)] = parts.as_slice() else {
             return false;
@@ -19321,7 +19354,7 @@ impl<'a> StyleView<'a> {
             if c.relative_anchor {
                 return scope.relative_anchor == Some(id);
             }
-            if !c.allows_featureless(false, scope.scope.is_none()) {
+            if !c.allows_featureless(false, scope.scope.is_none() || scope.scope == Some(id)) {
                 return false;
             }
             if c.host_inner
@@ -26457,6 +26490,7 @@ fn list_style_shorthand_image(value: &str) -> Option<&str> {
 /// value))`). Rules mentioning no tracked property are never stored.
 #[derive(Clone)]
 struct StyleRule {
+    scope: Option<std::sync::Arc<css_scope::Scope>>,
     /// Source position is assigned afresh when the current sheet list is assembled.
     order: usize,
     data: std::sync::Arc<StyleRuleData>,
@@ -26493,7 +26527,9 @@ impl StyleRule {
     /// Compare value-derived flags separately. Changed container rules
     /// conservatively rebuild even if their selectors are unchanged.
     fn same_index_inputs(&self, current: &Self) -> bool {
-        self.selector == current.selector
+        self.scope.is_none()
+            && current.scope.is_none()
+            && self.selector == current.selector
             && self.starting == current.starting
             && !self.selector.contains_host_selector()
             && self.specificity == current.specificity
@@ -26881,7 +26917,7 @@ impl StyleView<'_> {
             consider_into(
                 &mut elem,
                 property,
-                (false, false, own(false), false, 0, (0, 0, 0), 0, 0),
+                (false, false, own(false), false, 0, ((0, 0, 0), 0), 0, 0),
                 &value,
             );
         });
@@ -26911,7 +26947,7 @@ impl StyleView<'_> {
                             own(important),
                             true,
                             encode_layer(&[], important),
-                            (0, 0, 0),
+                            ((0, 0, 0), 0),
                             usize::MAX,
                             0,
                         ),
@@ -26920,6 +26956,11 @@ impl StyleView<'_> {
                 }
             }
         }
+        let scoped_host = |r: &StyleRule| {
+            r.scope
+                .as_ref()
+                .and_then(|_| self.state.shadow_hosts.get(&self.tree_scope(id)).copied())
+        };
         for &ri in sources.matched {
             let r = &sources.rules[ri as usize];
             if r.starting && sources.purpose != CascadePurpose::Starting(rule_pseudo(r)) {
@@ -26946,6 +26987,7 @@ impl StyleView<'_> {
                 Some(PseudoEl::DetailsContent) => &mut details_content,
                 Some(PseudoEl::SliderFill) => &mut slider_fill,
             };
+            let weight = r.weight(self, id, scoped_host(r));
             for (pk, (imp, v)) in &r.decls {
                 consider_into(
                     target,
@@ -26956,7 +26998,7 @@ impl StyleView<'_> {
                         own(*imp),
                         false,
                         r.layer_key(*imp),
-                        r.specificity,
+                        weight,
                         r.order,
                         0,
                     ),
@@ -26978,6 +27020,7 @@ impl StyleView<'_> {
                 Some(PseudoEl::Placeholder) => &mut placeholder,
                 _ => continue,
             };
+            let weight = r.weight(self, id, scoped_host(r));
             for (pk, (imp, v)) in &r.decls {
                 consider_into(
                     target,
@@ -26988,7 +27031,7 @@ impl StyleView<'_> {
                         cascade_context(depth, *imp),
                         false,
                         r.layer_key(*imp),
-                        r.specificity,
+                        weight,
                         r.order,
                         0,
                     ),
@@ -27020,6 +27063,7 @@ impl StyleView<'_> {
                 Some(PseudoEl::SliderFill) => &mut slider_fill,
             };
             let r = part.rule;
+            let weight = r.weight(self, id, scoped_host(r));
             for (pk, (imp, v)) in &r.decls {
                 consider_into(
                     target,
@@ -27030,7 +27074,7 @@ impl StyleView<'_> {
                         cascade_context(part.depth, *imp),
                         false,
                         r.layer_key(*imp),
-                        r.specificity,
+                        weight,
                         r.order,
                         0,
                     ),
@@ -27051,6 +27095,7 @@ impl StyleView<'_> {
                 if rule_pseudo(r).is_some() || !self.host_rule_matches(id, r, ClassMemo::None) {
                     continue;
                 }
+                let weight = r.weight(self, id, Some(id));
                 for (pk, (imp, v)) in &r.decls {
                     consider_into(
                         &mut elem,
@@ -27061,7 +27106,7 @@ impl StyleView<'_> {
                             cascade_context(sources.depth + 1, *imp),
                             false,
                             r.layer_key(*imp),
-                            r.specificity,
+                            weight,
                             r.order,
                             0,
                         ),
@@ -27086,7 +27131,7 @@ impl StyleView<'_> {
                             own(false),
                             false,
                             encode_layer(&[], false),
-                            (0, 0, 0),
+                            ((0, 0, 0), 0),
                             0,
                             0,
                         ),
@@ -27123,7 +27168,7 @@ impl StyleView<'_> {
                             own(false),
                             false,
                             encode_layer(&[], false),
-                            (0, 0, 0),
+                            ((0, 0, 0), 0),
                             0,
                             0,
                         ),
@@ -27184,7 +27229,16 @@ fn cascade_context(depth: u16, important: bool) -> u16 {
 /// sorted before element-attached styles, and element-attached styles before
 /// layers (CSS Cascade 5 §6.1), and BEFORE specificity (layers beat
 /// specificity — the point of the feature).
-type CascadeKey = (bool, bool, u16, bool, u128, (u32, u32, u32), usize, usize);
+type CascadeKey = (
+    bool,
+    bool,
+    u16,
+    bool,
+    u128,
+    ((u32, u32, u32), usize),
+    usize,
+    usize,
+);
 
 /// CSS Cascade 5 #revert-layer: keep the strongest declaration at each
 /// importance/context/inline/layer level when rollback occurs in the sheet.
@@ -27296,6 +27350,7 @@ struct StyleIndex {
     /// stylesheet's selectors, cascade layers and source ordering.
     font_faces: FxHashMap<NodeId, Vec<crate::http::CssFontFace>>,
     has_container_queries: bool,
+    has_scoped_rules: bool,
     /// Nested Documents with a media-dependent sheet. An unmatched
     /// sheet is a dependency, too: a resize can make it start matching.
     media_documents: FxHashSet<NodeId>,
@@ -27624,6 +27679,7 @@ impl StyleIndex {
             font_sets,
             font_faces,
             has_container_queries,
+            has_scoped_rules,
             media_documents,
             has_container_units,
             has_revert_layer,
@@ -27662,6 +27718,7 @@ impl StyleIndex {
             has_selection,
             has_user_select,
             has_container_queries,
+            has_scoped_rules,
             has_container_units,
             has_revert_layer,
             boxless_content_may_escape,
@@ -27699,10 +27756,16 @@ impl StyleIndex {
             }
         }
         let mut queries = FxHashSet::default();
+        let mut seen_scopes = FxHashSet::default();
+        let mut seen_boundaries = FxHashSet::default();
         let mut seen_rules = FxHashSet::default();
         for rules in scopes.values() {
             bytes = bytes.saturating_add(rules.capacity() * std::mem::size_of::<StyleRule>());
             for rule in rules {
+                if let Some(scope) = &rule.scope {
+                    bytes =
+                        bytes.saturating_add(scope.account(&mut seen_scopes, &mut seen_boundaries));
+                }
                 if !seen_rules.insert(std::sync::Arc::as_ptr(&rule.data)) {
                     continue;
                 }
@@ -29669,6 +29732,7 @@ fn parse_sheet(
     layers: &mut LayerRegistry,
     layer: &str,
     inherited_namespaces: Option<&SelectorNamespaces>,
+    scoping: Option<&std::sync::Arc<css_scope::Scope>>,
 ) {
     // Author sources are filtered before they become sheets. CSSOM
     // edits can now contain private pending-shorthand markers.
@@ -29809,15 +29873,16 @@ fn parse_sheet(
                     continue;
                 }
             } else if name.eq_ignore_ascii_case("scope") {
-                if !valid_scope_prelude(prelude) {
+                let Some(scope) = css_scope::Scope::parse(prelude, namespaces, scoping, None)
+                else {
                     continue;
-                }
-                // CSS Cascade 6 #scope-scope: global name definitions are
-                // unaffected by @scope. Matching scoped selectors is separate.
+                };
+                // Names are registered globally by the ordinary sheet
+                // parser. Only selector matching acquires a new boundary.
                 parse_sheet(
-                    block,
+                    &css_scope::sheet_body(block),
                     order,
-                    &mut Vec::new(),
+                    out,
                     keyframes,
                     counter_styles,
                     properties,
@@ -29827,6 +29892,7 @@ fn parse_sheet(
                     layers,
                     layer,
                     Some(namespaces),
+                    Some(&scope),
                 );
                 continue;
             } else {
@@ -29846,6 +29912,7 @@ fn parse_sheet(
                 layers,
                 qualified_layer.as_deref().unwrap_or(layer),
                 Some(namespaces),
+                scoping,
             );
             if name.eq_ignore_ascii_case("starting-style") {
                 // Name-defining rules, including layers and keyframes,
@@ -29868,6 +29935,13 @@ fn parse_sheet(
         let selector_text = rest[..brace].trim();
         let (block, after) = take_block(&rest[brace..]);
         rest = after;
+        let relative;
+        let selector_text = if scoping.is_some() {
+            relative = css_scope::relative_list(selector_text);
+            &relative
+        } else {
+            selector_text
+        };
         parse_style_rule(
             selector_text,
             block,
@@ -29878,6 +29952,7 @@ fn parse_sheet(
             layers,
             base,
             namespaces,
+            scoping,
         );
     }
 }
@@ -30083,6 +30158,7 @@ fn parse_style_rule(
     layers: &mut LayerRegistry,
     base: Option<&url::Url>,
     namespaces: &SelectorNamespaces,
+    scoping: Option<&std::sync::Arc<css_scope::Scope>>,
 ) {
     let (decl_text, nested) = split_block(block);
     let decls = collect_decls(decl_text, media.quirks);
@@ -30092,6 +30168,7 @@ fn parse_style_rule(
     {
         for selector in complexes {
             out.push(StyleRule {
+                scope: scoping.cloned(),
                 order: *order,
                 data: std::sync::Arc::new(StyleRuleData {
                     starting: false,
@@ -30122,6 +30199,7 @@ fn parse_style_rule(
                     layers,
                     base,
                     namespaces,
+                    scoping,
                 );
                 continue;
             }
@@ -30134,6 +30212,27 @@ fn parse_style_rule(
             let mut parser = cssparser::Parser::new(nsel);
             let name = at_keyword(&mut parser);
             let prelude = &nsel[parser.position().byte_index()..];
+            if name.eq_ignore_ascii_case("scope") {
+                // CSS Nesting 1 #conditionals. The prelude is relative
+                // to the enclosing rule. The body starts a new scope.
+                if let Some(scope) =
+                    css_scope::Scope::parse(prelude, namespaces, scoping, Some(resolved))
+                {
+                    parse_style_rule(
+                        ":where(:scope)",
+                        nblock,
+                        order,
+                        out,
+                        media,
+                        layer,
+                        layers,
+                        base,
+                        namespaces,
+                        Some(&scope),
+                    );
+                }
+                continue;
+            }
             if name.eq_ignore_ascii_case("layer") {
                 // CSS Cascade 5 #at-layer and CSS Nesting 1 #conditionals.
                 // Only a block creates a nested group. Its layer is
@@ -30157,13 +30256,14 @@ fn parse_style_rule(
                     layers,
                     base,
                     namespaces,
+                    scoping,
                 );
                 continue;
             }
             if name.eq_ignore_ascii_case("starting-style") && prelude.trim().is_empty() {
                 let start = out.len();
                 parse_style_rule(
-                    resolved, nblock, order, out, media, layer, layers, base, namespaces,
+                    resolved, nblock, order, out, media, layer, layers, base, namespaces, scoping,
                 );
                 mark_starting_style(&mut out[start..]);
                 continue;
@@ -30172,14 +30272,14 @@ fn parse_style_rule(
                 || (name.eq_ignore_ascii_case("supports") && supports_condition(prelude))
             {
                 parse_style_rule(
-                    resolved, nblock, order, out, media, layer, layers, base, namespaces,
+                    resolved, nblock, order, out, media, layer, layers, base, namespaces, scoping,
                 );
             }
             if name.eq_ignore_ascii_case("container") && container_queries::valid_prelude(prelude) {
                 let query = std::sync::Arc::new(container_queries::Query::parse(prelude, base));
                 let start = out.len();
                 parse_style_rule(
-                    resolved, nblock, order, out, media, layer, layers, base, namespaces,
+                    resolved, nblock, order, out, media, layer, layers, base, namespaces, scoping,
                 );
                 for rule in &mut out[start..] {
                     std::sync::Arc::get_mut(&mut rule.data)
@@ -30190,9 +30290,13 @@ fn parse_style_rule(
             }
             continue;
         }
-        let child = expand_nesting(nsel, resolved);
+        let child = if scoping.is_some() && resolved == ":where(:scope)" {
+            css_scope::relative_list(nsel)
+        } else {
+            expand_nesting(nsel, resolved)
+        };
         parse_style_rule(
-            &child, nblock, order, out, media, layer, layers, base, namespaces,
+            &child, nblock, order, out, media, layer, layers, base, namespaces, scoping,
         );
     }
 }
@@ -31135,7 +31239,7 @@ impl<'a> CssomRule<'a> {
             "{{\"t\":\"style\",\"sel\":{},\"d\":{},\"r\":{}}}",
             json_string(selector),
             decls_json(decls, quirks),
-            nested_rules_json("", nested, quirks)
+            nested_rules_json("", nested, quirks, true)
         ))
     }
 }
@@ -31188,7 +31292,12 @@ fn cssom_rule_list(css: &str, quirks: bool, defer: bool) -> String {
 /// A nested group represents even its initial declaration list as a
 /// CSSNestedDeclarations rule. Rule blocks use the same ordering as the
 /// style engine and remain individually editable through the CSSOM.
-fn nested_rules_json(leading: &str, children: Vec<NestedItem<'_>>, quirks: bool) -> String {
+fn nested_rules_json(
+    leading: &str,
+    children: Vec<NestedItem<'_>>,
+    quirks: bool,
+    in_style: bool,
+) -> String {
     let mut out = String::from("[");
     let mut first = true;
     for child in std::iter::once(NestedItem::Declarations(leading)).chain(children) {
@@ -31202,16 +31311,17 @@ fn nested_rules_json(leading: &str, children: Vec<NestedItem<'_>>, quirks: bool)
             NestedItem::Rule(header, body) if header.starts_with('@') => {
                 let mut parser = cssparser::Parser::new(header);
                 let name = at_keyword(&mut parser);
-                if ![
-                    "media",
-                    "supports",
-                    "container",
-                    "starting-style",
-                    "scope",
-                    "layer",
-                ]
-                .iter()
-                .any(|known| name.eq_ignore_ascii_case(known))
+                if in_style
+                    && ![
+                        "media",
+                        "supports",
+                        "container",
+                        "starting-style",
+                        "scope",
+                        "layer",
+                    ]
+                    .iter()
+                    .any(|known| name.eq_ignore_ascii_case(known))
                 {
                     continue;
                 }
@@ -31224,7 +31334,7 @@ fn nested_rules_json(leading: &str, children: Vec<NestedItem<'_>>, quirks: bool)
                         tail: "",
                     },
                     quirks,
-                    true,
+                    in_style,
                 )
             }
             NestedItem::Rule(selector, block) if cssom::valid_style_selector(selector) => {
@@ -31273,7 +31383,7 @@ fn block_at_rule_json(
             json_string(prelude),
             if nested {
                 let (leading, children) = split_block(body);
-                nested_rules_json(leading, children, quirks)
+                nested_rules_json(leading, children, quirks, true)
             } else {
                 cssom_rules_json(body, quirks)
             }
@@ -31282,7 +31392,17 @@ fn block_at_rule_json(
     match name {
         "starting-style" if prelude.is_empty() => grouping(name, prelude),
         "media" | "supports" | "layer" | "document" => grouping(name, prelude),
-        "scope" if valid_scope_prelude(prelude) => grouping(name, prelude),
+        "scope" if valid_scope_prelude(prelude) => {
+            let (start, end) = css_scope::boundaries(prelude)?;
+            let (leading, children) = split_block(body);
+            let values = nested_rules_json(leading, children, quirks, nested);
+            Some(format!(
+                r#"{{"t":"scope","q":{},"start":{},"end":{},"r":{values}}}"#,
+                json_string(prelude),
+                serde_json::json!(start.map(cssom::serialize_selector_text)),
+                serde_json::json!(end.map(cssom::serialize_selector_text)),
+            ))
+        }
         "container" if !container_queries::valid_prelude(prelude) => None,
         "container" => grouping("container", &container_queries::serialize_prelude(prelude)),
         "keyframes" => Some(format!(

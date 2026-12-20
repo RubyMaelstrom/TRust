@@ -247,7 +247,7 @@ impl<'p, 'a, 'r> Participant<'p, 'a, 'r> {
                 chunk.candidates += self.view.match_rules(
                     id,
                     buckets,
-                    |ri| &rules.rules[ri as usize].selector,
+                    |ri| &rules.rules[ri as usize],
                     rules.shadow_host,
                     ClassMemo::Local(&self.classes),
                     |required| bloom.may_match(required),
@@ -611,7 +611,7 @@ impl Dom {
                     view.match_rules(
                         id,
                         buckets,
-                        |ri| &rules[ri as usize].selector,
+                        |ri| &rules[ri as usize],
                         self.shadow_hosts.get(&scope).copied(),
                         ClassMemo::Document(&self.class_cache),
                         |required| {

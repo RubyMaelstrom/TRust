@@ -216,7 +216,7 @@ impl<'a> StyleBackend for Worker<'_, 'a> {
             view.match_rules(
                 id,
                 buckets,
-                |ri| &rules[ri as usize].selector,
+                |ri| &rules[ri as usize],
                 view.state.shadow_hosts.get(&scope).copied(),
                 ClassMemo::Local(&self.classes),
                 |required| {

@@ -427,7 +427,7 @@ impl StyleView<'_> {
         &self,
         id: NodeId,
         buckets: &RuleBuckets,
-        selector: impl Fn(u32) -> &'r Complex,
+        rule: impl Fn(u32) -> &'r StyleRule,
         shadow_host: Option<NodeId>,
         classes: ClassMemo<'_>,
         may_match_ancestors: impl FnMut(&[u16]) -> bool,
@@ -454,7 +454,12 @@ impl StyleView<'_> {
             classes,
         };
         for &ri in candidates.iter() {
-            if self.matches_complex_uncached(id, &selector(ri).0, context) {
+            let rule = rule(ri);
+            let matches = match rule.scope.as_ref() {
+                None => self.matches_complex_uncached(id, &rule.selector.0, context),
+                Some(scope) => scope.distance(self, id, &rule.selector, context).is_some(),
+            };
+            if matches {
                 out.push(ri);
             }
         }

@@ -21,7 +21,7 @@ impl Dom {
         view.match_rules(
             id,
             buckets,
-            |ri| &rules[ri as usize].selector,
+            |ri| &rules[ri as usize],
             self.shadow_hosts.get(&scope).copied(),
             ClassMemo::Document(&self.class_cache),
             |_| true,

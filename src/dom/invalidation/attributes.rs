@@ -339,6 +339,17 @@ impl Dependencies {
         self.complex(selector, &[], false);
     }
 
+    /// A boundary can change membership of its entire subtree, even
+    /// for a selector naming only the root itself.
+    pub(super) fn record_boundary(&mut self, selector: &Complex, rule: usize) {
+        self.rule = rule;
+        self.complex(
+            selector,
+            &[Step::new(Axis::InclusiveDescendants, &None)],
+            false,
+        );
+    }
+
     fn add(&mut self, name: &str, class: bool, tag: &Option<String>, path: &[Step], broad: bool) {
         self.add_source(Source::Attribute(name, class), tag, path, broad);
     }

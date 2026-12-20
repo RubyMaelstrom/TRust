@@ -1269,6 +1269,16 @@ impl SelectorDependencies {
             .record(&rule.selector, std::sync::Arc::as_ptr(&rule.data) as usize);
         self.complex(&rule.selector);
         self.record_structure(&rule.selector, &[], Impact::Element);
+        let mut scope = rule.scope.as_deref();
+        while let Some(level) = scope {
+            for selector in level.selectors() {
+                self.attributes
+                    .record_boundary(selector, std::sync::Arc::as_ptr(&rule.data) as usize);
+                self.complex(selector);
+                self.record_structure(selector, &[], Impact::SiblingSubtrees);
+            }
+            scope = level.outer();
+        }
     }
 
     /// Selectors 4 #child-index / #the-empty-pseudo / sibling combinators.

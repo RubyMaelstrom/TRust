@@ -211,9 +211,12 @@ impl Rules {
                 &mut layers,
                 "",
                 None,
+                None,
             );
             items.extend(file_rules.into_iter().filter(|rule| {
-                rule.containers.is_empty()
+                rule.scope.is_none()
+                    && !rule.starting
+                    && rule.containers.is_empty()
                     && rule.selector.0.len() == 1
                     && subject(rule).is_some_and(|s| {
                         s.anonymous
@@ -252,7 +255,7 @@ impl Rules {
                             cascade_context(0, *important),
                             false,
                             rule.layer_key(*important),
-                            rule.specificity,
+                            (rule.specificity, 0),
                             rule.order,
                             0,
                         ),

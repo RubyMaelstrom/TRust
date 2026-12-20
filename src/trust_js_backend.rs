@@ -47470,6 +47470,38 @@ mod tests {
     }
 
     #[test]
+    fn css_scope_rule_exposes_live_start_end_and_scoped_declarations() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const s=document.head.appendChild(document.createElement("style"));
+            s.textContent="@scope (main)to (.cut) { padding-left: 5px; > b {color:red} } @scope {}";
+            const root=document.body.appendChild(document.createElement("main"));
+            const child=root.appendChild(document.createElement("b"));
+            const [rule,implicit]=s.sheet.cssRules;
+            const first=rule.cssRules[0];
+            const out=[rule instanceof CSSScopeRule,rule instanceof CSSGroupingRule,
+                rule.start,rule.end,implicit.start===null,implicit.end===null,
+                first instanceof CSSNestedDeclarations,rule.cssRules[1].selectorText,
+                rule.cssText.startsWith("@scope (main) to (.cut) {"),implicit.cssText==="@scope {\n}"];
+            const style=getComputedStyle(child);
+            out.push(getComputedStyle(root).paddingLeft,style.color);
+            rule.insertRule("> b {color:blue}",2);
+            out.push(style.color);
+            first.style.paddingLeft="10px";
+            out.push(getComputedStyle(root).paddingLeft);
+            rule.deleteRule(2);
+            out.push(style.color);
+            return out.join("|");
+        })()"#
+            ),
+            "true|true|main|.cut|true|true|true|> b|true|true|5px|rgb(255, 0, 0)|rgb(0, 0, 255)|10px|rgb(255, 0, 0)"
+        );
+    }
+
+    #[test]
     fn web_animation_starting_style_sheet_round_trips_nested_declarations_and_edits() {
         let mut engine = platform_engine_with_body();
         assert_eq!(

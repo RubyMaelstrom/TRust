@@ -27242,6 +27242,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function nestedInStyle(ancestor) {
         while (ancestor instanceof CSSRule) {
             if (ancestor instanceof CSSStyleRule) return true;
+            if (ancestor instanceof CSSScopeRule) return false;
+            ancestor=internalsFor(ancestor).parent;
+        }
+        return false;
+    }
+    function relativeRuleSelector(ancestor) {
+        while (ancestor instanceof CSSRule) {
+            if (ancestor instanceof CSSScopeRule || ancestor instanceof CSSStyleRule) return true;
             ancestor=internalsFor(ancestor).parent;
         }
         return false;
@@ -27257,7 +27265,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const list = materializeCssRules(owner);
         if (index > list.length) throw new DOMException("Rule index out of range", "IndexSizeError");
         const nestedSelector=nestedInStyle(owner);
-        const rule = singleCssRule(text,nestedSelector,sheetQuirks(owner instanceof CSSRule ? internalsFor(owner).sheet : owner));
+        const rule = singleCssRule(text,relativeRuleSelector(owner),sheetQuirks(owner instanceof CSSRule ? internalsFor(owner).sheet : owner));
         if (nestedSelector && !(rule instanceof CSSStyleRule || rule instanceof CSSConditionRule ||
             rule instanceof CSSStartingStyleRule || rule instanceof CSSLayerBlockRule || internalsFor(rule).json.t==="scope"))
             throw new DOMException("Rule is not allowed inside a style rule", "HierarchyRequestError");
@@ -27309,6 +27317,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return serializeRuleBlock("@"+json.t+(json.q ? " "+json.q : ""),children,internal);
     });
     const cssRuleCreation=Symbol();
+    class CSSScopeRule extends CSSGroupingRule {
+        constructor(j=undefined,mode,token) {
+            if (token!==cssRuleCreation) throw new TypeError("Illegal constructor");
+            super(j,mode);
+        }
+        get start() { return internalsFor(this).json.start; }
+        get end() { return internalsFor(this).json.end; }
+    }
+    cssSerializers.set(CSSScopeRule.prototype, function (internal = false) {
+        const {json,children}=internalsFor(this);
+        const header="@scope"+(json.start===null ? "" : " ("+json.start+")")+
+                     (json.end===null ? "" : " to ("+json.end+")");
+        return serializeRuleBlock(header,children,internal);
+    });
     class CSSStartingStyleRule extends CSSGroupingRule {
         constructor(j=undefined,mode,token) {
             if (token!==cssRuleCreation) throw new TypeError("Illegal constructor");
@@ -27349,7 +27371,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             return slots.selectorSerialized;
         }
-        set selectorText(value) { value = domString(value); if (cssOp("selector",value,nestedInStyle(this.parentRule) ? "nested" : "")) { internalsFor(this).selector = value; cssChanged(this); } }
+        set selectorText(value) { value = domString(value); if (cssOp("selector",value,relativeRuleSelector(this.parentRule) ? "nested" : "")) { internalsFor(this).selector = value; cssChanged(this); } }
     }
     cssSerializers.set(CSSStyleRule.prototype, function (internal = false) {
         const children=internalsFor(this).children;
@@ -27764,7 +27786,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const RULE_CTORS = { style: CSSStyleRule, media: CSSMediaRule, supports: CSSSupportsRule,
         "starting-style": CSSStartingStyleRule, declarations: CSSNestedDeclarations,
         container: CSSContainerRule, layer: CSSLayerBlockRule, "layer-statement": CSSLayerStatementRule,
-        scope: CSSGroupingRule, document: CSSGroupingRule, "font-face": CSSFontFaceRule, page: CSSPageRule,
+        scope: CSSScopeRule, document: CSSGroupingRule, "font-face": CSSFontFaceRule, page: CSSPageRule,
         keyframes: CSSKeyframesRule, keyframe: CSSKeyframeRule, import: CSSImportRule,
         namespace: CSSNamespaceRule, "counter-style": CSSCounterStyleRule, property: CSSPropertyRule };
     function buildRule(j) { const C = RULE_CTORS[j.t]; return C ? new C(j, undefined, cssRuleCreation) : null; }
@@ -29821,6 +29843,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     g.StyleSheet = StyleSheet; g.CSSStyleSheet = CSSStyleSheet;
     g.CSSRule = CSSRule; g.CSSStyleRule = CSSStyleRule;
+    g.CSSScopeRule = CSSScopeRule;
     g.CSSStartingStyleRule = CSSStartingStyleRule; g.CSSNestedDeclarations = CSSNestedDeclarations;
     g.CSSGroupingRule = CSSGroupingRule; g.CSSConditionRule = CSSConditionRule; g.CSSMediaRule = CSSMediaRule;
     g.CSSSupportsRule = CSSSupportsRule; g.CSSContainerRule = CSSContainerRule;
