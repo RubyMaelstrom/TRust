@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::demux::ByteSource;
+use super::demux::{ByteSource, Waker};
 
 /// How far a download may run ahead of the reader before it pauses.
 const READ_AHEAD: u64 = 16 << 20;
@@ -126,6 +126,7 @@ pub struct HttpSource {
     request: crate::http::Request,
     runtime: tokio::runtime::Handle,
     events: NetworkEvents,
+    on_wait: Option<Waker>,
 }
 
 /// Interrupts a source's blocked reads from another thread (seeking,
@@ -168,6 +169,7 @@ impl HttpSource {
             request,
             runtime,
             events,
+            on_wait: None,
         }
     }
 
@@ -263,9 +265,15 @@ async fn download(
         drop(state);
         shared.arrived.notify_all();
     };
-    let (mut response, body) = match crate::http::fetch_script_streaming(&request).await {
-        Ok(result) => result,
-        Err(error) => return fail(error.message),
+    // A stalled response can be replaced before even its headers arrive.
+    // Use Fetch's cancellation notification for all three wait points.
+    let (mut response, body) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return,
+        response = crate::http::fetch_script_streaming(&request) => match response {
+            Ok(result) => result,
+            Err(error) => return fail(error.message),
+        },
     };
     // HTML #concept-media-load-resource uses the unsafe response's
     // bytes and headers. Only Fetch's filtered result, before unwrapping,
@@ -365,8 +373,10 @@ async fn download(
         }
     };
     loop {
-        // Pause while far enough ahead of the reader.
+        // Pause while far enough ahead of the reader. Register before
+        // looking at the position so a concurrent read cannot be lost.
         loop {
+            let resumed = shared.resume.notified();
             let (ahead, current) = {
                 let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 (
@@ -387,7 +397,11 @@ async fn download(
             if newly {
                 events(NetworkEvent::Suspend);
             }
-            let _ = tokio::time::timeout(Duration::from_secs(1), shared.resume.notified()).await;
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                () = resumed => {}
+            }
         }
         shared
             .state
@@ -396,7 +410,7 @@ async fn download(
             .suspended = false;
         let piece = tokio::select! {
             biased;
-            () = cancelled(&cancel) => return,
+            () = cancel.cancelled() => return,
             piece = body.next() => piece,
         };
         match piece {
@@ -446,12 +460,6 @@ fn range_piece<'a>(bytes: &'a [u8], skip: &mut u64, remaining: u64) -> &'a [u8] 
     *skip -= prefix;
     let bytes = &bytes[prefix as usize..];
     &bytes[..remaining.min(bytes.len() as u64) as usize]
-}
-
-async fn cancelled(flow: &crate::http::BodyFlow) {
-    while !flow.is_cancelled() {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 /// Append bytes delivered by download `id` at `offset`.
@@ -626,6 +634,19 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
 }
 
 impl ByteSource for HttpSource {
+    fn abort_callback(&self) -> Option<Waker> {
+        let weak = Arc::downgrade(&self.shared);
+        Some(Arc::new(move || {
+            if let Some(shared) = weak.upgrade() {
+                AbortHandle(shared).abort();
+            }
+        }))
+    }
+
+    fn set_wait_callback(&mut self, callback: Waker) {
+        self.on_wait = Some(callback);
+    }
+
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -633,6 +654,7 @@ impl ByteSource for HttpSource {
         let mut state = self.lock();
         state.position = offset;
         let mut started = false;
+        let mut on_wait = self.on_wait.as_ref();
         // Requests made for this read; a server that keeps answering
         // without the bytes asked for must not be asked forever.
         let mut attempts = 0;
@@ -656,6 +678,14 @@ impl ByteSource for HttpSource {
                 && started
             {
                 return Err(io::Error::other(error));
+            }
+            if let Some(notify) = on_wait.take() {
+                // Don't run a player callback under the cache lock. Check
+                // the cache again in case data arrived during the callback.
+                drop(state);
+                notify();
+                state = self.lock();
+                continue;
             }
             let coming = state
                 .download

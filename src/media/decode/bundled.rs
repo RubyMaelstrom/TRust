@@ -54,13 +54,23 @@ impl DecoderModule for Bundled {
     }
 }
 
-/// Worker threads for video decoding: enough for 1080p60 on current CPUs
-/// without monopolising small ones.
-pub(crate) fn video_threads() -> u16 {
+/// Frame threading increases both worker count and the number of frames
+/// that must be fed before a picture is available. Small images can decode
+/// serially, including a last picture before a gap in a live stream. Keep
+/// the existing parallelism budget for HD video and unknown dimensions.
+pub(crate) fn video_threads(track: &TrackInfo) -> u16 {
+    let pixels = track
+        .video
+        .map_or(0, |v| u64::from(v.width) * u64::from(v.height));
+    let limit = match pixels {
+        1..=230_400 => 1,       // up to 640 × 360
+        230_401..=409_920 => 2, // up to 854 × 480
+        _ => 4,
+    };
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
-        .clamp(1, 4) as u16
+        .clamp(1, limit) as u16
 }
 
 struct Av1 {
@@ -72,7 +82,7 @@ struct Av1 {
 
 impl Av1 {
     fn new(track: &TrackInfo) -> Result<Self, Error> {
-        let threads = video_threads();
+        let threads = video_threads(track);
         let config = crate::av1::DecoderConfig {
             threads,
             // dav1d's automatic frame delay for this many threads.

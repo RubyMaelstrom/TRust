@@ -230,14 +230,20 @@ impl VideoSink {
             6
         };
         if let Some(target) = queue.seek_target {
-            if frame.pts <= target {
-                queue.seek_candidate = Some(frame);
-                return true;
-            }
-            // The first frame after the target: the candidate (or this
-            // frame, when the target precedes the first frame) is the one
-            // to show at the target.
-            let shown = queue.seek_candidate.take().unwrap_or_else(|| frame.clone());
+            // HTML #seeking and MSE "presentation interval": a coded
+            // frame covers [pts, pts + duration). Commit that picture
+            // now, even if the next segment has not arrived. Keep a
+            // candidate for unknown durations and gaps between frames.
+            let shown = if frame.pts <= target {
+                if frame.pts.saturating_add(frame.duration.max(1)) <= target {
+                    queue.seek_candidate = Some(frame);
+                    return true;
+                }
+                queue.seek_candidate = None;
+                frame.clone()
+            } else {
+                queue.seek_candidate.take().unwrap_or_else(|| frame.clone())
+            };
             // The first successor belongs to the same transaction.
             // A wakeup between showing the candidate and enqueuing that
             // successor would transiently expose a gap on a sparse track.

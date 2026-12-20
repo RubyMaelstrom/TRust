@@ -543,29 +543,7 @@ impl MediaSource {
     /// #htmlmediaelement-extensions-buffered: the intersection over the
     /// active SourceBuffers.
     pub fn element_buffered(&self) -> Vec<(f64, f64)> {
-        let mut state = self.lock();
-        let ended = state.ready == ReadyState::Ended;
-        let active: Vec<Vec<(Micros, Micros)>> = state
-            .buffers
-            .iter_mut()
-            .filter(|buffer| buffer.active)
-            .map(|buffer| buffer.buffered(ended))
-            .collect();
-        let Some(highest) = active
-            .iter()
-            .filter_map(|ranges| ranges.last().map(|r| r.1))
-            .max()
-        else {
-            return Vec::new();
-        };
-        let mut intersection = vec![(0, highest)];
-        for mut ranges in active {
-            if ended && let Some(last) = ranges.last_mut() {
-                last.1 = highest;
-            }
-            intersection = intersect(&intersection, &ranges);
-        }
-        seconds(&intersection)
+        seconds(&self.lock().element_buffered())
     }
 
     pub fn mode(&self, id: u32) -> AppendMode {
@@ -732,6 +710,32 @@ fn mse_format(mime: &str) -> Option<Format> {
 }
 
 impl State {
+    /// #htmlmediaelement-extensions-buffered, in timeline microseconds.
+    fn element_buffered(&mut self) -> Vec<(Micros, Micros)> {
+        let ended = self.ready == ReadyState::Ended;
+        let active: Vec<Vec<(Micros, Micros)>> = self
+            .buffers
+            .iter_mut()
+            .filter(|buffer| buffer.active)
+            .map(|buffer| buffer.buffered(ended))
+            .collect();
+        let Some(highest) = active
+            .iter()
+            .filter_map(|ranges| ranges.last().map(|r| r.1))
+            .max()
+        else {
+            return Vec::new();
+        };
+        let mut intersection = vec![(0, highest)];
+        for mut ranges in active {
+            if ended && let Some(last) = ranges.last_mut() {
+                last.1 = highest;
+            }
+            intersection = intersect(&intersection, &ranges);
+        }
+        intersection
+    }
+
     fn index(&self, id: u32) -> Option<usize> {
         self.buffers.iter().position(|buffer| buffer.id == id)
     }
@@ -1227,6 +1231,14 @@ impl Demuxer for MseDemuxer {
             Read::Pending => Err(demux::Error::Pending),
             Read::End => Ok(None),
         }
+    }
+
+    fn contains_seek_target(&self, time: Micros) -> bool {
+        self.shared
+            .lock()
+            .element_buffered()
+            .iter()
+            .any(|&(start, end)| start <= time && time <= end)
     }
 
     fn seek(&mut self, time: Micros) -> Result<Micros, demux::Error> {

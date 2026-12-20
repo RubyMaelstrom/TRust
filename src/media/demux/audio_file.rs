@@ -33,7 +33,15 @@ impl Read for Stream {
             .source
             .lock()
             .map_err(|_| io::Error::other("media source poisoned"))?;
-        let read = source.read_at(self.position, buf)?;
+        let read = source.read_at(self.position, buf).map_err(|error| {
+            // Read::read_exact retries Interrupted. A media load abort
+            // permanently closes this input, so retrying would spin.
+            if error.kind() == io::ErrorKind::Interrupted {
+                io::Error::from(io::ErrorKind::ConnectionAborted)
+            } else {
+                error
+            }
+        })?;
         self.position += read as u64;
         Ok(read)
     }

@@ -421,7 +421,7 @@ impl BodyFlow {
         self.queued() > BODY_FLOW_UPPER
     }
 
-    async fn cancelled(&self) {
+    pub(crate) async fn cancelled(&self) {
         while !self.is_cancelled() {
             self.wake.notified().await;
         }

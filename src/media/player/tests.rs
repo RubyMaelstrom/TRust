@@ -300,6 +300,21 @@ fn frames_and_ends_from_before_a_seek_do_not_stand_for_it() {
     }
     assert!(sink.seek_ready());
     assert_eq!(surface.current().unwrap().0.pts, 700_000);
+    // An exact coded frame boundary belongs to the following picture.
+    // Its duration is the original packet's even when output is delayed.
+    let mut timings = FrameDurations::default();
+    timings.remember(200_000, 80_000);
+    timings.remember(140_000, 60_000);
+    sink.flush(Some(200_000));
+    assert!(sink.push(timings.apply(frame(140_000)), &generation, 1));
+    assert!(!sink.seek_ready());
+    assert!(sink.push(timings.apply(frame(200_000)), &generation, 1));
+    assert!(sink.seek_ready());
+    assert_eq!(surface.current().unwrap().0.pts, 200_000);
+    assert_eq!(sink.buffer(230_000).boundary, Some(280_000));
+    sink.flush(Some(299_999));
+    assert!(sink.push(frame(200_000), &generation, 1));
+    assert!(sink.seek_ready(), "a covering frame needs no successor");
     // The displayed frame is still usable even when there is no
     // queued successor. Only its boundary can cause an underflow.
     sink.flush(Some(0));

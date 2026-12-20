@@ -143,6 +143,25 @@ fn media_redirect_to_same_origin_retains_opaque_status_and_can_still_play() {
 }
 
 #[test]
+fn seek_wait_is_signalled_only_on_a_real_cache_miss() {
+    let runtime = runtime();
+    let bytes = Arc::new(b"a small resource".to_vec());
+    let port = runtime.block_on(serve(bytes.clone(), true, Arc::new(AtomicUsize::new(0))));
+    let mut source = source(&runtime, port);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    source.set_wait_callback(Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert_eq!(source.read_exact_at(0, bytes.len()).unwrap(), *bytes);
+    let fills = hits.load(Ordering::SeqCst);
+    assert!(fills >= 1);
+    assert_eq!(source.read_exact_at(2, 4).unwrap(), bytes[2..6]);
+    assert_eq!(source.read_at(bytes.len() as u64, &mut [0]).unwrap(), 0);
+    assert_eq!(hits.load(Ordering::SeqCst), fills);
+}
+
+#[test]
 fn reads_out_of_order_with_range_requests() {
     let runtime = runtime();
     let body: Arc<Vec<u8>> = Arc::new((0..300_000u32).map(|i| (i % 251) as u8).collect());
@@ -200,6 +219,61 @@ fn abort_interrupts_a_blocked_read() {
     });
     let error = source.read_exact_at(0, 10).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+}
+
+#[test]
+fn replacing_a_stalled_player_cancels_the_transfer_and_releases_the_reader() {
+    use crate::media::player::{AudioMode, Input, Options, Player};
+
+    for with_headers in [false, true] {
+        let runtime = runtime();
+        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (closed, disconnected) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            if with_headers {
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n").await.unwrap();
+            }
+            started.send(()).unwrap();
+            assert!(!matches!(socket.read(&mut [0; 1]).await, Ok(1)));
+            closed.send(()).unwrap();
+        });
+        let source = source(&runtime, port);
+        let shared = Arc::downgrade(&source.shared);
+        let (events, reports) = std::sync::mpsc::channel();
+        let player = Player::new(
+            Input::Resource {
+                source: Box::new(source),
+                hint: None,
+            },
+            Options {
+                audio: AudioMode::Silent,
+            },
+            move |event| {
+                let _ = events.send(event);
+            },
+        );
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(player);
+        // Neither the control thread nor the socket waits for a media
+        // stall timer, a response, or a general network timeout.
+        assert_eq!(
+            reports.recv_timeout(Duration::from_secs(2)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        disconnected.recv_timeout(Duration::from_secs(2)).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while shared.strong_count() > 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(shared.strong_count(), 0);
+    }
 }
 
 #[test]

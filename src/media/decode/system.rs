@@ -172,7 +172,7 @@ struct SystemVideo {
 
 impl SystemVideo {
     fn new(library: &Arc<Library>, id: CodecId, track: &TrackInfo) -> Result<Self, Error> {
-        let threads = u32::from(super::bundled::video_threads());
+        let threads = u32::from(super::bundled::video_threads(track));
         let hardware = HARDWARE_FORMATS.contains(&id)
             && hardware_eligible(&track.details)
             && library.hardware_decodes(id);

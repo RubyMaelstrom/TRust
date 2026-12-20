@@ -84,6 +84,16 @@ pub trait ByteSource: Send {
     /// fully held resource).
     fn seekable(&self) -> bool;
 
+    /// A player can be dropped while another thread is blocked inside
+    /// read_at. This callback must only signal cancellation, never join.
+    fn abort_callback(&self) -> Option<Waker> {
+        None
+    }
+
+    /// Notify the player synchronously when a read must wait for remote
+    /// bytes. A cached read, local file or EOF never needs this callback.
+    fn set_wait_callback(&mut self, _callback: Waker) {}
+
     /// Read exactly `len` bytes at `offset`, failing with
     /// `UnexpectedEof` at the end of the resource.
     fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
@@ -171,6 +181,11 @@ pub trait Demuxer: Send {
     /// the next seek.
     fn seek(&mut self, time: Micros) -> Result<Micros, Error>;
     fn seekable(&self) -> bool;
+    /// MSE #mediasource-seeking can check the active segments before
+    /// decoding. Progressive inputs report an actual cache miss instead.
+    fn contains_seek_target(&self, _time: Micros) -> bool {
+        true
+    }
     /// The start of the media timeline (HTML's "earliest possible
     /// position" is zero; containers may start later).
     fn start_time(&self) -> Micros {

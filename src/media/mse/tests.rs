@@ -350,6 +350,58 @@ fn eviction_frees_media_before_the_playback_position() {
 }
 
 #[test]
+fn a_seek_outside_active_buffers_waits_at_metadata_then_resumes_on_append() {
+    use crate::media::player::{AudioMode, Event, Input, Options, Player, ReadyState as Playback};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let (source, id, media) = video_source();
+    append(&source, id, &media[0]);
+    let demuxer = source.demuxer();
+    assert!(demuxer.contains_seek_target(200_000));
+    assert!(!demuxer.contains_seek_target(1_200_000));
+    let (send, receive) = channel();
+    let player = Player::new(
+        Input::Demuxer(Box::new(demuxer)),
+        Options {
+            audio: AudioMode::Silent,
+        },
+        move |e| {
+            let _ = send.send(e);
+        },
+    );
+    let next = || receive.recv_timeout(Duration::from_secs(6)).unwrap();
+    while !matches!(
+        next(),
+        Event::ReadyState(Playback::FutureData | Playback::EnoughData)
+    ) {}
+    player.set_rate(0., true);
+    player.play();
+    player.seek(1_200_000, false);
+    loop {
+        match next() {
+            Event::ReadyState(Playback::Metadata) => break,
+            e @ (Event::SeekDone(_) | Event::Ended | Event::Error(..)) => panic!("{e:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(next(), Event::Waiting);
+    assert_eq!(player.ready_state(), Playback::Metadata);
+    append(&source, id, &media[2]);
+    loop {
+        match next() {
+            Event::SeekDone(1_200_000) => break,
+            e @ (Event::SeekDone(_) | Event::Ended | Event::Error(..)) => panic!("{e:?}"),
+            _ => {}
+        }
+    }
+    while !matches!(
+        next(),
+        Event::ReadyState(Playback::FutureData | Playback::EnoughData)
+    ) {}
+    assert_eq!(player.current_time(), 1_200_000);
+}
+
+#[test]
 fn the_demuxer_reads_appended_frames_and_waits_for_more() {
     let (source, id, media) = video_source();
     let mut demuxer = source.demuxer();

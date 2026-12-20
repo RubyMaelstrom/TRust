@@ -148,6 +148,15 @@ enum Command {
 
 type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
 
+/// The control thread can block on a cache miss during a seek. Keep
+/// enough state for the synchronous read callback to update readiness
+/// before the requested packet is available.
+struct Readiness {
+    state: ReadyState,
+    /// While seeking, whether playback was requested.
+    seeking: Option<bool>,
+}
+
 struct Shared {
     commands: Mutex<VecDeque<Command>>,
     /// Woken for commands, and by the sinks when they need data.
@@ -155,7 +164,7 @@ struct Shared {
     clock: Arc<Clock>,
     surface: Arc<VideoSurface>,
     stop: AtomicBool,
-    ready: Mutex<ReadyState>,
+    ready: Mutex<Readiness>,
     duration: Mutex<Option<Micros>>,
     video_presented: Arc<AtomicU64>,
     video_dropped: Arc<AtomicU64>,
@@ -163,6 +172,9 @@ struct Shared {
 
 /// One media element's playback engine.
 pub struct Player {
+    /// Independent of the control thread so replacing a source can
+    /// interrupt a blocked range read (HTML #media-element-load-algorithm).
+    abort: Option<demux::Waker>,
     shared: Arc<Shared>,
     control: Mutex<Option<JoinHandle<()>>>,
     /// A deferred player's input until it starts.
@@ -203,19 +215,27 @@ impl Player {
         options: Options,
         events: impl Fn(Event) + Send + Sync + 'static,
     ) -> Self {
+        let abort = match &input {
+            Input::Resource { source, .. } => source.abort_callback(),
+            Input::Demuxer(_) => None,
+        };
         let shared = Arc::new(Shared {
             commands: Mutex::new(VecDeque::new()),
             wake: Arc::new((Mutex::new(false), Condvar::new())),
             clock: Arc::new(Clock::new()),
             surface: VideoSurface::new(),
             stop: AtomicBool::new(false),
-            ready: Mutex::new(ReadyState::Nothing),
+            ready: Mutex::new(Readiness {
+                state: ReadyState::Nothing,
+                seeking: None,
+            }),
             duration: Mutex::new(None),
             video_presented: Arc::new(AtomicU64::new(0)),
             video_dropped: Arc::new(AtomicU64::new(0)),
         });
         Self {
             shared,
+            abort,
             control: Mutex::new(None),
             pending: Mutex::new(Some(Pending {
                 input,
@@ -321,7 +341,11 @@ impl Player {
     }
 
     pub fn ready_state(&self) -> ReadyState {
-        *self.shared.ready.lock().unwrap_or_else(|e| e.into_inner())
+        self.shared
+            .ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
     }
 
     pub fn duration(&self) -> Option<Micros> {
@@ -347,6 +371,9 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
+        if let Some(abort) = self.abort.take() {
+            abort();
+        }
         let (flag, condvar) = &*self.shared.wake;
         *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
         condvar.notify_all();
@@ -373,6 +400,31 @@ fn same_decoder_config(a: &TrackInfo, b: &TrackInfo) -> bool {
     a.codec == b.codec && a.config == b.config && a.audio == b.audio && a.encryption == b.encryption
 }
 
+/// Match presentation durations to their original packets. A decoder
+/// may reorder or delay output: the last packet submitted need not be
+/// the picture just returned, and draining takes no packet at all.
+#[derive(Default)]
+struct FrameDurations(VecDeque<(Micros, Micros)>);
+
+impl FrameDurations {
+    fn remember(&mut self, pts: Micros, duration: Micros) {
+        // Bound unmatched timestamps (e.g. damaged or non-display frames).
+        if self.0.len() == 64 {
+            self.0.pop_front();
+        }
+        self.0.push_back((pts, duration));
+    }
+
+    fn apply(&mut self, mut frame: super::frame::VideoFrame) -> super::frame::VideoFrame {
+        if let Some(index) = self.0.iter().position(|&(pts, _)| pts == frame.pts)
+            && let Some((_, duration)) = self.0.remove(index)
+        {
+            frame.duration = duration;
+        }
+        frame
+    }
+}
+
 /// The video decode thread.
 #[allow(clippy::too_many_arguments)]
 fn video_thread(
@@ -386,6 +438,7 @@ fn video_thread(
     shared: Arc<Shared>,
 ) {
     let mut current = generation.load(Ordering::Acquire);
+    let mut durations = FrameDurations::default();
     // After a corrupt packet, skip to the next keyframe.
     let mut need_keyframe = false;
     let mut size = None;
@@ -394,6 +447,7 @@ fn video_thread(
             VideoMessage::Flush(generation) => {
                 crate::media_log!("video decoder {}: flush", decoder.name());
                 decoder.flush();
+                durations.0.clear();
                 current = generation;
                 need_keyframe = false;
             }
@@ -422,11 +476,12 @@ fn video_thread(
                 {
                     if let Ok(frames) = decoder.drain() {
                         for frame in frames {
-                            if !sink.push(frame, &generation, current) {
+                            if !sink.push(durations.apply(frame), &generation, current) {
                                 break;
                             }
                         }
                     }
+                    durations.0.clear();
                     crate::media_log!("video decoder: new configuration {}", config.codec_string);
                     match Registry::get().video_decoder(config) {
                         Ok(next) => {
@@ -440,6 +495,7 @@ fn video_thread(
                         }
                     }
                 }
+                durations.remember(packet.pts, packet.duration);
                 match decoder.decode(&packet) {
                     Ok(frames) => {
                         for frame in frames {
@@ -448,7 +504,7 @@ fn video_thread(
                                 size = Some(display);
                                 events(Event::Resize(display.0, display.1));
                             }
-                            if !sink.push(frame, &generation, current) {
+                            if !sink.push(durations.apply(frame), &generation, current) {
                                 break;
                             }
                         }
@@ -460,6 +516,7 @@ fn video_thread(
                             packet.pts
                         );
                         decoder.flush();
+                        durations.0.clear();
                         need_keyframe = true;
                     }
                     Err(error) => {
@@ -484,7 +541,7 @@ fn video_thread(
                 crate::media_log!("video decoder {}: end of stream", decoder.name());
                 if let Ok(frames) = decoder.drain() {
                     for frame in frames {
-                        if !sink.push(frame, &generation, current) {
+                        if !sink.push(durations.apply(frame), &generation, current) {
                             break;
                         }
                     }
@@ -537,8 +594,6 @@ struct Control {
     /// Audio before this time is discarded (a seek target, or the start).
     discard_before: Micros,
     seeking: Option<Micros>,
-    /// The clock and sinks can advance only with HAVE_FUTURE_DATA.
-    can_advance: bool,
     /// An audio track can finish before the timeline (or the video).
     audio_done: bool,
     /// Next position requiring a readiness or end-of-playback check.
@@ -583,20 +638,46 @@ fn unlock(keys: Option<&super::eme::KeyRing>, packet: Packet) -> Unlocked {
 impl Control {
     fn run(input: Input, options: Options, shared: Arc<Shared>, events: EventSink) {
         let demuxer = match input {
-            Input::Resource { source, hint } => match demux::open(source, hint) {
-                Ok(demuxer) => demuxer,
-                Err(demux::Error::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted => {
-                    return;
+            Input::Resource { mut source, hint } => {
+                let state = shared.clone();
+                let notify = events.clone();
+                source.set_wait_callback(Arc::new(move || {
+                    // HTML #seeking and #ready-states. The control thread
+                    // cannot publish the readiness drop after a blocking
+                    // read, since the response may never arrive.
+                    let mut ready = state.ready.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(playing) = ready.seeking else {
+                        return;
+                    };
+                    let previous = ready.state;
+                    if previous <= ReadyState::Metadata || state.stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    ready.state = ReadyState::Metadata;
+                    drop(ready);
+                    notify(Event::ReadyState(ReadyState::Metadata));
+                    if playing && previous >= ReadyState::FutureData {
+                        notify(Event::Waiting);
+                    }
+                }));
+                match demux::open(source, hint) {
+                    Ok(demuxer) => demuxer,
+                    Err(_) if shared.stop.load(Ordering::Acquire) => return,
+                    Err(demux::Error::Io(error))
+                        if error.kind() == std::io::ErrorKind::Interrupted =>
+                    {
+                        return;
+                    }
+                    Err(error) => {
+                        // HTML #concept-media-load-resource: any failure before
+                        // the resource is known to be usable (network errors,
+                        // an unsupported container or codecs) makes it
+                        // unusable; the element moves to its next candidate.
+                        events(Event::Error(ErrorKind::SrcNotSupported, error.to_string()));
+                        return;
+                    }
                 }
-                Err(error) => {
-                    // HTML #concept-media-load-resource: any failure before
-                    // the resource is known to be usable (network errors,
-                    // an unsupported container or codecs) makes it
-                    // unusable; the element moves to its next candidate.
-                    events(Event::Error(ErrorKind::SrcNotSupported, error.to_string()));
-                    return;
-                }
-            },
+            }
             Input::Demuxer(demuxer) => demuxer,
         };
         let mut demuxer = demuxer;
@@ -622,7 +703,6 @@ impl Control {
             playing: false,
             discard_before: 0,
             seeking: None,
-            can_advance: false,
             audio_done: false,
             boundary: None,
             ended: false,
@@ -797,12 +877,12 @@ impl Control {
 
     fn set_ready(&mut self, state: ReadyState) {
         let mut ready = self.shared.ready.lock().unwrap_or_else(|e| e.into_inner());
-        if *ready != state {
-            *ready = state;
+        if ready.state != state {
+            let previous = ready.state;
+            ready.state = state;
             drop(ready);
             let advancing = state >= ReadyState::FutureData;
-            let changed = self.can_advance != advancing;
-            self.can_advance = advancing;
+            let changed = (previous >= ReadyState::FutureData) != advancing;
             if changed {
                 self.update_running();
             }
@@ -894,11 +974,14 @@ impl Control {
     /// Run the clock and output only while playing, not seeking, not
     /// stalled and not ended (HTML: "potentially playing").
     fn update_running(&mut self) {
+        let mut ready = self.shared.ready.lock().unwrap_or_else(|e| e.into_inner());
+        ready.seeking = self.seeking.map(|_| self.playing);
         let running = self.playing
-            && self.can_advance
+            && ready.state >= ReadyState::FutureData
             && self.seeking.is_none()
             && !self.ended
             && self.rate.0 > 0.0;
+        drop(ready);
         if let Some(sink) = self.audio.as_ref().and_then(|a| a.sink.as_ref()) {
             sink.set_paused(!running || self.audio_done);
         }
@@ -915,6 +998,11 @@ impl Control {
         self.update_running();
         self.set_boundary(None);
         self.waiting_for_key = false;
+        if !self.demuxer.contains_seek_target(time.max(0)) {
+            // Media Source Extensions #mediasource-seeking. An unbuffered
+            // target waits for appendBuffer with HAVE_METADATA.
+            self.set_ready(ReadyState::Metadata);
+        }
         let landed = match self.demuxer.seek(time.max(0)) {
             Ok(landed) => landed,
             Err(error) => {
@@ -971,6 +1059,11 @@ impl Control {
         });
         if video_ready && audio_ready {
             self.seeking = None;
+            self.shared
+                .ready
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .seeking = None;
             self.shared.clock.reset(target);
             self.emit(Event::SeekDone(target));
             // HTML #seeking, #reaches-the-end. Seeking reaches the
@@ -1282,6 +1375,9 @@ impl Control {
     }
 
     fn read_failed(&mut self, error: demux::Error) {
+        if self.shared.stop.load(Ordering::Acquire) {
+            return;
+        }
         if let demux::Error::Io(io) = &error
             && io.kind() == std::io::ErrorKind::Interrupted
         {
