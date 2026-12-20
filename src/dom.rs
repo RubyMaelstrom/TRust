@@ -34845,11 +34845,11 @@ mod tests {
 
     #[test]
     fn css_cascade_fails_open() {
-        // :hover can't be true here; @media blocks are skipped whole; a
-        // selector list with an unparseable member (`:nth-child()` — an
-        // empty An+B) dies entirely (the spec's rule, and it fails toward
-        // VISIBLE).
-        let dom = Dom::parse_document(
+        // Media Queries 4 #width: max-width is inclusive. Check both
+        // sides and a zero-sized viewport. A non-hovered rule and a
+        // selector list containing an invalid :nth-child() never hide
+        // either paragraph on their own.
+        let mut dom = Dom::parse_document(
             "<head><style>
                 .x:hover { display: none }
                 @media (max-width: 600px) { .x { display: none } }
@@ -34859,10 +34859,13 @@ mod tests {
              <body><p class=x>pointer</p><p class=y>comma survivor</p>\
              <p class=z>plain hide</p></body>",
         );
-        let html = dom.serialize(DOCUMENT);
-        assert!(html.contains("pointer"), "{html}");
-        assert!(html.contains("comma survivor"), "{html}");
-        assert!(!html.contains("plain hide"), "{html}");
+        for width in [601., 600., 0., 800.] {
+            dom.set_viewport_px(width, 480.);
+            let html = dom.serialize(DOCUMENT);
+            assert_eq!(html.contains("pointer"), width > 600., "{width}: {html}");
+            assert!(html.contains("comma survivor"), "{html}");
+            assert!(!html.contains("plain hide"), "{html}");
+        }
     }
 
     #[test]

@@ -7428,6 +7428,8 @@ mod tests {
 
     #[test]
     fn additive_animation_compositor_matches_actor_without_per_frame_layout() {
+        // A global font change also expires the compositor's layout epoch.
+        let _inputs = crate::layout2::stable_global_layout_inputs();
         let html = r#"<style>body{margin:0}#box{width:50px;height:30px;transform:translateX(10px);opacity:0;
             animation:move 2s linear infinite,fade 2s linear infinite;animation-composition:add,accumulate}
             @keyframes move{from{transform:translateX(0)}to{transform:translateX(40px)}}
@@ -7622,6 +7624,8 @@ mod tests {
 
     #[test]
     fn compositor_followup_affine_3d_composes_depth_and_individual_transforms_before_flattening() {
+        // A global font change also expires the compositor's layout epoch.
+        let _inputs = crate::layout2::stable_global_layout_inputs();
         let mut dom = crate::dom::Dom::parse_document(
             r#"<style>body{margin:0}
             #box{width:50px;height:30px;opacity:.4;transform:translate3d(10px,0,30px);
@@ -7661,6 +7665,8 @@ mod tests {
 
     #[test]
     fn compositor_followup_mixed_layout_tracks_keep_actor_layout_and_compositor_values() {
+        // A global font change also expires the compositor's layout epoch.
+        let _inputs = crate::layout2::stable_global_layout_inputs();
         let mut dom = crate::dom::Dom::parse_document(
             r#"<style>body{margin:0}
             #box{width:50px;height:30px;animation:grow 2s linear both,move 2s linear both;animation-composition:replace,add}
@@ -7735,6 +7741,8 @@ mod tests {
 
     #[test]
     fn compositor_followup_underlying_transition_clocks_remain_live_and_cssom_flushes_geometry() {
+        // A global font change also expires the compositor's layout epoch.
+        let _inputs = crate::layout2::stable_global_layout_inputs();
         let mut dom = crate::dom::Dom::parse_document(
             r#"<style>body{margin:0}
             #box{width:50px;height:30px;transform:translateX(10px);opacity:.5;transition:transform 4s linear,opacity 4s linear}
