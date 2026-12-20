@@ -10123,6 +10123,88 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn select_base_appearance_list_lays_out_real_options_and_group_labels() {
+        let dom = Dom::parse_document(
+            r#"<!doctype html>
+            <style>select{appearance:base-select; width:200px;line-height:20px}option::checkmark {content:"Mark" / ""}</style>
+            <select id=s multiple size=8>
+              <option id=a label="Label" selected><span id=hidden>Hidden</span>
+              <optgroup label="Group" id=g>
+                <option id=b><b id=rich>Rich</b>
+              </optgroup>
+              <optgroup label="Ignored"><legend id=h>Legend</legend><option id=c>End</option></optgroup>
+            </select>"#,
+        );
+        let base = Url::parse("http://e.com/").unwrap();
+        let (forms, controls) = crate::http::extract_forms_arena(&dom, &base, None);
+        let layout = lay_out_graphical(
+            &dom,
+            &base,
+            Viewport::new(600., 400.),
+            &forms,
+            &controls,
+            &ImageSizes::new(),
+        );
+        let rect = |id: &str| layout.boxes[&dom.get_by_id(id).unwrap()];
+        assert_eq!(rect("s").width, 200.);
+        assert_eq!(rect("s").height, 192.);
+        assert_eq!(rect("a").width, 198.);
+        assert!(rect("a").height >= 24.);
+        assert_eq!(rect("a").top + rect("a").height, rect("g").top);
+        assert!(rect("b").top > rect("g").top && rect("b").width == rect("g").width);
+        assert!(rect("rich").width > 0. && rect("h").top < rect("c").top);
+        assert!(!layout.boxes.contains_key(&dom.get_by_id("hidden").unwrap()));
+        let text = layout
+            .paint
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                crate::render::Primitive::GlyphRun { shaped, .. } => Some(shaped.text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        for expected in ["Label", "Group", "Rich", "Legend", "End"] {
+            assert!(text.contains(expected), "{text:?} missing {expected}");
+        }
+        assert_eq!(text.matches("Mark").count(), 1, "{text:?}");
+        assert!(!text.contains("Hidden") && !text.contains("Ignored"));
+    }
+
+    #[test]
+    fn select_base_appearance_closed_menu_paints_selected_or_custom_button() {
+        let layout = lay_graphical(
+            r#"<!doctype html><style>select {appearance:base}
+                ::picker(select) {appearance:base}
+                select::after {content:"After"}
+                select::picker-icon {content:"Icon"}
+                </style><select><option>Skip<option selected label=Fallback>Body</select>
+                <select><button>Head<selectedcontent></selectedcontent></button>
+                    <option selected label="Wrong"><i>Clone</i></option><option>Other</option></select>"#,
+            720.,
+            &ImageSizes::new(),
+        );
+        let text = layout
+            .paint
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                crate::render::Primitive::GlyphRun { shaped, .. } => Some(shaped.text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(
+            text.contains("Fallback") && text.contains("Clone") && text.contains("Head"),
+            "{text:?}"
+        );
+        assert_eq!(text.matches("Icon").count(), 2, "{text:?}");
+        assert_eq!(text.matches("After").count(), 2, "{text:?}");
+        for unexpected in ["Skip", "Body", "Wrong", "Other"] {
+            assert!(!text.contains(unexpected), "{text:?}");
+        }
+        assert!(graphical_text(&layout, "After").0 < graphical_text(&layout, "Icon").0);
+    }
+
+    #[test]
     fn formless_icon_button_paints_its_sized_svg_child() {
         // WHATWG HTML §4.10.6/Rendering §15.5.3: a <button> is labeled by
         // its contents, whose child boxes form the anonymous button content

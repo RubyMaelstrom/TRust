@@ -506,6 +506,15 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let Some(tag) = self.tag_name(id) else {
             return original;
         };
+        // The base select's UA rules depend on row count, selected
+        // state, slot assignment and the nearest select's picker style.
+        // The ordinary shared key does not include those dependencies.
+        if (tag == "select" && self.base_select(id))
+            || (tag == "button" && self.base_select_button(id))
+            || (matches!(tag, "option" | "legend") && self.base_select_content(id))
+        {
+            return original;
+        }
         if tag.len() > 128 {
             return original;
         }

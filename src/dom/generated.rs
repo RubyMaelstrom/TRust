@@ -351,6 +351,9 @@ fn events(dom: &Dom) -> Vec<Event> {
             tokens,
         });
         if pseudo.is_none() {
+            if dom.base_dropdown(id) {
+                stack.push((id, Some(PseudoEl::PickerIcon), Some(index)));
+            }
             stack.push((id, Some(PseudoEl::After), Some(index)));
             for child in dom
                 .flat_children(id)
@@ -370,6 +373,9 @@ fn events(dom: &Dom) -> Vec<Event> {
                 ));
             }
             stack.push((id, Some(PseudoEl::Before), Some(index)));
+            if dom.tag_name(id) == Some("option") && dom.base_select_content(id) {
+                stack.push((id, Some(PseudoEl::Checkmark), Some(index)));
+            }
             // CSS Lists 3 #marker-pseudo: a list item's marker is its first
             // child, before ::before.
             if list_item {

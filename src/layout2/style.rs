@@ -626,6 +626,25 @@ impl BoxStyle {
         // raw `var(--x)` into Len made a valid declaration silently fall back
         // to `auto` (and could leak an intrinsic probe width into layout).
         let cv = |prop: &str| dom.computed_value_resolved(id, prop);
+        // HTML #the-select-element-2 uses calc-size(auto, max(size, ...))
+        // for both minimums. Flow already sizes an auto box to its contents.
+        // Keep the absolute floor separate, including the block-axis 1lh.
+        let minimum = |prop: &str| {
+            let value = cv(prop);
+            if tag == "select"
+                && let Some(floors) = value
+                    .as_deref()
+                    .and_then(|value| value.strip_prefix("calc-size(auto, max(size, "))
+                    .and_then(|value| value.strip_suffix("))"))
+            {
+                let limit = floors
+                    .split(',')
+                    .filter_map(|length| Len::parse(length.trim(), u, vp)?.resolve(None))
+                    .fold(0.0, f32::max);
+                return Len::px(limit);
+            }
+            Len::parse_or(value.as_deref(), u, vp, Len::Auto)
+        };
         // SVG 2 Geometry §7.8: the used `auto` value of width/height on an
         // `svg` element is 100%. Preserve that percentage in the typed style
         // so flex/grid and ordinary containing-block resolution size the SVG
@@ -690,10 +709,10 @@ impl BoxStyle {
             ],
             outline: outline_of(dom, id, u),
             width: size("width"),
-            min_width: Len::parse_or(cv("min-width").as_deref(), u, vp, Len::Auto),
+            min_width: minimum("min-width"),
             max_width: Len::parse_or(cv("max-width").as_deref(), u, vp, Len::None),
             height: size("height"),
-            min_height: Len::parse_or(cv("min-height").as_deref(), u, vp, Len::Auto),
+            min_height: minimum("min-height"),
             max_height: Len::parse_or(cv("max-height").as_deref(), u, vp, Len::None),
             aspect_ratio: cv("aspect-ratio")
                 .as_deref()

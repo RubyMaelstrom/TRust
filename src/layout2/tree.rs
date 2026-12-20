@@ -1166,6 +1166,11 @@ impl Builder<'_> {
                 video: tag == "video",
             });
         }
+        // HTML #the-select-element-2: the base appearance is a real
+        // container. Its field remains in the form for submission.
+        if tag == "select" && self.dom.base_select(id) {
+            return Replaced::No;
+        }
         if matches!(tag, "input" | "button" | "select" | "textarea") {
             let mapped = self.controls.get(&id).copied().filter(|&(form, field)| {
                 self.forms
@@ -1743,11 +1748,91 @@ impl Builder<'_> {
         Arc::new(legend)
     }
 
+    // HTML Rendering #the-select-element-2. Partition the light children
+    // without cloning them or injecting synthetic author-visible nodes.
+    fn select_children(&mut self, id: NodeId) -> Vec<Built> {
+        if let Some(button) = self.dom.select_button(id) {
+            return self.build_child_list(&[button]);
+        }
+        let text = self.dom.select_button_text(id);
+        vec![Built::Inline(Inline::Text(text, TextOrigin::NONE))]
+    }
+
+    fn option_group_children(&mut self, id: NodeId, children: &[NodeId]) -> Vec<Built> {
+        let mut out = self.build_child_list(children);
+        let legend = children
+            .iter()
+            .copied()
+            .find(|&child| self.dom.tag_name(child).is_some())
+            .is_some_and(|child| {
+                self.dom.tag_name(child) == Some("legend") && self.dom.is_html_element(child)
+            });
+        if !legend && let Some(label) = self.dom.attr(id, "label") {
+            let mut style = BoxStyle::anonymous();
+            let units = Units::of(self.dom, id);
+            let padding = super::value::Len::px(0.5 * units.used_font_size());
+            let vertical = self
+                .dom
+                .computed_value_resolved(id, "writing-mode")
+                .is_some_and(|mode| mode.starts_with("vertical-") || mode.starts_with("sideways-"));
+            let offset = usize::from(!vertical);
+            style.padding[offset] = padding.clone();
+            style.padding[offset + 2] = padding;
+            let line = super::value::Len::parse_or(
+                Some("1lh"),
+                units,
+                self.vp,
+                super::value::Len::px(units.used_font_size()),
+            );
+            if vertical {
+                style.min_width = line;
+            } else {
+                style.min_height = line;
+            }
+            let kids = vec![Built::Inline(Inline::Text(
+                label.to_owned(),
+                TextOrigin::NONE,
+            ))];
+            out.insert(
+                0,
+                Built::Block(Arc::new(self.assemble(
+                    super::NO_NODE,
+                    style,
+                    kids,
+                    None,
+                    None,
+                    false,
+                ))),
+            );
+        }
+        out
+    }
+
     fn children_inner(&mut self, id: NodeId) -> Vec<Built> {
         let disclosure = self.dom.tag_name(id) == Some("details")
             && self.dom.namespace_uri(id) == Some("http://www.w3.org/1999/xhtml");
-        let child_ids = self.child_nodes(id);
-        let mut out = if disclosure {
+        let tag = self.dom.tag_name(id);
+        let dropdown = tag == Some("select") && self.dom.base_dropdown(id);
+        let option = tag == Some("option") && self.dom.base_select_content(id);
+        let label = option
+            .then(|| self.dom.attr(id, "label"))
+            .flatten()
+            .filter(|label| !label.is_empty());
+        let child_ids = if dropdown || label.is_some() {
+            Vec::new()
+        } else {
+            self.child_nodes(id)
+        };
+        let mut out = if dropdown {
+            self.select_children(id)
+        } else if let Some(label) = label {
+            vec![Built::Inline(Inline::Text(
+                label.to_owned(),
+                TextOrigin::NONE,
+            ))]
+        } else if tag == Some("optgroup") && self.dom.base_select_content(id) {
+            self.option_group_children(id, &child_ids)
+        } else if disclosure {
             self.disclosure_children(id, child_ids)
         } else if !self.items_parent && self.dom.establishes_anonymous_table(id) {
             self.wrap_table_runs(id, &child_ids)
@@ -1766,18 +1851,36 @@ impl Builder<'_> {
         // padding aspect-ratio reservations and collapses abspos descendants.
         // Live snapshots bake content + pseudo declarations into data attrs;
         // direct layouts read the same values from the resident cascade.
-        if let Some(pseudo) = self.pseudo(id, PseudoEl::Before) {
-            match pseudo {
-                Built::Hoist(kids) => {
-                    out.splice(0..0, kids);
+        // CSS Forms 1 #checkmark and #picker-icon place the form
+        // parts outside ::before and ::after, respectively.
+        for which in [
+            Some(PseudoEl::Before),
+            option.then_some(PseudoEl::Checkmark),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(pseudo) = self.pseudo(id, which) {
+                match pseudo {
+                    Built::Hoist(kids) => {
+                        out.splice(0..0, kids);
+                    }
+                    other => out.insert(0, other),
                 }
-                other => out.insert(0, other),
             }
         }
-        if let Some(pseudo) = self.pseudo(id, PseudoEl::After) {
-            match pseudo {
-                Built::Hoist(kids) => out.extend(kids),
-                other => out.push(other),
+        for which in [
+            Some(PseudoEl::After),
+            dropdown.then_some(PseudoEl::PickerIcon),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(pseudo) = self.pseudo(id, which) {
+                match pseudo {
+                    Built::Hoist(kids) => out.extend(kids),
+                    other => out.push(other),
+                }
             }
         }
         out

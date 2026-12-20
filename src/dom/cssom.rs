@@ -1205,6 +1205,7 @@ pub(super) fn accepts_longhand(property: &str, value: &str) -> bool {
         "content-visibility" => one_of("visible hidden auto"),
         "visibility" => one_of("visible hidden force-hidden collapse"),
         "box-sizing" => one_of("content-box border-box"),
+        "field-sizing" => one_of("fixed content"),
         // CSS UI 4 #appearance-switching, including the compatibility values.
         "appearance" => one_of(
             "none auto base base-select searchfield textarea checkbox radio menulist listbox meter progress-bar button textfield menulist-button",

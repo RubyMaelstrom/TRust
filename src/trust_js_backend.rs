@@ -40848,7 +40848,7 @@ fn host_css_style<'s>(
                     Some("::selection") => Some(crate::dom::PseudoEl::Selection),
                     Some(name) => name
                         .strip_prefix("::")
-                        .and_then(crate::dom::slider_pseudo_element),
+                        .and_then(crate::dom::form_pseudo_element),
                     _ => None,
                 };
                 if !dom.is_valid(id)
