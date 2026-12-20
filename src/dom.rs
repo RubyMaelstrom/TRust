@@ -19791,7 +19791,7 @@ impl<'a> StyleView<'a> {
                 }
                 _ => false,
             },
-            StatePseudo::Lang(ranges) => language::matches(self.inherited_lang(id), ranges),
+            StatePseudo::Lang(ranges) => ranges.matches(self.inherited_lang(id)),
             StatePseudo::Dir(want_rtl) => want_rtl.is_some_and(|rtl| self.direction_rtl(id) == rtl),
             StatePseudo::Modal => self.matches_modal(id),
             StatePseudo::Fullscreen => self.matches_fullscreen(id),
@@ -21187,7 +21187,7 @@ enum StatePseudo {
     PlaceholderShown,
     /// `:lang(<ranges>)` — language ranges matched against the inherited
     /// `lang` attribute (RFC 4647 extended filtering, `*` wildcard).
-    Lang(Vec<String>),
+    Lang(Box<language::Ranges>),
     /// `:dir(rtl)` / `:dir(ltr)` — HTML #the-directionality of the element
     /// (StyleView::direction_rtl). An unrecognized identifier is valid
     /// syntax and never matches (Selectors 4 #the-dir-pseudo).
@@ -27960,9 +27960,7 @@ impl Compound {
         bytes = bytes.saturating_add(states.capacity() * std::mem::size_of::<StatePseudo>());
         for state in states {
             if let StatePseudo::Lang(ranges) = state {
-                bytes = bytes
-                    .saturating_add(ranges.capacity() * std::mem::size_of::<String>())
-                    .saturating_add(ranges.iter().map(String::capacity).sum::<usize>());
+                bytes = bytes.saturating_add(ranges.retained_bytes());
             }
             if let StatePseudo::Heading(Some(levels)) = state {
                 bytes = bytes.saturating_add(levels.capacity() * std::mem::size_of::<i64>());

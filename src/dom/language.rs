@@ -79,9 +79,56 @@ impl Dom {
     }
 }
 
+/// Thousands of descendants can inherit one language. Memoize a single
+/// bounded string comparison per parsed :lang() instead of parsing the same
+/// tag, sorting its extensions and consulting the registry on every match.
+/// Key by content so edits, adoption and selector reuse need no invalidation.
+#[derive(Debug)]
+pub(super) struct Ranges {
+    values: Vec<String>,
+    first: std::sync::OnceLock<(Box<str>, bool)>,
+}
+
+impl PartialEq for Ranges {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
+impl Eq for Ranges {}
+
+impl Ranges {
+    pub(super) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.values.capacity() * std::mem::size_of::<String>())
+            .saturating_add(self.values.iter().map(String::capacity).sum::<usize>())
+            .saturating_add(self.first.get().map_or(0, |(language, _)| language.len()))
+    }
+
+    pub(super) fn matches(&self, language: Option<&str>) -> bool {
+        let tag = language.unwrap_or("");
+        if tag.is_empty() {
+            return self.values.iter().any(String::is_empty);
+        }
+        if tag.len() <= 64 {
+            let (first, result) = self.first.get_or_init(|| (tag.into(), self.test(tag)));
+            if first.as_ref() == tag {
+                return *result;
+            }
+        }
+        self.test(tag)
+    }
+
+    fn test(&self, language: &str) -> bool {
+        let Some(tag) = canonical(language, false) else {
+            return false;
+        };
+        self.values.iter().any(|range| extended_filter(&tag, range))
+    }
+}
+
 /// An invalid CSS argument invalidates the selector. A syntactically
 /// valid CSS argument with an ill-formed language range matches nothing.
-pub(super) fn parse_ranges(raw: &str) -> Option<Vec<String>> {
+pub(super) fn parse_ranges(raw: &str) -> Option<Box<Ranges>> {
     let mut parser = cssparser::Parser::new(raw);
     let mut ranges = Vec::new();
     loop {
@@ -93,21 +140,13 @@ pub(super) fn parse_ranges(raw: &str) -> Option<Vec<String>> {
             ranges.push(tag.into_owned());
         }
         if parser.is_exhausted() {
-            return Some(ranges);
+            return Some(Box::new(Ranges {
+                values: ranges,
+                first: Default::default(),
+            }));
         }
         parser.expect_comma().ok()?;
     }
-}
-
-pub(super) fn matches(language: Option<&str>, ranges: &[String]) -> bool {
-    let language = language.unwrap_or("");
-    if language.is_empty() {
-        return ranges.iter().any(String::is_empty);
-    }
-    let Some(tag) = canonical(language, false) else {
-        return false;
-    };
-    ranges.iter().any(|range| extended_filter(&tag, range))
 }
 
 fn extended_filter(tag: &str, range: &str) -> bool {
@@ -284,6 +323,32 @@ mod tests {
     use crate::dom::SelectorList;
 
     #[test]
+    fn language_memo_depends_on_the_tag_and_keeps_selector_equality_pure() {
+        let a = parse_ranges("de-DE,he").unwrap();
+        let b = parse_ranges("de-DE,he").unwrap();
+        assert!(!a.matches(None));
+        assert!(!a.matches(Some(&"x".repeat(512))));
+        assert!(a.first.get().is_none());
+        assert!(a.matches(Some("de-Latn-DE-1996")));
+        assert!(!b.matches(Some("de-AT")));
+        assert_eq!(a, b);
+        for tag in [
+            "de-Latn-DE-1996",
+            "de-AT",
+            "iw",
+            "en",
+            "",
+            "de-DE",
+            "x-de-de",
+        ] {
+            assert_eq!(a.matches(Some(tag)), b.matches(Some(tag)));
+        }
+        assert!(!a.matches(Some("de-AT")));
+        assert!(b.matches(Some("de-DE")));
+        assert_eq!(a, b);
+    }
+
+    #[test]
     fn language_ranges_use_canonical_extlangs_and_extended_filtering() {
         for (tag, raw, expected) in [
             ("de-Latn-DE-1996", "DE-de", true),
@@ -321,7 +386,7 @@ mod tests {
         ] {
             let ranges = parse_ranges(raw).unwrap();
             assert_eq!(
-                matches(Some(tag), &ranges),
+                ranges.matches(Some(tag)),
                 expected,
                 "{tag} :lang({raw}) {ranges:?}"
             );
