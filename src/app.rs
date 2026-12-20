@@ -3232,6 +3232,9 @@ impl App {
                     self.status = String::from("Encoding set to UTF-8.");
                 }
                 (Some("image"), Some(proto)) => self.set_image_protocol(proto),
+                (Some("referrer"), value) => {
+                    self.status = crate::command::set_referrer_limit(value);
+                }
                 (Some("cookies"), Some("on")) => {
                     http::set_cookies_enabled(true);
                     self.status = String::from(
@@ -3265,7 +3268,7 @@ impl App {
                 }
                 _ => {
                     self.status = String::from(
-                        "usage: set encoding cp437|utf8 · set image <protocol>|auto · set js on|off · set cookies on|off · set borders on|off",
+                        "usage: set encoding cp437|utf8 · set image <protocol>|auto · set js on|off · set cookies on|off · set referrer standard|strict|same-origin|off · set borders on|off",
                     )
                 }
             },
@@ -3621,7 +3624,7 @@ impl App {
              Enter sends: {eol}\n\
              Encoding: {enc}\n\
              JavaScript: {js}\n\
-             Cookies: {cookies}\n\
+             {privacy}\n\
              Remote options (WILL): {remote}\n\
              Local options (DO): {local}\n{paths}",
             eol = if self.vt.crlf { "CR LF" } else { "CR NUL" },
@@ -3630,11 +3633,7 @@ impl App {
                 Encoding::Cp437 => "CP437",
             },
             js = if self.js_enabled { "on" } else { "off" },
-            cookies = if http::cookies_enabled() {
-                "on (first-party; bookmarked sites may persist)"
-            } else {
-                "off"
-            },
+            privacy = crate::command::privacy_status(),
             paths = crate::storage::Paths::discover()
                 .map(|p| p.report())
                 .unwrap_or_else(|e| e),
@@ -12796,6 +12795,58 @@ mod tests {
         assert!(!app.take_bell());
         app.on_data(b"\x07\x07");
         assert!(app.take_bell());
+    }
+
+    #[tokio::test]
+    async fn referrer_limit_command_and_status_share_browser_settings() {
+        // Like the cookie setting, this affects every tab. Isolate the
+        // preference from other tests and exercise startup and live changes.
+        if std::env::var_os("TRUST_TEST_REFERRER_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "referrer_limit_command_and_status_share_browser_settings",
+                    "--nocapture",
+                ])
+                .env("TRUST_TEST_REFERRER_CHILD", "1")
+                .env("TRUST_REFERRER_LIMIT", "strict")
+                .env_remove("TRUST_CONTENT_BLOCKING")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        let mut tab = super::App::new(None, 23);
+        let other = super::App::new(None, 23);
+        let source = url::Url::parse("https://publisher.example/view?id=1").unwrap();
+        let target = url::Url::parse("https://cdn.example/").unwrap();
+        let referer = |destination: &url::Url| {
+            crate::referrer_policy::ReferrerPolicy::UnsafeUrl
+                .determine(&source, destination)
+                .map(|url| url.to_string())
+        };
+        let status = other.status_report();
+        assert!(status.contains("Ad and tracker filtering: on"));
+        assert!(status.contains("Global Privacy Control: on"));
+        assert!(status.contains("Referrer limit: strict"));
+        assert_eq!(
+            referer(&target).as_deref(),
+            Some("https://publisher.example/")
+        );
+        tab.execute_command("set referrer same-origin").await;
+        assert_eq!(referer(&target), None);
+        assert_eq!(referer(&source).as_deref(), Some(source.as_str()));
+        tab.execute_command("set referrer off").await;
+        assert_eq!(referer(&source), None);
+        tab.execute_command("set referrer unknown").await;
+        assert!(tab.status.contains("usage: set referrer"));
+        assert!(other.status_report().contains("Referrer limit: off"));
+        tab.execute_command("set referrer standard").await;
+        assert_eq!(referer(&target).as_deref(), Some(source.as_str()));
     }
 
     #[tokio::test]

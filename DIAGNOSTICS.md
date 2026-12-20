@@ -1189,6 +1189,18 @@ Use `--new-instance` on the desktop so an existing process with different
 settings does not open the window. Normal browser origin and cookie checks
 still apply.
 
+Use `status` to see whether filtering, Global Privacy Control and cookies
+are enabled, along with the referrer limit. `set referrer strict` limits a
+cross-origin `Referer` to the source origin and drops it on a trust downgrade.
+`set referrer same-origin` suppresses it across origins. `set referrer off`
+suppresses it everywhere. `set referrer standard` follows the page policy and
+the browser default. The command applies to new requests in all tabs of
+that process. To start a new process with a limit, set `TRUST_REFERRER_LIMIT`
+to any of those four values. Unset or unrecognized values select `standard`.
+A limit can only reduce the referrer. It leaves the separate `Origin`
+header, fetch metadata and CORS checks in effect. A server that requires
+a referrer may decline the request.
+
 The local replay serves an ad decision behind a redirect, a banner and
 the same silent one-second AV1 test pattern for both videos. It checks
 requests seen by the server, live reuse of the ad slot, and playback through

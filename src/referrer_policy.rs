@@ -1,6 +1,10 @@
 //! Referrer Policy §8.1–8.4 (recorded W3C snapshot cc435b05, 2026-09-06).
 //! This operates on request metadata, not a reconstruction from a destination
 //! Document's URL. Redirects carry the already-reduced referrer forward.
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU8, Ordering},
+};
 use url::{Host, Url};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -14,6 +18,56 @@ pub enum ReferrerPolicy {
     #[default]
     StrictOriginWhenCrossOrigin,
     UnsafeUrl,
+}
+
+/// Referrer Policy #determine-requests-referrer and #user-controls.
+/// A browser preference can remove information from the author's result.
+/// This setting is process-wide, like the cookie preference, and stores no
+/// browsing data. Changing it cannot recover a referrer lost on a redirect.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum Limit {
+    #[default]
+    Standard,
+    Strict,
+    SameOrigin,
+    Off,
+}
+
+impl Limit {
+    const VALUES: [Self; 4] = [Self::Standard, Self::Strict, Self::SameOrigin, Self::Off];
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Self::VALUES.into_iter().find(|limit| limit.name() == value)
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Strict => "strict",
+            Self::SameOrigin => "same-origin",
+            Self::Off => "off",
+        }
+    }
+
+    fn setting() -> &'static AtomicU8 {
+        static SETTING: OnceLock<AtomicU8> = OnceLock::new();
+        SETTING.get_or_init(|| {
+            let limit = std::env::var("TRUST_REFERRER_LIMIT")
+                .ok()
+                .and_then(|s| Self::parse(&s))
+                .unwrap_or_default();
+            AtomicU8::new(limit as u8)
+        })
+    }
+
+    pub(crate) fn current() -> Self {
+        Self::VALUES[Self::setting().load(Ordering::Relaxed) as usize]
+    }
+
+    pub(crate) fn apply(self) {
+        Self::setting().store(self as u8, Ordering::Relaxed);
+    }
 }
 
 impl ReferrerPolicy {
@@ -78,39 +132,56 @@ impl ReferrerPolicy {
     }
 
     pub fn determine(self, source: &Url, destination: &Url) -> Option<Url> {
-        // Fetch's local schemes have no referrer. This browser-owned HTTP
-        // navigation boundary has no other non-HTTP referrer sources.
-        if !matches!(source.scheme(), "http" | "https") || self == Self::NoReferrer {
+        self.determine_with_limit(source, destination, Limit::current())
+    }
+
+    fn determine_with_limit(self, source: &Url, destination: &Url, limit: Limit) -> Option<Url> {
+        // A local scheme is never an HTTP referrer source. Avoid copying
+        // any URL until we know the request is allowed to send a referrer.
+        if !matches!(source.scheme(), "http" | "https")
+            || self == Self::NoReferrer
+            || limit == Limit::Off
+        {
             return None;
         }
-        let mut full = source.clone();
-        full.set_fragment(None);
-        let _ = full.set_username("");
-        let _ = full.set_password(None);
-        let mut origin = full.clone();
-        origin.set_path("/");
-        origin.set_query(None);
-        if full.as_str().len() > 4096 {
-            full = origin.clone();
+        let same = if destination.scheme() == "blob" {
+            source.origin() == destination.origin()
+        } else {
+            crate::http::same_origin_for_host(source, destination)
+        };
+        if !same && (limit == Limit::SameOrigin || self == Self::SameOrigin) {
+            return None;
         }
-        let same = source.origin() == destination.origin();
-        let downgrade = trustworthy(source) && !trustworthy(destination);
-        match self {
-            Self::NoReferrer => None,
-            Self::UnsafeUrl => Some(full),
-            Self::Origin => Some(origin),
-            Self::SameOrigin => same.then_some(full),
-            Self::OriginWhenCrossOrigin => Some(if same { full } else { origin }),
-            Self::NoReferrerWhenDowngrade => (!downgrade).then_some(full),
-            Self::StrictOrigin => (!downgrade).then_some(origin),
-            Self::StrictOriginWhenCrossOrigin => {
-                if same {
-                    Some(full)
-                } else {
-                    (!downgrade).then_some(origin)
-                }
-            }
+        let strict = limit == Limit::Strict
+            || matches!(
+                self,
+                Self::StrictOrigin
+                    | Self::StrictOriginWhenCrossOrigin
+                    | Self::NoReferrerWhenDowngrade
+            );
+        if !same && strict && trustworthy(source) && !trustworthy(destination) {
+            return None;
         }
+        let origin_only = matches!(self, Self::Origin | Self::StrictOrigin)
+            || (!same
+                && (limit == Limit::Strict
+                    || matches!(
+                        self,
+                        Self::OriginWhenCrossOrigin | Self::StrictOriginWhenCrossOrigin
+                    )));
+        // Referrer Policy §8.4. Check the size of the stripped URL. The
+        // credentials and fragment do not count toward the 4096 limit.
+        let mut result = source.clone();
+        result.set_fragment(None);
+        if !result.username().is_empty() || result.password().is_some() {
+            let _ = result.set_username("");
+            let _ = result.set_password(None);
+        }
+        if origin_only || result.as_str().len() > 4096 {
+            result.set_query(None);
+            result.set_path("/");
+        }
+        Some(result)
     }
 }
 
@@ -212,6 +283,62 @@ mod tests {
             )]),
             Some(ReferrerPolicy::NoReferrer)
         );
+    }
+
+    #[test]
+    fn referrer_limits_only_reduce_page_policy_on_each_hop() {
+        let source = Url::parse("https://user:private@news.test/story?article=42#part").unwrap();
+        let local = Url::parse("https://news.test/reply").unwrap();
+        let cdn = Url::parse("https://cdn.news.test/lib").unwrap();
+        let port = Url::parse("https://news.test:8443/avatar").unwrap();
+        let public = Url::parse("http://plain.test/path").unwrap();
+        let inner = Url::parse("blob:https://news.test/id").unwrap();
+        let full = Url::parse("https://news.test/story?article=42").unwrap();
+        let origin = Url::parse("https://news.test/").unwrap();
+        for (slot, limit) in Limit::VALUES.into_iter().enumerate() {
+            assert_eq!(slot, limit as usize);
+            assert_eq!(Limit::parse(limit.name()), Some(limit));
+            for destination in [&local, &cdn, &port, &public, &inner] {
+                assert_eq!(
+                    ReferrerPolicy::NoReferrer.determine_with_limit(&source, destination, limit),
+                    None
+                );
+            }
+            for destination in [&local, &inner] {
+                let unsafe_url =
+                    ReferrerPolicy::UnsafeUrl.determine_with_limit(&source, destination, limit);
+                assert_eq!(unsafe_url.as_ref(), (limit != Limit::Off).then_some(&full));
+                let reduced =
+                    ReferrerPolicy::Origin.determine_with_limit(&source, destination, limit);
+                assert_eq!(reduced.as_ref(), (limit != Limit::Off).then_some(&origin));
+            }
+            for destination in [&cdn, &port] {
+                let result =
+                    ReferrerPolicy::UnsafeUrl.determine_with_limit(&source, destination, limit);
+                let expected = match limit {
+                    Limit::Standard => Some(&full),
+                    Limit::Strict => Some(&origin),
+                    _ => None,
+                };
+                assert_eq!(result.as_ref(), expected);
+                assert_eq!(
+                    ReferrerPolicy::SameOrigin.determine_with_limit(&source, destination, limit),
+                    None
+                );
+            }
+            for policy in [ReferrerPolicy::UnsafeUrl, ReferrerPolicy::Origin] {
+                let downgraded = policy.determine_with_limit(&source, &public, limit);
+                assert_eq!(downgraded.is_some(), limit == Limit::Standard);
+            }
+        }
+        let hop = ReferrerPolicy::UnsafeUrl
+            .determine_with_limit(&source, &cdn, Limit::Strict)
+            .unwrap();
+        assert_eq!(
+            ReferrerPolicy::UnsafeUrl.determine_with_limit(&hop, &local, Limit::Standard),
+            Some(origin)
+        );
+        assert_eq!(Limit::parse("unsafe-url"), None);
     }
 
     #[test]

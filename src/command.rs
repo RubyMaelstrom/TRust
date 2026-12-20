@@ -236,6 +236,34 @@ fn arguments(input: &str, embedded_quotes: bool) -> Result<Vec<String>, String> 
     Ok(words)
 }
 
+/// Shared privacy settings for the terminal and the desktop. Only
+/// browser commands reach this function. Page code cannot change it.
+pub fn set_referrer_limit(value: Option<&str>) -> String {
+    let Some(limit) = value.and_then(crate::referrer_policy::Limit::parse) else {
+        return "usage: set referrer standard|strict|same-origin|off".into();
+    };
+    limit.apply();
+    format!(
+        "Referrer limit set to {} for new requests in all tabs.",
+        limit.name()
+    )
+}
+
+pub fn privacy_status() -> String {
+    let switch = |enabled| if enabled { "on" } else { "off" };
+    format!(
+        "Ad and tracker filtering: {}\nGlobal Privacy Control: {}\nReferrer limit: {}\nCookies: {}",
+        switch(crate::http::content_filter::enabled()),
+        switch(crate::http::GLOBAL_PRIVACY_CONTROL),
+        crate::referrer_policy::Limit::current().name(),
+        if crate::http::cookies_enabled() {
+            "on (first-party, bookmarked sites may persist)"
+        } else {
+            "off"
+        }
+    )
+}
+
 /// The single `about:help` source used by terminal and graphical TRust.
 /// Command lines are preformatted so their alignment survives any viewport.
 pub const HELP_PAGE: &str = "\
@@ -290,6 +318,7 @@ set encoding cp437|utf8   BBS art mode
 set image sixel|halfblocks|kitty|iterm2|auto
 set js on|off             page JavaScript (default on)
 set cookies on|off        First-party cookies (default on); bookmarks allow saving
+set referrer standard|strict|same-origin|off
 set borders on|off        CSS borders (default off)
 mode character|line|auto  telnet input mode
 send escape|<iac>         Ctrl-] or an IAC (brk/ip/ayt/…)
@@ -372,6 +401,22 @@ certificate, choose where the identity is sent (that page and below, a
 parent, or the whole capsule) and create or pick one. identity shows the
 identity sent to the current page; certificates manages them all.
 => about:gemini Gemini guide (also gemini-help)
+
+## Privacy
+
+TRust filters ads and trackers locally by default. Use status to check
+the active settings. Global Privacy Control signals your opt-out choice.
+The referrer tells a server which page sent you there. Use set referrer
+to limit what new requests in all tabs can share during this session.
+
+* standard follows the page policy and browser defaults.
+* strict shares at most the origin across origins and omits the referrer
+  on secure-to-insecure downgrades.
+* same-origin omits it on every cross-origin request.
+* off omits it on all requests.
+
+A stricter page policy still applies. Some sites check the referrer
+before serving media or accepting a form.
 
 ## Bookmarks
 

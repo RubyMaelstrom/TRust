@@ -7238,6 +7238,9 @@ impl DesktopWindow {
                             .set_status("UTF-8 is already the page encoding path.");
                     }
                 }
+                (Some("referrer"), value) => {
+                    self.tab.browser.set_status(trust::command::set_referrer_limit(value));
+                }
                 (Some("cookies"), Some("on")) => {
                     self.tab.browser.set_cookies_enabled(true);
                 }
@@ -7255,7 +7258,7 @@ impl DesktopWindow {
                     self.tab.browser.set_status("CSS borders disabled.");
                 }
                 _ => self.tab.browser.set_status(
-                    "usage: set encoding cp437|utf8 · set cookies on|off · set borders on|off",
+                    "usage: set encoding cp437|utf8 · set cookies on|off · set referrer standard|strict|same-origin|off · set borders on|off",
                 ),
             },
             "status" | "st" => {
@@ -7522,7 +7525,8 @@ impl DesktopWindow {
             .map(|renderer| renderer.kind().name())
             .unwrap_or("uninitialized");
         format!(
-            "# TRust status\n\n```\nAddress: {address}\nState: {status}\nRenderer: {renderer}\nViewport: {vw:.0} × {vh:.0} CSS px\nDevice scale: {scale:.2}\nScroll: {sx:.0}, {sy:.0} CSS px\n{paths}\n```\n",
+            "# TRust status\n\n```\nAddress: {address}\nState: {status}\nRenderer: {renderer}\nViewport: {vw:.0} × {vh:.0} CSS px\nDevice scale: {scale:.2}\nScroll: {sx:.0}, {sy:.0} CSS px\n{privacy}\n{paths}\n```\n",
+            privacy = trust::command::privacy_status(),
             paths = trust::storage::Paths::discover().map(|p| p.report()).unwrap_or_else(|e| e),
             address = snapshot.address,
             status = snapshot.status,
