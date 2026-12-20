@@ -1,12 +1,57 @@
 """Regression tests for trust-headless outcome classification."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
+import os
+from pathlib import Path
 import signal
+import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import wpt_run
+
+
+class ReportHandlerTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.results = Path(directory.name)
+        handler = {}
+        exec(wpt_run.REPORT_PY % {"results": directory.name}, handler)
+        self.handle = handler["main"]
+
+    def submit(self, report):
+        request = SimpleNamespace(body=json.dumps(report).encode())
+        return self.handle(request, None)[0]
+
+    def test_concurrent_completions_for_one_url_publish_whole_reports(self):
+        url = "http://web-platform.test/sample.html?variant=1"
+        reports = [{"url": url, "tests": [n] * (n + 1)} for n in range(4)]
+        ready = threading.Barrier(len(reports), timeout=10)
+        replace = os.replace
+
+        def publish(source, target):
+            ready.wait()  # Complete every write before any rename.
+            replace(source, target)
+
+        with patch.object(os, "replace", publish), ThreadPoolExecutor(len(reports)) as pool:
+            self.assertEqual(list(pool.map(self.submit, reports)), [200] * len(reports))
+        result = self.results / (wpt_run.key_for(url) + ".json")
+        self.assertEqual(list(self.results.iterdir()), [result])
+        self.assertIn(json.loads(result.read_text()), reports)
+
+    def test_failed_publication_preserves_previous_result_and_removes_temporary_file(self):
+        report = {"url": "/sample.html", "tests": []}
+        self.assertEqual(self.submit(report), 200)
+        with patch.object(os, "replace", side_effect=OSError), self.assertRaises(OSError):
+            self.submit(dict(report, tests=[42]))
+        result, = self.results.iterdir()
+        self.assertEqual(json.loads(result.read_text()), report)
 
 
 class ViewportTests(unittest.TestCase):

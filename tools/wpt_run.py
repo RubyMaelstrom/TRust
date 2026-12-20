@@ -116,6 +116,7 @@ REPORT_PY = r'''# TRust WPT runner report handler (tools/wpt_run.py).
 import hashlib
 import json
 import os
+import tempfile
 import urllib.parse
 
 RESULTS = %(results)r
@@ -133,10 +134,21 @@ def main(request, response):
         key = key_for(report["url"])
     except (ValueError, KeyError, TypeError):
         return 400, [], "bad report"
-    temporary = os.path.join(RESULTS, key + ".tmp")
-    with open(temporary, "w", encoding="utf-8") as output:
-        json.dump(report, output)
-    os.replace(temporary, os.path.join(RESULTS, key + ".json"))
+    # A reload or another window can report the same URL concurrently.
+    # Keep each writer private until its complete report is published.
+    temporary = tempfile.NamedTemporaryFile(
+        dir=RESULTS, prefix=key + ".", suffix=".tmp", mode="w", encoding="utf-8", delete=False
+    )
+    try:
+        with temporary as output:
+            json.dump(report, output)
+        os.replace(temporary.name, os.path.join(RESULTS, key + ".json"))
+    except BaseException:
+        try:
+            os.unlink(temporary.name)
+        except FileNotFoundError:
+            pass
+        raise
     return 200, [("Content-Type", "text/plain")], "ok"
 '''
 
