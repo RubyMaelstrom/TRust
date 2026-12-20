@@ -47265,6 +47265,100 @@ mod tests {
     }
 
     #[test]
+    fn web_animation_computed_css_keyframes_retarget_without_hard_coding_generated_endpoints() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const sheet=document.createElement('style'), log=[];
+            sheet.textContent='@keyframes recolor { to {background-color:currentcolor} }';
+            document.head.append(sheet);
+            const box=document.body, target=box.appendChild(document.createElement('span'));
+            box.style.cssText='color:blue;background-color:white;animation:recolor 10s';
+            const a=box.getAnimations()[0], effect=a.effect;
+            let frames=effect.getKeyframes();
+            log.push(frames.length, frames[0].composite,frames[0].backgroundColor,frames[1].backgroundColor);
+            target.style.cssText='color:red;background-color:blue';
+            effect.target=target;
+            frames=effect.getKeyframes();
+            log.push(frames[0].backgroundColor,frames[1].backgroundColor);
+            target.style.color='lime';
+            log.push(effect.getKeyframes()[1].backgroundColor);
+            a.effect=null;
+            log.push(effect.getKeyframes().length,effect.getKeyframes()[0].offset);
+            return log.join('|');
+        })()"#
+            ),
+            "2|replace|rgb(255, 255, 255)|rgb(0, 0, 255)|rgb(0, 0, 255)|rgb(255, 0, 0)|rgb(0, 255, 0)|1|1"
+        );
+    }
+
+    #[test]
+    fn web_animation_events_expose_the_live_object_to_the_first_listener() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const target=document.body, events=[];
+            const sheet=document.head.appendChild(document.createElement('style'));
+            sheet.textContent='@keyframes x{from{opacity:0}to{opacity:1}}';
+            let anim,transition;
+            target.addEventListener('animationstart',e=>{
+                anim=e.animation;
+                events.push(anim instanceof CSSAnimation,anim.animationName,anim===target.getAnimations()[0]);
+            });
+            target.addEventListener('transitionrun',e=>{
+                transition=e.animation;
+                events.push(transition instanceof CSSTransition,transition.transitionProperty,
+                             transition===target.getAnimations()[0]);
+            });
+            target.addEventListener('transitionend',e=>events.push(transition===e.animation));
+            target.style.animation='x 1s linear';
+            target.style.cssText+='margin-left:0px;transition:margin-left 2s linear';
+            __trust.runRenderingFrame(50);
+            target.style.marginLeft='50px';
+            __trust.runRenderingFrame(100);
+            transition.finish();
+            __trust.runRenderingFrame(130);
+            events.push(new AnimationEvent('test',{animation:anim}).animation===anim);
+            events.push(new TransitionEvent('test',{animation:transition}).animation===transition);
+            for(const [C,other] of [[AnimationEvent,transition],[TransitionEvent,anim]]) {
+                try {new C('test',{animation:other});} catch(error){events.push(error instanceof TypeError);}
+            }
+            return events.join('|');
+        })()"#
+            ),
+            "true|x|true|true|margin-left|true|true|true|true|true|true"
+        );
+    }
+
+    #[test]
+    fn web_animation_transition_cancellation_precedes_the_replacement_start_on_a_later_frame() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const box=document.body, events=[];
+            box.style.cssText='transition:margin-left 10s linear;margin-left:0px';
+            void getComputedStyle(box).marginLeft;
+            for(const type of ['transitionrun','transitionstart','transitioncancel'])
+                box.addEventListener(type,e=>events.push(e.type));
+            box.style.marginLeft='100px';
+            box.getAnimations()[0].currentTime=5000;
+            __trust.runRenderingFrame(20);
+            box.style.marginLeft='200px';
+            __trust.runRenderingFrame(40);
+            return events.join('|');
+        })()"#
+            ),
+            "transitionrun|transitionstart|transitioncancel|transitionrun|transitionstart"
+        );
+    }
+
+    #[test]
     fn web_animation_css_transitions_keep_their_identity_events_and_native_endpoints() {
         let mut engine = platform_engine_with_body();
         assert_eq!(

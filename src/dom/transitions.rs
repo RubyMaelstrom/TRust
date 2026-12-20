@@ -806,6 +806,8 @@ impl Running {
 
 #[derive(Default)]
 pub(super) struct State {
+    sample_changed: bool,
+    retired: Vec<(NodeId, u64, f64)>,
     epoch: Option<u64>,
     style_stamp: (u64, u64),
     invalid: RefCell<FxHashSet<NodeId>>,
@@ -914,6 +916,7 @@ impl State {
     }
 
     pub(super) fn retain_nodes(&mut self, live: &dyn Fn(NodeId) -> bool) {
+        self.retired.retain(|(doc, _, _)| live(*doc));
         self.invalid.get_mut().retain(|&id| live(id));
         self.before.retain(|&(id, _), _| live(id));
         self.before_extended.retain(|&(id, _), _| live(id));
@@ -1055,6 +1058,7 @@ impl State {
                         + snapshot.iter().flatten().map(|v| v.len()).sum::<usize>()
                 })
                 .sum::<usize>()
+            + self.retired.capacity() * std::mem::size_of::<(NodeId, u64, f64)>()
             + self.running.capacity() * std::mem::size_of::<(Key, Running)>()
             + self
                 .running
@@ -1104,13 +1108,19 @@ impl State {
         }
     }
 
-    fn cancel(&mut self, key: Key, now: f64) {
-        if let Some(old) = self.running.remove(&key)
-            && old.controller.is_none()
-        {
+    fn remove_transition(&mut self, key: Key, now: f64) -> Option<Running> {
+        let old = self.running.remove(&key)?;
+        if let Some(control) = &old.controller {
+            self.retired.push((control.document, control.id, now));
+            control.progress?;
+        } else {
             self.events
                 .push(old.event(key, "transitioncancel", old.elapsed(now), now));
         }
+        Some(old)
+    }
+    fn cancel(&mut self, key: Key, now: f64) {
+        self.remove_transition(key, now);
     }
 
     /// CSS Transitions 1 #starting: "If an element is no longer in the
@@ -1568,18 +1578,8 @@ impl Dom {
                 if state.running.get(&key).is_some_and(|r| r.to == end) {
                     continue;
                 }
-                let old = state
-                    .running
-                    .remove(&key)
-                    .filter(|r| r.controller.as_ref().is_none_or(|c| c.progress.is_some()));
+                let old = state.remove_transition(key, now);
                 let start = old.as_ref().map(|r| r.value(now, &color)).or(before_value);
-                if let Some(old) = &old
-                    && old.controller.is_none()
-                {
-                    state
-                        .events
-                        .push(old.event(key, "transitioncancel", old.elapsed(now), now));
-                }
                 let Some(start) = start else {
                     continue;
                 };
@@ -1762,16 +1762,38 @@ impl Dom {
     }
     pub(crate) fn update_css_transitions(&mut self, seconds: f64) {
         self.flush_style_invalidations();
-        let diagnostic = casc_diag_on().then(std::time::Instant::now);
-        // Pull the transition origin out while computing the after-change
-        // style. Interpolated values are never written into author declarations.
-        let mut state = std::mem::take(&mut self.transitions);
-        let now = seconds.max(state.now);
-        state.advance(now);
+        let now = seconds.max(self.transitions.now);
         let stamp = (
             self.style_value_epoch,
             crate::font_system::page_font_epoch(),
         );
+        // CSSOM reads at the same sample reuse the published transition
+        // map. Script seeks dirty it explicitly without advancing the clock.
+        // Restyles, prepared endpoints and overlay removals still take the
+        // usual path. Never skip the first update after a document mutation.
+        let state = &mut self.transitions;
+        if !std::mem::take(&mut state.sample_changed)
+            && now == state.now
+            && state.epoch == Some(self.epoch)
+            && stamp == state.style_stamp
+            && state.watch_epoch == Some(self.style_epoch)
+            && !state.all_invalid.get()
+            && state.invalid.get_mut().is_empty()
+            && state.prepared.get_mut().is_none()
+            && self.top_layer.is_empty()
+        {
+            #[cfg(test)]
+            {
+                state.last_recomputed = 0;
+                state.last_prepared = 0;
+            }
+            return;
+        }
+        let diagnostic = casc_diag_on().then(std::time::Instant::now);
+        // Pull the transition origin out while computing the after-change
+        // style. Interpolated values are never written into author declarations.
+        let mut state = std::mem::take(&mut self.transitions);
+        state.advance(now);
         let explicitly_invalid = state.all_invalid.replace(false);
         let full = state.epoch.is_none() || state.style_stamp != stamp || explicitly_invalid;
         let invalid = std::mem::take(state.invalid.get_mut());
@@ -1858,7 +1880,11 @@ impl Dom {
         let values: FxHashMap<Key, String> = state
             .running
             .iter()
-            .filter(|(_, r)| r.controller.as_ref().is_none_or(|c| c.progress.is_some()))
+            .filter(|(_, r)| {
+                r.controller
+                    .as_ref()
+                    .is_none_or(|c| !c.substitute && c.progress.is_some())
+            })
             .map(|(&key, r)| {
                 let color = || {
                     target_value(self, key.0, "color")

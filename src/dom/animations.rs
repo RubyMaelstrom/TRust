@@ -2044,6 +2044,9 @@ impl Dom {
             );
             built[index] = Some(match existing {
                 Some(mut animation) => {
+                    if let Some(controller) = &mut animation.controller {
+                        controller.refresh = true;
+                    }
                     // Changed animation properties apply as if they had
                     // been specified from the start; the play state
                     // pauses or resumes the current time.

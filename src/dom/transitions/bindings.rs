@@ -48,6 +48,17 @@ impl Easing {
 
 impl Dom {
     pub(in crate::dom) fn collect_css_transitions(&mut self, query: &Query, out: &mut Vec<Json>) {
+        // A style flush can precede JS observation by a frame. Deliver
+        // the original sample offset for disassociated transitions so
+        // cancellation sorts before a replacement at that boundary.
+        let current = self.transitions.now;
+        self.transitions.retired.retain(|&(doc, uid, when)| {
+            if doc != query.document {
+                return true;
+            }
+            out.push(json!({"retired":uid,"offset":(when-current)*1000.}));
+            false
+        });
         if self.transitions.running.is_empty() {
             return;
         }
@@ -65,7 +76,9 @@ impl Dom {
         let mut pending = FxHashSet::default();
         let mut claimed = FxHashSet::default();
         for &(target, index) in &take {
-            if let Some(r) = state.running.get(&(target, index)) {
+            if let Some(r) = state.running.get(&(target, index))
+                && r.controller.is_none()
+            {
                 claimed.insert((
                     target.0,
                     pseudo_selector(target),
@@ -90,6 +103,12 @@ impl Dom {
                 .running
                 .get_mut(&key)
                 .expect("selected running transition");
+            // A transition keeps its initial endpoints and generation
+            // for its lifetime. Return just its identity after first use.
+            if let Some(control) = &r.controller {
+                out.push(json!(control.id));
+                continue;
+            }
             let pseudo = pseudo_selector(target);
             let name = property_name(index);
             let initial = pending.contains(&(target.0, pseudo, name, r.generation));
@@ -97,7 +116,7 @@ impl Dom {
             let progress = f64::from(r.progress(now));
             let control = r
                 .controller
-                .get_or_insert_with(|| Controller::new(Some(progress)));
+                .get_or_insert_with(|| Controller::new(Some(progress), query.document));
             let endpoint = |value: &Animated| match value {
                 Animated::Transform(value) => value.computed_css(),
                 _ => value.css(index),
@@ -120,6 +139,7 @@ impl Dom {
         uid: u64,
         name: &str,
         progress: Option<f64>,
+        substitute: bool,
     ) -> bool {
         let Some(index) = property_index(name) else {
             return false;
@@ -133,7 +153,11 @@ impl Dom {
         if control.id != uid {
             return false;
         }
-        control.progress = progress;
+        if control.progress != progress || control.substitute != substitute {
+            control.substitute = substitute;
+            control.progress = progress;
+            self.transitions.sample_changed = true;
+        }
         true
     }
 }

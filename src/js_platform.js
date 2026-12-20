@@ -3336,6 +3336,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const o = options && options.flattened ? options : lsOpts(options);
         if (o.signal && abortAPI.aborted(o.signal)) return;
         const t = String(type);
+        // CSS Animations 2 and Transitions 2 extend their events with
+        // the actual animation. A registered listener can retain it even
+        // if the page has never called getAnimations().
+        if (!listenerAgent.cssEvents && (t==="animationstart" || t==="animationiteration" ||
+            t==="animationend" || t==="animationcancel" || t==="transitionrun" ||
+            t==="transitionstart" || t==="transitionend" || t==="transitioncancel"))
+            listenerAgent.cssEvents=true;
         const l = lsFor(target, t, true);
         if (lsFind(l, fn, o.capture) >= 0) return;
         // Remember the document whose global was current when the
@@ -4927,9 +4934,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     enumerableMembers(StorageEvent);
     // CSS Animations 1 #interface-animationevent and CSS Transitions 1
     // #interface-transitionevent.
-    const AnimationEvent = simpleEvent("AnimationEvent", Event, [["animationName", idlDOMString, ""],
+    const eventAnimation = slot => idlNullable(value=>{
+        if (internalsOf(value)[slot]===undefined) throw new ReceiverTypeError("Invalid animation");
+        return value;
+    });
+    const AnimationEvent = simpleEvent("AnimationEvent", Event, [
+        ["animation", eventAnimation("cssAnimationName"),null],["animationName", idlDOMString, ""],
         ["elapsedTime", idlDouble, 0], ["pseudoElement", idlDOMString, ""]]);
-    const TransitionEvent = simpleEvent("TransitionEvent", Event, [["propertyName", idlDOMString, ""],
+    const TransitionEvent = simpleEvent("TransitionEvent", Event, [
+        ["animation", eventAnimation("transitionProperty"),null],["propertyName", idlDOMString, ""],
         ["elapsedTime", idlDouble, 0], ["pseudoElement", idlDOMString, ""]]);
     // Clipboard API #clipboardevent.
     const ClipboardEvent = simpleEvent("ClipboardEvent", Event, [["clipboardData", idlNullable(idlDataTransfer), null]]);
@@ -5830,8 +5843,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (phase && trust.performanceLifecycle) trust.performanceLifecycle(phase + 'End');
         }
     };
+    trust.observeCssEvents = function () {
+        if (trust.webAnimations) trust.webAnimations.observeEvents();
+    };
     trust.updateCssTransitions = function () {
         refreshEmbedded();
+        if (listenerAgent.cssEvents) {
+            if (childWindowTrusts.size) updateDocumentObservers("observeCssEvents");
+            else trust.observeCssEvents();
+        }
         // Both native and script-controlled effects contribute to
         // the owning document's single animation event queue.
         const transitions=__dom_transition_events(), animations=__dom_animation_events();
@@ -51260,6 +51280,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         documentFullyActive, domString, trustOf, createTrustedEvent, dispatch,
         setEventHandlerAttribute, getEventHandlerAttribute, promiseJob,
         wrap, shared:internalSlots, frames:animationFrames, now:currentTime, queueTask:__queue_dom_task,
+        eventTime(offset) {
+            const time=(documentTimelineFrame || 0)+offset;
+            return trust.performanceTimestamp ? trust.performanceTimestamp(time) : time;
+        },
         canStyle(element) {
             const ns = internalsOf(element).trustNS;
             return ns === HTML_NS || ns === SVG_NS || ns === MATHML_NS;

@@ -32,6 +32,15 @@ pub(super) fn call<'s>(
         };
         let order = number(2).unwrap_or_default() as u64;
         return Ok(match action {
+            "computed-frames" => {
+                let source = host_arg_string(ctx, args, 2);
+                let default = host_arg_string(ctx, args, 3);
+                sync_css_transitions(ctx);
+                let value = dom
+                    .borrow()
+                    .computed_animation_frames(node, pseudo, &source, &default);
+                value.map_or(Value::Null, |s| ctx.string_from_engine_text(s))
+            }
             "declarations" => {
                 sync_css_transitions(ctx);
                 let result = dom
@@ -39,7 +48,7 @@ pub(super) fn call<'s>(
                     .declared_animations(node, number(2).unwrap_or_default() as i32);
                 ctx.string_from_engine_text(serde_json::to_string(&result).unwrap())
             }
-            "drive" => {
+            "drive" | "substitute" => {
                 let name = host_arg_string(ctx, args, 3);
                 Value::Bool(dom.borrow_mut().drive_declared_animation(
                     node,
@@ -47,6 +56,7 @@ pub(super) fn call<'s>(
                     order,
                     (!name.is_empty()).then_some(name.as_str()),
                     number(4),
+                    action == "substitute",
                 ))
             }
             "set" => {

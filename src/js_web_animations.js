@@ -384,7 +384,17 @@ function installWebAnimations(g, api) {
             e.iterationComposite = choice(value,iterations);
             effectChanged(e,"iteration");
         }
-        getKeyframes() { return publicFrames(effectOf(this).frames); }
+        getKeyframes() {
+            const e=effectOf(this), css=e.animation && e.animation.css;
+            // #dom-keyframeeffect-getkeyframes. Generated endpoints are
+            // live only while associated with the original CSS animation.
+            if (css && css.source && !css.keyframesOverride && !css.effectOverride && e.target) {
+                const source=host("computed-frames:"+(e.pseudo || ""),nodeIds.get(e.target),
+                                  css.source,css.defaultEasing);
+                if (source!==null) return publicFrames(declaredFrames(parse(source)));
+            }
+            return publicFrames(e.frames);
+        }
         setKeyframes(keyframes) {
             const e = effectOf(this);
             if (!arguments.length) invalid();
@@ -965,7 +975,11 @@ function installWebAnimations(g, api) {
             if (t.iterations === null) t.iterations = Infinity;
             e.timing={__proto__:null,...defaultTiming,...t,...css.timingOverrides};
             if (!css.compositeOverride) e.composite=record.composite || "replace";
-            if (!css.keyframesOverride) e.frames=declaredFrames(record.frames);
+            if (!css.keyframesOverride) {
+                css.source=record.source;
+                css.defaultEasing=record.defaultEasing;
+                e.frames=declaredFrames(record.source ? parse(record.source) : record.frames);
+            }
         }
         if (initial) {
             const local=record.local;
@@ -1001,6 +1015,13 @@ function installWebAnimations(g, api) {
         applyDeclaration(a,record,true);
         if (record.phase === "active") a.css.iteration=computed(e,currentTime(a)).currentIteration;
     }
+    let listenerEpoch = -1;
+    function observeEvents() {
+        const epoch=__dom_epoch();
+        if (listenerEpoch===epoch) return;
+        listenerEpoch=epoch;
+        refresh(g.document,2);
+    }
     function flushChanges() {
         if (observing || !api.frames.webObserved || observedEpoch === __dom_epoch()) return;
         refresh(g.document,-1);
@@ -1015,7 +1036,18 @@ function installWebAnimations(g, api) {
             observedEpoch=__dom_epoch();
             ++observations;
             for (let i=0; i<records.length; ++i) {
-                const record=records[i], a=apply(get,observed,[record.uid]);
+                const record=records[i];
+                if (typeof record==="number") {
+                    const unchanged=apply(get,observed,[record]);
+                    if (unchanged) unchanged.css.seen=observations;
+                    continue;
+                }
+                if (record.retired!==undefined) {
+                    const old=apply(get,observed,[record.retired]);
+                    if (old) old.css.retiredAt=api.eventTime(record.offset);
+                    continue;
+                }
+                const a=apply(get,observed,[record.uid]);
                 if (a) applyDeclaration(a,record,false);
                 else bindDeclaration(record);
             }
@@ -1052,7 +1084,7 @@ function installWebAnimations(g, api) {
         else init.animationName=css.name;
         const event=createTrustedEvent(kind===0 ? TransitionEvent : AnimationEvent,type,init);
         const cancel=type==="transitioncancel" || type==="animationcancel";
-        scheduler.send({__proto__:null,a,when:trust.documentTimelineTime()+offset,cancel,
+        scheduler.send({__proto__:null,a,when:api.eventTime(offset),cancel,
             send:()=>dispatch(owner,event,false)});
     }
     function eventOrder(x,y) {
@@ -1071,10 +1103,12 @@ function installWebAnimations(g, api) {
         if (timing && timing.localTime!==null) {
             css.lastActive=timing.phase==="active" ? max(0,timing.localTime-a.effect.timing.delay) : 0;
         }
-        const progress=custom || a.replace==="removed" ? null : timing.progress;
-        if (css.progress !== progress) {
-            host("drive:"+css.pseudo,nodeIds.get(css.owner),css.uid,css.kind===0 ? css.name : "",progress);
+        const progress=!timing || custom && css.kind!==0 || a.replace==="removed" ? null : timing.progress;
+        if (css.progress !== progress || css.substitute!==custom) {
+            host((custom ? "substitute:" : "drive:")+css.pseudo,nodeIds.get(css.owner),css.uid,
+                 css.kind===0 ? css.name : "",progress);
             css.progress=progress;
+            css.substitute=custom;
         }
         apply(add,styleChanges,[a]);
         schedule();
@@ -1093,13 +1127,14 @@ function installWebAnimations(g, api) {
     }
     function styleEvent(a,kind,elapsed,at) {
         const target=eventOwner(a), css=target.css, transition=css.kind===0;
-        const init={__proto__:null,bubbles:true,elapsedTime:elapsed/1000,pseudoElement:css.pseudo};
+        const init={__proto__:null,bubbles:true,animation:a.object,elapsedTime:elapsed/1000,pseudoElement:css.pseudo};
         if (transition) init.propertyName=css.name;
         else init.animationName=css.name;
         const event=createTrustedEvent(transition ? TransitionEvent : AnimationEvent,
             (transition ? "transition" : "animation")+kind,init);
         const now=clock(a.timeline);
         let when=now===null ? -Infinity : now+timelineOf(a.timeline).origin;
+        if (kind==="cancel" && a.css.retiredAt!==undefined) when=a.css.retiredAt;
         if (kind!=="cancel" && now!==null && a.start!==null && a.rate && finite(at))
             when=a.start+at/a.rate+timelineOf(a.timeline).origin;
         scheduler.send({__proto__:null,when,a:target,cancel:kind==="cancel",
@@ -1397,5 +1432,5 @@ function installWebAnimations(g, api) {
             schedule();
         }
     }
-    trust.webAnimations = {__proto__:null,animate:animateTarget,timeline:defaultTimeline,tick,adopted,agent,refresh,nativeEvents,queueNative,flushChanges};
+    trust.webAnimations = {__proto__:null,animate:animateTarget,timeline:defaultTimeline,tick,adopted,agent,refresh,nativeEvents,queueNative,flushChanges,observeEvents};
 }
