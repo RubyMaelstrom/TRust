@@ -42645,23 +42645,45 @@ fn host_observer_boxes<'s>(
         }
         None => CssPoint::default(),
     };
-    let rect = |id| {
-        let rect = cached.boxes.get(&id)?;
+    // CSSOM View #dom-element-getclientrects. SVG descendants share
+    // their outermost CSS box's scroll chain. Their target geometry
+    // lives in the SVG viewport, including its own CTM.
+    let rect = |id, clip: bool| {
+        let outer = dom.svg_outermost(id).filter(|&o| o != id);
+        let r = if let Some(outer) = outer {
+            cached.fragments.as_ref()?.svg_client_box(&dom, id, outer)?
+        } else {
+            *cached.boxes.get(&id)?
+        };
+        let layout = outer.unwrap_or(id);
         let (offset, fixed) = cached
             .fragments
             .as_ref()
             .map_or((CssPoint::default(), false), |fragments| {
-                fragments.scroll_placement_at(&dom, id, scroll)
+                fragments.scroll_placement_at(&dom, layout, scroll)
             });
         let window_scroll = if fixed { CssPoint::default() } else { scroll };
-        Some(CssRect::new(
-            rect.left as f32 + offset.x - origin.x - window_scroll.x,
-            rect.top as f32 + offset.y - origin.y - window_scroll.y,
-            rect.width as f32,
-            rect.height as f32,
+        let delta = CssPoint::new(
+            offset.x - origin.x - window_scroll.x,
+            offset.y - origin.y - window_scroll.y,
+        );
+        let area = CssRect::new(r.left as f32, r.top as f32, r.width as f32, r.height as f32);
+        let intersection = if let Some(outer) = outer.filter(|_| clip) {
+            cached
+                .fragments
+                .as_ref()?
+                .svg_observer_clip(&dom, id, outer, root, area)
+        } else {
+            Some(area)
+        };
+        Some((
+            area.translate(delta.x, delta.y),
+            intersection.map(|r| r.translate(delta.x, delta.y)),
         ))
     };
-    let target_rect = rect(target);
+    let measured = rect(target, true);
+    let target_rect = measured.map(|p| p.0);
+    let drawable = measured.and_then(|p| p.1);
     let view = crate::layout2::ObserverViewport {
         scroll,
         origin,
@@ -42672,7 +42694,7 @@ fn host_observer_boxes<'s>(
             .fragments
             .as_ref()
             .map_or((target_rect, None, root.is_none(), false), |fragments| {
-                let clips = fragments.observer_clips(&dom, target, root, target_rect, view);
+                let clips = fragments.observer_clips(&dom, target, root, drawable, view);
                 (
                     clips.intersection,
                     clips.root_padding,
@@ -42680,7 +42702,7 @@ fn host_observer_boxes<'s>(
                     clips.root_scrolls,
                 )
             });
-    let root_rect = padding.or_else(|| root.and_then(rect));
+    let root_rect = padding.or_else(|| root.and_then(|r| rect(r, false).map(|p| p.0)));
     let encode = |ctx: &mut Ctx<'s>, rect: Option<CssRect>| {
         rect.map_or(Value::Null, |rect| {
             ctx.make_array(
@@ -83850,6 +83872,47 @@ mod tests {
         })()"#,
         );
         assert_eq!(result, "10110");
+    }
+
+    #[test]
+    fn intersection_observer_svg_uses_transformed_object_bounds_and_ancestor_clips() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+          document.body.innerHTML='<style>body{margin:0}</style>'+
+           '<svg width="400" height="200" viewBox="0 0 200 100" style="position:absolute;left:10px;top:30px">'+
+           '<clipPath id="cut"><circle cx="75" cy="50" r="20"/></clipPath>'+
+           '<g clip-path="url(#cut)"><rect id=t x="50" y="25" width="100" height="50" fill="blue"/></g></svg>';
+          const t=document.getElementById("t");
+          const b=t.getBoundingClientRect();
+          const observer=new IntersectionObserver(()=>{});
+          observer.observe(t);__trust.updateIntersections();
+          const entry=observer.takeRecords()[0];
+          const c=entry.boundingClientRect, i=entry.intersectionRect;
+          return [c.left===b.left,c.top===b.top,c.width,c.height,i.left,i.top,i.width,i.height,entry.intersectionRatio].join("/");
+        })()"#,
+        );
+        assert_eq!(result, "true/true/200/100/120/90/80/80/0.32");
+    }
+
+    #[test]
+    fn intersection_observer_svg_fractional_extent_tracks_viewport_overflow() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            document.body.innerHTML='<svg width="1" height="1" viewBox="0 0 1000 1000" style="position:absolute;top:20px;left:0"><rect id=t width="4" height="4" y="-3"/></svg>';
+            const t=document.getElementById('t');
+            const sample=()=>{
+              const o=new IntersectionObserver(()=>{});o.observe(t);__trust.updateIntersections();
+              const e=o.takeRecords()[0];o.disconnect();return [e.boundingClientRect.width.toFixed(3),e.intersectionRatio.toFixed(2)].join('/');
+            };
+            const before=sample();t.parentNode.style.overflow='visible';
+            return before+'|'+sample();
+        })()"#,
+        );
+        assert_eq!(result, "0.004/0.25|0.004/1.00");
     }
 
     #[test]

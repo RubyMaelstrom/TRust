@@ -103,6 +103,19 @@ impl LayoutFragments {
             .client_box(dom, node, root)
     }
 
+    pub(crate) fn svg_observer_clip(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+        root: NodeId,
+        until: Option<NodeId>,
+        rect: crate::render::CssRect,
+    ) -> Option<crate::render::CssRect> {
+        self.svg_viewports
+            .get_or_init(|| measure::SvgViewports::new(dom, self))
+            .observer_clip(dom, node, root, until, rect)
+    }
+
     pub(crate) fn single_border_box(&self, node: NodeId) -> Option<PxRect> {
         self.single_boxes
             .get_or_init(|| measure::SingleBoxIndex::new(&self.root, &self.fixed, &self.top_layer))

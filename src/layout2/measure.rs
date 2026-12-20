@@ -104,6 +104,10 @@ impl SvgViewports {
     /// The SVG matrix maps to the outermost viewport. Apply its origin
     /// and the CSS transforms of its ancestors before taking the bounds.
     pub(super) fn client_box(&self, dom: &Dom, node: NodeId, root: NodeId) -> Option<PxRect> {
+        self.geometry(dom, node, root, false)
+    }
+
+    fn geometry(&self, dom: &Dom, node: NodeId, root: NodeId, clipped: bool) -> Option<PxRect> {
         let &(viewport, css) = self.0.get(&root)?;
         let mut current = node;
         while current != root {
@@ -133,7 +137,10 @@ impl SvgViewports {
         let matrix = dom.svg_ctm(node, true, outer)?;
         let rect = dom.svg_bbox(
             node,
-            crate::dom::svg_geometry::BoundingBoxOptions::OBJECT,
+            crate::dom::svg_geometry::BoundingBoxOptions {
+                clipped,
+                ..crate::dom::svg_geometry::BoundingBoxOptions::OBJECT
+            },
             outer,
         );
         let [x, y, w, h] = rect.map(|v| v as f32);
@@ -149,6 +156,69 @@ impl SvgViewports {
             css_width: None,
             css_height: None,
         })
+    }
+
+    /// Intersection Observer #calculate-intersection-rect-algo, SVG 2
+    /// #OverflowAndClipProperties. A clip-path on a graphics container
+    /// restricts the visible area, never the observed object's client rect.
+    pub(super) fn observer_clip(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+        root: NodeId,
+        until: Option<NodeId>,
+        mut area: CssRect,
+    ) -> Option<CssRect> {
+        let mut current = dom.node(node).parent?;
+        while current != root && Some(current) != until {
+            if dom.attr(current, "clip-path").is_some() || dom.author_declares(current, "clip-path")
+            {
+                let clip = self.geometry(dom, current, root, true)?;
+                area = super::spatial::overlap(
+                    area,
+                    CssRect::new(
+                        clip.left as f32,
+                        clip.top as f32,
+                        clip.width as f32,
+                        clip.height as f32,
+                    ),
+                )?;
+            }
+            current = dom.node(current).parent?;
+        }
+        if Some(current) == until {
+            return Some(area);
+        }
+        // SVG 2 #UAStyleSheet gives non-document SVG viewports an
+        // overflow:hidden default. Authored overflow may expose more ink.
+        let clip_axis = |axis: &str| {
+            let value = if dom.author_declares(root, axis) || dom.author_declares(root, "overflow")
+            {
+                dom.computed_value_resolved(root, axis)
+            } else {
+                dom.attr(root, "overflow").map(str::to_owned)
+            };
+            match value.as_deref() {
+                Some("visible" | "auto") => false,
+                Some("hidden" | "scroll" | "clip") => true,
+                _ => !dom.is_document_element(root),
+            }
+        };
+        let (clip_x, clip_y) = (clip_axis("overflow-x"), clip_axis("overflow-y"));
+        if clip_x || clip_y {
+            let &(viewport, css) = self.0.get(&root)?;
+            let port = super::transform::bounds(css, viewport);
+            area = super::spatial::overlap(
+                area,
+                CssRect::new(
+                    if clip_x { port.x } else { area.x },
+                    if clip_y { port.y } else { area.y },
+                    if clip_x { port.width } else { area.width },
+                    if clip_y { port.height } else { area.height },
+                ),
+            )?;
+        }
+        Some(area)
     }
 }
 

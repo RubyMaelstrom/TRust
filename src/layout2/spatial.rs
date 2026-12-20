@@ -152,7 +152,7 @@ impl IntersectionPolygon {
     }
 }
 
-fn overlap(left: CssRect, right: CssRect) -> Option<CssRect> {
+pub(super) fn overlap(left: CssRect, right: CssRect) -> Option<CssRect> {
     let x = left.x.max(right.x);
     let y = left.y.max(right.y);
     let width = (left.x + left.width).min(right.x + right.width) - x;
@@ -898,11 +898,26 @@ impl super::LayoutFragments {
         view: ObserverViewport,
     ) -> ObserverClips {
         let tree = self.scroll_tree(dom);
-        let contained = root.is_none_or(|root| tree.is_contained_by(target, root));
+        let outer = dom.svg_outermost(target).filter(|&node| node != target);
+        let layout = outer.unwrap_or(target);
+        let svg_root = root.filter(|&r| outer.is_some() && dom.svg_outermost(r) == outer);
+        let contained = if let Some(r) = svg_root {
+            let mut parent = dom.node(target).parent;
+            while parent.is_some() && parent != Some(r) && parent != outer {
+                parent = parent.and_then(|p| dom.node(p).parent);
+            }
+            parent == Some(r)
+        } else {
+            root.is_none_or(|root| tree.is_contained_by(layout, root))
+        };
         ObserverClips {
-            intersection: target_rect
-                .filter(|_| contained)
-                .and_then(|rect| tree.clip_observer_target(dom, target, root, rect, view)),
+            intersection: target_rect.filter(|_| contained).and_then(|rect| {
+                if svg_root.is_some() {
+                    Some(rect)
+                } else {
+                    tree.clip_observer_target(dom, layout, root, rect, view)
+                }
+            }),
             root_padding: root
                 .and_then(|root| tree.observer_root_padding(dom, root, view.scroll, view.origin)),
             root_scrolls: root
