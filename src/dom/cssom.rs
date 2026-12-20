@@ -350,7 +350,11 @@ impl Dom {
                 .unwrap_or(self.document());
             let found = self
                 .imported_sheet_for_document(document, url)
-                .map(|sheet| (sheet.text.as_str(), sheet.base.as_str()));
+                .map(|sheet| crate::http::ImportedCss {
+                    text: &sheet.text,
+                    base: &sheet.base,
+                    cors_same_origin: sheet.cors_same_origin,
+                });
             if found.is_none()
                 && let Some(owner) = owner
             {

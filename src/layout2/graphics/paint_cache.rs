@@ -171,7 +171,7 @@ pub(super) enum Read {
 pub(super) struct Recording {
     pub reads: Vec<Read>,
     /// Every image the chunk requested, in call order (first occurrence).
-    pub images: Vec<(ImageHandle, String)>,
+    pub images: Vec<(ImageHandle, String, ImageOwner)>,
     pub replaced: Vec<NodeId>,
     /// The chunk painted a media element's hit region (`note_media_hit`).
     pub media_hits: bool,
@@ -264,7 +264,7 @@ struct Chunk {
     reads: Box<[Read]>,
     commands: Box<[DisplayCommand]>,
     lines: Box<[PaintLine]>,
-    images: Box<[(ImageHandle, String)]>,
+    images: Box<[(ImageHandle, String, ImageOwner)]>,
     replaced: Box<[NodeId]>,
     media_hits: bool,
     /// The last paint that validated or built this chunk.
@@ -717,6 +717,14 @@ pub(super) fn report_mismatch(session: &Session, dom: &Dom, cached: &Painted, fu
                     &format!("{:?}", b.image_requests)
                 )
             )
+        } else if a.image_owners != b.image_owners {
+            format!(
+                "image_owners\n{}",
+                difference(
+                    &format!("{:?}", a.image_owners),
+                    &format!("{:?}", b.image_owners)
+                )
+            )
         } else if a.replaced_images != b.replaced_images {
             "replaced_images".to_string()
         } else if cached.2 != full.2 {
@@ -1034,8 +1042,9 @@ fn replay(
     builder.lines.extend_from_slice(&chunk.lines);
     // First occurrence order across the whole paint: a handle already
     // requested by an earlier leaf is not requested again.
-    for (handle, source) in chunk.images.iter() {
+    for (handle, source, owner) in chunk.images.iter() {
         if builder.image_handles.insert(*handle) {
+            builder.image_owners.push(*owner);
             builder.image_requests.push(ImageRequest {
                 handle: *handle,
                 source: source.clone(),

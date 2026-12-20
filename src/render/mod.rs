@@ -740,6 +740,7 @@ impl PagePaint {
             browser_media,
             media_targets,
             image_requests,
+            image_owners,
             canvas_images,
             scroll_containers,
             sticky_constraints,
@@ -781,6 +782,11 @@ impl PagePaint {
                 image_requests
                     .capacity()
                     .saturating_mul(std::mem::size_of::<ImageRequest>()),
+            )
+            .saturating_add(
+                image_owners
+                    .capacity()
+                    .saturating_mul(size_of::<ImageOwner>()),
             )
             .saturating_add(
                 scroll_containers
@@ -1001,6 +1007,19 @@ impl DisplayCommand {
         };
         (bytes, opaque)
     }
+}
+
+/// The original source of a paint request, including an image that
+/// cannot make a drawing command yet (for example an unloaded mask).
+/// No element handle, stylesheet text or authorization state is retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageOwner {
+    Element(usize),
+    Css {
+        node: usize,
+        pseudo: Option<crate::dom::PseudoEl>,
+        property: &'static str,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2404,6 +2423,9 @@ pub struct PagePaint {
     /// (`Scene::media_target_at`).
     pub media_targets: HashMap<usize, url::Url>,
     pub image_requests: Vec<ImageRequest>,
+    /// Same order as `image_requests` in an HTML page. Native protocol
+    /// adapters that supply their own resources can leave this empty.
+    pub image_owners: Vec<ImageOwner>,
     /// Node-associated canvas snapshots. No URLs, fetches, or intrinsic-size
     /// round trip is needed; retained old paint keeps its own complete pixels.
     pub canvas_images: Vec<(usize, CanvasImage)>,

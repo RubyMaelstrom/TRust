@@ -307,6 +307,9 @@ impl State {
 
 fn cascade_bytes(value: &CascadedMaps) -> usize {
     std::mem::size_of::<CascadedMaps>()
+        + value.parts.as_ref().map_or(0, |p| {
+            std::mem::size_of::<ExtraCascadeData>() + p.opaque_bytes()
+        })
         + 2 * std::mem::size_of::<usize>()
         + [&value.elem, &value.before, &value.after]
             .into_iter()

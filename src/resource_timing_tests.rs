@@ -354,6 +354,85 @@ async fn resource_timing_imports_of_sibling_documents_have_separate_responses() 
 }
 
 #[tokio::test]
+async fn resource_timing_opaque_css_images_render_without_named_entries() {
+    // The owner may render an opaque sheet but not learn the URLs it
+    // names. Exercise direct, inherited and generated images, a nested
+    // import and a border that needs a fetch before there is a paint tile.
+    let assets=referer_server::Server::start(|path| {
+        let headers="Access-Control-Allow-Origin: *\r\nTiming-Allow-Origin: *\r\n".to_owned();
+        let css=match path {
+            "/private.css"=>r#"
+                #direct { background-image:url(/direct.png); padding:5px; border:8px solid; border-image-source:url(/border.png);border-image-slice:1 }
+                #direct::before { content: url(/before.png) }
+                #list { list-style-image:url(/marker.png) }
+                #inherited { background-image:inherit }
+            "#,
+            "/imported.css"=>r#"#indirect {background-image:url(/indirect.png)}"#,
+            "/public.css"=>r#"#public {background-image:url(/public.png)}"#,
+            _=>return ("image/png".into(), headers, crate::img::red_png()),
+        };
+        ("text/css".into(),headers,css.as_bytes().to_vec())
+    }).await;
+    let html=r#"<!doctype html>
+        <link rel="stylesheet" href="ASSET/private.css">
+        <link rel="stylesheet" href="ASSET/public.css" crossorigin>
+        <style id=inline>@import 'ASSET/imported.css'; #clean {background-image:url(/page.png)}</style>
+        <div id="direct">One<div id="inherited">Two</div></div><ul id=list><li>Item</li></ul>
+        <div id="indirect">Three</div><div id="public">Four</div><div id=clean>Five</div>
+        <script>
+        addEventListener("load",async()=>{
+          const entries=url=>performance.getEntriesByName(new URL(url,location.href).href,"resource");
+          const check=(v,m)=>{if(!v)throw Error(m)};
+          try {
+            const css=document.getElementById("inline").sheet;
+            css.insertRule("body {color:green}",1);
+            for(let i=0;i<200&&(!entries('/page.png').length||!entries('ASSET/public.png').length);i++)
+              await new Promise(resolve=>setTimeout(resolve,20));
+            await new Promise(resolve=>setTimeout(resolve,80));
+            check(entries("/page.png").length===1,"regular inline CSS");
+            check(entries("ASSET/public.png").length===1,"CORS stylesheet");
+            for(const path of ["direct","before","marker","indirect","border"]) {
+              check(!entries("ASSET/"+path+".png").length,"exposed "+path);
+            }
+            document.body.dataset.cssImages="ok";
+          } catch(e){document.body.dataset.cssImages=e.message}
+        });
+        </script>"#.replace("ASSET",&assets.base);
+    let (url, _, server) = serve_counted(
+        vec![
+            ("/", "text/html", html.into_bytes()),
+            ("/page.png", "image/png", crate::img::red_png()),
+        ],
+        "",
+    )
+    .await;
+    let response = fetch(&Request::get(url)).await.unwrap();
+    let response = execute_js(response, (80, 24), (8, 16), Default::default()).await;
+    let rendered =
+        super::tests::navigation_timing_snapshot_after(response, "data-css-images=").await;
+    server.abort();
+    let requests = assets.log.lock().unwrap();
+    assert!(
+        rendered.contains("data-css-images=\"ok\""),
+        "{rendered} {requests:?}"
+    );
+    for path in [
+        "/direct.png",
+        "/before.png",
+        "/marker.png",
+        "/indirect.png",
+        "/border.png",
+        "/public.png",
+    ] {
+        assert_eq!(
+            requests.iter().filter(|(url, _)| url == path).count(),
+            1,
+            "{path}: {requests:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn resource_timing_non_ok_objects_report_before_error_without_disclosing_cross_origin_status()
 {
     let (remote, remote_server) = serve(String::new(), "").await;

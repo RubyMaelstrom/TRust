@@ -50,6 +50,9 @@ pub(crate) enum ImageInitiator {
     /// A stylesheet image (CSS Images 4 #fetching-images, CSS Values 4
     /// #fetch-a-style-resource).
     Css,
+    /// CSS Values 4 #fetch-a-style-resource leaves the initiator
+    /// type null when the referring stylesheet isn't origin-clean.
+    OpaqueCss,
     /// An SVG `<image>` in an inline SVG document (SVG 2 #processingURL-fetch).
     SvgImage,
     /// A `video` element's poster frame (HTML #poster-frame).
@@ -62,6 +65,19 @@ pub(crate) enum ImageInitiator {
 }
 
 impl ImageInitiator {
+    pub(crate) fn css(
+        dom: &crate::dom::Dom,
+        node: crate::dom::NodeId,
+        pseudo: Option<crate::dom::PseudoEl>,
+        property: &str,
+    ) -> Self {
+        if dom.exposes_css_image(node, pseudo, property) {
+            Self::Css
+        } else {
+            Self::OpaqueCss
+        }
+    }
+
     pub(crate) fn initiator_type(self) -> Option<&'static str> {
         match self {
             Self::Img => Some("img"),
@@ -70,7 +86,7 @@ impl ImageInitiator {
             Self::SvgImage => Some("image"),
             Self::Video => Some("video"),
             Self::Input => Some("input"),
-            Self::UserAgent => None,
+            Self::UserAgent | Self::OpaqueCss => None,
         }
     }
 }

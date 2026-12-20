@@ -27817,6 +27817,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (internal) {
             const sheet = importRuleSheet(this);
             let css = sheet && !internalsFor(sheet).disabled ? sheetText.call(sheet) : "";
+            // The internal cascade preserves CSS Values 4 resource
+            // privacy across CSSOM edits too. This tag never enters cssText.
+            if (sheet && !internalsFor(sheet).clean && css) css = "@-trust-opaque \0{" + css + "}";
             // As in ImportConditions::wrap, a private NUL distinguishes
             // non-relative imported selectors from nested @scope rules.
             if (slots.scope !== null) css = "@scope \0" + slots.scope + " { " + css + " }";

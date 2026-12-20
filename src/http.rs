@@ -9296,6 +9296,14 @@ fn sheet_cors_same_origin(client: &Url, request: &Url, response: &Url, cors_mode
     origin.is_tuple() && request.origin() == origin && response.origin() == origin
 }
 
+/// Immutable input to the cascade, shared with the CSSOM loader.
+/// The importing chain can further restrict access to these rules.
+pub(crate) struct ImportedCss<'a> {
+    pub text: &'a str,
+    pub base: &'a str,
+    pub cors_same_origin: bool,
+}
+
 /// CSS Cascade 5 #at-import: replace each valid `@import` of `css` by the
 /// imported sheet for its URL (resolved against `base`), under the import's
 /// conditions, recursively. `imported` finds a fetched sheet's text and base
@@ -9306,12 +9314,12 @@ pub(crate) fn splice_imports<'a>(
     css: &str,
     base: Option<&Url>,
     own_url: Option<&str>,
-    imported: &dyn Fn(&str) -> Option<(&'a str, &'a str)>,
+    imported: &dyn Fn(&str) -> Option<ImportedCss<'a>>,
 ) -> Option<String> {
     fn splice<'a>(
         css: &str,
         base: Option<&Url>,
-        imported: &dyn Fn(&str) -> Option<(&'a str, &'a str)>,
+        imported: &dyn Fn(&str) -> Option<ImportedCss<'a>>,
         ancestry: &mut Vec<String>,
     ) -> Option<String> {
         let imports = stylesheet_imports(css);
@@ -9335,13 +9343,28 @@ pub(crate) fn splice_imports<'a>(
                 .filter(|_| import.condition.supports_hold())
                 .and_then(|url| Some((url.to_string(), imported(url.as_str())?)));
             let content = match sheet {
-                Some((url, (text, sheet_base))) => {
+                Some((
+                    url,
+                    ImportedCss {
+                        text,
+                        base: sheet_base,
+                        cors_same_origin,
+                    },
+                )) => {
                     ancestry.push(url);
                     let sheet_base = Url::parse(sheet_base).ok();
                     let spliced = splice(text, sheet_base.as_ref(), imported, ancestry)
                         .unwrap_or_else(|| text.to_string());
                     ancestry.pop();
-                    spliced
+                    // CSS Cascade 4 #fetch-an-import. The child can
+                    // contribute to rendering, but its private origin
+                    // follows every descendant through the flattened
+                    // cascade, even when a later URL is same-origin.
+                    if cors_same_origin {
+                        spliced
+                    } else {
+                        format!("@-trust-opaque \0{{{spliced}}}")
+                    }
                 }
                 _ => String::new(),
             };
@@ -12865,7 +12888,7 @@ fn collect_image_urls_for_boxes(
                     if *property == "background-image" && dom.uses_body_background_hint(id) {
                         crate::page_images::ImageInitiator::Body
                     } else {
-                        crate::page_images::ImageInitiator::Css
+                        crate::page_images::ImageInitiator::css(dom, id, None, property)
                     };
                 attribute(&url, id, initiator);
                 if !dom.image_permitted(id, &url) {
@@ -12888,14 +12911,18 @@ fn collect_image_urls_for_boxes(
         } else {
             Vec::new()
         };
-        for source in pseudo_sources {
+        for (source, pseudo, property) in pseudo_sources {
             let Some(url) = resolve_css_image_source(style_base(), &source) else {
                 continue;
             };
             if dom.resource_cookies_restricted(id) {
                 cookie_restricted.insert(url.clone());
             }
-            attribute(&url, id, crate::page_images::ImageInitiator::Css);
+            attribute(
+                &url,
+                id,
+                crate::page_images::ImageInitiator::css(dom, id, Some(pseudo), property),
+            );
             if !dom.image_permitted(id, &url) {
                 continue;
             }
@@ -12948,7 +12975,10 @@ fn collect_image_urls_for_boxes(
 /// they have natural dimensions (and therefore paint no pixels); pseudo
 /// backgrounds come through the same cascade. A pseudo-element without
 /// content, or with `display: none`, generates no box.
-fn pseudo_image_sources(dom: &crate::dom::Dom, id: crate::dom::NodeId) -> Vec<String> {
+fn pseudo_image_sources(
+    dom: &crate::dom::Dom,
+    id: crate::dom::NodeId,
+) -> Vec<(String, crate::dom::PseudoEl, &'static str)> {
     let mut sources = Vec::new();
     for pseudo in [crate::dom::PseudoEl::Before, crate::dom::PseudoEl::After] {
         let Some(items) = dom.pseudo_content_items(id, pseudo) else {
@@ -12958,11 +12988,15 @@ fn pseudo_image_sources(dom: &crate::dom::Dom, id: crate::dom::NodeId) -> Vec<St
             continue;
         }
         sources.extend(items.into_iter().filter_map(|item| match item {
-            crate::dom::GeneratedContent::Image(source) => Some(source),
+            crate::dom::GeneratedContent::Image(source) => Some((source, pseudo, "content")),
             _ => None,
         }));
         if let Some(value) = dom.pseudo_layout_value(id, pseudo, "background-image") {
-            sources.extend(crate::dom::css_image_urls(&value, dom.device_pixel_ratio()));
+            sources.extend(
+                crate::dom::css_image_urls(&value, dom.device_pixel_ratio())
+                    .into_iter()
+                    .map(|source| (source, pseudo, "background-image")),
+            );
         }
     }
     sources
@@ -14957,7 +14991,11 @@ mod tests {
             sheets
                 .iter()
                 .find(|sheet| sheet.url == key)
-                .map(|sheet| (sheet.text.as_str(), sheet.base.as_str()))
+                .map(|sheet| ImportedCss {
+                    text: &sheet.text,
+                    base: &sheet.base,
+                    cors_same_origin: sheet.cors_same_origin,
+                })
         };
         let spliced = splice_imports(
             r#"@import url("fonts.css") screen; p{color:blue}"#,
@@ -14966,11 +15004,25 @@ mod tests {
             &lookup,
         )
         .unwrap();
+        // Both file responses have opaque origins. The internal
+        // boundaries keep the nested selector inside the media query.
         assert!(
-            spliced.starts_with("@media screen{.nested{color:red}"),
+            spliced.starts_with(
+                "@media screen{@-trust-opaque \0{@-trust-opaque \0{.nested{color:red}}"
+            ),
             "{spliced}"
         );
         assert!(spliced.ends_with(" p{color:blue}"));
+        let mut dom = crate::dom::Dom::parse_document(
+            r#"<!doctype html><base href="css/"><style>@import url("fonts.css") screen; p{color:blue}</style>
+            <div id=child class=nested></div><p id=other></p>"#,
+        );
+        dom.set_doc_url(Some(page));
+        dom.attach_external_sheets(&sheets);
+        for (node, expected) in [("child", "red"), ("other", "blue")] {
+            let node = dom.get_by_id(node).unwrap();
+            assert_eq!(dom.computed_value(node, "color").as_deref(), Some(expected));
+        }
     }
 
     #[tokio::test]
@@ -17147,6 +17199,74 @@ mod tests {
             assert_eq!(item.url, base.join(url).unwrap().as_str(), "{style}");
             assert_eq!(item.initiator.initiator_type(), Some(initiator), "{style}");
         }
+    }
+
+    #[test]
+    fn resource_timing_css_image_origin_follows_the_winner_across_edits_and_inheritance() {
+        let page = Url::parse("https://page.test/").unwrap();
+        let mut dom = crate::dom::Dom::parse_document(
+            r#"<!doctype html>
+            <link id=link rel=stylesheet href="https://remote.test/sheet.css">
+            <div id=box><div id=child style="background-image:inherit">Text</div></div>"#,
+        );
+        dom.set_doc_url(Some(page.clone()));
+        let link = dom.get_by_id("link").unwrap();
+        let source = "https://page.test/same.png";
+        let text = format!(
+            r#"@layer base {{ #box {{ background-image:url({source});cursor:url({source}),auto }} }}
+            #box::before {{ content:url({source}) }}"#
+        );
+        let box_id = dom.get_by_id("box").unwrap();
+        let child = dom.get_by_id("child").unwrap();
+        let check = |dom: &crate::dom::Dom, expected: bool| {
+            assert_eq!(
+                dom.exposes_css_image(box_id, None, "background-image"),
+                expected
+            );
+            assert_eq!(
+                dom.exposes_css_image(child, None, "background-image"),
+                expected
+            );
+            assert!(!dom.exposes_css_image(child, None, "cursor"));
+            assert!(!dom.exposes_css_image(box_id, Some(crate::dom::PseudoEl::Before), "content"));
+            let rendered = render_arena(
+                dom,
+                &page,
+                crate::layout2::Viewport::new(400., 240.),
+                1.,
+                None,
+                &Default::default(),
+            );
+            let named = rendered
+                .image_sources
+                .iter()
+                .find(|r| r.url == source)
+                .unwrap();
+            assert_eq!(named.initiator.initiator_type(), expected.then_some("css"));
+        };
+        dom.attach_sheet_to_link(
+            link,
+            PageSheet {
+                link_href: None,
+                url: "https://remote.test/sheet.css".into(),
+                base: "https://remote.test/sheet.css".into(),
+                text,
+                cors_same_origin: false,
+                referrer_policy: None,
+            },
+            vec![],
+        );
+        check(&dom, false);
+        dom.set_attr(box_id, "style", &format!("background-image:url({source})"));
+        check(&dom, true);
+        dom.set_attr(
+            box_id,
+            "style",
+            "background-image:var(--missing,revert-layer)",
+        );
+        check(&dom, false);
+        dom.remove_attr(box_id, "style");
+        check(&dom, false);
     }
 
     #[test]

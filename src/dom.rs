@@ -1353,12 +1353,42 @@ struct CascadedMaps {
 #[derive(Clone, Default, PartialEq, Eq)]
 struct ExtraCascadeData {
     body_background: bool,
+    /// CSS Values 4 #fetch-a-style-resource. Forget the privacy
+    /// restriction if a clean declaration wins after rollback.
+    opaque_images: Vec<(Option<PseudoEl>, String)>,
     // Only allocate the styles actually matched by an uncommon
     // pseudo. Additional form parts cost nothing on ordinary elements.
     styles: FxHashMap<PseudoEl, FxHashMap<String, String>>,
 }
 
+impl ExtraCascadeData {
+    fn opaque_bytes(&self) -> usize {
+        self.opaque_images.capacity() * size_of::<(Option<PseudoEl>, String)>()
+            + self
+                .opaque_images
+                .iter()
+                .map(|(_, name)| name.capacity())
+                .sum::<usize>()
+    }
+}
+
 impl CascadedMaps {
+    fn set_image_origin(&mut self, pseudo: Option<PseudoEl>, name: &str, opaque: bool) -> bool {
+        if !opaque && self.parts.is_none() {
+            return false;
+        }
+        let sources = &mut self.parts.get_or_insert_default().opaque_images;
+        let pos = sources.iter().position(|(p, n)| *p == pseudo && n == name);
+        match (opaque, pos) {
+            (true, None) => sources.push((pseudo, name.to_owned())),
+            (false, Some(index)) => {
+                sources.swap_remove(index);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Resource Timing #dom-performanceresourcetiming-initiatortype.
     /// The declaration origin matters even for two identical URLs.
     fn set_body_background_origin(&mut self, selected: Option<(CascadeKey, &str)>) {
@@ -2085,6 +2115,7 @@ impl Dom {
                     }
                     if let Some(parts) = &value.parts {
                         fixed_map!(parts.styles, (PseudoEl, FxHashMap<String, String>));
+                        bytes += parts.opaque_bytes();
                     }
                     for map in [
                         &value.elem,
@@ -4815,6 +4846,53 @@ impl Dom {
     /// `list-style-image`, CSS UI 4 `cursor`, CSS Content 3 `content`).
     pub(crate) const CSS_IMAGE_PROPERTIES: [&'static str; 4] =
         ["background-image", "list-style-image", "cursor", "content"];
+
+    /// CSS Images 4 #fetching-images / CSS Values 4 #fetch-a-style-resource.
+    /// The winning declaration's sheet controls Resource Timing, not
+    /// whether its resource URL is itself same-origin or grants TAO.
+    pub(crate) fn exposes_css_image(
+        &self,
+        mut id: NodeId,
+        mut pseudo: Option<PseudoEl>,
+        property: &str,
+    ) -> bool {
+        if self.style_index().opaque_image_rules.is_empty() {
+            return true;
+        }
+        // CSS Cascade 5 #inheriting. Follow the flat tree only when the
+        // computed value comes from the parent (or originating element).
+        let inherited = matches!(property, "list-style-image" | "cursor");
+        loop {
+            let maps = ComputeView(self).cascaded_maps(id);
+            let declarations = match pseudo {
+                Some(target) => maps.pseudo(target),
+                None => Some(&maps.elem),
+            };
+            let raw = declarations.and_then(|m| m.get(property));
+            let inherits = match raw {
+                None => inherited,
+                Some(value) => match wide_keyword(value) {
+                    Some(WideKeyword::Inherit) => true,
+                    Some(WideKeyword::Unset | WideKeyword::Revert) => inherited,
+                    _ => false,
+                },
+            };
+            if !inherits {
+                return maps.parts.as_ref().is_none_or(|parts| {
+                    !parts
+                        .opaque_images
+                        .iter()
+                        .any(|(p, n)| *p == pseudo && n == property)
+                });
+            }
+            if pseudo.take().is_none() {
+                let Some(parent) = self.style_parent(id) else {
+                    return true;
+                };
+                id = parent;
+            }
+        }
+    }
 
     /// Whether any of `CSS_IMAGE_PROPERTIES` names an image (a non-empty
     /// `<url>` in its resolved value), remembered beside the computed values
@@ -11565,8 +11643,14 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 rollbacks.push((pseudo, candidates));
             }
         }
-        if !index.rule_bases.is_empty() {
+        if !index.rule_bases.is_empty() || !index.opaque_image_rules.is_empty() {
             for (pseudo, name, order) in declaration_base_sources(targets()) {
+                if !index.opaque_image_rules.is_empty()
+                    && index.opaque_image_rules.contains(&order)
+                    && url_property(&name)
+                {
+                    maps.set_image_origin(pseudo, &name, true);
+                }
                 if let Some(base) = index.rule_bases.get(&order) {
                     maps.declaration_bases.insert((pseudo, name), base.clone());
                 }
@@ -11703,6 +11787,13 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 {
                     maps.set_body_background_origin(selected);
                 }
+                if !index.opaque_image_rules.is_empty() && url_property(property) {
+                    changed |= maps.set_image_origin(
+                        pseudo,
+                        property,
+                        selected.is_some_and(|(key, _)| index.opaque_image_rules.contains(&key.6)),
+                    );
+                }
                 if property.starts_with("--") || url_property(property) {
                     let source_key = (pseudo, property.clone());
                     let base = selected.and_then(|(key, _)| index.rule_bases.get(&key.6));
@@ -11745,6 +11836,14 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                         && self.tag_name(id) == Some("body")
                     {
                         maps.set_body_background_origin(selected);
+                    }
+                    if !index.opaque_image_rules.is_empty() && url_property(property) {
+                        changed |= maps.set_image_origin(
+                            pseudo,
+                            property,
+                            selected
+                                .is_some_and(|(key, _)| index.opaque_image_rules.contains(&key.6)),
+                        );
                     }
                     let value = selected.map_or("revert", |(_, value)| value);
                     let target = maps.target_mut(pseudo);
@@ -13594,17 +13693,22 @@ impl Dom {
             {
                 css_scope::Scope::bind(&mut rules[first..], parent);
             }
-            if let Some(base) = base
-                && self.tag_name(id) == Some("link")
-            {
-                let base = std::sync::Arc::new(base);
+            let linked = self.tag_name(id) == Some("link") || self.is_style_pi(id);
+            if linked || css.contains("@-trust-opaque") {
+                let base = base.filter(|_| linked).map(std::sync::Arc::new);
+                let opaque = !self.owner_sheet_origin_clean(id);
                 for rule in &index.scopes[&scope][first..] {
                     if rule
                         .decls
                         .iter()
                         .any(|(name, _)| name.starts_with("--") || url_property(name))
                     {
-                        index.rule_bases.insert(rule.order, base.clone());
+                        if let Some(base) = &base {
+                            index.rule_bases.insert(rule.order, base.clone());
+                        }
+                        if opaque || rule.opaque_import {
+                            index.opaque_image_rules.insert(rule.order);
+                        }
                     }
                 }
             }
@@ -13712,6 +13816,7 @@ impl Dom {
                 counter_styles: index.counter_styles,
                 properties: index.properties,
                 rule_bases: index.rule_bases,
+                opaque_image_rules: index.opaque_image_rules,
                 ..previous
             };
         }
@@ -22350,6 +22455,10 @@ fn sheet_namespaces(mut css: &str) -> SelectorNamespaces {
     let mut names = SelectorNamespaces::default();
     while css.trim_start().starts_with('@') {
         let rule = consume_at_rule(css.trim_start());
+        if rule.name == "-trust-opaque" && rule.prelude.trim() == "\0" {
+            css = rule.tail;
+            continue;
+        }
         if rule.block.is_some() {
             break;
         }
@@ -26924,6 +27033,9 @@ struct StyleRuleData {
     /// CSS Transitions 2 #defining-before-change-style. Still indexed
     /// in source order, but excluded from the ordinary cascade.
     starting: bool,
+    /// CSS Cascade 4 #fetch-an-import. A parent unset this sheet's
+    /// origin-clean flag. The outer owner is checked at each use.
+    opaque_import: bool,
     selector: Complex,
     specificity: (u32, u32, u32),
     /// The rule's cascade-layer position (css-cascade-5 §6.4), pre-encoded
@@ -27791,6 +27903,7 @@ struct StyleIndex {
     counter_styles: FxHashMap<NodeId, counter_styles::Styles>,
     properties: FxHashMap<NodeId, properties::Registry>,
     rule_bases: FxHashMap<usize, std::sync::Arc<url::Url>>,
+    opaque_image_rules: FxHashSet<usize>,
     /// Whether any rule sets `opacity` at all — lets `paint_suppressed` skip
     /// the opacity cascade entirely on the overwhelming majority of pages.
     has_opacity: bool,
@@ -28098,6 +28211,7 @@ impl StyleIndex {
             counter_styles,
             properties,
             rule_bases,
+            opaque_image_rules,
             has_opacity,
             has_content_visibility: _,
             has_auto_content_visibility: _,
@@ -28140,6 +28254,7 @@ impl StyleIndex {
             .map(properties::registry_bytes)
             .sum::<usize>();
         bytes += rule_bases.capacity() * std::mem::size_of::<(usize, std::sync::Arc<url::Url>)>();
+        bytes += opaque_image_rules.capacity() * size_of::<usize>();
         let mut seen_bases = FxHashSet::default();
         for base in rule_bases.values() {
             if seen_bases.insert(std::sync::Arc::as_ptr(base)) {
@@ -28178,6 +28293,7 @@ impl StyleIndex {
                 bytes += std::mem::size_of::<StyleRuleData>();
                 let StyleRuleData {
                     starting: _,
+                    opaque_import: _,
                     selector,
                     specificity,
                     layer_normal,
@@ -30249,6 +30365,10 @@ fn parse_sheet(
             }
             let mut qualified_layer = None;
             let mut container = None;
+            // Internal-only boundary, like the scope marker in
+            // ImportConditions::wrap. CSS Syntax #input-preprocessing
+            // replaces literal NULs in author styles before this point.
+            let opaque_import = *name == "-trust-opaque" && prelude == "\0";
             if name.eq_ignore_ascii_case("media") {
                 if !media.matches(prelude) {
                     continue;
@@ -30306,7 +30426,7 @@ fn parse_sheet(
                     Some(&scope),
                 );
                 continue;
-            } else {
+            } else if !opaque_import {
                 continue;
             }
             let start = out.len();
@@ -30322,9 +30442,16 @@ fn parse_sheet(
                 media,
                 layers,
                 qualified_layer.as_deref().unwrap_or(layer),
-                Some(namespaces),
+                (!opaque_import).then_some(namespaces),
                 scoping,
             );
+            if opaque_import {
+                for rule in &mut out[start..] {
+                    std::sync::Arc::get_mut(&mut rule.data)
+                        .expect("freshly parsed rule")
+                        .opaque_import = true;
+                }
+            }
             if name.eq_ignore_ascii_case("starting-style") {
                 // Name-defining rules, including layers and keyframes,
                 // are already registered in the ordinary sheet context.
@@ -30590,6 +30717,7 @@ fn parse_style_rule(
                 order: *order,
                 data: std::sync::Arc::new(StyleRuleData {
                     starting: false,
+                    opaque_import: false,
                     specificity: selector.specificity(),
                     selector,
                     layer_normal: encode_layer(layer.0, false),

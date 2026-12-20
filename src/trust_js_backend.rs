@@ -9809,54 +9809,52 @@ mod desktop {
         // Every painted image is needed too (border images, masks and other
         // image-valued properties paint without being part of the resource
         // discovery lists); attribute each to the element that paints it.
-        let mut sources = rendered.image_sources.to_vec();
-        let known: std::collections::HashSet<&str> =
-            sources.iter().map(|source| source.url.as_str()).collect();
-        // A lazy image's painted box waits for its lazy-load resumption.
-        let missing: Vec<_> = paint
-            .image_requests
-            .iter()
-            .filter(|request| {
-                !known.contains(request.source.as_str())
-                    && !rendered.lazy_image_handles.contains(&request.handle)
-            })
-            .collect();
-        drop(known);
-        if !missing.is_empty() {
-            let painters: HashMap<crate::render::ImageHandle, usize> = paint
-                .primitives
+        // Keep the ordinary discovery list borrowed. Only paint-only
+        // requests need an additional record. In particular a missing
+        // border or mask can have no Image command to infer an owner from.
+        let mut extra = Vec::new();
+        if !paint.image_requests.is_empty() {
+            use crate::page_images::{ImageInitiator, RenderImageSource};
+            use crate::render::ImageOwner;
+            let known: std::collections::HashSet<&str> = rendered
+                .image_sources
                 .iter()
-                .chain(&paint.fixed_under_primitives)
-                .chain(&paint.fixed_primitives)
-                .chain(paint.top_layer.iter().flat_map(|entry| &entry.primitives))
-                .filter_map(|command| match command {
-                    crate::render::DisplayCommand::Image { handle, node, .. } => {
-                        Some((*handle, *node))
-                    }
-                    _ => None,
-                })
+                .map(|source| source.url.as_str())
                 .collect();
             let dom = page.dom.borrow();
-            for request in missing {
-                let node = painters
-                    .get(&request.handle)
-                    .copied()
-                    .filter(|&node| dom.is_valid(node))
-                    .unwrap_or(dom.document());
-                let initiator = match dom.tag_name(node) {
-                    Some("img") => crate::page_images::ImageInitiator::Img,
-                    Some("video") => crate::page_images::ImageInitiator::Video,
-                    Some("input") => crate::page_images::ImageInitiator::Input,
-                    _ => crate::page_images::ImageInitiator::Css,
+            for (index, request) in paint.image_requests.iter().enumerate() {
+                if known.contains(request.source.as_str())
+                    || rendered.lazy_image_handles.contains(&request.handle)
+                {
+                    continue;
+                }
+                let (node, initiator) = match paint.image_owners.get(index).copied() {
+                    Some(ImageOwner::Css {
+                        node,
+                        pseudo,
+                        property,
+                    }) if dom.is_valid(node) => {
+                        (node, ImageInitiator::css(&dom, node, pseudo, property))
+                    }
+                    Some(ImageOwner::Element(node)) if dom.is_valid(node) => {
+                        let initiator = match dom.tag_name(node) {
+                            Some("img") => ImageInitiator::Img,
+                            Some("video") => ImageInitiator::Video,
+                            Some("input") => ImageInitiator::Input,
+                            _ => ImageInitiator::css(&dom, node, None, "content"),
+                        };
+                        (node, initiator)
+                    }
+                    _ => (dom.document(), ImageInitiator::UserAgent),
                 };
-                sources.push(crate::page_images::RenderImageSource {
+                extra.push(RenderImageSource {
                     url: request.source.clone(),
                     node,
                     initiator,
                 });
             }
         }
-        for source in sources.iter() {
+        for source in rendered.image_sources.iter().chain(&extra) {
             // A consumer that must use a CORS request (CSS Masking 1
             // #priv-sec, feImage `crossorigin`) marks its source.
             let marked = crate::img::cors_image_target(&source.url);

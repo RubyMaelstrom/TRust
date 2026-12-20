@@ -16,7 +16,7 @@ use crate::render::{
     Affine2d, BlendMode, CompositeOperator, CompositingLayer, CornerRadii, CssAnimationPoint,
     CssAnimationScope, CssPaintAnimation, CssRect, CssTransformFrame, DecorationStyle,
     DisplayCommand, GradientInterpolation, GradientStop, HitRegion, ImageFit, ImageHandle,
-    ImageRequest, ImageSampling, LineCap, LineJoin, MarqueeBehavior, MarqueeDirection,
+    ImageOwner, ImageRequest, ImageSampling, LineCap, LineJoin, MarqueeBehavior, MarqueeDirection,
     MarqueeScope, PagePaint, PaintBrush, PaintColor, PaintLine, PaintShape, PathElement,
     RunSelection, ScrollContainer, StickyConstraint, StrokeStyle, TextDecorationPaint,
     TextShadowPaint, TextSourceSpan, TopLayerEntry,
@@ -60,6 +60,17 @@ impl PaintStyle {
     fn node(self) -> NodeId {
         match self {
             Self::Element(node) | Self::Pseudo(node, _) => node,
+        }
+    }
+
+    fn image_owner(self, property: &'static str) -> ImageOwner {
+        ImageOwner::Css {
+            node: self.node(),
+            pseudo: match self {
+                Self::Element(_) => None,
+                Self::Pseudo(_, pseudo) => Some(pseudo),
+            },
+            property,
         }
     }
 
@@ -119,6 +130,7 @@ struct Builder<'a> {
     commands: Vec<DisplayCommand>,
     lines: Vec<PaintLine>,
     image_requests: Vec<ImageRequest>,
+    image_owners: Vec<ImageOwner>,
     canvas_images: Vec<(NodeId, crate::render::CanvasImage)>,
     image_handles: rustc_hash::FxHashSet<ImageHandle>,
     scroll_containers: Vec<ScrollContainer>,
@@ -381,6 +393,7 @@ impl<'a> Builder<'a> {
             commands: Vec::new(),
             lines: Vec::new(),
             image_requests: Vec::new(),
+            image_owners: Vec::new(),
             canvas_images: Vec::new(),
             image_handles: Default::default(),
             scroll_containers: Vec::new(),
@@ -613,15 +626,16 @@ impl<'a> Builder<'a> {
         self.commands.push(DisplayCommand::PopClip);
     }
 
-    fn image(&mut self, source: String) -> ImageHandle {
+    fn image(&mut self, source: String, owner: ImageOwner) -> ImageHandle {
         let handle = ImageHandle::for_source(&source);
         if let Some(recording) = self.recording.get_mut().as_mut()
-            && !recording.images.iter().any(|(seen, _)| *seen == handle)
+            && !recording.images.iter().any(|(seen, ..)| *seen == handle)
         {
-            recording.images.push((handle, source.clone()));
+            recording.images.push((handle, source.clone(), owner));
         }
         if self.image_handles.insert(handle) {
             self.image_requests.push(ImageRequest { handle, source });
+            self.image_owners.push(owner);
         }
         handle
     }
@@ -637,7 +651,10 @@ impl<'a> Builder<'a> {
             if presentation.show_poster
                 && let Some(poster) = source
             {
-                return Some(self.image(resolve_image_source(self.base, poster)));
+                return Some(self.image(
+                    resolve_image_source(self.base, poster),
+                    ImageOwner::Element(node),
+                ));
             }
             if presentation.surface == 0
                 && let Some(canvas) = self.dom.stream_canvas(node)
@@ -660,7 +677,12 @@ impl<'a> Builder<'a> {
             }
             Some(handle)
         } else {
-            source.map(|source| self.image(resolve_image_source(self.base, source)))
+            source.map(|source| {
+                self.image(
+                    resolve_image_source(self.base, source),
+                    ImageOwner::Element(node),
+                )
+            })
         }
     }
 
@@ -1576,6 +1598,7 @@ fn paint_once(
         browser_media: Vec::new(),
         media_targets: Default::default(),
         image_requests: builder.image_requests,
+        image_owners: builder.image_owners,
         canvas_images: builder.canvas_images,
         scroll_containers: builder.scroll_containers,
         sticky_constraints: builder.sticky_constraints,
@@ -3493,7 +3516,10 @@ fn paint_fragment_in_scope(
                         &mut builder.commands,
                     );
                     for (source, _) in &display.images {
-                        builder.image(source.clone());
+                        builder.image(
+                            source.clone(),
+                            PaintStyle::Element(node).image_owner("background-image"),
+                        );
                     }
                     builder.commands.push(DisplayCommand::PopTransform);
                     builder.commands.push(DisplayCommand::PopClip);
@@ -4422,7 +4448,7 @@ fn push_layer(
     let border_box = CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h);
     let filters = resolve_filter_references(
         &fragment.paint.filters,
-        style.node(),
+        style,
         "filter",
         border_box,
         builder,
@@ -4504,12 +4530,13 @@ fn push_layer(
 /// then the whole filter chain is ignored."
 fn resolve_filter_references(
     filters: &std::sync::Arc<[crate::render::CssFilter]>,
-    node: NodeId,
-    property: &str,
+    style: PaintStyle,
+    property: &'static str,
     border_box: CssRect,
     builder: &mut Builder<'_>,
 ) -> std::sync::Arc<[crate::render::CssFilter]> {
     use crate::render::CssFilter;
+    let node = style.node();
     if !filters
         .iter()
         .any(|filter| matches!(filter, CssFilter::Reference(_)))
@@ -4586,7 +4613,7 @@ fn resolve_filter_references(
         };
         // #feImageElement: the images the primitives draw are page images.
         for image in graph.images() {
-            builder.image(image.source.to_string());
+            builder.image(image.source.to_string(), style.image_owner(property));
         }
         resolved.push(CssFilter::Graph(std::sync::Arc::new(graph)));
     }
@@ -4610,7 +4637,7 @@ fn backdrop_filter(
     let border_box = CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h);
     let filters = resolve_filter_references(
         &filters.into(),
-        style.node(),
+        style,
         "backdrop-filter",
         border_box,
         builder,
@@ -4827,7 +4854,7 @@ fn mask_paint(fragment: &Frag, builder: &mut Builder<'_>) -> Option<MaskPaint> {
         let source_image;
         let mut layer = ImageLayer {
             image: image.trim(),
-            node: style.node(),
+            style,
             positioning: mask_box(layer_value(&origins, index, "border-box")),
             clip,
             clip_shape: if unclipped {
@@ -5297,7 +5324,7 @@ fn paint_background_images_for_style(
                 builder,
                 ImageLayer {
                     image: layer,
-                    node: style.node(),
+                    style,
                     positioning,
                     clip,
                     clip_shape,
@@ -5341,8 +5368,8 @@ fn paint_background_images_for_style(
 /// CSS Masking 1 #positioned-masks reuses these definitions for mask layers.
 struct ImageLayer<'a> {
     image: &'a str,
-    /// The style source: url() base and command identity.
-    node: NodeId,
+    /// Retain the originating element and pseudo for CSS resource policy.
+    style: PaintStyle,
     positioning: CssRect,
     /// The painting area, and its (possibly rounded or glyph) shape.
     clip: CssRect,
@@ -5367,7 +5394,7 @@ const MAX_BACKGROUND_TILES: usize = 65_536;
 fn paint_image_layer(builder: &mut Builder<'_>, layer: ImageLayer<'_>) -> bool {
     let ImageLayer {
         image,
-        node,
+        style,
         positioning,
         clip,
         clip_shape,
@@ -5379,6 +5406,7 @@ fn paint_image_layer(builder: &mut Builder<'_>, layer: ImageLayer<'_>) -> bool {
         lengths,
         cors,
     } = layer;
+    let node = style.node();
     let Some(selected) = crate::dom::select_css_image(image, builder.dom.device_pixel_ratio())
     else {
         return false;
@@ -5403,7 +5431,12 @@ fn paint_image_layer(builder: &mut Builder<'_>, layer: ImageLayer<'_>) -> bool {
             source =
                 crate::img::cors_image_source(&source, crate::http::CredentialsMode::SameOrigin);
         }
-        let handle = builder.image(source.clone());
+        let property = if cors {
+            "mask-image"
+        } else {
+            "background-image"
+        };
+        let handle = builder.image(source.clone(), style.image_owner(property));
         // CSS Backgrounds 3 #background-size: auto/auto with a natural
         // ratio but neither natural dimension uses contain. SVG decoder
         // fallback pixels are not intrinsic width/height. This also keeps
@@ -9218,7 +9251,7 @@ fn paint_border_image(fragment: &Frag, style: PaintStyle, builder: &mut Builder<
             if !builder.dom.image_permitted(style.node(), &source) {
                 return false;
             }
-            let handle = builder.image(source.clone());
+            let handle = builder.image(source.clone(), style.image_owner("border-image-source"));
             let Some((iw, ih)) = builder
                 .image_size(&source)
                 .filter(|(w, h)| *w > 0 && *h > 0 && *w != u32::MAX)
