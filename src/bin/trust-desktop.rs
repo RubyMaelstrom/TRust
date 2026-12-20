@@ -7903,7 +7903,7 @@ impl DesktopWindow {
         else {
             return;
         };
-        if control.disabled || control.options.is_empty() {
+        if control.disabled || control.options.is_empty() || control.custom_picker {
             return;
         }
         if self
@@ -8031,7 +8031,7 @@ impl DesktopWindow {
         else {
             return false;
         };
-        if control.multiple || control.disabled {
+        if control.multiple || control.disabled || control.custom_picker {
             return true;
         }
         let probe = SelectPopup::new(form, field, node, control.clone());
@@ -8757,6 +8757,19 @@ impl DesktopWindow {
             }
             FieldKind::Select(_) => {
                 self.tab.form_editor = None;
+                if self
+                    .tab
+                    .page_layout
+                    .as_ref()
+                    .and_then(|page| page.document.forms.get(form))
+                    .and_then(|form| form.fields.get(field))
+                    .and_then(|field| field.select.as_deref())
+                    .is_some_and(|control| control.custom_picker)
+                {
+                    // The live page has already focused the option or
+                    // opened the picker from the uncanceled mousedown.
+                    return;
+                }
                 self.set_focus(FocusTarget::Form { form, field });
                 self.open_select_popup(form, field);
             }
@@ -11999,6 +12012,7 @@ mod tests {
         // HTML #the-select-element and #the-optgroup-element: optgroup labels head their
         // options; navigation and typeahead skip disabled options (#concept-option-disabled).
         let control = trust::doc::SelectControl {
+            custom_picker: false,
             multiple: false,
             size: 1,
             disabled: false,

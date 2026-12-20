@@ -10171,6 +10171,70 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn custom_select_top_layer_survives_clipping_and_changes_sides() {
+        for y in [10., 250.] {
+            let mut dom = Dom::parse_document(&format!(
+                r#"<!doctype html>
+                <style>select,::picker(select) {{ appearance:base-select }}
+                select {{ width:160px;height:36px }} ::picker(select) {{ border:1px solid red }}
+                option {{height:32px}}</style>
+                <div style="position:absolute;left:40px;top:{y}px;width:180px;height:36px;overflow:hidden">
+                <select id=s><option id=a>First<option id=b>Second</select></div>"#
+            ));
+            let base = Url::parse("http://e.com/").unwrap();
+            let (forms, controls) = crate::http::extract_forms_arena(&dom, &base, None);
+            let select = dom.get_by_id("s").unwrap();
+            let first = dom.get_by_id("a").unwrap();
+            let last = dom.get_by_id("b").unwrap();
+            assert!(!dom.element_can_focus(last));
+            dom.set_picker_open(select, true);
+            assert!(!dom.in_top_layer(select));
+            assert!(dom.element_can_focus(last));
+            let layout = lay_out_graphical(
+                &dom,
+                &base,
+                Viewport::new(480., 300.),
+                &forms,
+                &controls,
+                &ImageSizes::new(),
+            );
+            let [origin, a, b] = [select, first, last].map(|node| layout.boxes[&node]);
+            assert_eq!(a.left, origin.left + 1.);
+            assert_eq!(a.width, origin.width - 2.);
+            assert_eq!(a.top + a.height, b.top);
+            if y < 100. {
+                assert_eq!(a.top, origin.top + origin.height + 1.);
+            } else {
+                assert_eq!(b.top + b.height, origin.top - 1.);
+            }
+            let second_label = |p: &crate::render::Primitive| {
+                matches!(p,crate::render::Primitive::GlyphRun {shaped,..}
+                if shaped.text.contains("Second"))
+            };
+            assert!(
+                layout
+                    .paint
+                    .top_layer
+                    .iter()
+                    .flat_map(|layer| &layer.primitives)
+                    .any(second_label)
+            );
+            assert!(!layout.paint.primitives.iter().any(second_label));
+            dom.set_picker_open(select, false);
+            let closed = lay_out_graphical(
+                &dom,
+                &base,
+                Viewport::new(480., 300.),
+                &forms,
+                &controls,
+                &ImageSizes::new(),
+            );
+            assert!(!closed.boxes.contains_key(&last));
+            assert!(closed.paint.top_layer.is_empty());
+        }
+    }
+
+    #[test]
     fn select_base_appearance_closed_menu_paints_selected_or_custom_button() {
         let layout = lay_graphical(
             r#"<!doctype html><style>select {appearance:base}

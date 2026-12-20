@@ -961,6 +961,12 @@ impl Dom {
 
     /// A select's drop-down box or an input's picker opened or closed.
     pub(crate) fn set_picker_open(&mut self, id: NodeId, open: bool) {
+        if self.is_valid(id)
+            && self.tag_name(id) == Some("select")
+            && self.style_view().picker_open(id) != open
+        {
+            self.record_select_popover(id, open);
+        }
         self.set_state_flag(
             id,
             OPEN_DEPENDENCY,

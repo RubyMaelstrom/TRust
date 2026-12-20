@@ -152,6 +152,16 @@ pub(crate) fn in_rendered_tree(dom: &Dom, root: NodeId, for_focus: bool) -> bool
         let Some(parent) = dom.parent_flat(node) else {
             break;
         };
+        // HTML #table-fa: only children projected into a rendered
+        // slot can take focus. The innerText algorithm below has its
+        // own special projection for select, option and optgroup.
+        if for_focus
+            && dom.tag_name(parent) == Some("select")
+            && dom.is_html_element(parent)
+            && !dom.select_child_rendered(parent, node)
+        {
+            return false;
+        }
         if for_focus
             && dom.tag_name(parent) == Some("details")
             && dom.is_html_element(parent)

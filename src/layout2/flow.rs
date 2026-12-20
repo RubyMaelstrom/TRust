@@ -99,9 +99,9 @@ impl Frag {
 pub(crate) struct TopFrag {
     pub fragment: Frag,
     pub fixed: bool,
-    /// Paint order: `2 * i` for the `::backdrop` of the `i`th element of the
-    /// top layer and `2 * i + 1` for that element, so each backdrop renders
-    /// immediately below its originating element (CSS Position 4 #backdrop).
+    /// Each DOM element and its backdrop are consecutive. The gap
+    /// before them accommodates an anonymous select popover added
+    /// after the preceding element (CSS Position 4 #top-layer).
     pub order: usize,
 }
 
@@ -5249,6 +5249,24 @@ impl Flow<'_> {
     fn clip_box(&self, f: &Frag, axes: Option<[super::overflow::Overflow; 2]>) -> Option<Clip> {
         // Anonymous/line frags never clip. (Guarded first: `tag_name` indexes
         // the arena, so it must not see `NO_NODE`.)
+        // A picker is an anonymous top-layer scrollport. Its own
+        // clipping survives promotion, its ancestors' clips do not.
+        if matches!(
+            f.paint.pseudo,
+            Some((_, crate::dom::PseudoEl::SelectPicker))
+        ) && f
+            .paint
+            .overflow
+            .iter()
+            .any(|axis| *axis != super::overflow::Overflow::Visible)
+        {
+            return Some(Clip {
+                x0: f.x + f.border[LEFT],
+                x1: f.x + f.w - f.border[RIGHT],
+                y0: f.y + f.border[TOP],
+                y1: f.y + f.h - f.border[BOTTOM],
+            });
+        }
         if f.node == NO_NODE {
             return None;
         }
@@ -5487,6 +5505,12 @@ impl Flow<'_> {
         // same pass, so each later sibling is moved at most once.
         let icb = if frame_viewport { child_abs } else { icb };
         let first_layer = top_layer_out.len();
+        let border_box = CbRect {
+            x: f.x,
+            y: f.y,
+            w: f.w,
+            h: f.h,
+        };
         let content = f.content_box();
         let mut legend_first = f.paint.legend_gap.is_some();
         f.children.retain_mut(|child| {
@@ -5530,9 +5554,11 @@ impl Flow<'_> {
                 // CSS Position 4 #top-layer: elements rendered in the top layer
                 // and their `::backdrop` boxes are promoted to root siblings.
                 let top_order = if b.node != NO_NODE {
-                    self.dom.top_layer_order(b.node).map(|order| 2 * order + 1)
+                    self.dom.top_layer_order(b.node).map(|order| 3 * order + 2)
                 } else if let Some((origin, crate::dom::PseudoEl::Backdrop)) = b.style.pseudo {
-                    self.dom.top_layer_order(origin).map(|order| 2 * order)
+                    self.dom.top_layer_order(origin).map(|order| 3 * order + 1)
+                } else if let Some((origin, crate::dom::PseudoEl::SelectPicker)) = b.style.pseudo {
+                    self.dom.select_popover_order(origin).map(|order| 3 * order)
                 } else {
                     None
                 };
@@ -5565,7 +5591,15 @@ impl Flow<'_> {
                 } else {
                     ((x0 - cb.x, y0 - cb.y), flex)
                 };
-                let (mut laid, anc) = self.lay_oof(b, cb, stat, flex, &placeholder.ctx);
+                let (mut laid, anc) =
+                    if let Some((origin, crate::dom::PseudoEl::SelectPicker)) = b.style.pseudo {
+                        (
+                            self.lay_select_popover(b, origin, cb, border_box, &placeholder.ctx),
+                            Vec::new(),
+                        )
+                    } else {
+                        self.lay_oof(b, cb, stat, flex, &placeholder.ctx)
+                    };
                 laid.flow.inline_cb = inline_cb.is_some();
                 if let Some(order) = top_order {
                     top_layer_out.push(TopFrag {
@@ -5651,6 +5685,101 @@ impl Flow<'_> {
                 f.children.push(layer);
             }
         }
+    }
+
+    /// HTML #the-select-element-2, CSS Anchor Position 1 #anchor-size-fn
+    /// and #position-try-order-property. The default areas adjoin either
+    /// block edge of the button. Prefer the side with more room and retain
+    /// the declared order on a tie. Try the opposite inline alignment when
+    /// the default would overflow. Size the list only once.
+    fn lay_select_popover(
+        &self,
+        source: &BoxNode,
+        select: NodeId,
+        viewport: CbRect,
+        anchor: CbRect,
+        context: &InlineStyle,
+    ) -> Frag {
+        let which = crate::dom::PseudoEl::SelectPicker;
+        let read = |name| self.dom.pseudo_layout_value(select, which, name);
+        let mut picker = source.clone();
+        let vertical = source.style.vertical.is_some();
+        let (block, inline) = if vertical {
+            (
+                (anchor.x, anchor.w, viewport.x, viewport.w),
+                (anchor.y, anchor.h, viewport.y, viewport.h),
+            )
+        } else {
+            (
+                (anchor.y, anchor.h, viewport.y, viewport.h),
+                (anchor.x, anchor.w, viewport.x, viewport.w),
+            )
+        };
+        let (start, size, low, extent) = block;
+        let before = (start - low).clamp(0., extent);
+        let after = (low + extent - start - size).clamp(0., extent);
+        let reversed = source.style.vertical == Some(true);
+        let above = before > after || (reversed && before == after);
+        let space = if above { before } else { after };
+        let s = &mut picker.style;
+        if vertical {
+            if read("min-height").as_deref() == Some("anchor-size(self-inline)") {
+                s.min_height = Len::px(anchor.h);
+            }
+            if read("max-width").as_deref() == Some("stretch") {
+                s.max_width = Len::px(space);
+            }
+        } else {
+            if read("min-width").as_deref() == Some("anchor-size(self-inline)") {
+                s.min_width = Len::px(anchor.w);
+            }
+            if read("max-height").as_deref() == Some("stretch") {
+                s.max_height = Len::px(space);
+            }
+        }
+        let (mut laid, _) = self.lay_oof(&picker, viewport, (0., 0.), None, context);
+        let s = &picker.style;
+        let (block_size, inline_size) = if vertical {
+            (laid.w, laid.h)
+        } else {
+            (laid.h, laid.w)
+        };
+        let edge = if above {
+            start - block_size
+        } else {
+            start + size
+        };
+        let (start, size, low, extent) = inline;
+        let end = start + size - inline_size;
+        let high = (low + extent - inline_size).max(low);
+        let prefer_end = source.style.rtl;
+        let (first, second) = if prefer_end {
+            (end, start)
+        } else {
+            (start, end)
+        };
+        let align = if (low..=high).contains(&first) {
+            first
+        } else {
+            second.clamp(low, high)
+        };
+        let (x, y) = if vertical {
+            (edge, align)
+        } else {
+            (align, edge)
+        };
+        let dx = if s.inset[LEFT].is_auto() && s.inset[RIGHT].is_auto() {
+            x - viewport.x
+        } else {
+            0.
+        };
+        let dy = if s.inset[TOP].is_auto() && s.inset[BOTTOM].is_auto() {
+            y - viewport.y
+        } else {
+            0.
+        };
+        Self::offset_frag(&mut laid, dx, dy);
+        laid
     }
 
     /// Lay one absolutely positioned box against its containing block:

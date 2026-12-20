@@ -7974,6 +7974,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!prevented && !composing && alt && shift && !ctrl && !meta && runAccessCommand(init))
                 return true;
             if (init.key === " " && !repeat) spaceDisclosure = null;
+            if (!prevented && !composing && !ctrl && !meta && selectKeyDefault(t, init))
+                return true;
             if (!prevented && !composing && !ctrl && !meta && !shift &&
                 (init.key === "ArrowDown" || init.key === "F4") && htmlElementName(t) === "input") {
                 const type = __dom_input(elementIdentity(t), "type", null);
@@ -8625,6 +8627,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // A routed child press is focused by the top-level call, which moves
         // the focus chain into this navigable first (HTML focus update steps).
         if (pressed && !canceled && !routed && !pointerInput.dragCandidate?.range) trust.focusPage(id,selects && button === 0);
+        if (button === 0 && !canceled && (pressed || down))
+            selectMouseDefault(target, pressed, init);
         // Pointer Events' default actions for the native range control run
         // only for the real, uncanceled press and its accepted gesture.
         if (button === 0) {
@@ -8762,6 +8766,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return event;
         },
         focus(target) { trust.focusPage(elementIdentity(target)); },
+        selectMouseDefault,
         activate:notifyPointerActivation,
         lightDismiss:runLightDismissActivities,
         commonTarget:pointerClickTarget, rangeStart:startRangeGesture, switchStart:startSwitchDrag,
@@ -9982,7 +9987,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const select = wrap(Number(selectId)), option = wrap(Number(optionId));
         if (!select || !option || htmlElementName(select) !== "select" || htmlElementName(option) !== "option")
             return false;
-        if (isActuallyDisabled(select) || optionDisabled(option) || !selectOptionList(select).includes(option))
+        if (isActuallyDisabled(select) || optionDisabled(option) || optionNearestSelect(option) !== select)
             return false;
         const multiple = select.hasAttribute("multiple");
         // #concept-select-pick step 1 / #concept-select-toggle.
@@ -9990,8 +9995,140 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         setOptionSelectedness(option, multiple ? !optionSelectedness(option) : true);
         sendSelectUpdateNotifications(select);
         noteUserEdits(true);
+        if (!multiple) closeSelectPicker(select, true);
         return true;
     };
+    // HTML #the-select-element, #select-open-picker, #concept-select-pick
+    // and #select-popover. The popover is a UA-created part. The select
+    // itself never becomes :popover-open or a top-layer element.
+    function closeSelectPicker(select, restore) {
+        const picker = internalsOf(select).selectPicker;
+        if (!picker) return;
+        const state = topLayerDocumentState(picker.document);
+        if (state.selectPicker === picker) state.selectPicker = null;
+        internalsFor(select).selectPicker = null;
+        destroyCloseWatcher(picker.watcher);
+        __dom_input(elementIdentity(select), "picker-open", false);
+        if (restore && focusedArea && shadowInclusiveContains(select, focusedArea) &&
+            elementCanFocus(select))
+            focusingSteps(select, {preventScroll:true});
+    }
+    function currentSelectPicker(document) {
+        const picker = document && internalsOf(document).topLayerState?.selectPicker;
+        if (!picker) return null;
+        const select = picker.select;
+        if (select.ownerDocument !== document ||
+            !__dom_input(elementIdentity(select), "select-picker-visible", null)) {
+            closeSelectPicker(select, false);
+            return null;
+        }
+        return picker;
+    }
+    function openSelectPicker(select) {
+        const id = elementIdentity(select), document = select.ownerDocument;
+        if (__dom_input(id, "select-ui", null) !== "popup" || !documentFullyActive(document)
+            || !elementCanFocus(select) || currentSelectPicker(document)?.select === select) return;
+        const state = topLayerDocumentState(document);
+        hidePopoversUntil(document, topmostPopoverAncestor(select, select, true), false, true);
+        // A beforetoggle listener can replace or disable the control.
+        if (state.selectPicker || select.ownerDocument !== document || !elementCanFocus(select) ||
+            __dom_input(id, "select-ui", null) !== "popup") return;
+        const picker = {select, document, outside:false, watcher:null};
+        state.selectPicker = picker;
+        internalsFor(select).selectPicker = picker;
+        picker.watcher = establishCloseWatcher(windowStateForNode(select), document,
+            () => true, () => closeSelectPicker(select, true), () => state.selectPicker === picker);
+        __dom_input(id, "picker-open", true);
+        const focus = selectNavigationTarget(select, null, "current");
+        if (focus && currentSelectPicker(document) === picker)
+            focusingSteps(focus, {preventScroll:true});
+    }
+    function selectNavigationTarget(select, current, direction) {
+        const id = __dom_input(elementIdentity(select), "select-" + direction,
+            current ? elementIdentity(current) : null);
+        return typeof id === "number" ? wrap(id) : null;
+    }
+
+    // HTML #focus-another-option. Opening a menu and moving focus
+    // don't change selectedness. Commit on keydown, before keypress.
+    function selectKeyDefault(target, init) {
+        const name = htmlElementName(target);
+        if (name !== "select" && name !== "option") return false;
+        const option = name === "option" ? target : null;
+        const select = option ? optionNearestSelect(option) : target;
+        if (!select || isActuallyDisabled(select)) return false;
+        const id = elementIdentity(select), ui = __dom_input(id, "select-ui", null);
+        if (!ui) return false;
+        const key = init.key;
+        const commit = key === " " || key === "Enter";
+        const popup = ui === "popup";
+        if (popup && currentSelectPicker(select.ownerDocument)?.select !== select) {
+            if (!commit && !["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","F4"].includes(key)) return false;
+            if (!init.repeat) openSelectPicker(select);
+            return true;
+        }
+        if (popup && (key === "Tab" || key === "F4" || (key === "ArrowUp" && init.altKey))) {
+            closeSelectPicker(select,true);
+            return key !== "Tab";
+        }
+        const multiple = select.hasAttribute("multiple");
+        if (commit) {
+            const item = option || selectNavigationTarget(select, null, "current");
+            if (!init.repeat && item && elementCanFocus(item))
+                trust.formPickOption(id, elementIdentity(item), multiple);
+            return true;
+        }
+        let direction;
+        if (key === "ArrowDown") direction = "next";
+        else if (key === "ArrowUp") direction = "prev";
+        else if (key === "Home" || key === "PageUp") direction = "first";
+        else if (key === "End" || key === "PageDown") direction = "last";
+        else return key === "ArrowLeft" || key === "ArrowRight";
+        const item = selectNavigationTarget(select,option,direction);
+        if (!item) return true;
+        focusingSteps(item, {preventScroll:true});
+        if (focusedArea === item && optionNearestSelect(item) === select) {
+            if (!popup) {
+                if (!multiple && !optionSelectedness(item))
+                    trust.formPickOption(id, elementIdentity(item), false);
+                try { item.scrollIntoView({block:"nearest",inline:"nearest"}); } catch (_) {}
+            }
+        }
+        return true;
+    }
+
+    // These are the defaults of trusted primary mousedown and mouseup,
+    // before the related click. Synthetic DOM dispatch doesn't run them.
+    function selectMouseDefault(target, pressed, init) {
+        if (!target || (init.button != null && init.button > 0)) return;
+        const id = elementIdentity(target);
+        if (id === undefined) return;
+        const candidate = __dom_input(id, "select-target", null);
+        if (typeof candidate !== "number") return;
+        const item = wrap(candidate);
+        if (htmlElementName(item) === "select") {
+            if (pressed && __dom_input(candidate, "select-ui", null) === "popup") {
+                if (currentSelectPicker(item.ownerDocument)?.select === item)
+                    closeSelectPicker(item, true);
+                else openSelectPicker(item);
+            }
+            return;
+        }
+        const select = optionNearestSelect(item);
+        if (!select || !elementCanFocus(item)) return;
+        if (pressed) {
+            focusingSteps(item, {preventScroll:true});
+            return;
+        }
+        const multiple = select.hasAttribute("multiple");
+        if (!multiple && select.hasAttribute("size") && (init.ctrlKey || init.metaKey) &&
+            __dom_input(elementIdentity(select), "select-ui", null) === "list" && optionSelectedness(item)) {
+            setOptionSelectedness(item, false);
+            sendSelectUpdateNotifications(select);
+            noteUserEdits(true);
+        } else trust.formPickOption(elementIdentity(select), candidate, multiple);
+    }
+
     // HTML #send-select-update-notifications: an element task on the user
     // interaction task source sets user validity and fires input (bubbles,
     // composed) and change (bubbles) after updating the select button.
@@ -20680,6 +20817,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
 
     function selectAttributeSteps(element, name, attribute) {
+        if (name === "select" && (attribute === "size" || attribute === "multiple" || attribute === "disabled"))
+            currentSelectPicker(element.ownerDocument);
         if ((name === "select" && (attribute === "multiple" || attribute === "size")) ||
             (name === "option" && (attribute === "disabled" || attribute === "selected")) ||
             (name === "optgroup" && attribute === "disabled")) processSelectChanges(elementIdentity(element), attribute === "multiple");
@@ -33092,6 +33231,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         consumeUserActivationEverywhere();
         const type = name === "input" ? __dom_input(id, "type", null) : "";
         if (type === "file") showFilePicker(element);
+        else if (name === "select" && __dom_input(id, "select-ui", null) !== null)
+            openSelectPicker(element);
         else if (name === "select" || hasValuePicker(element, type)) __input_picker(id);
     }
 
@@ -43824,6 +43965,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // HTML #hide-popovers-until.
     function hidePopoversUntil(document, endpoint, focusPreviousElement, fireEvents) {
+        const picker = currentSelectPicker(document);
+        if (picker) closeSelectPicker(picker.select, focusPreviousElement);
         const endpointIsHint = endpoint !== null && showingPopoverList(document, "hint").includes(endpoint);
         hidePopoverStackUntil(document, endpoint, "hint", focusPreviousElement, fireEvents);
         const autoEndpoint = endpointIsHint ? topLayerDocumentState(document).hintStackParent : endpoint;
@@ -43868,6 +44011,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     function showPopoverSteps(element, throwExceptions, source, document, documentState, cleanupShowingSteps) {
+        const picker = currentSelectPicker(document);
+        if (picker && popoverAttributeState(element) !== "manual" && !shadowInclusiveContains(picker.select, element))
+            closeSelectPicker(picker.select, false);
         let validity;
         if (!dispatch(element, toggleEvent("beforetoggle", "closed", "open", source, true), false)) {
             cleanupShowingSteps();
@@ -44013,6 +44159,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!target) return;
         try {
             syncPopoverRemovals();
+            const picker = currentSelectPicker(target.ownerDocument);
+            if (picker) {
+                const outside = !shadowInclusiveContains(picker.select, target);
+                if (type === "pointerdown") picker.outside = outside;
+                else if (type === "pointerup") {
+                    if (outside && picker.outside) closeSelectPicker(picker.select, false);
+                    picker.outside = false;
+                }
+            }
             lightDismissOpenPopovers(type, target);
             lightDismissOpenDialogs(type, target, clientX, clientY);
         } catch (e) { reportException(e, "light dismiss"); }
@@ -44039,6 +44194,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const element = cachedWrapper(ids[i]);
             if (!element || element.nodeType !== 1) continue;
             const record = internalsFor(element);
+            if (record.selectPicker) closeSelectPicker(element, false);
             if (!popoverShowing(element)) {
                 if (record.popoverCloseWatcher) {
                     destroyCloseWatcher(record.popoverCloseWatcher);
@@ -44609,7 +44765,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function isBeingRendered(el) {
         if (!el.isConnected) return false;
         if (computedOf(el, "display") === "contents") return false;
-        for (let e = el; e; e = flatTreeParentElement(e)) if (computedOf(e, "display") === "none") return false;
+        for (let e = el, child = null; e; child = e, e = flatTreeParentElement(e)) {
+            if (computedOf(e, "display") === "none") return false;
+            if (child && htmlElementName(e) === "select" &&
+                !__dom_input(elementIdentity(e), "select-child-rendered", elementIdentity(child))) return false;
+        }
         return true;
     }
     // CSS Display 3: block-level outer display types (and table-caption,

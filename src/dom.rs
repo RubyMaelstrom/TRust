@@ -2681,6 +2681,7 @@ impl Dom {
         if let Some(state) = self.element_states.get_mut(&id) {
             state.pending_overlay_removal = false;
         }
+        self.forget_layer_position(id);
         self.top_layer.retain(|&node| node != id);
         self.top_layer.push(id);
     }
@@ -2706,6 +2707,7 @@ impl Dom {
             state.pending_overlay_removal = false;
         }
         let before = self.top_layer.len();
+        self.forget_layer_position(id);
         self.top_layer.retain(|&node| node != id);
         before != self.top_layer.len()
     }
@@ -2919,8 +2921,9 @@ impl Dom {
             return found;
         }
         let found = self.nodes.iter().any(|node| {
-            matches!(&node.data, NodeData::Element { attrs, .. }
-            if attrs.iter().any(|attr| {
+            matches!(&node.data, NodeData::Element { name, attrs, .. }
+            if (&*name.local == "button" && node.parent.is_some_and(|p| self.tag_name(p)==Some("select")))
+            || attrs.iter().any(|attr| {
                 let name = &*attr.name.local;
                 name == "inert" || name == "data-trust-blocked" || name == "data-trust-inert-exit"
             }))
@@ -2983,6 +2986,18 @@ impl Dom {
     /// recorded: their removing steps run in script (see
     /// `take_top_layer_removals`).
     fn clear_top_layer_disconnected(&mut self) {
+        // The select's anonymous popover is outside the DOM tree.
+        // Clear it on removal, including remove-and-reinsert in one
+        // script. A state-preserving move stays connected.
+        for index in (0..self.selects.popovers.len()).rev() {
+            let select = self.selects.popovers[index].0;
+            if !self.is_dom_connected(select) {
+                self.set_picker_open(select, false);
+                if !self.top_layer_removed.contains(&select) {
+                    self.top_layer_removed.push(select);
+                }
+            }
+        }
         if self.top_layer.is_empty()
             && self.modal_dialogs.is_empty()
             && self.popover_open.is_empty()
@@ -19012,6 +19027,7 @@ impl<'a> StyleView<'a> {
                 escaped = false;
             } else if self.nodes.is_element(node) && !escaped {
                 if self.attr(node, "inert").is_some()
+                    || self.inert_select_button(node)
                     || self.state.exiting_display.contains(&node)
                     || self.state.animated_display.contains(&node)
                     || self.presentation_marker(node, "data-trust-inert-exit")

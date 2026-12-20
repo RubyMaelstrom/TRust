@@ -15,7 +15,64 @@ fn base(value: Option<String>) -> bool {
     })
 }
 
+impl super::StyleView<'_> {
+    /// HTML #the-button-element. Text and comments do not consume the
+    /// first element slot. Being inert is independent of appearance.
+    pub(super) fn inert_select_button(&self, node: NodeId) -> bool {
+        self.tag_name(node) == Some("button")
+            && self.namespace_uri(node) == Some(HTML_NAMESPACE)
+            && self.nodes.parent(node).is_some_and(|parent| {
+                self.tag_name(parent) == Some("select")
+                    && self.namespace_uri(parent) == Some(HTML_NAMESPACE)
+                    && self
+                        .child_iter(parent)
+                        .find(|&id| self.nodes.is_element(id))
+                        == Some(node)
+            })
+    }
+}
+
 impl Dom {
+    pub(crate) fn uses_custom_select_ui(&self, id: NodeId) -> bool {
+        self.base_select(id)
+            && (!ComputeView(self).ua_select_menu(id) || self.custom_select_picker(id))
+    }
+
+    pub(crate) fn select_popover_order(&self, select: NodeId) -> Option<usize> {
+        self.selects
+            .popovers
+            .iter()
+            .find_map(|&(node, order)| (node == select).then_some(order))
+    }
+
+    pub(super) fn record_select_popover(&mut self, select: NodeId, open: bool) {
+        self.selects.popovers.retain(|&(node, _)| node != select);
+        if open && self.custom_select_picker(select) {
+            self.selects.popovers.push((select, self.top_layer.len()));
+        }
+    }
+
+    pub(super) fn forget_layer_position(&mut self, id: NodeId) {
+        if !self.selects.popovers.is_empty()
+            && let Some(index) = self.top_layer.iter().position(|&layer| layer == id)
+        {
+            for (_, order) in &mut self.selects.popovers {
+                if *order > index {
+                    *order -= 1;
+                }
+            }
+        }
+    }
+
+    /// Whether this direct child is assigned to a rendered UA slot.
+    /// Check along the focus path, even when no layout has been requested.
+    pub(crate) fn select_child_rendered(&self, select: NodeId, child: NodeId) -> bool {
+        self.base_select(select)
+            && (!ComputeView(self).ua_select_menu(select)
+                || self.select_button(select) == Some(child)
+                || (self.style_view().picker_open(select) && self.custom_select_picker(select)))
+    }
+
     pub(crate) fn base_select(&self, id: NodeId) -> bool {
         ComputeView(self).base_select(id)
     }

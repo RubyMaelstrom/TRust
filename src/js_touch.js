@@ -161,7 +161,10 @@
         if(!state.suppress) {
             const event=mouse(down.api,"mousedown",down.target,state.downSample);
             state.mouseCanceled=apply(canceled,event,[]);
-            if(!state.mouseCanceled)state.root.focus(down.target);
+            if(!state.mouseCanceled) {
+                state.root.focus(down.target);
+                down.api.selectMouseDefault(down.target,true,state.downSample);
+            }
         }
         if(current)legacy(current,state.last);
     }
@@ -203,7 +206,7 @@
     const api = a.control.touchApi = {
         window:g, frame:a.frame, origin:a.origin, scroll:a.scroll, path:a.path, pointer:a.pointer, sample:a.sample, mouse:a.mouse,
         focus:a.focus, resolve:a.resolve, activate:a.activate, click:a.click, lightDismiss:a.lightDismiss,
-        rangeStart:a.rangeStart, switchStart:a.switchStart,
+        rangeStart:a.rangeStart, switchStart:a.switchStart, selectMouseDefault:a.selectMouseDefault,
         pointers, connected:attached,
     };
     apply(weakSet,documents,[g.document,api]);
@@ -332,7 +335,11 @@
         if(input.tap)startMouse(state,target);
         if(state.mouse) {
             legacy(target,init);
-            if(!state.suppress)blocked=apply(canceled,mouse(target.api,"mouseup",target.target,init),[])||blocked;
+            if(!state.suppress) {
+                const canceledUp=apply(canceled,mouse(target.api,"mouseup",target.target,init),[]);
+                if(!canceledUp&&input.tap)target.api.selectMouseDefault(target.target,false,init);
+                blocked=canceledUp||blocked;
+            }
         }
         state.range?.finish(rangeSample&&range.phase==="end" ? range.fraction : null,blocked);
         if(state.primary&&(state.switchDrag||input.tap)) {

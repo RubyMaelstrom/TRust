@@ -172,6 +172,9 @@ pub struct SubmitButton {
 /// drop-down box or list box presents them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SelectControl {
+    /// The live page renders and handles the base-appearance option
+    /// boxes. A native picker here would intercept the same gesture.
+    pub custom_picker: bool,
     /// HTML #attr-select-multiple.
     pub multiple: bool,
     /// HTML #concept-select-size: the display size.
@@ -1586,6 +1589,7 @@ mod tests {
             live_node: None,
         };
         let mut single = SelectControl {
+            custom_picker: false,
             multiple: false,
             size: 1,
             disabled: false,
@@ -1600,6 +1604,7 @@ mod tests {
         assert!(!single.options[0].selected);
         assert_eq!(single.pick(2), None);
         let mut multiple = SelectControl {
+            custom_picker: false,
             multiple: true,
             size: 4,
             disabled: false,

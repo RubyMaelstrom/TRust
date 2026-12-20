@@ -66,6 +66,9 @@ impl Dom {
             // Keep the default sequential navigation order unchanged.
             || (tag == "dialog" && self.namespace_uri(node)==Some("http://www.w3.org/1999/xhtml"))
             || self.default_focusable(node, tag)
+            // HTML #focus-another-option. Options in a base select can
+            // take focus without each introducing an extra Tab stop.
+            || (tag == "option" && self.base_select_content(node))
             || self.nodes[node]
                 .parent
                 .is_some_and(|parent| matches!(self.nodes[parent].data, NodeData::Document)))
@@ -385,7 +388,10 @@ impl Dom {
             let owner = owners.get(&parent).copied().unwrap_or(self.document());
             let scope = self.shadow_root(node).is_some() || tag == "slot";
             owners.insert(node, if scope { node } else { owner });
-            if self.attr(node, "inert").is_some() || inert.contains(&parent) {
+            if self.attr(node, "inert").is_some()
+                || inert.contains(&parent)
+                || (tag == "button" && self.style_view().inert_select_button(node))
+            {
                 inert.insert(node);
                 continue;
             }

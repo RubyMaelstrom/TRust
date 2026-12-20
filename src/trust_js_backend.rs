@@ -38793,6 +38793,85 @@ fn host_input<'s>(
                 .collect(),
         ));
     }
+    if matches!(
+        op.as_str(),
+        "select-ui" | "select-child-rendered" | "select-picker-visible"
+    ) {
+        let Some(id) = host_arg_node(&dom, args, 0)
+            .filter(|&id| dom.tag_name(id) == Some("select") && dom.is_html_element(id))
+        else {
+            return Ok(Value::Null);
+        };
+        if op == "select-child-rendered" {
+            return Ok(Value::Bool(host_arg_node(&dom, args, 2).is_some_and(
+                |child| dom.node(child).parent == Some(id) && dom.select_child_rendered(id, child),
+            )));
+        }
+        if op == "select-picker-visible" {
+            return Ok(Value::Bool(
+                dom.select_popover_order(id).is_some()
+                    && dom.custom_select_picker(id)
+                    && dom.is_connected(id)
+                    && !dom.actually_disabled(id, "select"),
+            ));
+        }
+        return Ok(if !dom.uses_custom_select_ui(id) {
+            Value::Null
+        } else if dom.base_dropdown(id) {
+            ctx.string("popup".to_owned())
+        } else {
+            ctx.string("list".to_owned())
+        });
+    }
+    // HTML #concept-select-pick. A click can hit a rich descendant
+    // of an option. Walk the flat ancestors once in the arena, without
+    // constructing JS wrappers for the rest of the list.
+    if op == "select-target" {
+        let mut current = host_arg_node(&dom, args, 0);
+        while let Some(node) = current {
+            if dom.is_html_element(node) {
+                match dom.tag_name(node) {
+                    Some("option") => {
+                        return Ok(host_id_value(dom.base_select_content(node).then_some(node)));
+                    }
+                    Some("select") => {
+                        return Ok(host_id_value(
+                            dom.uses_custom_select_ui(node).then_some(node),
+                        ));
+                    }
+                    Some("input" | "textarea" | "a" | "button") if !dom.is_inert(node) => break,
+                    _ => {}
+                }
+            }
+            current = dom.parent_flat(node);
+        }
+        return Ok(Value::Null);
+    }
+    if matches!(
+        op.as_str(),
+        "select-current" | "select-next" | "select-prev" | "select-first" | "select-last"
+    ) {
+        let Some(id) =
+            host_arg_node(&dom, args, 0).filter(|&id| dom.tag_name(id) == Some("select"))
+        else {
+            return Ok(Value::Null);
+        };
+        let current = host_arg_node(&dom, args, 2);
+        let options = dom.select_options(id);
+        let index = current.and_then(|node| options.iter().position(|&id| id == node));
+        let eligible = |&&option: &&usize| dom.element_can_focus(option);
+        let target = match (op.as_str(), index) {
+            ("select-first", _) => options.iter().find(eligible),
+            ("select-last", _) => options.iter().rev().find(eligible),
+            ("select-next", Some(index)) => options[index + 1..].iter().find(eligible),
+            ("select-prev", Some(index)) => options[..index].iter().rev().find(eligible),
+            _ => options
+                .iter()
+                .find(|&&node| dom.option_selectedness(node) && dom.element_can_focus(node))
+                .or_else(|| options.iter().find(eligible)),
+        };
+        return Ok(host_id_value(target.copied()));
+    }
     if op == "focusable" {
         return Ok(Value::Bool(
             host_arg_node(&dom, args, 0).is_some_and(|id| dom.element_can_focus(id)),
@@ -90519,6 +90598,132 @@ mod tests {
         assert_eq!(
             string_value(&mut engine, "log.join(' | ') + __trust.takeErrors()"),
             "1:/top:true:3 | /top/a.txt+/top/c.txt+/top/sub | top/sub/b.txt"
+        );
+    }
+
+    #[test]
+    fn custom_select_touch_taps_use_cancelable_mouse_compatibility_events() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            document.body.innerHTML='<style>select,::picker(select){appearance:base-select}</style>'+
+                '<select><option>A<option>B</select>';
+            const control=document.querySelector("select"), second=control.options[1], log=[];
+            function tap(target,id) {
+                const rect=target.getBoundingClientRect();
+                const x=rect.left+rect.width/2, y=rect.top+rect.height/2;
+                if (!rect.width || !rect.height) throw Error("Missing target geometry " + target.localName);
+                const data={id,node:target.__id,x,y,screenX:x+10,screenY:y+10,
+                    pressure:0.4,primary:true,modifiers:0};
+                const down=JSON.stringify({...data,phase:"down"});
+                __trust.touchPrepare(down);
+                __trust.touchInput(down);
+                __trust.touchInput(JSON.stringify({...data,phase:"up",tap:true}));
+                log.push(control.matches(":open"),control.value);
+            }
+            tap(control,2);
+            second.addEventListener("mouseup",event=>event.preventDefault(),{once:true});
+            tap(second,3);
+            tap(second,4);
+            log.join(" ");
+        "#
+            ),
+            "true A true A false B"
+        );
+    }
+
+    #[test]
+    fn custom_select_menu_cancels_mouse_defaults_and_picks_rich_content() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r#"
+            document.body.innerHTML='<style>select,::picker(select){appearance:base-select}</style>' +
+                '<select id=s> <button id=header><selectedcontent></selectedcontent></button>' +
+                '<option id=a value=a>A</option><option id=b value=b><em id=rich>B</em></option></select><button id=outside>Other</button>';
+            const control=document.getElementById("s"), first=control.options[0], second=control.options[1],
+                rich=second.firstElementChild, outside=document.getElementById("outside");
+            const out=[];
+            const press=(el,down,button=0) => __trust.pointerButton(el.__id,down,5,5,5,5,button,0,false,null,0,true);
+            const use=(el,button=0)=>{press(el,true,button);press(el,false,button);};
+            const state=()=>out.push(control.matches(':open'),second.checkVisibility(),control.value);
+            for(const type of ['input','change']) control.addEventListener(type,e=>out.push(e.type,e.isTrusted));
+            document.getElementById('header').focus();
+            out.push(document.activeElement !== document.getElementById('header'));
+            use(control,1);state();
+            control.addEventListener("mousedown",e=>e.preventDefault(),{once:true});
+            use(control);state();
+            use(control);state();out.push(document.activeElement===first);
+            second.addEventListener("mouseup",e=>e.preventDefault(),{once:true});
+            use(rich);state();
+            use(outside);state();out.push(document.activeElement===outside);
+            use(control);use(rich);state();out.push(document.activeElement===control);
+        "#,"option mouse defaults").unwrap();
+        drain_platform_tasks(&mut engine, "__trust");
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"out.push(control.querySelector('selectedcontent').textContent);out.join(' ')"#
+            ),
+            "true false false a false false a true true a true true true a false false a true false false b true input true change true B"
+        );
+    }
+
+    #[test]
+    fn custom_select_keyboard_moves_focus_before_picking_and_handles_removal() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            document.body.innerHTML='<style>select,::picker(select){appearance:base}</style><select>' +
+                '<option>A<option disabled>B<option hidden>C<option>D</select>';
+            const control=document.querySelector("select"),opts=control.options,out=[];
+            const key=k=>__trust.key(null,k,k,false,false,false,false,false,false);
+            const cancel=e=>e.preventDefault();
+            control.focus();control.addEventListener('keydown',cancel,{once:true});key(' ');
+            out.push(control.matches(':open'));
+            key(" ");out.push(control.matches(':open'),document.activeElement===opts[0]);
+            control.addEventListener('keydown',cancel,{once:true}); key('ArrowDown');
+            out.push(document.activeElement===opts[0]);key('ArrowDown');
+            out.push(document.activeElement===opts[3],control.value);
+            control.addEventListener('keypress',cancel,{once:true});key("Enter");
+            out.push(control.matches(':open'),control.value,document.activeElement===control);
+            key(" ");out.push(document.activeElement===opts[3]);__trust.closeRequest();
+            out.push(control.matches(':open'),document.activeElement===control);
+            key(" ");control.size=1;out.push(control.matches(':open'));
+            control.size=2;control.size=1;out.push(control.matches(':open'));
+            control.focus();key(" ");out.push(control.matches(':open'));
+            control.remove();document.body.append(control);out.push(control.matches(':open'));
+            out.join(' ');
+        "#
+            ),
+            "false true true true true A false D true true false true true false true false"
+        );
+    }
+
+    #[test]
+    fn custom_select_listbox_toggle_rechecks_ownership_and_disabled_state() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            document.body.innerHTML='<select multiple style="appearance:base-select"><option>A<option>B<option disabled>C<option>D</select>';
+            const select=document.querySelector('select'),options=[...select.options],log=[];
+            function press(el) {
+                __trust.pointerButton(el.__id,true,5,5,5,5,0,0,false,null,0,true);
+                __trust.pointerButton(el.__id,false,5,5,5,5,0,0,false,null,0,true);
+                log.push([...select.selectedOptions].map(o=>o.value).join('')||'-');
+            }
+            press(options[0]);press(options[1]);press(options[2]);
+            options[3].onmouseup=()=>options[3].remove();
+            press(options[3]);press(options[0]);select.disabled=true;press(options[1]);
+            log.push(select.matches(':open'));
+            log.join(' ');
+        "#
+            ),
+            "A AB AB AB B B false"
         );
     }
 

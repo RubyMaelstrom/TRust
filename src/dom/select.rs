@@ -38,6 +38,11 @@ pub(super) struct State {
     counts: FxHashMap<NodeId, usize>,
     sources: FxHashMap<NodeId, NodeId>,
     changes: Vec<(NodeId, bool)>,
+    // HTML #the-select-element-2: a menu's *popover*, never its
+    // originating select, appears in the top layer. There is at most
+    // one per document. Remember its position among real elements
+    // without exposing synthetic nodes to DOM or script.
+    pub(super) popovers: Vec<(NodeId, usize)>,
 }
 
 impl State {
@@ -76,6 +81,7 @@ impl State {
     }
 
     pub(super) fn remove(&mut self, id: NodeId) {
+        self.popovers.retain(|&(node, _)| node != id);
         self.sources.remove(&id);
         self.forget_selection(id);
         self.owners.remove(&id);
@@ -86,6 +92,7 @@ impl State {
     }
 
     pub(super) fn retain(&mut self, valid: &impl Fn(NodeId) -> bool) {
+        self.popovers.retain(|&(node, _)| valid(node));
         self.owners
             .retain(|id, select| valid(*id) && valid(*select));
         self.single
@@ -102,6 +109,7 @@ impl State {
     }
 
     pub(super) fn move_node(&mut self, id: NodeId, into: &mut Self) {
+        self.popovers.retain(|&(node, _)| node != id);
         if let Some(source) = self.sources.remove(&id) {
             into.sources.insert(id, source);
         }
@@ -123,6 +131,7 @@ impl State {
             + self.contents.capacity() * size_of::<(NodeId, Content)>()
             + self.counts.capacity() * size_of::<(NodeId, usize)>()
             + self.changes.capacity() * size_of::<(NodeId, bool)>()
+            + self.popovers.capacity() * size_of::<(NodeId, usize)>()
     }
 }
 
@@ -387,6 +396,12 @@ impl Dom {
         (present, was_selected): (bool, bool),
     ) {
         let now = self.get_attribute_ns(id, None, name).is_some();
+        if matches!(name, "size" | "multiple")
+            && self.style_view().picker_open(id)
+            && (self.attr(id, "multiple").is_some() || self.select_size(id) != 1)
+        {
+            self.set_picker_open(id, false);
+        }
         if name != "size" && present == now {
             return;
         }

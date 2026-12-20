@@ -1751,11 +1751,38 @@ impl Builder<'_> {
     // HTML Rendering #the-select-element-2. Partition the light children
     // without cloning them or injecting synthetic author-visible nodes.
     fn select_children(&mut self, id: NodeId) -> Vec<Built> {
-        if let Some(button) = self.dom.select_button(id) {
-            return self.build_child_list(&[button]);
+        let button = self.dom.select_button(id);
+        let mut out = if let Some(button) = button {
+            self.build_child_list(&[button])
+        } else {
+            let text = self.dom.select_button_text(id);
+            vec![Built::Inline(Inline::Text(text, TextOrigin::NONE))]
+        };
+        let which = PseudoEl::SelectPicker;
+        if self.dom.select_popover_order(id).is_none()
+            || !self.dom.custom_select_picker(id)
+            || self
+                .dom
+                .pseudo_layout_value(id, which, "display")
+                .as_deref()
+                == Some("none")
+        {
+            return out;
         }
-        let text = self.dom.select_button_text(id);
-        vec![Built::Inline(Inline::Text(text, TextOrigin::NONE))]
+        // The second slot takes everything except the first button.
+        // Its box is promoted by the same pass as author popovers.
+        let mut children = self.child_nodes(id);
+        children.retain(|&child| Some(child) != button);
+        let outer = std::mem::replace(&mut self.items_parent, false);
+        let content = self.build_child_list(&children);
+        self.items_parent = outer;
+        let mut style = BoxStyle::of_pseudo(self.dom, id, which, self.vp);
+        if !style.position.out_of_flow() {
+            style.position = Pos::Absolute;
+        }
+        let part = self.assemble(super::NO_NODE, style, content, None, None, false);
+        out.push(Built::Inline(Inline::OutOfFlow(Arc::new(part))));
+        out
     }
 
     fn option_group_children(&mut self, id: NodeId, children: &[NodeId]) -> Vec<Built> {

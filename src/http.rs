@@ -13309,6 +13309,7 @@ fn select_control_from_arena(dom: &crate::dom::Dom, id: usize) -> crate::doc::Se
         })
         .collect();
     crate::doc::SelectControl {
+        custom_picker: live_node(dom, id).is_some() && dom.uses_custom_select_ui(id),
         multiple: dom.attr(id, "multiple").is_some(),
         size: dom.select_size(id),
         disabled: dom.actually_disabled(id, "select"),
