@@ -91542,7 +91542,7 @@ mod tests {
                         const entries=performance.getEntriesByType('resource');
                         const a=entries[entries.length-2],b=entries[entries.length-1];
                         const x=a.toJSON(),y=b.toJSON();
-                        if(Object.keys(x).length!==28||Object.keys(y).length!==28)return false;
+                        if(Object.keys(x).length!==29||Object.keys(y).length!==29)return false;
                         for(const key of Object.keys(x))if(x[key]!==y[key]||a[key]!==b[key])return false;
                         return a!==b && Object.keys(b).length===0 && b instanceof PerformanceResourceTiming;
                     })()"#
@@ -91821,6 +91821,56 @@ mod tests {
             );
             assert_eq!(string_value(&mut engine, "__wkr.takeErrors()"), "");
         }
+    }
+
+    #[test]
+    fn performance_navigation_id_survives_entry_retention_and_frame_removal() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            const frame=document.createElement("iframe");
+            document.body.append(frame);__trust.hydrateFrames();
+            const child=frame.contentWindow;
+            const getter=Object.getOwnPropertyDescriptor(PerformanceEntry.prototype,"navigationId").get;
+            const childMark=child.performance.mark("child");
+            const childId=childMark.navigationId;
+            const mark=new PerformanceMark("unbuffered");
+            const id=mark.navigationId, log=[];
+            log.push(Number.isInteger(id)&&id>=100&&id<=10000);
+            const observed=new PerformanceObserver(()=>{});
+            observed.observe({type:'mark'});
+            const a=performance.mark("saved"), b=performance.measure("time");
+            __trust.recordPaintTiming(3,performance.timeOrigin+7);
+            const entries=[mark,a,b,...performance.getEntries(),...observed.takeRecords()];
+            performance.clearMarks();performance.clearMeasures();
+            frame.remove();
+            log.push(entries.every(e=>e.navigationId===id && e.toJSON().navigationId===id));
+            Object.defineProperty(a,"navigationId",{value:0});
+            log.push(a.toJSON().navigationId===id, childId>=100 && childId<=10000,
+                getter.call(childMark)===childId, childMark.toJSON().navigationId===childId);
+            try{getter.call({})}catch(e){log.push(e.name)}
+            log.join()
+        "#
+            ),
+            "true,true,true,true,true,true,TypeError"
+        );
+    }
+
+    #[test]
+    fn performance_navigation_id_is_zero_for_worker_entries() {
+        let mut worker = worker_platform_engine();
+        assert_eq!(
+            string_value(
+                &mut worker,
+                r#"
+            const items=[performance.mark("a"),new PerformanceMark("b"),performance.measure("c")];
+            items.every(e=>e.navigationId===0 && e.toJSON().navigationId===0)
+        "#
+            ),
+            "true"
+        );
     }
 
     #[test]

@@ -61,8 +61,11 @@
     throws(TypeError, () => startGetter.call(new PerformanceMark('not-resource')));
     throws(TypeError, () => startGetter.call(new Proxy(entry, {})));
     check(Object.keys(PerformanceEntry.prototype.toJSON.call(entry)).sort().join(',') ===
-        'duration,entryType,name,startTime', 'base JSON has only base IDL fields');
+        'duration,entryType,name,navigationId,startTime', 'base JSON has only base IDL fields');
     const json = entry.toJSON();
+    check(json.navigationId === entry.navigationId && json.navigationId === performance.mark('after-nav').navigationId,
+        'navigation ID available before loadEventEnd');
+    performance.clearMarks('after-nav');
     check(json.loadEventEnd === 0 && json.responseEnd === entry.responseEnd && json.type === 'reload', 'derived JSON');
     check(Object.keys(json).slice(-12).join(',')==='unloadEventStart,unloadEventEnd,domInteractive,domContentLoadedEventStart,'+
         'domContentLoadedEventEnd,domComplete,loadEventStart,loadEventEnd,type,redirectCount,criticalCHRestart,notRestoredReasons','navigation IDL JSON order');

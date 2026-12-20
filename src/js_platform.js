@@ -64248,7 +64248,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const legacyNames = new Set(timingNames), legacyHas = Set.prototype.has.bind(legacyNames);
     const legacyTiming = create(null);
     if (!worker) for (const name of timingNames) legacyTiming[name] = oldPerformance.timing[name];
+    // W3C Performance Timeline §§2–3, 5.2 (2 December 2026).
+    // A Window starts with its own random navigation ID, including
+    // during parsing before the load event queues the navigation entry.
+    // Entries snapshot this number at creation. Retaining an entry never
+    // requires access to an active frame. A worker has no navigation.
     const owner = { kind: 'performance', now: () => clockTimestamp(oldNow()), timeOrigin: nativeOrigin,
+        navigationId: worker ? 0 : 100 + floor(Math.random() * 9901),
         worker, legacyTiming, clone, entries: [], latestMarks: new Map(), observers: [], queued: false,
         taskOrder: [], resourceLimit: 250, resourceCount: 0, resourceSecondary: [],
         resourceFullQueued: false, resourceDropped: 0, resourceHandler: null, resourceListener: null };
@@ -64312,7 +64318,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!state.worker && legacyHas(name)) throw new DOMExceptionCtor('Reserved timing name', 'SyntaxError');
         if (options.startTime !== undefined && options.startTime < 0) throw new TypeErrorCtor('Negative mark timestamp');
         const startTime = options.startTime === undefined ? state.now() : options.startTime;
-        return { kind: 'mark', name, startTime, duration: 0, detail: detailClone(state,options.detail) };
+        return { kind: 'mark', name, startTime, duration: 0,navigationId:state.navigationId, detail: detailClone(state,options.detail) };
     }
     function timestamp(state, value) {
         if (typeof value === 'number') {
@@ -64415,10 +64421,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get entryType() { return requireEntry(this).kind; }
         get startTime() { return requireEntry(this).startTime; }
         get duration() { return requireEntry(this).duration; }
+        get navigationId() { return requireEntry(this).navigationId; }
         toJSON() {
             const data = requireEntry(this);
             return { name: data.name, entryType: data.kind, startTime: data.startTime,
-                duration: data.duration };
+                duration: data.duration, navigationId: data.navigationId };
         }
     }
     class PerformanceMark extends PerformanceEntry {
@@ -64443,7 +64450,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get presentationTime() { requireKind(this,'paint'); return null; }
         toJSON() {
             const data = requireKind(this,'paint');
-            return {name:data.name,entryType:'paint',startTime:data.startTime,duration:0,
+            return {name:data.name,entryType:'paint',startTime:data.startTime,duration:0,navigationId:data.navigationId,
                 paintTime:data.startTime,presentationTime:null};
         }
     }
@@ -64465,7 +64472,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get presentationTime() { requireKind(this,'largest-contentful-paint'); return null; }
         toJSON() {
             const state = requireKind(this,'largest-contentful-paint');
-            return {name:'',entryType:'largest-contentful-paint',startTime:state.startTime,duration:0,
+            return {name:'',entryType:'largest-contentful-paint',startTime:state.startTime,duration:0,navigationId:state.navigationId,
                 loadTime:state.loadTime,renderTime:state.startTime,size:state.size,id:state.id,url:state.url,
                 element:state.expose(state.node,state.document),paintTime:state.startTime,presentationTime:null};
         }
@@ -64498,7 +64505,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function resourceJSON(value) {
         const state = requireResource(value);
-        const result = {name:state.name,entryType:state.kind,startTime:state.startTime,duration:state.duration};
+        const result = {name:state.name,entryType:state.kind,startTime:state.startTime,duration:state.duration,navigationId:state.navigationId};
         for (let n=0;n<resourceIDLOrder.length;n++) {
             const i = resourceIDLOrder[n];
             define(result,resourceFields[i],{value:resourceField(state,i),writable:true,enumerable:true,configurable:true});
@@ -64596,7 +64603,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 start = timestamp(state,options.end) - timestamp(state,options.duration);
             else if (!isOptions) start = timestamp(state,options);
             const entry = create(state.measurePrototype);
-            write(entry,{kind:'measure',name,startTime:start,duration:end-start,
+            write(entry,{kind:'measure',name,startTime:start,duration:end-start,navigationId:state.navigationId,
                 detail:detailClone(state,isOptions ? options.detail : undefined)});
             queueEntry(state,entry); return entry;
         }
@@ -64797,7 +64804,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 owner.paints |= bit;
                 const name = bit === 1 ? 'first-paint' : 'first-contentful-paint';
                 const entry = create(PerformancePaintTiming.prototype);
-                write(entry,{kind:'paint',name,startTime,duration:0});
+                write(entry,{kind:'paint',name,startTime,duration:0,navigationId:owner.navigationId});
                 queueEntry(owner,entry);
             }
         };
@@ -64826,7 +64833,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const startTime = floor(at * 10) / 10 - owner.timeOrigin;
             const loadTime = candidate[5] === 0 ? 0 : floor(candidate[5] * 10) / 10 - owner.timeOrigin;
             const entry = create(LargestContentfulPaint.prototype);
-            write(entry,{kind:'largest-contentful-paint',name:'',startTime,duration:0,
+            write(entry,{kind:'largest-contentful-paint',name:'',startTime,duration:0,navigationId:owner.navigationId,
                 loadTime,size:floor(size) >>> 0,id:candidate[6],url:candidate[4],node:candidate[0],document:documentId,
                 expose:adapter.paintElement});
             notifyEntry(owner,entry);
@@ -64846,7 +64853,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         host.queueVisibilityStateEntry = function (visibility, at) {
             const entry = create(VisibilityStateEntry.prototype);
             const startTime = at === 0 ? 0 : owner.now();
-            write(entry,{kind:'visibility-state',name:visibility === 'hidden' ? 'hidden' : 'visible',
+            write(entry,{kind:'visibility-state',name:visibility === 'hidden' ? 'hidden' : 'visible',navigationId:owner.navigationId,
                 startTime,duration:0});
             notifyEntry(owner,entry);
             if (owner.visibilityEntries < 50) {
@@ -64871,7 +64878,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // the recording global's origin even if its initial blank is replaced.
         // Entry creation/queueing is immediate; only field conversion is lazy.
         const origin = owner.timeOrigin;
-        const state = {kind:'resource',name:values[0],startTime:values[1]-origin,
+        const state = {kind:'resource',name:values[0],startTime:values[1]-origin,navigationId:owner.navigationId,
             duration:0,values,origin};
         state.duration = resourceField(state,13)-state.startTime;
         const entry = create(PerformanceResourceTiming.prototype);
@@ -64911,7 +64918,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         if (typeof data.name !== 'string') return;
         const entry = create(PerformanceNavigationTiming.prototype);
-        const state = {kind:'navigation',name:data.name,startTime:0,duration:0,type:data.type || 'navigate',
+        const state = {kind:'navigation',name:data.name,startTime:0,duration:0,navigationId:owner.navigationId,type:data.type || 'navigate',
             notRestoredReasons:data.type==='back_forward' && adapter.notRestoredReasons
                 ? adapter.notRestoredReasons() : null};
         for (const name of resourceNumbers) state[name] = data[name] || 0;

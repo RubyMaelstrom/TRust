@@ -78,8 +78,8 @@
         input[name]='changed';check(snapshot[name]===expected[name],'snapshot getter '+name);
     }
     const json=snapshot.toJSON();
-    check(Object.keys(json).length===28 && json.startTime===10 && json.duration===23,'complete scalar JSON');
-    check(Object.keys(json).join(',')==='name,entryType,startTime,duration,initiatorType,deliveryType,nextHopProtocol,'+
+    check(Object.keys(json).length===29 && json.navigationId===snapshot.navigationId && json.startTime===10 && json.duration===23,'complete scalar JSON');
+    check(Object.keys(json).join(',')==='name,entryType,startTime,duration,navigationId,initiatorType,deliveryType,nextHopProtocol,'+
         'workerStart,redirectStart,redirectEnd,fetchStart,domainLookupStart,domainLookupEnd,connectStart,connectEnd,'+
         'secureConnectionStart,requestStart,finalResponseHeadersStart,firstInterimResponseStart,responseStart,responseEnd,'+
         'transferSize,encodedBodySize,decodedBodySize,responseStatus,renderBlockingStatus,contentType,contentEncoding','resource IDL JSON order');
