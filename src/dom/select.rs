@@ -204,7 +204,15 @@ impl Dom {
             self.set_option_selectedness(option, Some(true), Some(true));
         }
         if single {
-            self.selects.single.insert(select, picked);
+            if let Some(option) = picked {
+                self.selects.single.insert(select, Some(option));
+            } else {
+                // #set-the-selected-index and #dom-select-value can leave
+                // an enabled option unselected. This is not a cached result
+                // of #selectedness-setting-algorithm. On the next insertion
+                // or removal, reconsider all options in tree order.
+                self.selects.single.remove(&select);
+            }
         }
     }
 

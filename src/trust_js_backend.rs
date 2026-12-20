@@ -90636,6 +90636,43 @@ mod tests {
     }
 
     #[test]
+    fn live_options_empty_choice_is_reconsidered_on_insertion_and_removal() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            document.body.innerHTML='<select><button><selectedcontent></selectedcontent></button>'+
+                '<option disabled>skip<option>one<option>two</select>';
+            const s=document.querySelector('select'), label=s.querySelector('selectedcontent');
+            const chosen=s.selectedOptions, out=[];
+            function record(){out.push([s.selectedIndex, s.value, chosen.length,
+                chosen[0]?.text || '',label.textContent].join(':'))}
+            s.selectedIndex=-1;record();
+            s.append(new Option("three"));record();
+            s.value='missing';record();
+            s.lastElementChild.remove();record();
+            out.join(' ');
+        "#
+            ),
+            "-1::0:: 1:one:1:one:one -1::0:: 1:one:1:one:"
+        );
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            out.length=0;record();
+            s.selectedIndex=-1;s.size=2;s.append(new Option('four'));record();
+            s.size=1;record();
+            out.join(' ');
+        "#
+            ),
+            "1:one:1:one:one -1::0:: 1:one:1:one:one"
+        );
+    }
+
+    #[test]
     fn live_options_choices_match_selection_after_duplicate_values_edits_and_reset() {
         let mut engine = platform_engine_with_body();
         assert_eq!(
