@@ -21,7 +21,11 @@ enum Node {
     Value(f64, &'static str),
     Sum(Vec<Node>),
     Product(Box<Node>, Box<Node>, bool),
-    Function(String, Vec<Node>),
+    Function {
+        name: String,
+        args: Vec<Node>,
+        no_clamp: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -75,7 +79,9 @@ impl Node {
         match self {
             Self::Keyword(_) => false,
             Self::Value(_, u) => *u == "%",
-            Self::Sum(v) | Self::Function(_, v) => v.iter().any(Self::contains_percentage),
+            Self::Sum(v) | Self::Function { args: v, .. } => {
+                v.iter().any(Self::contains_percentage)
+            }
             Self::Product(a, b, _) => a.contains_percentage() || b.contains_percentage(),
         }
     }
@@ -108,10 +114,28 @@ impl Node {
                 if *divide { "/" } else { "*" },
                 b.text()
             ),
-            Self::Function(name, args) => format!(
-                "{name}({})",
-                args.iter().map(Self::text).collect::<Vec<_>>().join(", ")
-            ),
+            Self::Function {
+                name,
+                args,
+                no_clamp,
+            } => {
+                let mut out = format!("{name}(");
+                if *no_clamp {
+                    out.push_str("no-clamp ");
+                }
+                for (index, arg) in args.iter().enumerate() {
+                    if index != 0 {
+                        out.push_str(", ");
+                    }
+                    // CSS Values 4 #calc-serialize step 5 removes one
+                    // outer pair per argument. Retain nested operands.
+                    let text = arg.text();
+                    let bare = text.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+                    out.push_str(bare.unwrap_or(&text));
+                }
+                out.push(')');
+                out
+            }
         }
     }
     fn computed_text(&self) -> String {
@@ -123,7 +147,7 @@ impl Node {
                     format!("calc({} * 1{u})", number(*v))
                 }
             }
-            Self::Value(..) | Self::Function(..) => self.text(),
+            Self::Value(..) | Self::Function { .. } => self.text(),
             _ => format!("calc{}", self.text()),
         }
     }
@@ -274,14 +298,22 @@ pub(super) fn parse<'i>(
 /// CSS Values 4 #calc-serialize, before computed-value time. Keep
 /// calc() even when the tree simplifies to a single numeric value.
 pub(in crate::dom) fn specified_math(text: &str, kind: &Kind) -> Option<String> {
+    let mut parser = Parser::new(text);
+    let text = specified_component(&mut parser, kind).ok()?;
+    parser.expect_exhausted().ok()?;
+    Some(text)
+}
+
+/// Consume exactly one calculation, including a nested function in a
+/// transform list. Keep percentages and relative length dependencies
+/// until the declaration is applied to an element.
+pub(super) fn specified_component<'i>(p: &mut Parser<'i>, kind: &Kind) -> ParseResult<String> {
     let ctx = Context {
         preserve_relative_lengths: true,
         ..Context::validation()
     };
-    let mut parser = Parser::new(text);
-    let value = resolve(&mut parser, kind, &ctx, 0, f64::NEG_INFINITY, f64::INFINITY).ok()?;
-    parser.expect_exhausted().ok()?;
-    Some(match value {
+    let value = resolve(p, kind, &ctx, 0, f64::NEG_INFINITY, f64::INFINITY)?;
+    Ok(match value {
         Node::Value(n, u) if n.is_finite() => format!("calc({}{u})", number(n)),
         _ => value.computed_text(),
     })
@@ -381,6 +413,11 @@ fn resolve<'i>(
         || value.percent && !matches!(kind, Kind::Percentage | Kind::NumberPercentage)
     {
         return Err(cssparser::ParseError::custom(()));
+    }
+    // CSS Values 4 #calc-serialize: special values have a specified
+    // representation. Censor and range-check only the computed result.
+    if ctx.preserve_relative_lengths && calculation {
+        return Ok(value.node);
     }
     if *kind == Kind::Integer {
         if !literal_integer && !calculation {
@@ -560,6 +597,8 @@ fn function<'i>(
     if name == "calc" {
         return sum(p, ctx, hint, depth);
     }
+    let no_clamp =
+        name == "progress" && p.try_parse(|p| p.expect_ident_matching("no-clamp")).is_ok();
     let mut strategy = Rounding::Nearest;
     // #round-func: an optional <rounding-strategy> keyword. Any other
     // identifier, such as the `infinity` constant, begins the first
@@ -632,6 +671,9 @@ fn function<'i>(
         "round" | "mod" | "rem" if same && count == 2 => input_dim,
         "abs" if count == 1 => input_dim,
         "sign" if count == 1 => NUMBER,
+        "progress" if count == 3 && same && crate::layout2::value::progress_type(input_dim) => {
+            NUMBER
+        }
         "sin" | "cos" | "tan" if count == 1 && matches!(input_dim, NUMBER | ANGLE) => NUMBER,
         "asin" | "acos" | "atan" if count == 1 && input_dim == NUMBER => ANGLE,
         "atan2" if same && count == 2 => ANGLE,
@@ -662,6 +704,7 @@ fn function<'i>(
                         "rem" => MathFn::Rem,
                         "abs" => MathFn::Abs,
                         "sign" => MathFn::Sign,
+                        "progress" => MathFn::Progress { clamp: !no_clamp },
                         "hypot" => MathFn::Hypot,
                         "sin" => MathFn::Sin { degrees },
                         "cos" => MathFn::Cos { degrees },
@@ -708,7 +751,11 @@ fn function<'i>(
     };
     Ok(Numeric {
         dim,
-        node: Node::Function(name.to_owned(), nodes),
+        node: Node::Function {
+            name: name.to_owned(),
+            args: nodes,
+            no_clamp,
+        },
         percent,
     })
 }

@@ -125,7 +125,16 @@ fn grammar(property: &str) -> Option<(&'static [Production], bool)> {
         }
         // CSS Transforms 1 #transform-functions and Transforms 2
         // #three-d-transform-functions.
-        "transform" => (&[NUMBER, ANGLE, PERCENTAGE, LENGTH_PERCENTAGE], true),
+        "transform" => (
+            &[
+                NUMBER,
+                ANGLE,
+                PERCENTAGE,
+                LENGTH_PERCENTAGE,
+                NUMBER_PERCENTAGE,
+            ],
+            true,
+        ),
         // Filter Effects 1 #filter-functions: non-negative amounts, angles,
         // and lengths (blur radii, drop-shadow offsets).
         "filter" | "backdrop-filter" => (&[AMOUNT, ANGLE, LENGTH], true),
@@ -138,6 +147,7 @@ fn grammar(property: &str) -> Option<(&'static [Production], bool)> {
 /// #serialize-a-css-component-value (at most six decimals).
 #[derive(Clone, Copy, PartialEq)]
 enum Format {
+    Specified,
     Computed,
     Resolved,
 }
@@ -174,7 +184,7 @@ impl Production {
     /// layout resolves.
     fn text(self, value: f64, format: Format) -> Option<String> {
         let number = |value: f64| match format {
-            Format::Computed => math::number(value),
+            Format::Computed | Format::Specified => math::number(value),
             Format::Resolved => crate::dom::cssom::css_number(value),
         };
         Some(match self.kind {
@@ -204,6 +214,17 @@ fn component<'i>(
     format: Format,
 ) -> Result<Option<String>, ()> {
     for production in productions {
+        if format == Format::Specified {
+            if let Ok(value) = p.try_parse(|p| math::specified_component(p, &production.kind())) {
+                return Ok(Some(value));
+            }
+            if production.kind == Type::NumberPercentage
+                && let Ok(value) = p.try_parse(|p| math::specified_component(p, &Kind::Percentage))
+            {
+                return Ok(Some(value));
+            }
+            continue;
+        }
         if let Ok(value) = p.try_parse(|p| production.resolve(p, ctx)) {
             return Ok(value.and_then(|value| production.text(value, format)));
         }
@@ -297,7 +318,22 @@ fn rewrite(
     if !literals && !value.contains('(') {
         return Ok(None);
     }
-    let Some((productions, nested)) = grammar(property) else {
+    let grammar = match (format, property) {
+        // The layout grammar retains length percentages for used-value
+        // resolution. CSSOM can simplify them at specified-value time.
+        (
+            Format::Specified,
+            "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height"
+            | "margin-left" | "margin-right" | "margin-top" | "margin-bottom" | "padding-left"
+            | "padding-right" | "padding-top" | "padding-bottom" | "right" | "left" | "top"
+            | "bottom" | "flex-basis" | "text-indent" | "column-gap" | "row-gap" | "font-size",
+        ) => Some((&[LENGTH_PERCENTAGE][..], false)),
+        (Format::Specified, "letter-spacing" | "word-spacing" | "perspective") => {
+            Some((&[LENGTH][..], false))
+        }
+        _ => grammar(property),
+    };
+    let Some((productions, nested)) = grammar else {
         return Ok(None);
     };
     let mut rewrite = Rewrite {
@@ -311,6 +347,20 @@ fn rewrite(
     };
     rewrite.block(&mut Parser::new(value), 0).map_err(|_| ())?;
     Ok(rewrite.changed.then_some(rewrite.out))
+}
+
+/// CSS Values 4 #calc-serialize. Variables and calculations outside
+/// the known productions keep their original token streams.
+pub(in crate::dom) fn specified(property: &str, value: &str) -> Option<String> {
+    rewrite(
+        property,
+        value,
+        &Context::validation(),
+        false,
+        Format::Specified,
+    )
+    .ok()
+    .flatten()
 }
 
 /// Parse-time type checking (#calc-type-checking): `value` with each math
@@ -757,6 +807,42 @@ mod tests {
             ("filter", "opacity(calc(1px))"),
         ] {
             assert!(!supports(property, value), "{property}: {value}");
+        }
+    }
+
+    #[test]
+    fn css_progress_type_checking_and_computed_endpoints() {
+        for value in [
+            "progress(5%, 0px, 10px)",
+            "progress(1,0)",
+            "progress(1deg,0,1deg)",
+            "progress(no-clamp, 1,0,1)",
+            "progress(1,0,1 no-clamp)",
+            "progress(1px * 2px, 2px * 3px, 4px * 5px)",
+        ] {
+            assert!(!supports("opacity", value), "{value}");
+        }
+        let dom = Dom::parse_document(
+            "<!doctype html><style>html{font-size:10px}
+            div{font-size:20px; opacity:progress(1em, 1rem, 30px);
+                scale:calc(progress(no-clamp 60px, 2rem, 40px) * 150%);
+                rotate:calc(progress(10rem, 20px, 100px) * 180deg);
+                flex-grow:progress(1s, 0ms, 500ms);
+                order:calc(4 * progress(1, 0, 2))}</style><div id=t></div>",
+        );
+        let id = dom.get_by_id("t").unwrap();
+        for (prop, expected) in [
+            ("opacity", "0.5"),
+            ("scale", "3"),
+            ("rotate", "180deg"),
+            ("flex-grow", "1"),
+            ("order", "2"),
+        ] {
+            assert_eq!(
+                dom.cssom_resolved_value(id, prop).as_deref(),
+                Some(expected),
+                "{prop}"
+            );
         }
     }
 

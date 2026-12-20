@@ -239,6 +239,10 @@ pub(crate) enum MathFn {
     Abs,
     Sign,
     Hypot,
+    /// CSS Values 5 #progress. A percentage argument may need layout.
+    Progress {
+        clamp: bool,
+    },
     /// `sin()`/`cos()`/`tan()`: `degrees` when the argument is an `<angle>`
     /// rather than a `<number>` of radians.
     Sin {
@@ -309,6 +313,25 @@ impl MathFn {
                     a
                 } else {
                     a.signum()
+                }
+            }
+            MathFn::Progress { clamp } => {
+                let &[value, start, end] = args else {
+                    return f64::NAN;
+                };
+                // CSS Values 5 #progress: equal endpoints form a step
+                // only for the unbounded form. Avoid a signed 0 divisor.
+                if start == end {
+                    if clamp || value == start {
+                        0.
+                    } else if value < start {
+                        f64::NEG_INFINITY
+                    } else {
+                        f64::INFINITY
+                    }
+                } else {
+                    let ratio = (value - start) / (end - start);
+                    if clamp { ratio.clamp(0., 1.) } else { ratio }
                 }
             }
             MathFn::Hypot => args.iter().copied().fold(0.0, f64::hypot),
@@ -427,10 +450,17 @@ fn snap_as_line_width(px: f64, device_pixel_ratio: f64) -> f64 {
     }
 }
 
-/// CSS Values 4 #calc-syntax: the math function names.
-const MATH_FUNCTIONS: [&str; 21] = [
+/// CSS Values 5 #progress: a number, a single dimension, or a
+/// percentage. Compound units can occur inside each calculation but
+/// must cancel before computing progress.
+pub(crate) fn progress_type<const N: usize>(dim: [i8; N]) -> bool {
+    dim.iter().all(|n| matches!(n, 0 | 1)) && dim.iter().filter(|&&n| n == 1).count() <= 1
+}
+
+/// CSS Values 4 #calc-syntax and CSS Values 5 #progress.
+const MATH_FUNCTIONS: [&str; 22] = [
     "calc", "min", "max", "clamp", "round", "mod", "rem", "sin", "cos", "tan", "asin", "acos",
-    "atan", "atan2", "pow", "sqrt", "hypot", "log", "exp", "abs", "sign",
+    "atan", "atan2", "pow", "sqrt", "hypot", "log", "exp", "abs", "sign", "progress",
 ];
 
 /// Whether `token` starts with a math function call (`calc(`, `round(`, …).
@@ -986,6 +1016,17 @@ impl<'a> Calc<'a> {
             return self.argument(args);
         }
         let mut args = split_args(args);
+        let mut clamp_progress = true;
+        if name == "progress" {
+            let first = args.first_mut()?;
+            let text = first.trim_start();
+            if let Some((keyword, value)) = text.split_once(char::is_whitespace)
+                && keyword.eq_ignore_ascii_case("no-clamp")
+            {
+                *first = value.trim_start();
+                clamp_progress = false;
+            }
+        }
         let mut strategy = None;
         if name == "round"
             && let Some(rounding) = args.first().and_then(|first| Rounding::parse(first))
@@ -1061,6 +1102,12 @@ impl<'a> Calc<'a> {
             "hypot" if consistent => (MathFn::Hypot, first),
             "abs" if count == 1 => (MathFn::Abs, first),
             "sign" if count == 1 => (MathFn::Sign, NUMBER),
+            "progress" if consistent && count == 3 && progress_type(first) => (
+                MathFn::Progress {
+                    clamp: clamp_progress,
+                },
+                NUMBER,
+            ),
             "sin" | "cos" | "tan" if count == 1 && matches!(first, NUMBER | ANGLE) => {
                 let degrees = first == ANGLE;
                 let function = match name {
@@ -1235,6 +1282,31 @@ mod tests {
         assert_eq!(Len::parse("calc(pi)", u(), vp()), None);
         // …and the constants don't leak outside calc().
         assert_eq!(Len::parse("pi", u(), vp()), None);
+    }
+
+    #[test]
+    fn css_progress_uses_the_layout_percentage_basis_and_reversed_ranges() {
+        let width = val("calc(progress(50%, 0px, 100px) * 100px)");
+        for (basis, expected) in [(80., 40.), (160., 80.), (300., 100.)] {
+            close(
+                width.resolve(Some(basis)).unwrap(),
+                expected,
+                "progress percentage",
+            );
+        }
+        for (text, expected) in [
+            ("calc(40px * progress(15deg, 20deg, 0deg))", 10.),
+            ("calc(15px * progress(NO-CLAMP 2s,0s,1s))", 30.),
+            ("calc(40px * progress(20px, 1px, 1px))", 0.),
+            ("calc(15px * progress(no-clamp 8,0,2))", 60.),
+            ("calc(5px * progress(2, 1, 0))", 0.),
+        ] {
+            close(px(text, None), expected, text);
+        }
+        let f = MathFn::Progress { clamp: false };
+        for (value, expected) in [(0., f64::NEG_INFINITY), (1., 0.), (2., f64::INFINITY)] {
+            assert_eq!(f.eval(&[value, 1., 1.], 1.), expected);
+        }
     }
 
     #[test]

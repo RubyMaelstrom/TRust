@@ -1843,6 +1843,12 @@ fn public_value(property: &str, value: String) -> String {
     if let Some(number) = opacity_percentage_number(property, &value) {
         return number;
     }
+    if value.contains('(')
+        && !has_substitution_function(&value)
+        && let Some(text) = super::properties::numeric::specified(property, &value)
+    {
+        return crate::dom::serialize_css_value_components(&text).into_owned();
+    }
     if property == "touch-action"
         && let Some(action) = crate::touch::TouchAction::parse(&value)
     {
@@ -2934,6 +2940,59 @@ mod tests {
         assert_eq!(get("scroll-padding-bottom", &block), "calc(3% + 5em)");
         assert_eq!(sorted_length_sum("calc(2em * 3 + 5%)"), None);
         assert_eq!(sorted_length_sum("calc(2em + var(--a))"), None);
+    }
+
+    #[test]
+    fn css_math_specified_serialization_unwraps_only_the_argument_and_preserves_units() {
+        for (name, input, expected) in [
+            (
+                "scale",
+                "calc(2 * sign(1em - 1px))",
+                "calc(2 * sign(1em - 1px))",
+            ),
+            (
+                "scale",
+                "calc(-100% * sign(1em - 1px))",
+                "calc(-100% * sign(1em - 1px))",
+            ),
+            (
+                "transform",
+                "scale(abs(-2)) scale(progress(10em, 0px, 10rem))",
+                "scale(calc(2)) scale(progress(10em, 0px, 10rem))",
+            ),
+            (
+                "opacity",
+                "progress(no-clamp 2rad, 1rad, 1rad)",
+                "calc(infinity)",
+            ),
+            ("opacity", "progress(200px, 0px, 100px)", "calc(1)"),
+            (
+                "opacity",
+                "progress(no-clamp 0rad, 1rad, 1rad)",
+                "calc(-infinity)",
+            ),
+            (
+                "opacity",
+                "progress(no-clamp 10rem - 10px, 2px + 8px, 3em)",
+                "progress(no-clamp -10px + 10rem, 10px, 3em)",
+            ),
+            ("width", "calc(1cm * NaN)", "calc(NaN * 1px)"),
+            (
+                "width",
+                "calc(50px * progress(100px, 0px, 100px))",
+                "calc(50px)",
+            ),
+            ("width", "calc(var(--w) + 20px)", "calc(var(--w) + 20px)"),
+            (
+                "width",
+                "calc((10em + 1px) * sign(1em - 10px))",
+                "calc((10em + 1px) * sign(1em - 10px))",
+            ),
+        ] {
+            let result = public_value(name, input.into());
+            assert_eq!(result, expected, "{name} {input}");
+            assert_eq!(public_value(name, result), expected);
+        }
     }
 
     #[test]
