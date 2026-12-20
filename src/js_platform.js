@@ -13501,7 +13501,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 videoWidth: 0, videoHeight: 0, mediaTracks: [], played: [], playedFrom: null,
                 candidate: null, waitingForSource: false, delaying: false, pendingMediaTasks: 0,
                 firstSettlement: null, lastSettlement: null,
-                lazyFetch: null, lazyPoster: null,
+                lazyFetch: null, lazyPoster: null, autoplayObserver: null,
                 timeCache: null, controlsUntil: 0, controlsKey: "",
                 // The resource fetch waiting for the user to request it
                 // (preload none): {queued} until its tasks ran, with
@@ -13608,6 +13608,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Stop the current player, if any (the media element load algorithm's
     // "stop the fetching process", and replacement of the resource).
     function closePlayer(element, state) {
+        forgetAutoplayObserver(state);
         detachMediaSource(element, state);
         state.deferredFetch = null;
         if (state.player < 0) return;
@@ -14064,6 +14065,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function mediaPreloadChanged(element) {
         const state = mediaState(element);
+        if (state.autoplayObserver && contentAttribute(nodeIds.get(element), "autoplay") === null)
+            forgetAutoplayObserver(state);
         if (state.deferredFetch !== null && !preloadNone(element, state)) resumeDeferredFetch(element, state);
     }
     // The element's new player: send it the element's state.
@@ -14175,7 +14178,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     // #internal-pause-steps
-    function internalPauseSteps(element, state, atCue = false) {
+    function internalPauseSteps(element, state, atCue = false, viewportPause = false) {
+        if (!viewportPause) forgetAutoplayObserver(state);
         state.canAutoplay = false;
         if (!state.paused) {
             const time = atCue ? state.position : currentPosition(element, state);
@@ -14196,6 +14200,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // #internal-play-steps
     function internalPlaySteps(element, state) {
+        forgetAutoplayObserver(state);
         state.fragmentPaused = false;
         if (state.network === NETWORK_EMPTY) selectMediaResource(element, state);
         if (state.ended && state.playbackRate >= 0) seekMedia(element, state, 0, false);
@@ -14284,6 +14289,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return;
         }
         state.ended = true;
+        forgetAutoplayObserver(state);
         // HTML #ready-states. Ended playback has no future data.
         // Set ended first so the drop cannot queue a spurious waiting.
         setReadyState(element, state, HAVE_CURRENT_DATA);
@@ -14360,17 +14366,53 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             queueFire(element, state, "canplaythrough");
             if (!eligibleForAutoplay(element, state) || !allowedToPlay(element, state)) return;
-            state.paused = false;
-            publishMediaSelectors(state);
-            if (state.showPoster) {
-                setShowPoster(element, state, false);
-                timeMarchesOn(element, state);
-            }
-            state.playedFrom = state.position;
-            queueFire(element, state, "play");
-            notifyAboutPlaying(element, state);
-            syncPlaying(element, state);
+            if (htmlElementName(element) === "video" && mediaMuted(element, state) && inNavigableTree(element)) {
+                observeMutedAutoplay(element, state);
+            } else startAutoplay(element, state);
         }
+    }
+    function startAutoplay(element, state) {
+        state.paused = false;
+        publishMediaSelectors(state);
+        if (state.showPoster) {
+            setShowPoster(element, state, false);
+            timeMarchesOn(element, state);
+        }
+        state.playedFrom = state.position;
+        queueFire(element, state, "play");
+        notifyAboutPlaying(element, state);
+        syncPlaying(element, state);
+    }
+    // HTML #ready-states. Use the optional viewport policy for muted
+    // autoplay videos in a document. Explicit play/pause, removal and
+    // source changes cancel the observation, including queued callbacks.
+    function forgetAutoplayObserver(state) {
+        if (state.autoplayObserver === null) return;
+        messageApply(autoplayDisconnect, state.autoplayObserver, []);
+        state.autoplayObserver = null;
+    }
+    function observeMutedAutoplay(element, state) {
+        if (state.autoplayObserver !== null) return;
+        const observer = new IntersectionObserver(function(entries) {
+            if (state.autoplayObserver !== observer || !entries.length) return;
+            if (!state.canAutoplay || !inNavigableTree(element) ||
+                contentAttribute(nodeIds.get(element), "autoplay") === null) {
+                forgetAutoplayObserver(state);
+                return;
+            }
+            if (internalsOf(entries[entries.length-1]).intersectionEntry.isIntersecting) {
+                if (state.readyState >= HAVE_FUTURE_DATA && !state.ended &&
+                    eligibleForAutoplay(element, state) && allowedToPlay(element, state))
+                    startAutoplay(element, state);
+            } else if (!state.paused && mediaMuted(element, state)) {
+                // The internal pause task already delivers timeupdate and
+                // pause. Restore eligibility for the next intersection.
+                internalPauseSteps(element, state, false, true);
+                if (state.autoplayObserver === observer) state.canAutoplay = true;
+            }
+        });
+        state.autoplayObserver = observer;
+        messageApply(autoplayObserve, observer, [element]);
     }
     // HTML #forget-the-media-element's-media-resource-specific-tracks.
     // Only tracks belonging to this resource disappear. In particular
@@ -39704,6 +39746,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return entries;
         }
     }
+    const autoplayObserve = IntersectionObserver.prototype.observe;
+    const autoplayDisconnect = IntersectionObserver.prototype.disconnect;
     function ioEntryRect(value) {
         const rect = rectInit(value);
         return createDOMRectReadOnly(rect[0], rect[1], rect[2], rect[3]);

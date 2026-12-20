@@ -975,12 +975,77 @@ fn audible_autoplay_needs_activation_and_muted_autoplay_plays() {
         "autoplay",
     )
     .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "quiet.readyState===4");
+    eval(&mut engine, "__trust.updateIntersections()", "first sample").unwrap();
     run_until(&runtime, &mut engine, &mut tasks, "log.length >= 2");
     assert_eq!(
         string_value(&mut engine, "log.sort().join('|')"),
         "loud NotAllowedError|quiet playing"
     );
     assert_eq!(string_value(&mut engine, "quiet.paused"), "false");
+}
+
+/// HTML #ready-states. Muted autoplay may pause and resume at the
+/// viewport boundary, but a manual playback request takes precedence.
+#[test]
+fn muted_autoplay_respects_the_viewport_and_explicit_playback() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page.html"));
+    eval(
+        &mut engine,
+        &format!(
+            r#"
+        globalThis.v=document.createElement("video");
+        v.autoplay=true;
+        v.muted=true;
+        v.loop=true;
+        v.hidden=true;
+        v.onplaying=()=>log.push("playing");
+        v.onpause=()=>log.push("pause");
+        v.src="{base}/av1.mp4";
+        document.body.appendChild(v);
+        globalThis.sample=hidden=>{{v.hidden=hidden; __trust.updateIntersections();}};
+    "#
+        ),
+        "autoplay",
+    )
+    .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "v.readyState===4");
+    for (action, events, paused) in [
+        ("sample(true)", "", true),
+        ("sample(false)", "playing", false),
+        ("sample(true)", "playing,pause", true),
+        ("sample(false)", "playing,pause,playing", false),
+        (
+            "sample(true);v.pause();sample(false)",
+            "playing,pause,playing,pause",
+            true,
+        ),
+        (
+            "v.play().catch(()=>{})",
+            "playing,pause,playing,pause,playing",
+            false,
+        ),
+        ("sample(true)", "playing,pause,playing,pause,playing", false),
+    ] {
+        eval(&mut engine, action, "viewport change").unwrap();
+        run_until(
+            &runtime,
+            &mut engine,
+            &mut tasks,
+            &format!("log.join()==='{events}'"),
+        );
+        assert_eq!(
+            string_value(&mut engine, "v.paused"),
+            paused.to_string(),
+            "{action}"
+        );
+    }
+    assert_eq!(
+        string_value(&mut engine, "__trust.hasIntersectionObserver()"),
+        "false"
+    );
 }
 
 /// A muted tab (HTML #effective-media-volume: the user overrides the
