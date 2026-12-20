@@ -15831,6 +15831,27 @@ impl Dom {
         changed
     }
 
+    pub(crate) fn image_broken(&self, id: NodeId) -> bool {
+        self.element_states.get(&id).is_some_and(|s| s.image_broken)
+    }
+
+    pub(crate) fn mark_image_broken(&mut self, id: NodeId) {
+        if self.tag_name(id) != Some("img")
+            || self.image_broken(id)
+            || (self.requested_image(id).is_none()
+                && !crate::responsive_image::uses_srcset_or_picture(self, id))
+        {
+            return;
+        }
+        self.element_states.entry(id).or_default().image_broken = true;
+        // HTML Rendering #images-3: the text may now need a non-replaced
+        // box even when the width and height attributes haven't changed.
+        if self.is_connected(id) {
+            self.invalidate_activation_layout(&[id]);
+            self.image_changed(id);
+        }
+    }
+
     /// HTML #updating-the-image-data. The lazy resumption steps start
     /// at Fetch, after URL resolution and source selection have run.
     pub(crate) fn set_requested_image(
@@ -15840,9 +15861,12 @@ impl Dom {
     ) {
         let replaced = self
             .requested_image(id)
-            .is_some_and(|old| Some(old) != selected.as_ref());
+            .is_some_and(|old| Some(old) != selected.as_ref())
+            || (selected.is_some() && self.image_broken(id));
         if let Some(current) = selected {
-            self.element_states.entry(id).or_default().image = Some(Box::new(ImageRequests {
+            let state = self.element_states.entry(id).or_default();
+            state.image_broken = false;
+            state.image = Some(Box::new(ImageRequests {
                 current,
                 pending: None,
             }));
@@ -15854,6 +15878,15 @@ impl Dom {
             // different selection can reuse already decoded resources.
             self.invalidate_activation_layout(&[id]);
             self.image_changed(id);
+        } else if self.live_image_requests
+            && self.tag_name(id) == Some("img")
+            && crate::responsive_image::uses_srcset_or_picture(self, id)
+            && self.is_connected(id)
+        {
+            // Geometry may have been needed to select the first source.
+            // Retire provisional URL-less boxes without forcing another
+            // layout before the other requests in this checkpoint select.
+            self.invalidate_activation_layout(&[id]);
         }
     }
 
@@ -15928,6 +15961,10 @@ impl Dom {
             self.created_images.push((id, true));
             self.created_images_generation = self.created_images_generation.wrapping_add(1);
         }
+    }
+
+    pub(crate) fn uses_live_image_requests(&self) -> bool {
+        self.live_image_requests
     }
 
     pub(crate) fn enable_live_image_requests(&mut self) {

@@ -377,6 +377,55 @@ pub(super) fn document_request<'s>(
     Some((fetch.for_consumer(join, guard), join, handle))
 }
 
+/// HTML #select-an-image-source-from-a-source-set. A hint for source
+/// selection only: a response still goes through the normal policy and
+/// CORS checks on use. In-flight requests never count as available.
+pub(super) fn available_for_selection(
+    state: &mut HostState,
+    context: u64,
+    document: usize,
+    cors: Option<&str>,
+    source: &str,
+) -> bool {
+    let cors = cors_mode(cors);
+    if !state.available_images.0.is_empty() {
+        let key = AvailableKey::new(state, context, document, source, cors);
+        if state
+            .available_images
+            .0
+            .get(&key)
+            .is_some_and(|v| v.response.strong_count() != 0)
+        {
+            return true;
+        }
+    }
+    // The image loader can consume a page preload only in the matching
+    // no-CORS client context. Never treat an unrelated fetch as a preload.
+    if cors.is_some() || state.network.is_none() {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(source) else {
+        return false;
+    };
+    let worker = super::service_worker_host::fetch::for_context(state, context);
+    let client = state
+        .window_request_urls
+        .get(&context)
+        .unwrap_or(&state.base);
+    state.network.as_ref().is_some_and(|network| {
+        network
+            .cache
+            .peek_resource_for_client(&url, client, "image", None, worker.as_ref())
+            .is_some_and(|response| {
+                response.peek().is_some_and(|result| {
+                    result
+                        .as_ref()
+                        .is_ok_and(|r| (200..300).contains(&r.status))
+                })
+            })
+    })
+}
+
 /// HTML #updating-the-image-data, synchronous steps. A simple src
 /// can finish before returning to script. Selection of a source set or
 /// picture still has to wait until the microtask checkpoint.
@@ -935,7 +984,11 @@ fn adopt<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) {
         return;
     };
     install_payload(state, node, token);
-    state.dom.borrow_mut().finish_image_replacement(node, true);
+    let mut dom = state.dom.borrow_mut();
+    dom.finish_image_replacement(node, true);
+    if token.is_none() {
+        dom.mark_image_broken(node);
+    }
 }
 
 fn install_payload(state: &mut HostState, node: usize, token: Option<u64>) {

@@ -50,9 +50,22 @@ pub(crate) fn requested_or_select(
     viewport: Viewport,
     device_pixel_ratio: f32,
 ) -> Option<SelectedImage> {
-    dom.requested_image(img)
-        .cloned()
-        .or_else(|| select(dom, img, page_url, viewport, device_pixel_ratio))
+    if dom.image_broken(img) {
+        return None;
+    }
+    if let Some(current) = dom.requested_image(img) {
+        return Some(current.clone());
+    }
+    if dom.uses_live_image_requests()
+        && dom.tag_name(img) == Some("img")
+        && uses_srcset_or_picture(dom, img)
+    {
+        // HTML #updating-the-image-data: before selection, layout can
+        // supply geometry for sizes=auto or a child viewport. It must
+        // not start a second request using the outer viewport instead.
+        return None;
+    }
+    select(dom, img, page_url, viewport, device_pixel_ratio)
 }
 
 /// HTML #use-srcset-or-picture. Even an empty srcset or a picture
@@ -75,10 +88,12 @@ pub fn select(
     viewport: Viewport,
     device_pixel_ratio: f32,
 ) -> Option<SelectedImage> {
-    select_for_request(dom, img, page_url, viewport, device_pixel_ratio)
+    select_for_request(dom, img, page_url, viewport, device_pixel_ratio, None)
         .ok()
         .flatten()
 }
+
+type AvailableImage<'a> = &'a mut dyn FnMut(&str) -> bool;
 
 /// HTML #updating-the-image-data distinguishes an empty source set
 /// (Ok(None)) from a selected string which fails URL parsing. Only the
@@ -89,6 +104,7 @@ pub(crate) fn select_for_request(
     page_url: &Url,
     viewport: Viewport,
     device_pixel_ratio: f32,
+    available: Option<AvailableImage<'_>>,
 ) -> Result<Option<SelectedImage>, String> {
     let base = dom.resource_base_url(img, page_url);
     select_candidate(
@@ -98,6 +114,7 @@ pub(crate) fn select_for_request(
         dom.node_document_encoding(img),
         viewport,
         device_pixel_ratio,
+        available,
     )
 }
 
@@ -111,7 +128,7 @@ pub(crate) fn select_at_base(
     viewport: Viewport,
     device_pixel_ratio: f32,
 ) -> Option<SelectedImage> {
-    select_candidate(dom, img, base, encoding, viewport, device_pixel_ratio)
+    select_candidate(dom, img, base, encoding, viewport, device_pixel_ratio, None)
         .ok()
         .flatten()
 }
@@ -123,6 +140,7 @@ fn select_candidate(
     encoding: &'static encoding_rs::Encoding,
     viewport: Viewport,
     device_pixel_ratio: f32,
+    available: Option<AvailableImage<'_>>,
 ) -> Result<Option<SelectedImage>, String> {
     let resolve = |raw: &str, density, dimension_source| {
         if raw.is_empty() {
@@ -178,7 +196,38 @@ fn select_candidate(
     let Some((candidate, density)) = best else {
         return Ok(None);
     };
-    resolve(&candidate.url, density, dimension_source)
+    let chosen = resolve(&candidate.url, density, dimension_source)?;
+    // HTML #select-an-image-source-from-a-source-set permits a denser
+    // image that is already available. Keep a usable match if it needs
+    // no network. Probe only a few distinct *higher* densities so long
+    // source sets do not require URL parsing, client selection and cache
+    // locking for every candidate. The normal selection above is exhaustive.
+    const MAX_EXTRA_PROBES: usize = 8;
+    if let Some(available) = available
+        && candidates.len() > 1
+        && let Some(normal) = chosen.as_ref()
+        && (normal.source.starts_with("http:") || normal.source.starts_with("https:"))
+    {
+        let mut seen = [0.; MAX_EXTRA_PROBES];
+        let mut count = 0;
+        for alternate in &candidates {
+            let higher = alternate.density.unwrap_or(1.);
+            if higher <= density || seen[..count].contains(&higher) {
+                continue;
+            }
+            if count == MAX_EXTRA_PROBES || (count == 0 && available(&normal.source)) {
+                break;
+            }
+            seen[count] = higher;
+            count += 1;
+            if let Ok(Some(item)) = resolve(&alternate.url, higher, dimension_source)
+                && (item.source.starts_with("data:") || available(&item.source))
+            {
+                return Ok(Some(item));
+            }
+        }
+    }
+    Ok(chosen)
 }
 
 /// Whether the selected URL can be consumed by TRust's image pipeline.
@@ -997,6 +1046,59 @@ mod tests {
                 density_corrected_size(Some(&(100, 50)), selected.density),
                 Some((expected, expected / 2.))
             );
+        }
+    }
+
+    #[test]
+    fn an_available_higher_density_may_avoid_a_request_without_reconsidering_duplicates() {
+        let dom = Dom::parse_document(
+            r#"<img id=i srcset="match 1x, first 2x, duplicate 2x, denser 3x, last 4x">"#,
+        );
+        let image = dom.get_by_id("i").unwrap();
+        let page = Url::parse("https://example.test/").unwrap();
+        let choose = |names: &[&str]| {
+            select_for_request(
+                &dom,
+                image,
+                &page,
+                Viewport::new(800., 600.),
+                1.,
+                Some(&mut |source| names.iter().any(|name| source.ends_with(name))),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert!(choose(&[]).source.ends_with("match"));
+        assert!(choose(&["duplicate"]).source.ends_with("match"));
+        assert!(choose(&["duplicate", "denser"]).source.ends_with("denser"));
+        assert_eq!(choose(&["first", "denser"]).density, 2.);
+        assert!(choose(&["match", "first"]).source.ends_with("match"));
+    }
+
+    #[test]
+    fn large_source_sets_bound_cache_probes_but_always_consider_the_final_match() {
+        let mut choices = (2..=6501).map(|n| format!("i{n} {n}x")).collect::<Vec<_>>();
+        choices.push("best 1x".into());
+        let dom = Dom::parse_document(&format!("<img id=i srcset='{}'>", choices.join(", ")));
+        let image = dom.get_by_id("i").unwrap();
+        let page = Url::parse("https://example.test/").unwrap();
+        for (scale, name, expected_probes) in [(1., "best", 9), (9999., "i6501", 0)] {
+            let mut probes = 0;
+            let selected = select_for_request(
+                &dom,
+                image,
+                &page,
+                Viewport::new(800., 600.),
+                scale,
+                Some(&mut |_| {
+                    probes += 1;
+                    false
+                }),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(selected.source.ends_with(name));
+            assert_eq!(probes, expected_probes);
         }
     }
 

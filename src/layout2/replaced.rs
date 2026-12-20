@@ -446,6 +446,16 @@ pub(crate) fn represents_alt_text(
     {
         return false;
     }
+    // HTML Rendering #images-3, rule two. A live responsive image
+    // waiting for source selection is expected to obtain pixels. Its
+    // dimensions already apply, but there is no URL to paint or fetch.
+    if dom.uses_live_image_requests()
+        && dom.requested_image(node).is_none()
+        && !dom.image_broken(node)
+        && crate::responsive_image::uses_srcset_or_picture(dom, node)
+    {
+        return false;
+    }
     let quirks = dom.owner_document(node).is_some_and(|document| {
         dom.document_mode(document) == html5ever::tree_builder::QuirksMode::Quirks
     });

@@ -124,6 +124,9 @@ pub(super) struct ElementState {
     /// CSS Position 4 #pending-top-layer-removals. The UA overlay
     /// rule has gone but a transition can keep this element rendered.
     pub(super) pending_overlay_removal: bool,
+    /// HTML #img-req-state. A broken request still has a current URL
+    /// but cannot provide pixels, even if the page cached it elsewhere.
+    pub(super) image_broken: bool,
     /// The URL, density and dimension source chosen when a live img's
     /// request was created. Changes to the base URL do not reselect it.
     pub(super) image: Option<Box<super::ImageRequests>>,

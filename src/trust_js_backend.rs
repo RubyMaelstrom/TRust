@@ -17920,6 +17920,71 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn responsive_image_holds_its_box_until_broken_and_recovers_with_the_same_dimensions()
+        {
+            let mut env = PageEnv::bare("https://example.test/alt");
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><button>hold</button><output></output>
+            <script>
+            const img=new Image(84,50);
+            const log=[];
+            const measure=()=>log.push(img.clientWidth+"x"+img.clientHeight);
+            img.alt="alt";
+            img.onerror=()=>{
+                measure();
+                img.onerror=null;
+                img.onload=()=>{
+                    measure();
+                    document.querySelector('output').textContent='done'+' '+log.join('|');
+                };
+                img.srcset="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7 1x";
+            };
+            img.srcset="data:image/gif;base64,AAAA 1x";
+            document.body.append(img);
+            measure();
+            </script>"#;
+            assert_eq!(page_result(html, env).await, "84x50|0x0|84x50");
+        }
+
+        #[tokio::test]
+        async fn child_image_selection_does_not_fetch_a_provisional_top_level_candidate() {
+            let server = crate::http::referer_server::Server::start(|_| {
+                (
+                    "image/png".into(),
+                    "Cache-Control: no-store\r\n".into(),
+                    crate::img::red_png(),
+                )
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/start", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><button>hold</button><output></output>
+            <script>
+            const f=document.createElement("iframe");
+            f.width=201;
+            f.onload=()=>{
+                const w=f.contentWindow;
+                const img=f.contentDocument.querySelector("img");
+                const media=w.matchMedia("(max-width:200px)");
+                const log=[img.currentSrc.endsWith("/small.png")];
+                media.onchange=()=>{
+                    log.push(img.complete);
+                    requestAnimationFrame(()=>requestAnimationFrame(()=>{
+                        log.push(w.performance.getEntriesByType("resource").filter(e=>e.initiatorType==="img").length);
+                        document.querySelector("output").textContent="done"+" "+log.join("|");
+                    }));
+                };
+                f.width=200;
+            };
+            f.srcdoc='<!doctype html><picture><source media="(max-width:200px)" srcset="/small.png 300w, /large.png 1000w"><img srcset="/small.png 300w, /large.png 1000w" sizes="100vw"></picture>';
+            document.body.append(f);
+            </script>"#;
+            assert_eq!(page_result(html, env).await, "true|true|1");
+            assert!(server.referer("/small.png").is_some());
+            assert_eq!(server.referer("/large.png"), None);
+        }
+
+        #[tokio::test]
         async fn responsive_image_candidates_and_density_follow_a_resized_child_document() {
             let mut env = PageEnv::bare("https://example.test/child");
             env.net = Some(tokio::runtime::Handle::current());
@@ -18203,6 +18268,47 @@ mod desktop {
                 loaded.0
             );
             assert!(loaded.1.contains("loaded:true:4"), "{}", loaded.1);
+        }
+
+        #[tokio::test]
+        async fn responsive_selection_reuses_only_available_images_with_matching_request_modes() {
+            let server = crate::http::referer_server::Server::start(|_| {
+                (
+                    "image/png".into(),
+                    "Cache-Control: no-store\r\n".into(),
+                    crate::img::red_png(),
+                )
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/start", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><button>hold</button><output></output>
+            <script>
+            (async()=>{
+                const load=options=>new Promise((resolve,reject)=>{
+                    const image=new Image();
+                    image.onload=()=>resolve(image);
+                    image.onerror=()=>reject(Error("failed "+image.currentSrc));
+                    Object.assign(image,options);
+                });
+                const ready=await load({src:"/high.png"});
+                const choices=await load({srcset:"/low.png 1x, /high.png 2x, /uncached.png 3x"});
+                const different=await load({crossOrigin:"anonymous", srcset:"/other.png 1x, /high.png 2x"});
+                const data=await load({srcset:"/unused.png 1x, data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7 2x"});
+                document.querySelector("output").textContent="done"+" "+[
+                    choices.currentSrc===ready.src,
+                    different.currentSrc.endsWith("/other.png"),
+                    data.currentSrc.startsWith("data:"),
+                    performance.getEntriesByName(new URL("/low.png",location.href).href).length
+                ].join("|");
+            })().catch(e=>document.querySelector("output").textContent="done"+" "+e);
+            </script>"#;
+            assert_eq!(page_result(html, env).await, "true|true|true|0");
+            assert!(server.referer("/high.png").is_some());
+            assert!(server.referer("/other.png").is_some());
+            for path in ["/low.png", "/uncached.png", "/unused.png"] {
+                assert_eq!(server.referer(path), None, "{path}");
+            }
         }
 
         #[tokio::test]
@@ -41531,15 +41637,36 @@ fn host_image_current_src<'s>(
             dom.borrow_mut().observe_image_width(id, width);
         }
     }
-    let state = ctx.host::<HostState>().expect("image host");
-    let base = state.window_request_urls.get(&owner).unwrap_or(&state.base);
-    let selected = crate::responsive_image::select_for_request(
-        &dom.borrow(),
-        id,
-        base,
-        viewport,
-        state.device_pixel_ratio.get(),
-    );
+    let state = ctx.host_mut::<HostState>().expect("image host");
+    let selected = {
+        let dom = dom.borrow();
+        let client = state.window_request_urls.get(&owner).unwrap_or(&state.base);
+        if dom.tag_name(id) == Some("img")
+            && crate::responsive_image::uses_srcset_or_picture(&dom, id)
+        {
+            let document = dom.owner_document(id).unwrap_or_else(|| dom.document());
+            let cors = dom.attr(id, "crossorigin");
+            crate::responsive_image::select_for_request(
+                &dom,
+                id,
+                &client.clone(),
+                viewport,
+                state.device_pixel_ratio.get(),
+                Some(&mut |source| {
+                    image_host::available_for_selection(state, owner, document, cors, source)
+                }),
+            )
+        } else {
+            crate::responsive_image::select_for_request(
+                &dom,
+                id,
+                client,
+                viewport,
+                state.device_pixel_ratio.get(),
+                None,
+            )
+        }
+    };
     let environment = matches!(args.get(1).map(|v| v.kind()), Some(ValueKind::Bool(true)));
     let selected = match selected {
         Ok(selected) => selected,
