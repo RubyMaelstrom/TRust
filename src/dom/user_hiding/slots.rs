@@ -108,9 +108,9 @@ fn parse(text: &str) -> Option<(Option<String>, Vec<Condition>)> {
 }
 
 impl Slots {
-    pub(super) fn add(&mut self, text: &str) {
+    pub(super) fn add(&mut self, text: &str) -> bool {
         let Some((tag, mut fields)) = parse(text) else {
-            return;
+            return false;
         };
         let groups = self.0.entry(fields[0].name().to_owned()).or_default();
         let group = match groups.iter().position(|g| g.tag == tag) {
@@ -139,6 +139,7 @@ impl Slots {
         } else {
             group.other.push(fields.into_boxed_slice());
         }
+        true
     }
 
     pub(super) fn finish(&mut self) {

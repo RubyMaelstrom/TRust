@@ -125,7 +125,11 @@ pub(super) struct SelectorDependencyIndex {
 }
 
 impl SelectorDependencyIndex {
-    pub(super) fn build(dom: &Dom, scopes: &FxHashMap<NodeId, Vec<StyleRule>>) -> Self {
+    pub(super) fn build(
+        dom: &Dom,
+        scopes: &FxHashMap<NodeId, Vec<StyleRule>>,
+        hiding: &super::user_hiding::Hiding,
+    ) -> Self {
         let mut result = Self::default();
         let mut documents = FxHashMap::<NodeId, Vec<&StyleRule>>::default();
         for (&scope, rules) in scopes {
@@ -135,6 +139,11 @@ impl SelectorDependencyIndex {
                     .or_default()
                     .extend(rules);
             }
+        }
+        // User-important selectors may depend on an element's children
+        // or siblings too. Compile their routes within their own document.
+        for (doc, rule) in hiding.dependencies(dom.document()) {
+            documents.entry(doc).or_default().push(rule);
         }
         let mut shared =
             FxHashMap::<Vec<*const StyleRuleData>, std::sync::Arc<SelectorDependencies>>::default();

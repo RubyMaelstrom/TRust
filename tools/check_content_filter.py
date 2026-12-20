@@ -114,12 +114,20 @@ LINK_PAGE = b"""<!doctype html><meta charset="utf-8">
 <a id="story" href="https://track.fiverr.com/visit/click">Article
   <img src="/pixel.svg"><span><img id="nested" src="/pixel.svg"></span></a>
 <a id="regular" href="/read?next=https://aads.com/campaigns/creative">Ordinary link</a>
+<div id="wrapper" class="banner-img">
+  <span class="pbl" id="direct">Sponsored placement</span>
+  <strong><span class="pbl" id="indirect">Editorial caption</span></strong>
+</div>
+<div id="row" class="category-ad">Sponsored card</div>
+<div class="ob_dual_right"><span id="heading" class="ob_ads_header"></span>
+  <span id="later" class="odb_div">Promoted card</span></div>
 <output id="state"></output>
 <main hidden></main>
 <script>
 const get = id => document.getElementById(id);
 const nodes = [get("slot"),get("offer"),document.querySelector("img"),
-               get("story"),get("nested"),get("regular")];
+               get("story"),get("nested"),get("regular"),get("direct"),
+               get("indirect"),get("row"),get("later")];
 const bits = () => nodes.map(n => getComputedStyle(n).display === "none" ? 0 : 1).join("");
 const main = document.querySelector("main"), rows = [];
 for(let i = 0; i < 3000; ++i)
@@ -130,6 +138,9 @@ get("reuse").onclick = () => {
     get("slot").dataset.blockType = "article";
     get("offer").href = "/news";
     get("story").href = "/culture";
+    get("wrapper").className = "ordinary";
+    get("row").classList.add("post");
+    get("heading").remove();
     const links = main.querySelectorAll("a");
     let visible = 0;
     const start = performance.now();
@@ -391,15 +402,15 @@ def run_scripts(binary, enabled):
 
 def run_links(binary, enabled):
     proc, seen = visit(binary, enabled, Links)
-    before = "000111" if enabled else "111111"
-    match = re.search(rf"Links {before} 111111 3000 in (\d+)", proc.stdout)
+    before = "0001110100" if enabled else "1111111111"
+    match = re.search(rf"Links {before} 1111111111 3000 in (\d+)", proc.stdout)
     if not match or seen != Counter(["/", "/pixel.svg"]):
         raise SystemExit(f"Link check failed with filtering={enabled}, requests={dict(seen)}\n"
                          f"{proc.stdout}\n{proc.stderr}")
     elapsed = int(match[1]) / 10
     mode = "default" if enabled else "off"
     print(f"{mode:>7}  {elapsed:6.1f} ms for 3,000 visible article links, "
-          f"visibility {before} changed to 111111", flush=True)
+          f"visibility {before} changed to 1111111111", flush=True)
     return elapsed
 
 

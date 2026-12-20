@@ -40,6 +40,7 @@ fn main() {
 fn compile_filters(out: &std::path::Path) {
     let mut filters = adblock::lists::FilterSet::new(false);
     let mut windows = adblock::lists::FilterSet::new(false);
+    let mut generic = std::collections::BTreeSet::new();
     for path in [
         "assets/privacy/easylist.txt.gz",
         "assets/privacy/easyprivacy.txt.gz",
@@ -51,12 +52,42 @@ fn compile_filters(out: &std::path::Path) {
             .read_to_string(&mut text)
             .unwrap_or_else(|e| panic!("read {path}: {e}"));
         windows.add_filter_list(popup_filters(&text), Default::default());
+        // Generic CSS selectors that start with a class or id are
+        // indexed by that token, which can name an ancestor. Ask the
+        // engine for the accepted selectors before indexing the subjects.
+        for selector in text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("##"))
+        {
+            let Some(key) = selector.strip_prefix(['.', '#']) else {
+                continue;
+            };
+            let end = key
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+                .unwrap_or(key.len());
+            if end > 0 && end < key.len() {
+                generic.insert((selector.starts_with('.'), key[..end].to_owned()));
+            }
+        }
         filters.add_filter_list(text, Default::default());
     }
     let popup = adblock::Engine::new_with_filter_set(windows);
     std::fs::write(out.join("popup-filter.dat"), popup.serialize())
         .expect("write the new-window filter index");
     let engine = adblock::Engine::new_with_filter_set(filters);
+    let names = |class: bool| {
+        generic
+            .iter()
+            .filter(move |(kind, _)| *kind == class)
+            .map(|(_, name)| name)
+    };
+    let mut additional =
+        engine.hidden_class_id_selectors(names(true), names(false), &Default::default());
+    additional.retain(|text| text.contains([' ', '\t', '>', '+', '~', ':']));
+    additional.sort_unstable();
+    additional.dedup();
+    std::fs::write(out.join("cosmetic-relations.txt"), additional.join("\n"))
+        .expect("write the generic structural selectors");
     std::fs::write(out.join("content-filter.dat"), engine.serialize())
         .expect("write the content filter index");
 }

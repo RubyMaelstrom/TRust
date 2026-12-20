@@ -2,37 +2,39 @@
 //! CSS Cascade 5 §6.2, CSS Display 3 §2.5. The only declaration introduced
 //! is a user-important display:none. Author rules and DOM membership stay
 //! intact. Consume plain hiding selectors only, never provided code, CSS
-//! declarations, procedural selectors or queries over the rest of the page.
+//! declarations or procedural actions. Structural conditions use the
+//! normal document selector matcher and its invalidation routes.
 //!
 //! The subscription index answers generic class/id queries directly. A
 //! Document only retains the exceptions and indexed selectors applicable
-//! to this URL. Attribute changes already invalidate the element and its
-//! descendants. No mutation observer or whole-tree rescan is needed.
+//! to this URL. The normal cascade already invalidates a changed element
+//! and its descendants. Register non-local dependencies separately.
 
 use super::*;
 use crate::http::content_filter;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+mod relations;
 mod slots;
 use slots::Slots;
 
 #[derive(Default)]
 pub(super) struct Hiding {
-    root: Option<Site>,
-    children: FxHashMap<NodeId, Site>,
+    root: Option<Arc<Site>>,
+    children: FxHashMap<NodeId, Arc<Site>>,
 }
 
 struct Site {
     address: Box<str>,
-    rules: OnceLock<Box<Rules>>,
+    rules: Arc<Rules>,
 }
 
 impl Hiding {
     /// CSSOM edits rebuild the author index but not the user's filters.
-    /// Move an initialized set across that rebuild only while the document
+    /// Share a set across that rebuild only while the document
     /// and its filter URL still match. Each new Window starts independently.
-    pub(super) fn register(&mut self, dom: &Dom, doc: NodeId, previous: Option<&mut StyleIndex>) {
+    pub(super) fn register(&mut self, dom: &Dom, doc: NodeId, previous: Option<&StyleIndex>) {
         if !content_filter::enabled() {
             return;
         }
@@ -50,16 +52,18 @@ impl Hiding {
         let key = content_filter::cosmetic_key(url);
         let prior = previous.and_then(|prev| {
             if primary {
-                prev.hiding.root.take()
+                prev.hiding.root.clone()
             } else {
-                prev.hiding.children.remove(&doc)
+                prev.hiding.children.get(&doc).cloned()
             }
         });
         let site = prior
             .filter(|site| *site.address == *key)
-            .unwrap_or_else(|| Site {
-                address: key.into_owned().into_boxed_str(),
-                rules: OnceLock::new(),
+            .unwrap_or_else(|| {
+                Arc::new(Site {
+                    rules: Rules::for_url(&key),
+                    address: key.into_owned().into_boxed_str(),
+                })
             });
         if primary {
             self.root = Some(site)
@@ -68,18 +72,49 @@ impl Hiding {
         }
     }
 
+    /// A changed filter URL can select a new set of structural rules
+    /// even when all author sheets are identical.
+    pub(super) fn same_inputs(&self, other: &Self) -> bool {
+        let root = match (&self.root, &other.root) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        root && self.children.len() == other.children.len()
+            && self
+                .children
+                .iter()
+                .all(|(id, site)| other.children.get(id).is_some_and(|s| Arc::ptr_eq(s, site)))
+    }
+
+    pub(super) fn dependencies(&self, root: NodeId) -> impl Iterator<Item = (NodeId, &StyleRule)> {
+        self.root
+            .iter()
+            .map(move |site| (root, site))
+            .chain(self.children.iter().map(|(&id, site)| (id, site)))
+            .flat_map(|(id, site)| {
+                site.rules
+                    .relations
+                    .dependencies()
+                    .map(move |rule| (id, rule))
+            })
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
-        self.children.capacity() * std::mem::size_of::<(NodeId, Site)>()
+        let mut counted = FxHashSet::default();
+        self.children.capacity() * std::mem::size_of::<(NodeId, Arc<Site>)>()
             + self
                 .root
                 .iter()
                 .chain(self.children.values())
                 .map(|site| {
-                    site.address.len()
-                        + site
-                            .rules
-                            .get()
-                            .map_or(0, |r| std::mem::size_of::<Rules>() + r.retained_bytes())
+                    size_of::<Site>()
+                        + site.address.len()
+                        + if counted.insert(Arc::as_ptr(&site.rules)) {
+                            size_of::<Rules>() + site.rules.retained_bytes()
+                        } else {
+                            0
+                        }
                 })
                 .sum::<usize>()
     }
@@ -93,6 +128,7 @@ struct Rules {
     ids: FxHashSet<String>,
     slots: Slots,
     image_parents: Slots,
+    relations: relations::Relations,
 }
 
 fn identifier(text: &str) -> bool {
@@ -103,34 +139,69 @@ fn identifier(text: &str) -> bool {
 }
 
 impl Rules {
-    fn new(url: &str) -> Self {
-        let site = content_filter::engine().url_cosmetic_resources(url);
+    /// The subscription usually returns the same several hundred
+    /// selectors. Keep exactly one URL-independent compiled set. Use a
+    /// fixed unresolvable name to obtain a candidate without retaining a
+    /// visited address. This lookup never leaves the process. Equality of
+    /// every selector and exception decides whether it can be shared.
+    fn for_url(url: &str) -> Arc<Self> {
+        static COMMON: OnceLock<(HashSet<String>, Arc<Rules>)> = OnceLock::new();
+        let engine = content_filter::engine();
+        let site = engine.url_cosmetic_resources(url);
+        let (selectors, rules) = COMMON.get_or_init(|| {
+            let generic = engine.url_cosmetic_resources("https://filters.invalid/");
+            let rules = Self::compile(
+                &generic.hide_selectors,
+                !generic.generichide,
+                generic.exceptions,
+            );
+            (generic.hide_selectors, Arc::new(rules))
+        });
+        if site.generichide != rules.generic
+            && site.exceptions == rules.exceptions
+            && *selectors == site.hide_selectors
+        {
+            return rules.clone();
+        }
+        Arc::new(Self::compile(
+            &site.hide_selectors,
+            !site.generichide,
+            site.exceptions,
+        ))
+    }
+
+    fn compile(selectors: &HashSet<String>, generic: bool, exceptions: HashSet<String>) -> Self {
         let mut rules = Self {
-            generic: !site.generichide,
-            exceptions: site.exceptions,
+            generic,
+            exceptions,
             ..Default::default()
         };
-        for selector in site.hide_selectors {
+        for selector in selectors {
             if let Some(name) = selector.strip_prefix('.').filter(|s| identifier(s)) {
                 rules.classes.insert(name.to_owned());
             } else if let Some(name) = selector.strip_prefix('#').filter(|s| identifier(s)) {
                 rules.ids.insert(name.to_owned());
             } else if let Some((parent, child)) = selector.rsplit_once('>')
                 && child.trim() == "img"
+                && rules.image_parents.add(parent.trim_end())
             {
                 // Selectors 4 #child-combinators. A rule for a linked
                 // image must leave all other content of the link alone.
-                rules.image_parents.add(parent.trim_end());
-            } else {
-                rules.slots.add(&selector);
+                continue;
+            } else if !rules.slots.add(selector) {
+                rules.relations.add(selector);
             }
         }
         rules.slots.finish();
         rules.image_parents.finish();
+        rules.relations.finish(rules.generic, &rules.exceptions);
         rules
     }
 
     fn hides(&self, view: StyleView<'_>, id: NodeId, tag: &str) -> bool {
+        if self.relations.hides(view, id) {
+            return true;
+        }
         if tag == "img"
             && let Some(parent) = view.selector_parent(id)
             && view.namespace_uri(parent) == Some(HTML_NAMESPACE)
@@ -186,6 +257,7 @@ impl Rules {
                 .sum::<usize>()
             + self.slots.retained_bytes()
             + self.image_parents.retained_bytes()
+            + self.relations.retained_bytes()
     }
 }
 
@@ -201,9 +273,6 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         {
             return false;
         }
-        if tag != "img" && view.nodes.attrs_in_no_namespace(id).next().is_none() {
-            return false;
-        }
         let doc = view.nodes.owner_document(id);
         let index = self.0.style_index();
         let site = if doc == self.document() {
@@ -211,11 +280,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         } else {
             index.hiding.children.get(&doc)
         };
-        site.is_some_and(|site| {
-            site.rules
-                .get_or_init(|| Box::new(Rules::new(&site.address)))
-                .hides(view, id, tag)
-        })
+        site.is_some_and(|site| site.rules.hides(view, id, tag))
     }
 }
 
@@ -293,8 +358,7 @@ mod tests {
                 .hiding
                 .root
                 .as_ref()
-                .and_then(|site| site.rules.get())
-                .map(|r| std::ptr::from_ref(r.as_ref()))
+                .map(|site| Arc::as_ptr(&site.rules))
         };
         let cached = rules(&dom).unwrap();
         dom.touch_style();
@@ -355,6 +419,157 @@ mod tests {
         assert!(hidden(&dom, p));
         dom.remove_attr(p, "id");
         assert!(!hidden(&dom, p));
+    }
+
+    #[test]
+    fn content_filter_compiled_common_rules_are_shared_without_owning_urls() {
+        let a = Rules::for_url("https://reader-a.example/article?q=1");
+        let b = Rules::for_url("https://reader-b.example/updates#part");
+        let c = Rules::for_url("https://9gag.com/");
+        let d = Rules::for_url("https://mediafire.com/download");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert!(!Arc::ptr_eq(&a, &d));
+    }
+
+    #[test]
+    fn content_filter_structural_selectors_use_the_subject_and_follow_reuse() {
+        let mut dom = site(
+            "publisher.example",
+            r#"<!doctype html>
+          <section id="box" class="banner-img">
+            <p id="sponsor" class="pbl" style="display:block!important">Offer</p>
+            <div><p id="nested" class="pbl">Story</p></div>
+          </section>
+          <section class="dd-dialog-wrapper" id="dialog">
+            <div><span id="message" class="response__promoted">Offer</span></div>
+          </section>
+          <section class="ob_dual_right">
+            <b class="odb_div" id="before">Earlier story</b>
+            <h2 id="head" class="ob_ads_header">Sponsored</h2>
+            <i>divider</i><b class="odb_div" id="after">Offer</b>
+          </section>
+          <section id="card" class="category-ad post">Story</section>"#,
+        );
+        let id = |name| dom.get_by_id(name).unwrap();
+        let [
+            outer,
+            ad,
+            nested,
+            dialog,
+            promotion,
+            before,
+            head,
+            after,
+            card,
+        ] = [
+            "box", "sponsor", "nested", "dialog", "message", "before", "head", "after", "card",
+        ]
+        .map(id);
+        let hidden = |dom: &Dom, n| dom.computed_display(n).as_deref() == Some("none");
+        for node in [ad, promotion, after] {
+            assert!(hidden(&dom, node), "{node}");
+        }
+        for node in [outer, nested, dialog, before, card] {
+            assert!(!hidden(&dom, node), "{node}");
+        }
+        dom.set_attr(outer, "class", "article");
+        dom.set_attr(dialog, "class", "ordinary");
+        dom.set_attr(head, "class", "article-heading");
+        dom.set_attr(card, "class", "category-ad");
+        for node in [ad, promotion, after] {
+            assert!(!hidden(&dom, node), "{node}");
+        }
+        assert!(hidden(&dom, card));
+        assert_eq!(dom.attr(ad, "style"), Some("display:block!important"));
+        dom.set_attr(head, "class", "ob_ads_header");
+        assert!(hidden(&dom, after));
+        dom.append(outer, head);
+        assert!(!hidden(&dom, after));
+        dom.set_attr(outer, "class", "banner-img");
+        assert!(hidden(&dom, ad));
+        dom.append(dialog, ad);
+        assert!(!hidden(&dom, ad));
+    }
+
+    #[test]
+    fn content_filter_has_rules_invalidate_only_their_document_and_observe_all_children() {
+        let mut dom = site(
+            "9gag.com",
+            r#"<!doctype html>
+           <style>article{display:grid!important}</style>
+           <article id=a><div id=first><b id=flag>plain</b></div></article>
+           <article id=b><div id=second></div></article>"#,
+        );
+        let [a, b, flag, first, second] =
+            ["a", "b", "flag", "first", "second"].map(|name| dom.get_by_id(name).unwrap());
+        let expect = |dom: &Dom, left: &str, right: &str| {
+            assert_eq!(dom.computed_display(a).as_deref(), Some(left));
+            assert_eq!(dom.computed_display(b).as_deref(), Some(right));
+        };
+        expect(&dom, "grid", "grid");
+        dom.set_attr(flag, "class", "promoted");
+        expect(&dom, "none", "grid");
+        dom.append(second, flag);
+        expect(&dom, "grid", "none");
+        dom.remove_attr(flag, "class");
+        expect(&dom, "grid", "grid");
+        dom.set_attr(flag, "class", "promoted");
+        expect(&dom, "grid", "none");
+        dom.update_document_url(
+            dom.document(),
+            url::Url::parse("https://publisher.example/").unwrap(),
+        );
+        expect(&dom, "grid", "grid");
+        dom.update_document_url(
+            dom.document(),
+            url::Url::parse("https://9gag.com/").unwrap(),
+        );
+        expect(&dom, "grid", "none");
+        dom.touch_style();
+        dom.append(first, flag);
+        expect(&dom, "none", "grid");
+        dom.set_attr(flag, "class", "ordinary");
+        expect(&dom, "grid", "grid");
+    }
+
+    #[test]
+    fn content_filter_respects_exact_exceptions_and_rejects_whole_actions() {
+        let dom = site(
+            "publisher.example",
+            r#"<!doctype html>
+            <section class="banner-img" id=box><b class="pbl" id=card>content</b></section>"#,
+        );
+        let [host, child] = ["box", "card"].map(|key| dom.get_by_id(key).unwrap());
+        let mut rules = relations::Relations::default();
+        for selector in [
+            "section",
+            "*",
+            ".banner-img > .pbl:visited",
+            ".banner-img:has(> :hover)",
+            "section:has(> b:has(img))",
+            "section:has(> b)::after",
+            ".banner-img:style(display:block)",
+            ".banner-img > b, .other",
+            ".banner-img:has(> .pbl):remove()",
+            "section > .pbl::before",
+        ] {
+            rules.add(selector);
+        }
+        assert_eq!(rules.retained_bytes(), 0);
+        let mut exceptions = HashSet::new();
+        exceptions.insert(".banner-img > .pbl".to_string());
+        rules.finish(true, &exceptions);
+        assert!(!rules.hides(dom.style_view(), child));
+        assert!(!rules.hides(dom.style_view(), host));
+        let mut disabled = relations::Relations::default();
+        disabled.finish(false, &HashSet::new());
+        assert!(!disabled.hides(dom.style_view(), child));
+        let mut scoped = relations::Relations::default();
+        scoped.add("section:has(> b.pbl)");
+        scoped.finish(false, &HashSet::new());
+        assert!(scoped.hides(dom.style_view(), host));
+        assert!(!scoped.hides(dom.style_view(), child));
     }
 
     #[test]

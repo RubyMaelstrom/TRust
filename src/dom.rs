@@ -13621,11 +13621,11 @@ impl Dom {
         }
     }
 
-    fn build_style_index(&self, mut previous: Option<StyleIndex>) -> StyleIndex {
+    fn build_style_index(&self, previous: Option<StyleIndex>) -> StyleIndex {
         let mut index = StyleIndex::default();
         index
             .hiding
-            .register(self, self.document(), previous.as_mut());
+            .register(self, self.document(), previous.as_ref());
         let mut font_faces: FxHashMap<NodeId, Vec<crate::http::CssFontFace>> = FxHashMap::default();
         let mut order = 0;
         // Cascade layers are scoped like the rules themselves ("scoped to
@@ -13640,7 +13640,7 @@ impl Dom {
                 // Each content Document has an independent font environment,
                 // including when it declares no downloadable fonts at all.
                 font_faces.entry(id).or_default();
-                index.hiding.register(self, id, previous.as_mut());
+                index.hiding.register(self, id, previous.as_ref());
             }
             // Evaluate the media attribute before sheet_cascade_text
             // filters disabled and currently non-matching sheets.
@@ -13799,6 +13799,7 @@ impl Dom {
         // build, including when a CSSOM edit only changes a value.
         if let Some(previous) = previous.filter(|previous| {
             previous.rule_scope_documents == index.rule_scope_documents
+                && index.hiding.same_inputs(&previous.hiding)
                 && previous.scopes.len() == index.scopes.len()
                 && previous.scopes.iter().all(|(scope, rules)| {
                     index.scopes.get(scope).is_some_and(|current| {
@@ -13889,7 +13890,7 @@ impl Dom {
             .flatten()
             .any(|rule| rule_affects_render(rule) && focus::complex_uses_focus(&rule.selector));
         index.selector_dependencies =
-            invalidation::SelectorDependencyIndex::build(self, &index.scopes);
+            invalidation::SelectorDependencyIndex::build(self, &index.scopes, &index.hiding);
         // The hover probes: only rules that could change what we paint under a
         // moved hover chain. Graphical paint properties such as `color` are in
         // the tracked registry too; they invalidate retained paint even when
@@ -20340,11 +20341,45 @@ impl<'a> StyleView<'a> {
     /// turn a late match into false. Nested :has() is rejected by the parser.
     fn matches_has(&self, subject: NodeId, h: &HasArg, mut scope: SelectorContext<'_>) -> bool {
         scope.relative_anchor = Some(subject);
-        let mut stack: Vec<NodeId> = if h.sibling {
-            if scope.shadow_host == Some(subject) {
+        // Selectors 4 #relational and #relative. A single compound
+        // after >, + or ~ cannot match any more deeply nested element.
+        // Check the exact candidate set without collecting a forest.
+        let root = if scope.shadow_host == Some(subject) {
+            if h.sibling {
                 return false;
             }
-            let mut sib = self.next_element_sibling(subject);
+            self.state.shadow_roots[&subject]
+        } else {
+            subject
+        };
+        if let [_, (relation, right)] = h.complex.0.as_slice() {
+            let matches = |id| self.matches_compound_in(id, right, scope);
+            match relation {
+                Combinator::Child => {
+                    return self.child_iter(root).any(|id| {
+                        self.tag_name(id).is_some()
+                            && self.selector_parent_in(id, scope) == Some(subject)
+                            && matches(id)
+                    });
+                }
+                Combinator::NextSibling => {
+                    return self.next_element_sibling(root).is_some_and(matches);
+                }
+                Combinator::SubsequentSibling => {
+                    let mut sibling = self.next_element_sibling(root);
+                    while let Some(id) = sibling {
+                        if matches(id) {
+                            return true;
+                        }
+                        sibling = self.next_element_sibling(id);
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        let mut stack: Vec<NodeId> = if h.sibling {
+            let mut sib = self.next_element_sibling(root);
             let mut v = Vec::new();
             while let Some(s) = sib {
                 v.push(s);
@@ -20352,13 +20387,9 @@ impl<'a> StyleView<'a> {
             }
             v
         } else {
-            self.child_iter(if scope.shadow_host == Some(subject) {
-                self.state.shadow_roots[&subject]
-            } else {
-                subject
-            })
-            .filter(|&c| self.tag_name(c).is_some())
-            .collect()
+            self.child_iter(root)
+                .filter(|&c| self.tag_name(c).is_some())
+                .collect()
         };
         while let Some(node) = stack.pop() {
             if self.matches_complex_in(node, &h.complex.0, scope) {
@@ -43590,6 +43621,34 @@ mod tests {
             Some("2px"),
             ":not(:hover) still applies at rest"
         );
+    }
+
+    #[test]
+    fn has_single_compound_uses_exact_children_and_following_elements() {
+        let dom = Dom::parse_document(
+            r#"<!doctype html>
+        <main id="root"><div id="a"><span><i class="deep"></i></span></div>
+        <!-- gap --> text <div class="next"><b class="deep"></b></div>
+        <div class="later"></div></main>"#,
+        );
+        let id = dom.get_by_id("a").unwrap();
+        for (selector, expected) in [
+            (":has(> span)", true),
+            (":has(> .deep)", false),
+            (":has(.deep)", true),
+            (":has(+ .next)", true),
+            (":has(~ .later)", true),
+            (":has(+ .later)", false),
+            (":has(~ .deep)", false),
+            (":has(+ .next .deep)", true),
+            (":has(> span > .deep)", true),
+            (":has(> :not(.deep))", true),
+            (":has(> :scope)", false),
+            (":has(+ .later, > span)", true),
+        ] {
+            let parsed = SelectorList::parse(selector).unwrap();
+            assert_eq!(dom.matches(id, &parsed), expected, "{selector}");
+        }
     }
 
     #[test]

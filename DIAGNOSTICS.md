@@ -1180,14 +1180,19 @@ TRust asks the frontend to dismiss the empty window. The original gesture
 has already been used. User commands to open links in new tabs, direct
 address entry and later navigation in a loaded window remain available.
 
-A small user stylesheet hides
-matching ad containers on HTTP and HTTPS pages without changing the document.
-It matches classes, IDs, attribute conditions and their combinations on
-one element. It also handles rules for a direct child image of a matching
-element. An attribute condition uses the literal HTML value, so a relative
-link and its absolute destination can match different filters. Site
-exceptions apply. The browser skips unsupported selectors in full and does
-not run scriptlets from these lists.
+A user stylesheet hides matching ad containers on HTTP and HTTPS pages
+without changing the document. It supports class, ID and attribute
+conditions, child and descendant relationships, sibling combinators and
+a subset of structural selectors including `:not()` and `:has()`.
+An attribute condition uses the literal HTML value, so a relative link
+and its absolute destination can match different filters. Site exceptions
+apply. Unsupported selectors are skipped in full. TRust never executes
+subscription scripts or procedural actions.
+
+The browser shares the compiled rules for pages with the same common
+selector and exception sets. Changes to a container or a child are
+tracked by the ordinary CSS selector engine. A page that reuses a
+sponsored placement for an article can make that article visible again.
 
 The build compiles the subscriptions in `assets/privacy`. The browser
 does not contact a list provider. See [the subscription notice](assets/privacy/NOTICE.txt)
@@ -1236,12 +1241,13 @@ and checks each URL against the server log. The server uses persistent
 HTTP/1.1 connections with TCP_NODELAY and adds no delays. The timer starts
 in the page before the first external tag and ends after the page script.
 
-The third command checks a sponsored link, an image directly inside an
-affiliate link and a slot identified by its data attribute. It verifies
-that the surrounding text, a nested image and an ordinary link stay
-visible. A click replaces the sponsored items with regular content. No
-link is followed. The timer measures computed display reads for 3,000
-unrelated links on the same page, including the cost of JavaScript.
+The third command checks six sponsored placements. They include an
+affiliate image, a sponsored link, a slot identified by a data attribute,
+a banner child, a card with an exception for posts and a card following
+an ad heading. It checks that the adjacent text, a nested image, a
+caption and an ordinary link stay visible. A click reuses the slots for
+regular content. No link is followed. The timer measures computed
+display reads for 3,000 unrelated links, including the cost of JavaScript.
 
 The fourth command checks six paths to a sponsored destination. They
 include an initially blank window, both opener modes, chained redirects
