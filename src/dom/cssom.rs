@@ -968,99 +968,89 @@ fn declared_colors(name: &str, value: &str) -> Option<String> {
     if !value.contains(['#', '(']) {
         return None;
     }
-    // Rewrite each hash token that is a hex color and each sRGB color
-    // function, skipping strings and url() tokens.
-    let bytes = value.as_bytes();
-    let mut out = String::with_capacity(value.len() + 16);
-    let mut changed = false;
-    let mut i = 0;
-    let mut copied = 0;
-    let name_char = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' || b == b'\'' {
-            // A string token, with its escapes.
-            i += 1;
-            while i < bytes.len() && bytes[i] != b {
-                i += if bytes[i] == b'\\' { 2 } else { 1 };
-            }
-            i += 1;
-            continue;
-        }
-        let starts_word = i == 0 || !name_char(bytes[i - 1]);
-        if starts_word && value[i..].len() >= 4 && value[i..i + 4].eq_ignore_ascii_case("url(") {
-            // A url() token or function: its contents are not colors.
-            let mut depth = 0usize;
-            while i < bytes.len() {
-                match bytes[i] {
-                    b'(' => depth += 1,
-                    b')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
+    // CSS Syntax 3 #consume-a-component-value. A hash inside a URL
+    // (including a quoted URL with parentheses), string, comment or
+    // escaped identifier is not a color. Use token offsets throughout.
+    fn visit(
+        parser: &mut cssparser::Parser<'_>,
+        text: &str,
+        out: &mut String,
+        copied: &mut usize,
+        depth: usize,
+    ) -> Result<(), cssparser::ParseError<()>> {
+        use cssparser::Token;
+        loop {
+            let start = parser.position();
+            let Ok(token) = parser.next_including_whitespace_and_comments() else {
+                break;
+            };
+            let color = match token {
+                Token::Hash(digits) | Token::IDHash(digits)
+                    if matches!(digits.len(), 3 | 4 | 6 | 8)
+                        && digits.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    if text[start.byte_index() + 1..].starts_with(digits.as_ref()) {
+                        declared_color(parser.slice_from(start))
+                    } else {
+                        declared_color(&format!("#{digits}"))
                     }
-                    _ => {}
                 }
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        let end = if b == b'#' {
-            let mut end = i + 1;
-            while end < bytes.len() && name_char(bytes[end]) {
-                end += 1;
-            }
-            let digits = &value[i + 1..end];
-            (matches!(digits.len(), 3 | 4 | 6 | 8) && digits.bytes().all(|b| b.is_ascii_hexdigit()))
-                .then_some(end)
-        } else if starts_word && b.is_ascii_alphabetic() {
-            let mut open = i;
-            while open < bytes.len() && name_char(bytes[open]) {
-                open += 1;
-            }
-            let function = value[i..open].to_ascii_lowercase();
-            if open < bytes.len()
-                && bytes[open] == b'('
-                && matches!(function.as_str(), "rgb" | "rgba" | "hsl" | "hsla" | "hwb")
+                Token::Function(_)
+                | Token::ParenthesisBlock
+                | Token::SquareBracketBlock
+                | Token::CurlyBracketBlock => {
+                    let mut color_fn = None;
+                    let mut url = false;
+                    if let Token::Function(name) = token {
+                        color_fn = ["rgb", "rgba", "hsl", "hsla", "hwb"]
+                            .into_iter()
+                            .find(|candidate| name.eq_ignore_ascii_case(candidate));
+                        url = name.eq_ignore_ascii_case("url");
+                    }
+                    let arguments = parser.position();
+                    parser.parse_nested_block(|block| {
+                        if !url && color_fn.is_none() && depth < 64 {
+                            visit(block, text, out, copied, depth + 1)
+                        } else {
+                            while block.next_including_whitespace_and_comments().is_ok() {}
+                            Ok(())
+                        }
+                    })?;
+                    let Some(name) = color_fn else { continue };
+                    let raw = parser.slice_from(start);
+                    if arguments.byte_index() - start.byte_index() == name.len() + 1 {
+                        declared_color(raw)
+                    } else {
+                        declared_color(&format!("{name}({}", parser.slice_from(arguments)))
+                    }
+                }
+                _ => continue,
+            };
+            if let Some(color) = color
+                && color != parser.slice_from(start)
             {
-                let mut depth = 0usize;
-                let mut end = open;
-                while end < bytes.len() {
-                    match bytes[end] {
-                        b'(' => depth += 1,
-                        b')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    end += 1;
-                }
-                (end < bytes.len()).then_some(end + 1)
-            } else {
-                None
+                out.push_str(&text[*copied..start.byte_index()]);
+                out.push_str(&color);
+                *copied = parser.position().byte_index();
             }
-        } else {
-            None
-        };
-        if let Some(end) = end
-            && let Some(color) = declared_color(&value[i..end])
-        {
-            out.push_str(&value[copied..i]);
-            out.push_str(&color);
-            changed |= color != value[i..end];
-            copied = end;
-            i = end;
-            continue;
         }
-        i += 1;
+        Ok(())
+    }
+    let mut out = String::new();
+    let mut copied = 0;
+    visit(
+        &mut cssparser::Parser::new(value),
+        value,
+        &mut out,
+        &mut copied,
+        0,
+    )
+    .ok()?;
+    if copied == 0 {
+        return None;
     }
     out.push_str(&value[copied..]);
-    changed.then_some(out)
+    Some(out)
 }
 
 pub(super) fn supports(property: &str, value: &str) -> bool {
@@ -2703,6 +2693,33 @@ pub(super) fn namespace_prelude(text: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declared_colors_serialize_only_color_components() {
+        for raw in [
+            r#"url("images/) #abc (x).png")"#,
+            r#"url('保存#fff.png')"#,
+            r#"url(file.svg#abc)"#,
+            r#"image-set("画像 #fff" 2x)"#,
+            r#"linear-gradient(in --紺色, red, blue)"#,
+            r#"identifier\#abc rgb-ish(foo)"#,
+            r#"url(\#abc) /* #fed */"#,
+        ] {
+            assert_eq!(declared_colors("background-image", raw), None, "{raw}");
+        }
+        let raw = r#"url("a) #abc (b"), linear-gradient(#abc, rgb(1 2 3), #\66 00)"#;
+        assert_eq!(
+            declared_colors("background-image", raw).as_deref(),
+            Some(
+                r#"url("a) #abc (b"), linear-gradient(rgb(170, 187, 204), rgb(1, 2, 3), rgb(255, 0, 0))"#
+            )
+        );
+        assert_eq!(
+            declared_colors("text-shadow", r#"0 1px r\67 b(7 8 9)"#).as_deref(),
+            Some("0 1px rgb(7, 8, 9)")
+        );
+        assert_eq!(declared_colors("list-style-type", "書名(和文)"), None);
+    }
 
     #[test]
     fn selectors_serialize_attribute_values_as_strings() {
