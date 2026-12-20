@@ -6,6 +6,8 @@
 use super::*;
 use serde_json::{Value, json};
 
+mod typed;
+
 pub(crate) type Declarations = Vec<(String, String, bool)>;
 
 pub(crate) struct Sheet {
@@ -2342,6 +2344,10 @@ fn resolved_background(longhand: &dyn Fn(&str) -> Option<String>) -> Option<Stri
 
 pub(crate) fn operation(op: &str, text: &str, extra: &str) -> Value {
     match op {
+        "typed-parse" | "typed-read" => typed::iterations(text, extra, op == "typed-parse"),
+        "typed-separator" => Value::from(typed::separator(text)),
+        "typed-tokens" => typed::tokens(text),
+        "typed-color" => typed::named_color(text, extra),
         "string" => json!(properties::string_text(text)),
         "identifier" => json!(properties::identifier_text(text)),
         // CSS Values 4 #deprecated-quirky-length applies to the declaration

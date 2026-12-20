@@ -4050,6 +4050,11 @@ fn platform_prelude_override() -> Option<&'static str> {
             std::env::var_os("TRUST_PRELUDE_FILE")
                 .map(|path| {
                     std::fs::read_to_string(path).ok().map(|mut source| {
+                        if source.contains("installTypedOM(g,")
+                            && !source.contains("function installTypedOM(")
+                        {
+                            source = format!("{}\n{source}", include_str!("js_typed_om.js"));
+                        }
                         if source.contains("installMediaStreams(g,")
                             && !source.contains("function installMediaStreams(")
                         {
@@ -41558,6 +41563,31 @@ fn host_css_style<'s>(
         }
         return Ok(ctx.string_from_engine_text("null"));
     }
+    if matches!(op.as_str(), "typed-computed" | "typed-names") {
+        let Some(id) = text.parse::<usize>().ok().filter(|&node| {
+            let dom = host_dom(ctx);
+            let dom = dom.borrow();
+            dom.is_valid(node)
+                && ctx
+                    .host_mut::<HostState>()
+                    .is_some_and(|state| node_accessible(state, &dom, calling, node))
+        }) else {
+            return Ok(ctx.string_from_engine_text("null"));
+        };
+        sync_css_transitions(ctx);
+        let value = read_layout_dependent_style(ctx, |dom| {
+            if op == "typed-names" {
+                if dom.is_valid(id) && dom.has_css_context(id) {
+                    serde_json::json!(dom.cssom_computed_names(id, None))
+                } else {
+                    serde_json::json!([])
+                }
+            } else {
+                dom.typed_computed(id, &extra)
+            }
+        });
+        return Ok(ctx.string_from_engine_text(value.to_string()));
+    }
     if matches!(op.as_str(), "computed-names" | "computed-pseudo") {
         // CSSOM #dom-window-getcomputedstyle and Web Animations
         // #model-liveness. Pseudo-element reads and enumeration must
@@ -77619,6 +77649,27 @@ mod tests {
             ),
             "true"
         );
+    }
+
+    #[test]
+    fn typed_om_window_and_worker_values_in_all_tiers() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            for worker in [false, true] {
+                let mut engine = if worker {
+                    worker_platform_engine()
+                } else {
+                    platform_engine_with_body()
+                };
+                engine.set_tier(tier);
+                engine.set_tier_threshold(0);
+                let result = string_value(&mut engine, include_str!("fixtures/typed_om.mjs"));
+                assert_eq!(
+                    result,
+                    if worker { "worker-ok" } else { "window-ok" },
+                    "{tier:?}, worker={worker}"
+                );
+            }
+        }
     }
 
     #[test]

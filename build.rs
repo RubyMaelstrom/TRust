@@ -16,6 +16,8 @@ fn main() {
         "src/js_host_boundary.rs",
         "src/js_webgl.js",
         "src/js_web_animations.js",
+        "src/js_media_streams.js",
+        "src/js_typed_om.js",
         "src/js_platform.js",
         "src/service_worker/client.js",
         "src/js_touch.js",

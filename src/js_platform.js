@@ -1294,6 +1294,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             geometryDefine(target, name, descriptor);
         }
     }
+    // Shared by the Window and Worker bootstraps. CSS Typed OM consumes
+    // these operations before any script can run. Keep matrix slots and
+    // multiplication inside the same Geometry implementation.
+    g.__typedMatrixOps = {
+        __proto__: null, state: matrixState, create: createMatrix, elements2D,
+        rotate: rotateElements, multiply: postMultiply,
+        text: geometryOwn(matrixReadOnlyPrototype, "toString").value,
+    };
     if (!geometryWindow) {
         // [Exposed=Window] stringifier and setMatrixValue().
         delete matrixReadOnlyPrototype.toString;
@@ -27625,9 +27633,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return slots.style ??= ruleStyle(rule, slots.json.d);
     }
     class CSSStyleRule extends CSSGroupingRule {
-        constructor(j, mode = null) { super(j, mode); internalsFor(this).selector = j.sel || ""; }
+        constructor(j, mode = null) {
+            super(j, mode);
+            const slots=internalsFor(this);
+            slots.selector=j.sel || "";
+            slots.typedRule=true;
+        }
         get type() { return 1; }
         get style() { return styleRuleDeclaration(this); }
+        get styleMap() {
+            const slots=internalSlots.get(this);
+            if (!slots || slots.typedRule!==true) throw new ReceiverTypeError("Expected a CSSStyleRule");
+            return slots.typedDeclared ??= typedOM.declared(styleRuleDeclaration(this));
+        }
         set style(value) { styleRuleDeclaration(this).cssText = value; }
         // CSSOM #serialize-a-group-of-selectors: attribute values and other
         // strings read back as #serialize-a-string makes them.
@@ -41367,6 +41385,52 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     /*__DOMEXCEPTION_END__*/
     const DOMException = g.DOMException;
     const QuotaExceededError = g.QuotaExceededError;
+    const typedNative=(op, text, extra="")=>initialNavigationParse(__css_style(op, text, extra));
+    const typedOM=installTypedOM(g, {
+        __proto__: null,
+        css: CSS, native:typedNative, epoch:__dom_epoch,
+        flush() { if (animationFrames.webObserved) trust.webAnimations.flushChanges(); },
+        declared(style,name) {
+            const state=declarationData(style);
+            if (name===null) {
+                const keys=[];
+                for (let i=0;i<state.pairs.length;i++) keys.push(state.pairs[i][0]);
+                return keys;
+            }
+            const result=declarationValue(state,name);
+            if (result!=="") return result;
+            for (let i=0;i<state.pairs.length;i++)
+                if (state.pairs[i][0]===name && state.pairs[i][1]==="") return "";
+            return null;
+        },
+        edit(style,name,text,append) {
+            const state=declarationData(style);
+            if (name===null) {
+                if (state.pairs.length) { state.pairs=[]; declarationChanged(state); }
+                return true;
+            }
+            if (text===null) { removeDeclaration(state,name); return true; }
+            const entries=typedNative(state.quirks() ? "expand-quirks" : "expand",name,text);
+            if (!entries.length) return false;
+            // #set-a-value-in-a-stylepropertymap moves the property to
+            // the end. Commit the validated replacement as a single edit.
+            if (!append) {
+                const names=typedNative("names", name);
+                state.pairs=state.pairs.filter(entry=>!names.includes(entry[0]));
+            }
+            if (setDeclarations(state,entries,false)) declarationChanged(state);
+            return true;
+        },
+        tokens: text => initialNavigationParse(__css_style("typed-tokens", text, "")),
+        namedColor: (text, kind) => initialNavigationParse(__css_style("typed-color", text, kind)),
+    });
+    windowDefine(Element.prototype,"computedStyleMap",{
+        configurable:true,enumerable:true,writable:true,
+        value:{computedStyleMap() {
+            const state=requireElementKind(this,"Element");
+            return state.typedComputed ??= typedOM.computed(this,elementIdentity(this));
+        }}.computedStyleMap,
+    });
     g.__crypto_adapter = { queue(fn) { __queue_dom_task(fn); } };
     /*__CRYPTO_BEGIN__*/
     // Web Cryptography API (local w3c/webcrypto@811c24c, spec/Overview.html),
@@ -68582,6 +68646,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return record.ds = map;
             },
             get style() { return elementInlineStyle(this, requireElementKind(this, kind)); },
+            get attributeStyleMap() {
+                const state=requireElementKind(this,kind);
+                return state.typedDeclared ??= typedOM.declared(elementInlineStyle(this,state));
+            },
             set style(value) {
                 requireElementKind(this, kind);
                 setForwardedAttribute(this.style, "cssText", value);

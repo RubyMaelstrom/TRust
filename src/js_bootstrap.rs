@@ -7,6 +7,8 @@ pub(crate) const PRELUDE: &str = concat!(
     "\n",
     include_str!("js_media_streams.js"),
     "\n",
+    include_str!("js_typed_om.js"),
+    "\n",
     include_str!("js_platform.js"),
     "\n",
     include_str!("service_worker/client.js"),

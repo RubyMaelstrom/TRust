@@ -613,6 +613,28 @@ pub(in crate::dom) fn computed_length_percentage<B: StyleBackend + ?Sized>(
     Some(computed)
 }
 
+/// CSS Transforms 1 #transform-property. Compute lengths and numbers
+/// without replacing the computed list with its resolved matrix.
+pub(in crate::dom) fn computed_transform(
+    dom: &ComputeView<'_, Dom>,
+    id: NodeId,
+    value: &str,
+) -> Option<String> {
+    if value == "none" {
+        return None;
+    }
+    let ctx = Context {
+        dom: Some(dom),
+        id,
+        property: Some("transform"),
+        ..Context::validation()
+    };
+    let mut p = Parser::new(value);
+    let text = values::parse(&mut p, &Kind::TransformList, &ctx, 0).ok()?;
+    p.expect_exhausted().ok()?;
+    Some(text)
+}
+
 /// CSS Color 4 #resolving-color-values for CSSOM: sRGB-family colors as
 /// `rgb()`/`rgba()`, other spaces in their own notation. `None` for
 /// `currentcolor`, system colors and non-colors, which the caller resolves.
