@@ -1308,9 +1308,14 @@ impl BitmapSvg {
         // ratio even when an SVG has no fixed width or height.
         let no_dimensions =
             |s: SvgIntrinsic| s.width.is_none() && s.height.is_none() && s.ratio.is_none();
-        let viewport = |s| {
-            if no_dimensions(s) {
-                element_size.map(|(w, h)| (w as f32, h as f32))
+        let viewport = |s: SvgIntrinsic| {
+            // A viewBox supplies a ratio but no pixel grid for a crop.
+            // With two explicit resize options, use that rectangle as
+            // the default object size (HTML #dom-createimagebitmap,
+            // CSS Images 3 #default-sizing, SVG 2 #Sizing). Keep the
+            // natural pixel grid whenever the image supplies a length.
+            if s.width.is_none() && s.height.is_none() {
+                element_size.map(|(w, h)| contain_viewport(w as f32, h as f32, s.ratio))
             } else {
                 None
             }
@@ -1907,9 +1912,15 @@ fn default_object_size(width: Option<f32>, height: Option<f32>, ratio: Option<f3
         (None, Some(h), Some(r)) => (h * r, h),
         (Some(w), None, None) => (w, 150.0),
         (None, Some(h), None) => (300.0, h),
-        (None, None, Some(r)) if r >= 2.0 => (300.0, 300.0 / r),
-        (None, None, Some(r)) => (150.0 * r, 150.0),
-        (None, None, None) => (300.0, 150.0),
+        (None, None, ratio) => contain_viewport(300., 150., ratio),
+    }
+}
+
+fn contain_viewport(w: f32, h: f32, ratio: Option<f32>) -> (f32, f32) {
+    match ratio.filter(|r| r.is_finite() && *r > 0.) {
+        Some(r) if r >= w / h => (w, w / r),
+        Some(r) => (h * r, h),
+        None => (w, h),
     }
 }
 
@@ -3191,6 +3202,29 @@ mod tests {
             bands * 6,
             usize::from(size.height) * usize::from(font.height),
             "the final sixel band immediately before ST must not be discarded"
+        );
+    }
+
+    #[test]
+    fn image_bitmap_svg_ratio_only_uses_requested_grid_before_cropping() {
+        let source = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+            <rect width="10" height="20" fill="red"/>
+            <rect x="10" width="10" height="20" fill="lime"/></svg>"#;
+        let svg = BitmapSvg::parse(source, Some((20, 20))).unwrap();
+        let (image, _) = svg.rasterize((5, 5, 10, 10), (20, 20)).unwrap();
+        assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(image.get_pixel(19, 0).0, [0, 255, 0, 255]);
+        for (size, expected) in [
+            (None, (150, 150)),
+            (Some((40, 20)), (20, 20)),
+            (Some((12, 48)), (12, 12)),
+        ] {
+            assert_eq!(BitmapSvg::parse(source, size).unwrap().size(), expected);
+        }
+        let fixed = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" viewBox="0 0 20 10"/>"#;
+        assert_eq!(
+            BitmapSvg::parse(fixed, Some((6, 9))).unwrap().size(),
+            (40, 20)
         );
     }
 
