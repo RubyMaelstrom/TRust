@@ -46,6 +46,7 @@ pub(crate) struct LayoutFragments {
     svg_viewports: OnceLock<measure::SvgViewports>,
     image_widths: OnceLock<rustc_hash::FxHashMap<NodeId, f32>>,
     image_sizes: OnceLock<measure::ImageSizes>,
+    resize_sizes: OnceLock<rustc_hash::FxHashMap<NodeId, [f32; 6]>>,
     client_rects: OnceLock<rustc_hash::FxHashMap<NodeId, Vec<crate::render::CssRect>>>,
     range_text: OnceLock<range_text::Index>,
     layout_boxes: OnceLock<HashMap<NodeId, PxRect>>,
@@ -84,6 +85,7 @@ impl LayoutFragments {
                 svg_viewports: OnceLock::new(),
                 image_widths: OnceLock::new(),
                 image_sizes: OnceLock::new(),
+                resize_sizes: OnceLock::new(),
                 client_rects: OnceLock::new(),
                 range_text: OnceLock::new(),
                 layout_boxes: OnceLock::new(),
@@ -194,6 +196,52 @@ impl LayoutFragments {
         self.client_metrics
             .get_or_init(|| measure::client_metrics(&self.root, &self.fixed, &self.top_layer))
             .get(&node)
+            .copied()
+    }
+
+    /// Resize Observer 1 #calculate-box-size and #content-rect.
+    /// First principal fragment, physical axes, before transforms:
+    /// content width/height, border width/height, left/top padding.
+    /// A non-replaced inline deliberately has no measurement here.
+    pub(crate) fn resize_observer_box(&self, id: NodeId) -> Option<[f32; 6]> {
+        self.resize_sizes
+            .get_or_init(|| {
+                let mut sizes = rustc_hash::FxHashMap::default();
+                self.visit_fragments(|f| {
+                    if f.node != NO_NODE
+                        && matches!(f.kind, flow::FragKind::Block | flow::FragKind::TableCell(_))
+                        && let Some([width, height]) = f.content_size
+                    {
+                        let [x, y] = f.content_offset;
+                        sizes.entry(f.node).or_insert([
+                            width,
+                            height,
+                            f.w,
+                            f.h,
+                            (x - f.border[3]).max(0.),
+                            (y - f.border[0]).max(0.),
+                        ]);
+                    }
+                    if let flow::FragKind::Line(line) = &f.kind {
+                        for piece in line.laid_pieces() {
+                            let Some(replaced) = piece.replaced_box else {
+                                continue;
+                            };
+                            if piece.item.node == NO_NODE {
+                                continue;
+                            }
+                            let [width, height] = replaced.content_size(piece, line.sideways);
+                            let [bw, bh] = replaced.border_size(piece, line.sideways);
+                            let padding = replaced.padding();
+                            sizes
+                                .entry(piece.item.node)
+                                .or_insert([width, height, bw, bh, padding[3], padding[0]]);
+                        }
+                    }
+                });
+                sizes
+            })
+            .get(&id)
             .copied()
     }
 
@@ -446,6 +494,7 @@ impl LayoutFragments {
             svg_viewports: OnceLock::new(),
             image_widths: OnceLock::new(),
             image_sizes: OnceLock::new(),
+            resize_sizes: OnceLock::new(),
             client_rects: OnceLock::new(),
             range_text: OnceLock::new(),
             layout_boxes: OnceLock::new(),
@@ -524,6 +573,9 @@ impl LayoutFragments {
                 .image_sizes
                 .get()
                 .map_or(0, measure::ImageSizes::retained_bytes)
+            + self.resize_sizes.get().map_or(0, |sizes| {
+                sizes.capacity() * std::mem::size_of::<(NodeId, [f32; 6])>()
+            })
             + self.image_widths.get().map_or(0, |widths| {
                 widths.capacity() * std::mem::size_of::<(NodeId, f32)>()
             })

@@ -204,6 +204,15 @@ impl ReplacedBox {
         self.size(piece, sideways, false)
     }
 
+    pub(crate) fn border_size(self, piece: &Piece, sideways: bool) -> [f32; 2] {
+        self.size(piece, sideways, true)
+    }
+    pub(crate) fn padding(self) -> [f32; 4] {
+        match self {
+            Self::Content { padding, .. } | Self::Border { padding, .. } => padding,
+        }
+    }
+
     pub(crate) fn css_size(self, piece: &Piece, sideways: bool) -> [f32; 2] {
         let (Self::Content { border_box, .. } | Self::Border { border_box, .. }) = self;
         self.size(piece, sideways, border_box)

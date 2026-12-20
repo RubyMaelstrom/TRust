@@ -39240,16 +39240,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const ioNotify = [];
     let ioTaskQueued = false;
     let ioInitialUpdatePending = false;
-    // ResizeObserver registry, in registration order. ResizeObserver is
-    // EDGE-TRIGGERED like IO: a target's
-    // callback fires whenever its observed (border-box) size changes across the
-    // page's active life, delivered in the "update the rendering" step
-    // (`trust.updateResizes`, driven by `run_layout_observers`). An active engine
-    // MUST re-deliver — a responsive grid (Twitch's shelves) reads its
-    // container's width the moment it mounts, when the layout is still partial,
-    // and needs the corrected width delivered once the DOM finishes building or
-    // the terminal resizes; without re-delivery it stays stuck at the mount-time
-    // measurement and renders too few cards.
+    // Resize Observer 1 #lifetime. Keep strong references only to
+    // observers with targets, in constructor order.
     const RO = [];
     let roInitialUpdatePending = false;
     // Called after every task: each Realm also takes the arena's records of
@@ -39732,65 +39724,200 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     node:nodeIds.get(t.el), id:t.el.id, index:t.lastIndex, intersecting:t.lastIx
                 }))})) };
     };
-    g.ResizeObserver = class {
-        constructor(cb) { internalsFor(this).cb = cb; internalsFor(this).targets = []; internalsFor(this).windowState = activeWindowState(); }
-        observe(el) {
-            if (!el) return;
-            for (let i = 0; i < internalsFor(this).targets.length; i++) if (internalsFor(this).targets[i].el === el) return;
-            // lastW/lastH = -1 so the FIRST delivery always fires (spec: observe
-            // queues an initial observation with the current size).
-            internalsFor(this).targets.push({ el: el, lastW: -1, lastH: -1 });
-            if (RO.indexOf(this) < 0) RO.push(this);
-            // Resize Observer §3.4 integrates this initial delivery into
-            // HTML's next rendering update; it is not a timer task.
-            roInitialUpdatePending = true;
+    // Resize Observer 1 §§2–3. The measured arrays are private host
+    // results. Each delivery publishes new read-only platform objects.
+    const roCreate = Object.create, roFreeze = Object.freeze;
+    const roApply = Reflect.apply, roRect = DOMRectReadOnly;
+    const roSlice = Array.prototype.slice, roSplice = Array.prototype.splice;
+    const roPush = Array.prototype.push;
+    let resizeObserverSequence = 0;
+    function roMember(object, slot) {
+        const state = internalsOf(object)[slot];
+        if (!state) throw new ReceiverTypeError("Illegal invocation");
+        return state;
+    }
+    class ResizeObserverSize {
+        constructor() { throw new ReceiverTypeError("Illegal constructor"); }
+        get inlineSize() { return roMember(this, "resizeSize")[0]; }
+        get blockSize() { return roMember(this, "resizeSize")[1]; }
+    }
+    class ResizeObserverEntry {
+        constructor() { throw new ReceiverTypeError("Illegal constructor"); }
+        get target() { return roMember(this, "resizeEntry").target; }
+        get contentRect() { return roMember(this, "resizeEntry").rect; }
+        get borderBoxSize() { return roMember(this, "resizeEntry").border; }
+        get contentBoxSize() { return roMember(this, "resizeEntry").content; }
+        get devicePixelContentBoxSize() { return roMember(this, "resizeEntry").device; }
+    }
+    // Resize Observer 1 #resize-observer-entry-interface currently
+    // exposes the first fragment in each FrozenArray.
+    function resizeSizeArray(row, box) {
+        const size = roCreate(ResizeObserverSize.prototype);
+        internalsFor(size).resizeSize = [row[box + row[8]], row[box + 1 - row[8]]];
+        return roFreeze([size]);
+    }
+    function resizeEntry(target, row) {
+        const entry = roCreate(ResizeObserverEntry.prototype);
+        internalsFor(entry).resizeEntry = {
+            target, rect: new roRect(row[6], row[7], row[0], row[1]),
+            content: resizeSizeArray(row, 0), border: resizeSizeArray(row, 2),
+            device: resizeSizeArray(row, 4),
+        };
+        return entry;
+    }
+    function retainResizeObserver(observer, order) {
+        let index = RO.length;
+        while (index && internalsOf(RO[index - 1]).resizeObserver.order > order) index--;
+        roApply(roSplice, RO, [index, 0, observer]);
+        roInitialUpdatePending = true;
+    }
+    function releaseResizeObserver(observer) {
+        for (let i = 0; i < RO.length; i++) {
+            if (RO[i] === observer) { roApply(roSplice, RO, [i, 1]); break; }
         }
-        unobserve(el) {
-            for (let i = 0; i < internalsFor(this).targets.length; i++) {
-                if (internalsFor(this).targets[i].el === el) { internalsFor(this).targets.splice(i, 1); break; }
+        if (!RO.length) roInitialUpdatePending = false;
+    }
+    function removeResizeTarget(state, target) {
+        for (let i = 0; i < state.targets.length; i++) {
+            if (state.targets[i].target === target) {
+                roApply(roSplice, state.targets, [i, 1]);
+                return;
             }
-            if (!internalsFor(this).targets.length) { const k = RO.indexOf(this); if (k >= 0) RO.splice(k, 1); }
         }
-        disconnect() { internalsFor(this).targets = []; const k = RO.indexOf(this); if (k >= 0) RO.splice(k, 1); }
-    };
-    // The spec's ResizeObserver delivery ("gather active observations" → "broadcast"):
-    // for each observer × target, measure the target's CURRENT border box and fire
-    // the callback ONLY when its size changed since the last delivery (edge-
-    // triggered — not a flood). Run only in HTML's "update the rendering"
-    // step, so a component that sizes itself off its container gets the
-    // corrected size as the layout evolves without turning every task into a
-    // synchronous layout opportunity.
-    trust.updateResizes = function (localOnly = false) {
-        if (!localOnly) return updateDocumentObservers("updateResizes");
+    }
+    class ResizeObserver {
+        constructor(callback) {
+            if (typeof callback !== "function") throw new ReceiverTypeError("Expected a callback");
+            const slots = internalsFor(this);
+            slots.windowState = activeWindowState();
+            slots.resizeObserver = {
+                callback, order: resizeObserverSequence++, targets: [], active: [],
+                retain: retainResizeObserver, release: releaseResizeObserver,
+                schedule() { roInitialUpdatePending = true; },
+            };
+        }
+        observe(target, options = undefined) {
+            const state = roMember(this, "resizeObserver");
+            requireElementReceiver(target);
+            if (options != null && typeof options !== "object" && typeof options !== "function")
+                throw new ReceiverTypeError("Expected ResizeObserverOptions");
+            const option = options == null ? undefined : options.box;
+            const name = option === undefined ? "content-box" : domString(option);
+            const box = name === "content-box" ? 0 : name === "border-box" ? 2 :
+                name === "device-pixel-content-box" ? 4 : -1;
+            if (box < 0) throw new ReceiverTypeError("Invalid ResizeObserver box");
+            const register = !state.targets.length;
+            removeResizeTarget(state, target);
+            roApply(roPush, state.targets, [{
+                target, id: elementIdentity(target), box, inline: -1, block: -1
+            }]);
+            if (register) state.retain(this, state.order);
+            else state.schedule();
+        }
+        unobserve(target) {
+            const state = roMember(this, "resizeObserver");
+            requireElementReceiver(target);
+            removeResizeTarget(state, target);
+            if (!state.targets.length) state.release(this);
+        }
+        disconnect() {
+            const state = roMember(this, "resizeObserver");
+            state.targets.length = 0;
+            state.active.length = 0;
+            state.release(this);
+        }
+    }
+    for (const C of [ResizeObserver, ResizeObserverEntry, ResizeObserverSize]) {
+        for (const name of Object.getOwnPropertyNames(C.prototype)) {
+            if (name !== "constructor") Object.defineProperty(C.prototype, name, { enumerable: true });
+        }
+        Object.defineProperty(C.prototype, Symbol.toStringTag, {value: C.name, configurable: true});
+        Object.defineProperty(g, C.name, {value: C, writable: true, configurable: true});
+    }
+    function reportResizeLoopError() {
+        // Resize Observer 1 #deliver-resize-error and HTML #report-an-exception.
+        // Keep the changes eligible for the next rendering opportunity.
+        roInitialUpdatePending = true;
+        if (inErrorReportingMode) return;
+        const message = "ResizeObserver loop completed with undelivered notifications.";
+        inErrorReportingMode = true;
+        try {
+            const event = createTrustedEvent(ErrorEvent, "error", {message, cancelable: true});
+            if (dispatch(g, event, false)) trust.errors.push(message);
+        } finally { inErrorReportingMode = false; }
+    }
+    let resizeDepth = 0;
+    function broadcastResizes(depth) {
         roInitialUpdatePending = false;
         if (!RO.length) return 0;
-        let delivered = 0;
-        const observers = RO.slice();
-        for (let oi = 0; oi < observers.length; oi++) {
-            const o = observers[oi];
+        // Gather before invoking any callback. Observers constructed by
+        // an earlier callback participate in a later gather at greater depth.
+        const observers = roApply(roSlice, RO, []);
+        let skipped = false;
+        for (let i = 0; i < observers.length; i++) {
+            const state = internalsOf(observers[i]).resizeObserver;
+            state.active.length = 0;
+            for (let j = 0; j < state.targets.length; j++) {
+                const rec = state.targets[j];
+                const row = __dom_resize_box(rec.id, rec.box, rec.inline, rec.block);
+                if (!row) continue;
+                if (row[9] <= depth) { skipped = true; continue; }
+                roApply(roPush, state.active, [{rec, row}]);
+            }
+        }
+        let delivered = 0, shallowest = Infinity;
+        for (let i = 0; i < observers.length; i++) {
+            const observer = observers[i], state = internalsOf(observer).resizeObserver;
+            if (!state.active.length) continue;
             const entries = [];
-            const targets = internalsFor(o).targets.slice();
-            for (let ti = 0; ti < targets.length; ti++) {
-                const rec = targets[ti];
-                // CSS Containment 2 #cv-notes: keep the last reported size
-                // frozen while this target is in skipped contents.
-                if (__dom_in_skipped_contents(nodeIds.get(rec.el), true)) continue;
-                let r = null;
-                try { r = (rec.el && rec.el.getBoundingClientRect) ? rec.el.getBoundingClientRect() : null; } catch (e) { r = null; }
-                const w = r ? r.width : 0, h = r ? r.height : 0;
-                if (w === rec.lastW && h === rec.lastH) continue;
-                rec.lastW = w; rec.lastH = h;
-                const cr = r || { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
-                const box = [{ inlineSize: w, blockSize: h }];
-                entries.push({ target: rec.el, contentRect: cr, borderBoxSize: box, contentBoxSize: box, devicePixelContentBoxSize: box });
+            for (let j = 0; j < state.active.length; j++) {
+                const item = state.active[j], rec = item.rec;
+                // Prior callbacks can change sizes and even move a target.
+                // Populate entries from the current boxes at broadcast time.
+                const row = delivered ? __dom_resize_box(rec.id, rec.box, -1, -1) : item.row;
+                if (!row) continue;
+                rec.inline = row[rec.box + row[8]];
+                rec.block = row[rec.box + 1 - row[8]];
+                if (row[9] < shallowest) shallowest = row[9];
+                roApply(roPush, entries, [resizeEntry(rec.target, row)]);
             }
             if (entries.length) {
                 delivered += entries.length;
-                try { internalsFor(o).cb.call(o, entries, o); }
-                catch (e) { reportException(e, "ResizeObserver"); }
+                try { roApply(state.callback, observer, [entries, observer]); }
+                catch (error) { reportCustomException(state.callback, error, "ResizeObserver"); }
             }
+            state.active.length = 0;
         }
+        if (!delivered && skipped) reportResizeLoopError();
+        resizeDepth = delivered ? shallowest : 0;
         return delivered;
+    }
+    // HTML #update-the-rendering runs the depth loop to completion
+    // for one Document before proceeding to the next live Document.
+    // Return to the host after each broadcast for style and layout.
+    let resizeDocuments = null, resizeDocumentIndex = 0;
+    trust.updateResizes = function(localOnly = false, start = undefined) {
+        if (localOnly) return broadcastResizes(start === false ? resizeDepth : 0);
+        // Standalone observer updates visit every live Document. The
+        // rendering loop passes an explicit phase to resume after layout.
+        if (start === undefined) return updateDocumentObservers("updateResizes", true);
+        if (start || !resizeDocuments) {
+            resizeDocuments = [];
+            resizeDocumentIndex = 0;
+            trust.collectRenderingDocuments(resizeDocuments, () => true);
+        }
+        while (resizeDocumentIndex < resizeDocuments.length) {
+            const [owner, active] = resizeDocuments[resizeDocumentIndex];
+            const delivered = active() ? owner.updateResizes(true, start) : 0;
+            if (delivered) return delivered;
+            resizeDocumentIndex++;
+            start = true;
+        }
+        resizeDocuments = null;
+        return 0;
+    };
+    trust.finishResizeBudget = function() {
+        if (resizeDocuments) { resizeDocuments = null; roInitialUpdatePending = true; }
     };
     // W3C Cooperative Scheduling of Background Tasks. Idle work has its own
     // task source and two callback lists; it is not a zero-delay timer. The

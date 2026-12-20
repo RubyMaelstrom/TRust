@@ -42,7 +42,7 @@ fn number<'s>(args: &[Value<'s>], index: usize) -> f64 {
 /// when a result can depend on it: always for matrices, and for the other
 /// queries when the outermost `svg` element has no `viewBox` (whose size
 /// would otherwise establish the user space).
-fn outer_viewport<'s>(ctx: &mut Ctx<'s>, id: usize, matrix: bool) -> (f64, f64) {
+pub(super) fn outer_viewport<'s>(ctx: &mut Ctx<'s>, id: usize, matrix: bool) -> (f64, f64) {
     let (outermost, definite) = {
         let dom = host_dom(ctx);
         let dom = dom.borrow();

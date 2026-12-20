@@ -9575,7 +9575,11 @@ mod desktop {
             let _ = trust_number(page, "prepareRenderingFonts");
         }
         let mut pending_visibility = false;
-        for _ in 0..6 {
+        // HTML #update-the-rendering. Depth increases through each
+        // Document's broadcasts. Bound a script that continually appends
+        // deeper targets, resuming at a later rendering opportunity.
+        const MAX_RESIZE_ROUNDS: usize = 128;
+        for round in 0..MAX_RESIZE_ROUNDS {
             if page.dom.borrow().may_have_auto_content_visibility() {
                 pending_visibility = call_trust(
                     page,
@@ -9596,10 +9600,20 @@ mod desktop {
                 pending_visibility = false;
             }
             prepare_resize_observation_layout(page);
-            let resized = trust_number(page, "updateResizes").unwrap_or(0.0);
+            let resized = call_trust(
+                page,
+                "updateResizes",
+                &[TrustValue::Bool(false), TrustValue::Bool(round == 0)],
+                "resize observers",
+            )
+            .and_then(|value| value.as_num_opt())
+            .unwrap_or(0.);
             checkpoint(page, "rendering observers");
             if resized <= 0.0 || page.outcome.panicked {
                 break;
+            }
+            if round + 1 == MAX_RESIZE_ROUNDS {
+                let _ = call_trust(page, "finishResizeBudget", &[], "resize observers");
             }
             observed = true;
             let _ = trust_number(page, "prepareRenderingFonts");
@@ -17921,6 +17935,70 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn resize_observer_boxes_use_layout_axes_padding_and_device_pixels() {
+            let env = PageEnv::bare("https://example.test/observe");
+            let html = include_str!("fixtures/resize_observer_boxes.html");
+            assert_eq!(
+                page_result(html, env).await,
+                "true|true|true|true|true|8|2|box/40x25/54x35/80x50|vertical/34x18/34x18/34x18|icon/12x9/20x17/12x9|text/0x0/0x0/0x0"
+            );
+        }
+
+        #[tokio::test]
+        async fn resize_observer_delivers_deeper_targets_then_reports_and_defers_the_parent() {
+            let env = PageEnv::bare("https://example.test/depth");
+            let html = r#"<!doctype html><button>hold</button>
+            <div id=p style="width:80px;height:40px"><div id=c style="width:30px;height:20px"></div></div>
+            <output></output><script>
+            const log=[];
+            addEventListener('error',event=>{
+                event.preventDefault();
+                log.push(event.isTrusted && event.message==="ResizeObserver loop completed with undelivered notifications."?"error":event.message);
+            });
+            let iteration=0;
+            const ro=new ResizeObserver(entries=>{
+                log.push(entries.map(e=>e.target.id+e.contentRect.width).join(''));
+                if(++iteration===1){
+                    p.style.width="90px";
+                    c.style.width="40px";
+                    requestAnimationFrame(()=>log.push('frame'));
+                }else if(iteration===3){
+                    ro.disconnect();
+                    document.querySelector("output").textContent="done"+" "+log.join("|");
+                }
+            });
+            ro.observe(p);
+            ro.observe(c);
+            </script>"#;
+            assert_eq!(page_result(html, env).await, "p80c30|c40|error|frame|p90");
+        }
+
+        #[tokio::test]
+        async fn resize_observer_replacing_box_options_and_realm_brand_checks() {
+            let env = PageEnv::bare("https://example.test/observe-types");
+            let html = r#"<!doctype html><button>hold</button><output></output>
+            <div id=one style="width:20px;height:15px"></div><script>
+            const log=[];
+            const errors=fn=>{try{fn();return false;}catch(e){return e instanceof TypeError;}};
+            const ro=new ResizeObserver(([entry])=>{
+               log.push(entry.borderBoxSize[0].inlineSize);
+               if(log.length===2){
+                 requestAnimationFrame(()=>{one.style.transform='scale(3)';one.style.border='4px solid';});
+               }else{
+                 ro.disconnect();
+                 document.querySelector("output").textContent='done'+' '+log.join('|');
+               }
+            });
+            log.push([()=>new ResizeObserver(null),()=>new ResizeObserverEntry(),()=>new ResizeObserverSize(),
+              ()=>ro.observe(document),()=>ro.observe(one,{box:'margin-box'}),()=>ro.observe(one,5),
+              ()=>ro.unobserve(),()=>ResizeObserver.prototype.disconnect.call({})].every(errors));
+            ro.observe(one);
+            ro.observe(one,{box:"border-box"});
+            </script>"#;
+            assert_eq!(page_result(html, env).await, "true|20|28");
+        }
+
+        #[tokio::test]
         async fn css_zoom_scroll_metrics_and_frame_queries_use_each_viewports_pixels() {
             let mut env = PageEnv::bare("https://example.test/zoom-scroll");
             env.net = Some(tokio::runtime::Handle::current());
@@ -23787,6 +23865,7 @@ host_functions! {
     ("__match_media", 3, host_match_media, []),
     ("__dom_rect", 1, guarded_rect, [0]),
     ("__dom_text_rects", 5, guarded_text_rects, [0]),
+    ("__dom_resize_box", 4, guarded_resize_box, [0]),
     ("__dom_observer_boxes", 4, guarded_observer_boxes, [0, 1]),
     ("__dom_content_visibility_update", 10, guarded_content_visibility_update, [0]),
     ("__dom_content_visibility_focus", 1, guarded_content_visibility_focus, [0]),
@@ -25124,6 +25203,7 @@ node_access_guards! {
     guarded_offset_style = host_offset_style, [0], Invalidate;
     guarded_rect = host_rect, [0], Invalidate;
     guarded_text_rects = host_text_rects, [0], Invalidate;
+    guarded_resize_box = host_resize_box, [0], Invalidate;
     guarded_observer_boxes = host_observer_boxes, [0, 1], Invalidate;
     guarded_content_visibility_update = content_visibility_host::update, [0, 6, 8], Invalidate;
     guarded_content_visibility_focus = content_visibility_host::focus, [0], Invalidate;
@@ -42233,6 +42313,87 @@ fn host_rect<'s>(
         ]),
         None => Value::Null,
     })
+}
+
+/// Resize Observer 1 #calculate-box-size and #gather-active-observations-h.
+/// Keep the unchanged path native. Reuse the retained fragment transaction
+/// for all observers, without calling an overridable geometry method.
+fn host_resize_box<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let dom_handle = host_dom(ctx);
+    let (id, svg) = {
+        let dom = dom_handle.borrow();
+        let Some(id) = host_arg_node(&dom, args, 0) else {
+            return Ok(Value::Null);
+        };
+        if dom.inside_skipped_contents(id) {
+            return Ok(Value::Null);
+        }
+        (id, dom.svg_outermost(id).is_some_and(|root| root != id))
+    };
+    let cache = ensure_host_geometry_for(ctx, "resize-observer", None, false);
+    let svg_view = svg.then(|| svg_geometry_host::outer_viewport(ctx, id, false));
+    let dom = dom_handle.borrow();
+    let zoom = dom.effective_zoom(id);
+    let dpr = f64::from(dom.device_pixel_ratio());
+    let vertical = dom.inline_axis(id).0;
+    let [w, h, bw, bh, left, top] = if let Some(view) = svg_view {
+        // SVG 2 #BoundingBoxes uses the untransformed object bbox in
+        // the graphics element's user space. Padding is zero.
+        let [_, _, w, h] = dom.svg_bbox(
+            id,
+            crate::dom::svg_geometry::BoundingBoxOptions::OBJECT,
+            view,
+        );
+        [w, h, w, h, 0., 0.]
+    } else {
+        cache
+            .borrow()
+            .fragments
+            .as_ref()
+            .and_then(|f| f.resize_observer_box(id))
+            .unwrap_or([0.; 6])
+            .map(|n| f64::from(n) / zoom)
+    };
+    // The UA chooses device-pixel snapping. Round each physical length
+    // once, including the local CSS zoom, before logical-axis mapping.
+    let device = |n: f64| (n * zoom * dpr).round();
+    let sizes = [w, h, bw, bh, device(w), device(h)];
+    let first = match args.get(1).and_then(Value::as_num_opt) {
+        Some(2.) => 2,
+        Some(4.) => 4,
+        _ => 0,
+    };
+    let axis = usize::from(vertical);
+    if args.get(2).and_then(Value::as_num_opt) == Some(sizes[first + axis])
+        && args.get(3).and_then(Value::as_num_opt) == Some(sizes[first + 1 - axis])
+    {
+        return Ok(Value::Null);
+    }
+    // #calculate-depth-for-node counts elements in the flattened
+    // parent-traversal path, including the target and the root element.
+    let mut depth = 1;
+    let mut cursor = id;
+    while let Some(parent) = dom
+        .parent_flat(cursor)
+        .filter(|&p| dom.tag_name(p).is_some())
+    {
+        cursor = parent;
+        depth += 1;
+    }
+    let mut values = Vec::with_capacity(10);
+    values.extend(sizes.map(Value::Num));
+    values.extend([
+        Value::Num(left),
+        Value::Num(top),
+        Value::Num(axis as f64),
+        Value::Num(f64::from(depth)),
+    ]);
+    drop(dom);
+    Ok(ctx.make_array(values))
 }
 
 /// Element and clipping rectangles in the target's document viewport.
@@ -60111,7 +60272,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 332, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 333, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

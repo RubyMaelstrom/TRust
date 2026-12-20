@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ResizeObserver measurements</title>
+<style>
+    #box { width: 40px; height: 25px; padding: 2px 4px 6px 8px; border: 1px solid; zoom: 200%; transform: scale(3) }
+    #vertical { width: 18px; height: 34px; writing-mode: vertical-rl }
+    #icon { width: 12px; height: 9px; border: 1px solid; padding: 3px }
+</style>
+<div id="box"></div>
+<div id="vertical"></div>
+<img id="icon" alt=""><span id="text">text</span>
+<output>Waiting for layout</output>
+<script>
+const output = document.querySelector('output');
+const targets = ['box', 'vertical', 'icon', 'text'].map(id => document.getElementById(id));
+const summary = [];
+const size = array => array[0].inlineSize + 'x' + array[0].blockSize;
+const observer = new ResizeObserver(function (entries, self) {
+    try {
+        const first = entries[0];
+        summary.push(this === observer && self === observer,
+                     first instanceof ResizeObserverEntry,
+                     first.contentRect instanceof DOMRectReadOnly,
+                     first.contentBoxSize[0] instanceof ResizeObserverSize,
+                     Object.isFrozen(first.contentBoxSize) && first.contentBoxSize === first.contentBoxSize,
+                     first.contentRect.left, first.contentRect.top);
+        for (const entry of entries) {
+            summary.push([entry.target.id, size(entry.contentBoxSize), size(entry.borderBoxSize),
+                size(entry.devicePixelContentBoxSize)].join('/'));
+        }
+        self.disconnect();
+        output.textContent = 'done' + ' ' + summary.join('|');
+    } catch (error) { output.textContent = 'done' + ' ' + error; }
+});
+for (const target of targets) observer.observe(target);
+</script>

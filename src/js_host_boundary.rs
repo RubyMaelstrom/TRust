@@ -140,6 +140,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__match_media", 3),
     ("__dom_rect", 1),
     ("__dom_text_rects", 5),
+    ("__dom_resize_box", 4),
     ("__dom_observer_boxes", 4),
     ("__dom_content_visibility_update", 10),
     ("__dom_content_visibility_focus", 1),
