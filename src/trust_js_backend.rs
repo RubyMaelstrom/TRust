@@ -9199,6 +9199,7 @@ mod desktop {
         for _ in 0..CREATED_IMAGE_ROUNDS {
             start_created_images(page);
             let created = page.dom.borrow().created_images_generation();
+            long_tasks::before_jobs(&mut page.engine);
             let checkpoint = page.engine.run_microtasks_interruptible();
             completed = checkpoint.is_ok();
             if let Err(reason) = checkpoint
@@ -18862,6 +18863,32 @@ mod desktop {
                 loaded.0
             );
             assert!(loaded.1.contains("loaded:true:4"), "{}", loaded.1);
+        }
+
+        #[tokio::test]
+        async fn long_task_timing_includes_promise_reactions_from_network_completions() {
+            let server = crate::http::referer_server::Server::start(|_| {
+                ("text/plain".into(), String::new(), b"done".to_vec())
+            })
+            .await;
+            let mut env = PageEnv::bare(&server.base);
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><output></output><script>
+                onload=async()=>{
+                    const text=await(await fetch('/resource')).text();
+                    const start=performance.now();
+                    new PerformanceObserver((list,observer)=>{
+                        for(const item of list.getEntries()) {
+                            if(item.duration<60 || item.startTime+item.duration<start+55) continue;
+                            observer.disconnect();
+                            document.querySelector('output').textContent=text+' '+item.name;
+                            break;
+                        }
+                    }).observe({type:'longtask'});
+                    while(performance.now()<start+70){}
+                };
+            </script>"#;
+            assert_eq!(page_result(html, env).await, "self");
         }
 
         #[tokio::test]

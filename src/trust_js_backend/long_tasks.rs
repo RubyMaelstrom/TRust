@@ -13,6 +13,9 @@ pub(super) struct Clock {
     start: Option<f64>,
     first: Option<u64>,
     multiple: bool,
+    // A reaction on the already-current settings object does not need
+    // an engine settings switch. Remember it only as a fallback.
+    jobs: Option<u64>,
 }
 
 impl Clock {
@@ -27,7 +30,7 @@ impl Clock {
 
     fn take(&mut self) -> Option<(f64, f64, f64)> {
         let clock = std::mem::take(self);
-        let context = clock.first?;
+        let context = clock.first.or(clock.jobs)?;
         let start = clock.start?;
         let end = now_ms();
         // Compare the unsafe timestamps. Coarsening is per destination.
@@ -81,6 +84,23 @@ pub(super) fn callback<'s>(ctx: &mut Ctx<'s>, function: &Value<'s>) {
             .unwrap_or_else(|_| ctx.host_job_context())
     };
     note(ctx, context);
+}
+
+// HTML #hostenqueuepromisejob and #perform-a-microtask-checkpoint.
+// A network task can resolve a promise without entering any JS callback
+// itself. The engine calls the settings hooks only for a context switch.
+// Prefer an actual callback or switched context if one is observed.
+pub(super) fn before_jobs(engine: &mut trust_js::Engine) {
+    if !engine.has_pending_jobs() {
+        return;
+    }
+    let context = engine.host_job_context();
+    if let Some(host) = engine.host_mut::<HostState>()
+        && host.task_clock.first.is_none()
+    {
+        host.task_clock.start.get_or_insert_with(now_ms);
+        host.task_clock.jobs = Some(context);
+    }
 }
 
 pub(super) fn finish(engine: &mut trust_js::Engine) {
