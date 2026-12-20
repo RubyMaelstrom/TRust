@@ -453,6 +453,7 @@ pub(crate) fn start_page(
         referrer: response.referrer.clone(),
         referrer_policy: response_referrer_policy(&response),
         content_policies: crate::http::embedding::ContentPolicy::headers(&response.headers),
+        permissions_policy: crate::http::permissions_policy::Policy::headers(&response.headers),
         requests_origin_cluster: crate::agent_cluster::requested(&response.headers),
         viewport,
         cell_px: (1, 1),

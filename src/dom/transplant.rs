@@ -133,6 +133,9 @@ impl Dom {
             .sandbox
             .extend(old.properties.sandbox.drain());
         self.properties
+            .permissions
+            .extend(old.properties.permissions.drain());
+        self.properties
             .content_policies
             .extend(old.properties.content_policies.drain());
         self.properties

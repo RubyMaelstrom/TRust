@@ -1022,6 +1022,7 @@ struct ParsingFrame {
 pub(crate) struct ResumedDocument {
     pub restrictions: Sandbox,
     pub content_policies: Vec<embedding::ContentPolicy>,
+    pub permissions_policy: crate::http::permissions_policy::Policy,
     pub requests_origin_cluster: bool,
     pub owner: Option<DocumentClient>,
     pub url: Url,
@@ -1057,6 +1058,14 @@ impl ActorFrames {
                             crate::agent_cluster::requested(&details.response.headers)
                         }),
                     restrictions: record.restrictions,
+                    permissions_policy: response
+                        .as_ref()
+                        .filter(|_| !record.initial_blank)
+                        .map_or_else(Default::default, |details| {
+                            crate::http::permissions_policy::Policy::headers(
+                                &details.response.headers,
+                            )
+                        }),
                     content_policies: response
                         .as_ref()
                         .filter(|_| !record.initial_blank)

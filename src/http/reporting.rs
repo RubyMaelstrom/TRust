@@ -17,6 +17,8 @@ pub(crate) struct Source {
     pub(crate) report_only: EmbedderPolicy,
     endpoint: Option<Arc<Endpoint>>,
     reporting_endpoint: Option<Arc<Endpoint>>,
+    /// Permissions Policy uses a token parameter on individual features.
+    permissions: Endpoints,
 }
 
 impl Source {
@@ -27,7 +29,11 @@ impl Source {
         policy: EmbedderPolicy,
     ) -> Option<Arc<Self>> {
         let report_only = EmbedderPolicy::report_only(headers, secure);
-        if !policy.compatible() && !report_only.compatible() {
+        let permissions = headers.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case("permissions-policy")
+                || name.eq_ignore_ascii_case("permissions-policy-report-only")
+        });
+        if !policy.compatible() && !report_only.compatible() && !permissions {
             return None;
         }
         let endpoints = Endpoints::parse(url, headers);
@@ -42,6 +48,11 @@ impl Source {
             report_only,
             endpoint: lookup(policy, "cross-origin-embedder-policy"),
             reporting_endpoint: lookup(report_only, "cross-origin-embedder-policy-report-only"),
+            permissions: if permissions {
+                endpoints
+            } else {
+                Endpoints::default()
+            },
         }))
     }
 
@@ -68,6 +79,7 @@ impl Source {
                 report_only,
                 endpoint: None,
                 reporting_endpoint: None,
+                permissions: Endpoints::default(),
             })
         })
     }
@@ -125,6 +137,50 @@ impl Reporter {
     }
 }
 
+/// Permissions Policy #algo-report-permissions-policy-violation. Deliver
+/// the observer copy synchronously to the caller's notification queue and
+/// keep network delivery on the existing bounded endpoint queues.
+pub(crate) fn permissions_violation(
+    reporter: Option<&Reporter>,
+    url: &Url,
+    feature: &str,
+    disposition: &str,
+    endpoint: Option<&str>,
+    location: Option<(String, u32, u32)>,
+) -> String {
+    let source = location
+        .as_ref()
+        .and_then(|(file, _, _)| Url::parse(file).ok())
+        .map(|script| {
+            if script.origin() == url.origin() {
+                strip_url(&script)
+            } else if script.origin().is_tuple() {
+                script.origin().ascii_serialization()
+            } else {
+                strip_url(&script)
+            }
+        });
+    let report = serde_json::json!({
+        "type":"permissions-policy-violation",
+        "url":strip_url(url),
+        "body":{
+            "featureId":feature,
+            "sourceFile":source,
+            "lineNumber":location.as_ref().map(|(_,line,_)|*line),
+            "columnNumber":location.as_ref().map(|(_,_,column)|*column),
+            "disposition":disposition,
+        },
+    });
+    let serialized = report.to_string();
+    if let Some(endpoint) = endpoint
+        && let Some(reporter) = reporter
+        && let Some(target) = reporter.source.permissions.named(endpoint)
+    {
+        target.enqueue(report, serialized.len());
+    }
+    serialized
+}
+
 /// Fetch #serialize-a-response-url-for-reporting uses URL list[0].
 /// The final URL can disclose a cross-origin redirect target.
 fn response_url(first: &Url) -> String {
@@ -148,6 +204,32 @@ fn strip_url(url: &Url) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn permissions_violation_reports_remove_credentials_fragments_and_cross_site_paths() {
+        let page = Url::parse("https://user:pw@site.test/doc#secret").unwrap();
+        let data = permissions_violation(
+            None,
+            &page,
+            "autoplay",
+            "report",
+            None,
+            Some(("https://other.test/path?key=1#secret".into(), 33, 4)),
+        );
+        let json: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(json["url"], "https://site.test/doc");
+        assert_eq!(json["body"]["sourceFile"], "https://other.test");
+        assert_eq!(json["body"]["lineNumber"], 33);
+        assert_eq!(json["body"]["columnNumber"], 4);
+        assert_eq!(json["body"]["disposition"], "report");
+        assert!(!data.contains("secret"));
+        let local = Url::parse("data:text/html,secret").unwrap();
+        let data = permissions_violation(None, &local, "fullscreen", "enforce", None, None);
+        assert!(!data.contains("secret"));
+        let json: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(json["url"], "data");
+        assert!(json["body"]["sourceFile"].is_null());
+    }
+
     #[test]
     fn reporting_observer_distinguishes_the_global_and_response_url_serializers() {
         let u = Url::parse("https://me:pass@example.org:443/file?q=a#secret").unwrap();

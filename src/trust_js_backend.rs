@@ -58,6 +58,8 @@ mod media_host;
 mod message_port_host;
 mod module_graph;
 mod module_policy;
+mod permissions_policy;
+use permissions_policy::host_permissions_policy;
 #[path = "page_spare.rs"]
 mod page_spare;
 #[path = "private_response_host.rs"]
@@ -4126,6 +4128,7 @@ mod desktop {
             traversable: env.traversable,
             referrer_policy: env.referrer_policy,
             content_policies: env.content_policies.clone(),
+            permissions_policy: env.permissions_policy.clone(),
             requests_origin_cluster: env.requests_origin_cluster,
             referrer: env.referrer.clone(),
             #[cfg(test)]
@@ -7388,6 +7391,7 @@ mod desktop {
             dom.set_document_encoding(document, env.document_encoding);
             dom.add_content_policies(document, env.content_policies.clone());
             dom.set_document_sandbox(document, env.sandbox());
+            dom.set_document_permissions(document, env.permissions_policy.clone());
             // Graphical frontends play media inline; the terminal offers an
             // external player instead.
             dom.set_inline_media(!env.terminal_presentation);
@@ -22628,6 +22632,34 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn iframe_permissions_policy_preserves_the_buffered_navigation_body() {
+            use tokio::io::AsyncWriteExt;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}/", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut socket = next_frame_request(&listener, "/policy").await;
+                let html = r#"<!doctype html><body><script>
+                    const child=document.createElement("iframe");
+                    child.allow="fullscreen *; autoplay *";
+                    child.srcdoc="<p>parsed</p>";
+                    child.onload=()=>parent.postMessage([document.permissionsPolicy.allowsFeature("fullscreen"),
+                        child.contentDocument.permissionsPolicy.allowsFeature("fullscreen"),
+                        child.contentDocument.permissionsPolicy.allowsFeature("autoplay"),
+                        child.contentDocument.querySelector('p')?.textContent].join(),"*");
+                    document.body.appendChild(child);
+                </script>"#;
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nPermissions-Policy: fullscreen=()\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",html.len()).as_bytes()).await.unwrap();
+            });
+            let html = r#"<!doctype html><body><output></output><script>
+                const frame=document.createElement("iframe");
+                onmessage=e=>document.querySelector("output").textContent="message:"+e.data;
+                frame.src="/policy"; document.body.appendChild(frame);
+            </script>"#;
+            check_frame_message_at(html, "false,false,true,parsed", &origin).await;
+            server.await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn iframe_stream_runs_scripts_before_the_tail_and_preserves_split_characters() {
             use tokio::io::AsyncWriteExt;
             // HTML #read-html, #encoding-sniffing-algorithm and Fetch
@@ -22635,12 +22667,12 @@ document.body.appendChild(injected);
             // tail until the parent observes the prefix and replies.
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}/", listener.local_addr().unwrap());
-            let prefix = b"\xef\xbb\xbf<!doctype html><body><script>parent.postMessage('prefix','*')</script><p id=split>\xf0\x9f";
+            let prefix = b"\xef\xbb\xbf<!doctype html><body><script>parent.postMessage('prefix:'+document.permissionsPolicy.allowsFeature('autoplay'),'*')</script><p id=split>\xf0\x9f";
             let tail = b"\x8c\x8d</p><span id=after>done</span>";
             let size = prefix.len() + tail.len();
             let server = tokio::spawn(async move {
                 let mut socket = next_frame_request(&listener, "/child").await;
-                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=windows-1252\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=windows-1252\r\nPermissions-Policy: autoplay=()\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
                 socket.write_all(prefix).await.unwrap();
                 let mut reply = next_frame_request(&listener, "/continue").await;
                 reply
@@ -22669,7 +22701,7 @@ document.body.appendChild(injected);
             </script>"#;
             check_frame_message_at(
                 html,
-                &format!("prefix,loading,UTF-8,false,0,🌍,done,1,{size},{size},true"),
+                &format!("prefix:false,loading,UTF-8,false,0,🌍,done,1,{size},{size},true"),
                 &origin,
             )
             .await;
@@ -23957,6 +23989,7 @@ host_functions! {
     ("__match_media", 3, host_match_media, []),
     ("__dom_rect", 1, guarded_rect, [0]),
     ("__dom_caret", 6, guarded_caret, [0]),
+    ("__dom_permissions_policy", 4, guarded_permissions_policy, [0]),
     ("__dom_text_rects", 5, guarded_text_rects, [0]),
     ("__dom_resize_box", 4, guarded_resize_box, [0]),
     ("__dom_observer_margin", 1, host_observer_margin, []),
@@ -25299,6 +25332,7 @@ node_access_guards! {
     guarded_offset_style = host_offset_style, [0], Invalidate;
     guarded_rect = host_rect, [0], Invalidate;
     guarded_caret = host_caret, [0], Invalidate;
+    guarded_permissions_policy = host_permissions_policy, [0], Invalidate;
     guarded_text_rects = host_text_rects, [0], Invalidate;
     guarded_resize_box = host_resize_box, [0], Invalidate;
     guarded_observer_visible = host_observer_visible, [0, 1], Invalidate;
@@ -26857,7 +26891,14 @@ fn trust_js_cached_result(response: &crate::http::CachedResp) -> TrustJsFetchRes
 }
 
 fn host_fetch_result_value<'s>(ctx: &mut Ctx<'s>, result: TrustJsFetchResult) -> Value<'s> {
-    let Some(TrustJsFetchData {
+    host_fetch_result_fields(ctx, result).map_or(Value::Null, |fields| ctx.make_array_of(&fields))
+}
+
+fn host_fetch_result_fields<'s>(
+    ctx: &mut Ctx<'s>,
+    result: TrustJsFetchResult,
+) -> Option<[Value<'s>; 11]> {
+    let TrustJsFetchData {
         status,
         content_type,
         body,
@@ -26869,22 +26910,17 @@ fn host_fetch_result_value<'s>(ctx: &mut Ctx<'s>, result: TrustJsFetchResult) ->
         private_stream,
         private_timing,
         private_keepalive,
-    }) = result
-    else {
-        return Value::Null;
-    };
+    } = result?;
     let private = if let Some(internal) = private {
         let public_headers = crate::js::parse_header_blob(&headers);
-        let Some(metadata) = private_response_host::install(
+        let metadata = private_response_host::install(
             ctx,
             *internal,
             public_headers,
             private_stream,
             private_timing,
             private_keepalive,
-        ) else {
-            return Value::Null;
-        };
+        )?;
         ctx.string(metadata)
     } else {
         Value::Null
@@ -26907,7 +26943,7 @@ fn host_fetch_result_value<'s>(ctx: &mut Ctx<'s>, result: TrustJsFetchResult) ->
     // #concept-header-list) and the status message is the reason phrase
     // (Fetch #concept-response-status-message). Index 6 is the navigation
     // result's referrer (`navigation_result_value`).
-    ctx.make_array(vec![
+    Some([
         Value::Num(f64::from(status)),
         ctx.string(content_type),
         text,
@@ -27684,6 +27720,7 @@ fn navigation_result_value<'s>(
     let content_policies =
         crate::http::embedding::ContentPolicy::headers(&details.response.headers);
     let response_flags = Sandbox::policies(&content_policies);
+    let permissions = crate::http::permissions_policy::Policy::headers(&details.response.headers);
     let requests_origin_cluster = crate::agent_cluster::requested(&details.response.headers);
     let crossed_origin = details.url_list.len() > 1
         && details
@@ -27691,9 +27728,11 @@ fn navigation_result_value<'s>(
             .iter()
             .any(|url| url.origin() != details.response.url.origin());
     let result = trust_js_fetch_result(details.response);
-    let result = host_fetch_result_value(ctx, result);
-    ctx.member_set(&result, "12", Value::Bool(crossed_origin))?;
-    ctx.member_set(&result, "15", Value::Bool(requests_origin_cluster))?;
+    let Some([status, content_type, text, bytes, headers, ..]) =
+        host_fetch_result_fields(ctx, result)
+    else {
+        return Ok(Value::Null);
+    };
     // HTML #initialise-the-document-object processes Refresh before
     // any meta directive. Carry the response policy to the new Document.
     let refresh = if let Some(directive) = refresh.directive {
@@ -27706,19 +27745,40 @@ fn navigation_result_value<'s>(
     } else {
         Value::Null
     };
-    ctx.member_set(&result, "13", refresh)?;
-    if !content_policies.is_empty() {
-        let policies = serde_json::to_string(&content_policies).expect("base policies serialize");
-        ctx.member_set(&result, "11", ctx.string(policies))?;
-        ctx.member_set(&result, "14", Value::Num(f64::from(response_flags.bits())))?;
-    }
-    ctx.member_set(&result, "5", ctx.string(final_url))?;
-    ctx.member_set(&result, "6", ctx.string(referrer))?;
-    ctx.member_set(&result, "7", timing)?;
-    ctx.member_set(&result, "8", resource_timing)?;
-    ctx.member_set(&result, "9", ctx.string(String::from(response_policy)))?;
-    ctx.member_set(&result, "10", ctx.string(environment_origin))?;
-    Ok(result)
+    // Create all the response fields together as own properties. A
+    // buffered navigation must have a null stream slot even when a header
+    // policy is present. FetchHead replaces only slot 16 on a streamed
+    // navigation. See processFrameNavigationResponse in the Window prelude.
+    let policies = if content_policies.is_empty() {
+        Value::Null
+    } else {
+        ctx.string(serde_json::to_string(&content_policies).expect("base policies serialize"))
+    };
+    let permissions = if permissions.is_empty() {
+        Value::Null
+    } else {
+        ctx.string(serde_json::to_string(&permissions).expect("permissions serialize"))
+    };
+    Ok(ctx.make_array(vec![
+        status,
+        content_type,
+        text,
+        bytes,
+        headers,
+        ctx.string(final_url),
+        ctx.string(referrer),
+        timing,
+        resource_timing,
+        ctx.string(String::from(response_policy)),
+        ctx.string(environment_origin),
+        policies,
+        Value::Bool(crossed_origin),
+        refresh,
+        Value::Num(f64::from(response_flags.bits())),
+        Value::Bool(requests_origin_cluster),
+        Value::Null,
+        permissions,
+    ]))
 }
 
 fn host_navigation_timing_value<'s>(
@@ -43279,6 +43339,13 @@ fn host_resume_frame<'s>(
             )
         },
         Value::Bool(resumed.requests_origin_cluster),
+        if resumed.permissions_policy.is_empty() {
+            Value::Null
+        } else {
+            ctx.string(
+                serde_json::to_string(&resumed.permissions_policy).expect("permissions serialize"),
+            )
+        },
     ]))
 }
 
@@ -43352,6 +43419,13 @@ fn host_load_frame<'s>(
         } else {
             None
         };
+        let permissions = if previous.is_some() {
+            dom.frame_document(frame)
+                .map(|doc| dom.document_permissions(doc).clone())
+                .unwrap_or_default()
+        } else {
+            permissions_policy::for_navigation(ctx, &dom, frame, args)
+        };
         let policies = match args.get(5).map(|v| v.kind()) {
             _ if previous.is_some() => previous.unwrap_or_default(),
             Some(ValueKind::Num(id)) => ctx
@@ -43393,6 +43467,7 @@ fn host_load_frame<'s>(
         if let Some(document) = dom.frame_document(frame) {
             dom.set_document_encoding(document, encoding);
             dom.set_document_sandbox(document, flags);
+            dom.set_document_permissions(document, permissions);
             dom.add_content_policies(document, policies);
         }
         if let Some(state) = ctx.host_mut::<HostState>() {
@@ -56603,6 +56678,206 @@ mod tests {
     /// fullscreenEnabled is false and a request fails at once, without
     /// consuming user activation.
     #[test]
+    fn permissions_policy_is_branded_and_exposes_only_supported_features() {
+        let mut engine = platform_engine_with_body();
+        let value = string_value(
+            &mut engine,
+            r#"(()=>{
+            const p=document.permissionsPolicy, t=PermissionsPolicy.prototype;
+            const features=p.features();
+            const log=[p===document.permissionsPolicy,p instanceof PermissionsPolicy,
+                Object.prototype.toString.call(p),p.allowsFeature('fullscreen'),
+                p.allowsFeature('fullscreen',location.origin),p.allowsFeature('fullscreen','https://other.test'),
+                p.allowsFeature('fullscreen','garbage'),p.allowsFeature('missing'),
+                p.getAllowlistForFeature('missing').length,p.getAllowlistForFeature('fullscreen')[0],
+                features.length===new Set(features).size,p.allowedFeatures().length===features.length,
+                features.includes('autoplay'),features.includes('fullscreen'),features!==p.features()];
+            for(const f of [()=>new PermissionsPolicy(),()=>t.features.call({}),
+                ()=>t.allowsFeature.call({}),()=>p.allowsFeature(),()=>p.getAllowlistForFeature(),
+                ()=>p.allowsFeature(Symbol()),()=>p.allowsFeature('fullscreen',Symbol())]){
+                try {f();log.push('missed')}catch(e){log.push(e.name)}
+            }
+            return log.join('|')
+        })()"#,
+        );
+        assert_eq!(
+            value,
+            format!(
+                "true|true|[object PermissionsPolicy]|true|true|false|false|false|0|https://example.com|true|true|true|true|true{}",
+                "|TypeError".repeat(7)
+            )
+        );
+    }
+
+    #[test]
+    fn permissions_policy_iframe_observation_is_live_but_navigation_is_a_snapshot() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            globalThis.frame=document.createElement('iframe');
+            globalThis.fp=frame.permissionsPolicy;
+            globalThis.results=[fp===frame.permissionsPolicy, fp.allowsFeature('fullscreen')];
+            frame.src='https://other.test/file';
+            results.push(fp.allowsFeature('fullscreen'));
+            frame.allow='fullscreen';
+            results.push(fp.allowsFeature('fullscreen'),fp.getAllowlistForFeature('fullscreen')[0]);
+            frame.srcdoc='<p>Hello</p>';
+            frame.allow="fullscreen 'none';autoplay 'none'";
+            frame.allowFullscreen=true;
+            results.push(fp.allowsFeature('fullscreen'));
+            document.body.append(frame);
+        "#,
+            "policy",
+        )
+        .unwrap();
+        settle_platform_tasks(&mut engine);
+        let first = string_value(
+            &mut engine,
+            r#"(()=>{
+            const p=frame.contentDocument.permissionsPolicy;
+            results.push(p.allowsFeature('fullscreen'),p.allowsFeature('autoplay'));
+            frame.allow='fullscreen *;autoplay *';
+            results.push(fp.allowsFeature('fullscreen'),p.allowsFeature('fullscreen'));
+            frame.srcdoc='<p>Again</p>';
+            return results.join('|');
+        })()"#,
+        );
+        assert_eq!(
+            first,
+            "true|true|false|true|https://other.test|false|false|false|true|false"
+        );
+        settle_platform_tasks(&mut engine);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "frame.contentDocument.permissionsPolicy.allowsFeature('fullscreen')"
+            ),
+            "true"
+        );
+    }
+
+    #[test]
+    fn permissions_policy_headers_constrain_capabilities_before_the_first_script() {
+        let dom = Rc::new(RefCell::new(Dom::new()));
+        let document = dom.borrow().document();
+        dom.borrow_mut().set_document_permissions(document,crate::http::permissions_policy::Policy::headers(&[
+            ("permissions-policy".into(),r#"fullscreen=(), cross-origin-isolated=(), autoplay=(self "https://other.test"), focus-without-user-activation=()"#.into()),
+            ("permissions-policy-report-only".into(),"autoplay=()".into()),
+        ]));
+        let mut engine = configured_engine_before_prelude(
+            HostState::new(dom, Rc::new(RealmClock::new())),
+            DEFAULT_URL,
+        );
+        eval(
+            &mut engine,
+            "Object.assign(__trust_cfg,{fullscreenSupported:true,crossOriginIsolated:true})",
+            "cfg",
+        )
+        .unwrap();
+        eval_platform_prelude(&mut engine).unwrap();
+        let value = string_value(
+            &mut engine,
+            r#"(()=>{
+            const p=document.permissionsPolicy,frame=document.createElement('iframe');
+            frame.allow='fullscreen *;autoplay *';
+            frame.src="https://blocked.test";
+            document.append(document.createElement('html'));
+            const field=document.documentElement.appendChild(document.createElement('input'));
+            field.focus();
+            return [document.fullscreenEnabled,p.allowsFeature("fullscreen"),crossOriginIsolated,typeof SharedArrayBuffer,
+                p.allowsFeature('autoplay'),p.getAllowlistForFeature('autoplay').join(','),
+                frame.permissionsPolicy.allowsFeature('fullscreen'),frame.permissionsPolicy.allowsFeature('autoplay'),
+                document.activeElement===field].join('|');
+        })()"#,
+        );
+        assert_eq!(
+            value,
+            "false|false|false|undefined|true|https://example.com,https://other.test|false|false|false"
+        );
+    }
+
+    #[test]
+    fn permissions_policy_capture_checks_precede_device_discovery() {
+        let dom = Rc::new(RefCell::new(Dom::new()));
+        let document = dom.borrow().document();
+        dom.borrow_mut().set_document_permissions(
+            document,
+            crate::http::permissions_policy::Policy::headers(&[(
+                "permissions-policy".into(),
+                "camera=(),microphone=self".into(),
+            )]),
+        );
+        let mut engine = configured_engine_before_prelude(
+            HostState::new(dom, Rc::new(RealmClock::new())),
+            DEFAULT_URL,
+        );
+        eval(&mut engine, "__trust_cfg.secureContext=true", "cfg").unwrap();
+        eval_platform_prelude(&mut engine).unwrap();
+        eval(&mut engine,r#"
+            globalThis.results=[];
+            for (const [index,constraints] of [{},{video:true},{audio:true},{audio:true,video:true}].entries())
+                navigator.mediaDevices.getUserMedia(constraints).catch(e=>results[index]=e.name);
+        "#,"request").unwrap();
+        settle_platform_tasks(&mut engine);
+        assert_eq!(
+            string_value(&mut engine, "results.join()"),
+            "TypeError,NotAllowedError,NotFoundError,NotAllowedError"
+        );
+    }
+
+    #[test]
+    fn permissions_policy_reports_only_actual_uses_with_enforcement_precedence() {
+        for (header, disposition) in [
+            ("permissions-policy", "enforce"),
+            ("permissions-policy-report-only", "report"),
+        ] {
+            let dom = Rc::new(RefCell::new(Dom::new()));
+            let document = dom.borrow().document();
+            dom.borrow_mut().set_document_permissions(
+                document,
+                crate::http::permissions_policy::Policy::headers(&[
+                    (header.into(), "fullscreen=()".into()),
+                    (
+                        "permissions-policy-report-only".into(),
+                        "fullscreen=()".into(),
+                    ),
+                ]),
+            );
+            let mut engine = configured_engine_before_prelude(
+                HostState::new(dom, Rc::new(RealmClock::new())),
+                DEFAULT_URL,
+            );
+            eval(&mut engine, "__trust_cfg.fullscreenSupported=true", "cfg").unwrap();
+            eval_platform_prelude(&mut engine).unwrap();
+            eval(&mut engine,r#"
+                document.append(document.createElement('html'));
+                globalThis.violations=[];
+                const watch1=new ReportingObserver(reports=>violations.push(...reports),{types:['permissions-policy-violation']});
+                watch1.observe();
+                globalThis.enabled=document.fullscreenEnabled;
+                document.permissionsPolicy.allowsFeature('fullscreen');
+                if(watch1.takeRecords().length)throw new Error("query reported");
+                document.documentElement.requestFullscreen().catch(()=>{});
+            "#,"check permissions report").unwrap();
+            settle_platform_tasks(&mut engine);
+            assert_eq!(
+                string_value(
+                    &mut engine,
+                    r#"
+                [enabled,violations.length,violations[0]?.type,violations[0]?.body.featureId,
+                    violations[0]?.body.disposition,violations[0]?.url].join()
+            "#
+                ),
+                format!(
+                    "{},1,permissions-policy-violation,fullscreen,{disposition},https://example.com/",
+                    disposition == "report"
+                )
+            );
+        }
+    }
+
+    #[test]
     fn fullscreen_is_enabled_only_when_the_frontend_supports_it() {
         let clock = Rc::new(RealmClock::new());
         let mut engine = configured_engine_before_prelude(
@@ -60783,7 +61058,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 337, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 338, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

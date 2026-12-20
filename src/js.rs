@@ -252,6 +252,9 @@ pub struct PageEnv {
     /// initiator for a local URL (HTML #determining-navigation-params-policy-container).
     pub(crate) referrer_policy: crate::referrer_policy::ReferrerPolicy,
     pub(crate) content_policies: Vec<crate::http::embedding::ContentPolicy>,
+    /// Response declarations. Inheritance is applied when the Document
+    /// is installed, before its first script (HTML #initialise-the-document-object).
+    pub(crate) permissions_policy: crate::http::permissions_policy::Policy,
     /// The final navigation response's Origin-Agent-Cluster Item.
     pub(crate) requests_origin_cluster: bool,
     /// HTML #dom-document-referrer: the navigation request's final referrer, or empty.
@@ -393,6 +396,7 @@ impl PageEnv {
             navigation_image: None,
             referrer_policy: Default::default(),
             content_policies: Vec::new(),
+            permissions_policy: Default::default(),
             requests_origin_cluster: false,
             referrer: String::new(),
             fullscreen_supported: true,

@@ -2547,6 +2547,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     trust.clickByScript = element => { activateClick(element, false, false); };
     trust.focusByScript = function (element, requested, preventScroll) {
+        if (!allowFocusSteps(nodeDocumentOf(element))) return;
         // HTML #dom-focus: focusVisible decides whether to indicate focus;
         // without it, Selectors 4's heuristic carries the previous
         // focus's indication over to a focus move made by script.
@@ -6118,9 +6119,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function createFrameWindowRealm(frame, frameUrl, contentType = "text/html", navigationTiming = null) {
         if (typeof __dom_create_window_realm !== "function") return null;
-        // HTML: `allow` and `allowfullscreen` take effect when the content
-        // navigable is navigated (Permissions Policy container policy).
-        snapshotFullscreenContainerPolicy(frame, frameUrl);
         const windowState = windowStateForFrame(frame);
         const owner = internalsFor(frame).historyOwner ||= {__proto__:null};
         owner.parent=historyOwner;
@@ -6220,7 +6218,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const parsed = encodingParseForNode(src, frame);
                 if (parsed) internalsFor(frame).loadedSrc = parsed[0];
             }
-            frameResponseOrigins.set(frame, {url:restored[0], origin:restored[6], requestsOriginCluster:restored[10]});
+            frameResponseOrigins.set(frame, {url:restored[0], origin:restored[6], requestsOriginCluster:restored[10], permissions:restored[11]});
             frameResponsePolicies.set(frame, restored[5]);
             internalsFor(frame).historyNavigation = {__proto__:null, sandbox:restored[8]};
             if (restored[9]) frameBasePolicies.set(frame, restored[9]);
@@ -6351,7 +6349,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const stream = __dom_load_frame(nodeIds.get(frame), source, base,
             isXmlMime(contentType) ? contentType : isTextDocumentType(contentType), encoding,
             navigation?.aboutSource?.id ?? (frameBasePolicies.get(frame) || /^(?:about|blob|data):/.test(frameUrl)),
-            !resuming && (contentType === "text/html" || isXmlMime(contentType)) && (source.length !== 0 || streamId !== null), sandbox);
+            !resuming && (contentType === "text/html" || isXmlMime(contentType)) && (source.length !== 0 || streamId !== null), sandbox,
+            frameResponseOrigins.get(frame)?.permissions, frameUrl, frameResponseOrigins.get(frame)?.origin);
         const navigationInput = stream ? {source, decoding, streamId} : null;
         frameBasePolicies.delete(frame);
         for (let i = 0; i < replacedRoots.length; i++)
@@ -6772,6 +6771,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         frameBasePolicies.set(frame,"[]");
         loadFrameMarkup(frame,"","about:blank",url,generation);
     }
+    // Navigation response slots 16 and 17 carry independent stream
+    // and permissions policy metadata, including for object navigables.
     function processFrameNavigationResponse(frame, url, r, timingStart, stream = null) {
         ftrace("frame fetch -> " + (r ? r[0] + " " + r[1] + " len=" + String(r[2] || "").length : "null"));
         // HTML #process-a-navigate-response / #read-html: HTTP error responses
@@ -6801,7 +6802,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const request=internalsOf(frame).historyNavigation;
         if (request && r[12]) request.crossOriginRedirect=true;
         if (request && r[14]) request.sandbox |= r[14];
-        if(typeof r[10]==="string")frameResponseOrigins.set(frame,{url:finalURL,origin:r[10],requestsOriginCluster:r[15]});
+        if(typeof r[10]==="string")frameResponseOrigins.set(frame,{url:finalURL,origin:r[10],requestsOriginCluster:r[15],permissions:r[17]});
         else frameResponseOrigins.delete(frame);
         // The response bytes (r[3]) are decoded per the document's rules; a
         // record without them carries text already decoded as UTF-8 (r[2]).
@@ -6955,7 +6956,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // element task runs. A superseding attribute change can arrive
             // during a child script or while its stylesheet is outstanding.
             (internalsFor(element).trustPendingNavigationReservations ||= []).push(reservation);
-            if (typeof response[10] === "string") frameResponseOrigins.set(element,{url:target,origin:response[10],requestsOriginCluster:response[15]});
+            if (typeof response[10] === "string") frameResponseOrigins.set(element,{url:target,origin:response[10],requestsOriginCluster:response[15],permissions:response[17]});
             else frameResponseOrigins.delete(element);
             frameResponsePolicies.set(element,typeof response[9] === "string" ? response[9] : "");
             if (response[13] !== null && response[13] !== undefined)
@@ -13658,8 +13659,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // #eligible-for-autoplay
     function eligibleForAutoplay(element, state) {
-        return state.canAutoplay && state.paused && element.hasAttribute("autoplay") &&
-            !(internalsOf(nodeDocumentOf(element)).sandbox & SANDBOX_SCRIPTS);
+        const document = nodeDocumentOf(element);
+        return state.canAutoplay && state.paused && !state.lazyFetch &&
+            contentAttribute(nodeIds.get(element), "autoplay") !== null &&
+            !(internalsOf(document).sandbox & SANDBOX_SCRIPTS) &&
+            permittedInDocument(document, "autoplay");
     }
     // #allowed-to-play: like Firefox, audible playback needs the document's
     // sticky activation; muted (or silent) media may always play.
@@ -23640,6 +23644,73 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function frameDocument(frame) {
         return internalsOf(frame).contentDoc || (internalsFor(frame).contentDoc = createFrameDocument(frame));
+    }
+
+    // Permissions Policy §7. The object belongs to the node. In
+    // particular, an iframe's object describes its declared destination
+    // and container attributes, never the loaded child's response headers.
+    const makePermissionsPolicy = Object.create;
+    function permissionsPolicyFor(node) {
+        const slots = internalsFor(node);
+        if (slots.policyObject === undefined) {
+            const policy = makePermissionsPolicy(PermissionsPolicy.prototype);
+            internalsFor(policy).associatedPolicyNode = node;
+            slots.policyObject = policy;
+        }
+        return slots.policyObject;
+    }
+    function policyNodeID(object) {
+        const node = internalsOf(object).associatedPolicyNode;
+        if (!node) throw new ReceiverTypeError("Illegal invocation");
+        return nodeIds.get(node);
+    }
+    class PermissionsPolicy {
+        constructor() { throw new ReceiverTypeError("Illegal constructor"); }
+        allowsFeature(feature, origin = undefined) {
+            const node = policyNodeID(this);
+            if (!arguments.length) throw new ReceiverTypeError("Feature name required");
+            return __dom_permissions_policy(node, "allows", idlDOMString(feature),
+                origin === undefined ? null : idlDOMString(origin)) === true;
+        }
+        features() {
+            return __dom_permissions_policy(policyNodeID(this), "features", "", null) || [];
+        }
+        allowedFeatures() {
+            return __dom_permissions_policy(policyNodeID(this), "allowed", "", null) || [];
+        }
+        getAllowlistForFeature(feature) {
+            const node = policyNodeID(this);
+            if (!arguments.length) throw new ReceiverTypeError("Feature name required");
+            return __dom_permissions_policy(node, "allowlist", idlDOMString(feature), null) || [];
+        }
+    }
+    for (const key of ["allowsFeature", "features", "allowedFeatures", "getAllowlistForFeature"])
+        Object.defineProperty(PermissionsPolicy.prototype, key, {enumerable:true});
+    Object.defineProperty(PermissionsPolicy.prototype, Symbol.toStringTag, {value:"PermissionsPolicy",configurable:true});
+    Object.defineProperty(g,"PermissionsPolicy",{value:PermissionsPolicy,writable:true,configurable:true});
+    for (const surface of [Document.prototype, HTMLIFrameElement.prototype]) {
+        const iframe = surface === HTMLIFrameElement.prototype;
+        Object.defineProperty(surface,"permissionsPolicy",{enumerable:true,configurable:true,
+            get:Object.getOwnPropertyDescriptor({ get permissionsPolicy() {
+                if (iframe) requireElementKind(this,"HTMLIFrameElement");
+                else documentReceiver(this);
+                return permissionsPolicyFor(this);
+            }},"permissionsPolicy").get});
+    }
+
+    // HTML #allowed-to-use. Only an actual use can generate a report.
+    // Querying document.permissionsPolicy must be side-effect free.
+    function permittedInDocument(document, feature, use = true) {
+        if (!documentFullyActive(document)) return false;
+        const result = __dom_permissions_policy(nodeIds.get(document), use ? "use" : "allows", feature, null);
+        if (result === true) return true;
+        if (!result) return false;
+        // Reporting #notify-observers queues callbacks; no author code
+        // runs while the capability check is in progress.
+        const agent = document === g.document ? trust : trustOf(document.defaultView);
+        if (agent && agent.reportingNotification)
+            agent.reportingNotification("permissions-policy-violation", result[1]);
+        return result[0];
     }
 
     // CSSOM View §5. A caret position snapshots one boundary point,
@@ -34654,7 +34725,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // isolated capability. Production COOP/COEP uses HTML's logical
     // isolation mode. Concrete isolation is available in tests alone.
     // Realm creation deletes SharedArrayBuffer without that capability.
-    const crossOriginIsolatedCapability = cfg.crossOriginIsolated === true;
+    // HTML #concept-settings-object-cross-origin-isolated-capability.
+    // The active document's policy can withhold an isolated cluster's
+    // capability. This runs before the Window's Location is installed.
+    const crossOriginIsolatedCapability = cfg.crossOriginIsolated === true &&
+        __dom_permissions_policy(nodeIds.get(g.document), "allows", "cross-origin-isolated", null) === true;
     defineWindowAttribute("crossOriginIsolated", "readonly", () => crossOriginIsolatedCapability);
     if (!crossOriginIsolatedCapability) delete g.SharedArrayBuffer;
     if (secureContext) pointerDefine(PointerEvent.prototype, "getCoalescedEvents", {
@@ -35803,8 +35878,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Set, and a MediaKeys object's keys decrypt the media of the elements
         // it is attached to (cenc and cbcs). No other key system exists, and
         // sessions are "temporary" only. Window only, where media plays inline.
-        // The "encrypted-media" permissions policy is not checked: Clear Key
-        // uses no identifiers and persists nothing.
         if (!inlineMedia) return;
         const secure = !!g.isSecureContext;
         const define = Object.defineProperty, apply = Reflect.apply;
@@ -36266,6 +36339,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (arguments.length < 2) throw new TypeErrorCtor("requestMediaKeySystemAccess requires 2 arguments");
                 keySystem = `${keySystem}`;
                 const configurations = sequence(supportedConfigurations, "supportedConfigurations").map(systemConfiguration);
+                if (!permittedInDocument(g.document, "encrypted-media"))
+                    throw new DOMException("Encrypted media is disabled by permissions policy", "SecurityError");
                 if (keySystem === "") throw new TypeErrorCtor("keySystem is empty");
                 if (!configurations.length) throw new TypeErrorCtor("supportedConfigurations is empty");
                 return new PromiseCtor(function (resolve, reject) {
@@ -36947,19 +37022,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Replaces the engine's non-enumerable Test262 print hook.
     windowDefine(g, "print", {value: { print() { targetWindow(this); } }.print,
         writable: true, enumerable: true, configurable: true});
-    // HTML #dom-window-focus: run the focusing steps with this Window's
-    // navigable when the allow focus steps permit it. The
-    // "focus-without-user-activation" feature's default allowlist is 'self'
-    // (Permissions Policy), so a top-level or same-origin child Document is
-    // allowed; a cross-origin child needs transient activation. Focusing a
-    // child navigable makes its container the parent's focused area.
+    // HTML #dom-window-focus: apply the target document's inherited
+    // permissions policy as well as transient activation.
     g.focus = makeCallbackAPI(function (source, receiver, args, incumbent) {
         trustOf(targetWindow(receiver, "focus")).focusWindow(incumbent);
     }, "focus", 0);
     trust.focusWindow = function (incumbent) {
         if (navigableRecord.closed) return;
         const parent = cfg.parentWindow;
-        if (parent && !sameOriginWindow(parent) && !hasTransientActivation(activeWindowState())) return;
+        if (!allowFocusSteps(g.document)) return;
         joinParentChain();
         // A top-level traversable: the frontend is encouraged to show it. It
         // does so when the asking Window's user just interacted with it, so
@@ -41904,11 +41975,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         },
         // Fullscreen API: this Realm's Documents, for other Realms' algorithms.
         get fullscreenAgent() { return trust.fullscreenAgent; },
-        fullscreenAllowedForChild(frameId, origin) {
-            const frame = wrap(frameId);
-            if (!frame || frame.nodeType !== 1 || !fullscreenAllowedForDocument(frame.ownerDocument)) return false;
-            return containerAllowsFullscreen(containerPolicyOf(frame), messageWindowState.originKey, origin);
-        },
         registerFullscreenRequest(callback) { return registerFullscreenRequest(callback); },
         syncTopLayerRemovals() { trust.syncTopLayerRemovals(); },
         activateDescendants(origin) {
@@ -42639,12 +42705,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     g.CloseWatcher = CloseWatcher;
 
     // ---- Focus helpers shared by dialogs and popovers (HTML #focus) ----
-    // HTML #allow-focus-steps. The "focus-without-user-activation" feature's
-    // default allowlist is 'self', so a top-level or same-origin child
-    // Document may focus; a cross-origin child needs transient activation.
+    // HTML #allow-focus-steps.
     function allowFocusSteps(document) {
-        if (!cfg.parentWindow || sameOriginWindow(cfg.parentWindow)) return true;
-        return hasTransientActivation(windowStateForNode(document));
+        return permittedInDocument(document,"focus-without-user-activation") ||
+            hasTransientActivation(windowStateForNode(document));
     }
     function sequentiallyFocusable(element) {
         if (!elementCanFocus(element)) return false;
@@ -43573,82 +43637,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function unfullscreenADocument(document) {
         for (const element of fullscreenElementsInTopLayer(document)) unfullscreenAnElement(element);
     }
-    // HTML #allowed-to-use the "fullscreen" policy-controlled feature
-    // (Permissions Policy #algo-define-inherited-policy-in-container), whose
-    // default allowlist is 'self'. The container policy comes from the
-    // iframe's `allow` and `allowfullscreen` attributes as they were when the
-    // child navigable was navigated; TRust has no Permissions-Policy header.
-    function fullscreenAllowedForDocument(document) {
-        if (!documentFullyActive(document)) return false;
-        const frame = frameOwnerForNode(document);
-        if (frame && frame !== realmRootFrame) {
-            if (!fullscreenAllowedForDocument(frame.ownerDocument)) return false;
-            return containerAllowsFullscreen(containerPolicyOf(frame),
-                originKeyOf(frame.ownerDocument), originKeyOf(document));
-        }
-        if (document === g.document && cfg.parentWindow) {
-            const parent = messageWindowState.parent();
-            return !!parent && parent.fullscreenAllowedForChild(messageWindowState.frameId, messageWindowState.originKey);
-        }
-        return true;
-    }
-    // Documents of one Realm share its origin (same-Realm child navigables
-    // are same origin with it).
-    function originKeyOf(document) { return messageWindowState.originKey; }
-    // Permissions Policy #parse-policy-directive for the "fullscreen" feature
-    // of an `allow` attribute, then #process-policy-attributes'
-    // `allowfullscreen` rule. Returns null (no declaration), "*" or a list of
-    // origin keys plus the 'src' marker.
-    function fullscreenContainerPolicy(frame, url = null) {
-        let declared = null;
-        const allow = reflectedValue(frame, "allow");
-        if (allow !== null) {
-            for (const serializedDirective of allow.split(";")) {
-                const tokens = serializedDirective.trim().split(/[\t\n\f\r ]+/).filter(Boolean);
-                if (!tokens.length || tokens[0] !== "fullscreen" || declared !== null) continue;
-                const targets = tokens.slice(1);
-                if (targets.includes("*")) { declared = "*"; continue; }
-                declared = [];
-                if (!targets.length) declared.push("'src'");
-                for (const target of targets) {
-                    const lower = asciiLower(target);
-                    if (lower === "'self'") { declared.push(originKeyOf(frame.ownerDocument)); continue; }
-                    if (lower === "'src'") { declared.push("'src'"); continue; }
-                    const parsed = __url_parse(target, null);
-                    if (parsed && parsed[8] !== "null") declared.push(parsed[8]);
-                }
-            }
-        }
-        if (declared === null && reflectedValue(frame, "allowfullscreen") !== null) declared = "*";
-        let src = null;
-        try {
-            const parsed = __url_parse(url || internalsOf(frame).frameUrl || "about:blank", null);
-            src = parsed && parsed[8] !== "null" ? parsed[8] : null;
-        } catch (_) {}
-        return {declared, src};
-    }
-    // Permissions Policy #algo-define-inherited-policy-in-container, after
-    // the container document's own "Enabled" check.
-    function containerAllowsFullscreen(policy, containerOrigin, origin) {
-        if (policy && policy.declared !== null) {
-            if (policy.declared === "*") return true;
-            return policy.declared.some((entry) => entry === "'src'"
-                ? policy.src !== null && policy.src === origin : entry === origin);
-        }
-        return typeof containerOrigin === "string" && containerOrigin === origin;
-    }
-    // HTML: the allow/allowfullscreen attributes take effect when the child
-    // navigable is navigated; snapshot them for the new Document.
-    function snapshotFullscreenContainerPolicy(frame, url) {
-        try { internalsFor(frame).fullscreenContainerPolicy = fullscreenContainerPolicy(frame, url); }
-        catch (_) {}
-    }
-    function containerPolicyOf(frame) {
-        return internalsOf(frame).fullscreenContainerPolicy || fullscreenContainerPolicy(frame);
-    }
     // #fullscreen-element-ready-check.
     function fullscreenElementReadyCheck(element) {
-        return element.isConnected && fullscreenAllowedForDocument(element.ownerDocument)
+        return element.isConnected && permittedInDocument(element.ownerDocument, "fullscreen")
             && (htmlElementName(element) === "" || !popoverShowing(element));
     }
     const fullscreenAgent = {
@@ -43902,7 +43893,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         });
         // #dom-document-fullscreenenabled: allowed to use the "fullscreen"
         // feature and fullscreen is supported.
-        lenient("fullscreenEnabled", (document) => fullscreenAllowedForDocument(document) && fullscreenSupported);
+        lenient("fullscreenEnabled", (document) => permittedInDocument(document, "fullscreen", false) && fullscreenSupported);
         // #dom-document-fullscreen (historical).
         lenient("fullscreen", (document) => fullscreenElementOf(document) !== null);
         // #dom-document-exitfullscreen.
@@ -61151,6 +61142,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     if (!requested(request.audio) && !requested(request.video))
                         throw new TypeErrorCtor("At least one of audio and video must be requested");
                     if (!fullyActive()) throw exception("Document is not fully active", "InvalidStateError");
+                    // Media Capture and Streams #dom-mediadevices-getusermedia.
+                    // Check permission before disclosing device availability.
+                    if ((requested(request.audio) && !permittedInDocument(g.document, "microphone")) ||
+                        (requested(request.video) && !permittedInDocument(g.document, "camera")))
+                        throw exception("Capture is disabled by permissions policy", "NotAllowedError");
                 } catch (error) { return rejected(error); }
                 // Each requested kind has an empty candidate set: NotFound
                 // Failure, as getUserMedia specific failure is allowed while
@@ -61174,6 +61170,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     if (!fullyActive() || !g.document.hasFocus())
                         throw exception("Document is not fully active and focused", "InvalidStateError");
                     consumeUserActivation();
+                    if (!permittedInDocument(g.document, "display-capture"))
+                        return new PromiseCtor((resolve,reject)=>__queue_dom_task(() =>
+                            reject(exception("Display capture is disabled by permissions policy", "NotAllowedError"))));
                 } catch (error) { return rejected(error); }
                 return new PromiseCtor((resolve, reject) => __queue_dom_task(() =>
                     reject(exception("No display surface is available", "NotFoundError"))));

@@ -36,6 +36,7 @@ pub(crate) mod embedding;
 pub(crate) mod frames;
 pub(crate) mod navigation_stream;
 pub(crate) mod opener;
+pub(crate) mod permissions_policy;
 pub(crate) mod reporting;
 pub(crate) mod response_cache;
 pub(crate) mod sandbox;
@@ -8919,6 +8920,7 @@ async fn execute_js_with_presentation(
     let env = crate::js::PageEnv {
         referrer_policy: response_referrer_policy(&response),
         content_policies: crate::http::embedding::ContentPolicy::headers(&response.headers),
+        permissions_policy: crate::http::permissions_policy::Policy::headers(&response.headers),
         requests_origin_cluster: crate::agent_cluster::requested(&response.headers),
         referrer: response.referrer.clone(),
         url: response.url.to_string(),
@@ -10924,6 +10926,7 @@ async fn css_only_with_sheets(
             env.navigation_image = Some(document.image.clone());
         }
         env.content_policies = embedding::ContentPolicy::headers(&response.headers);
+        env.permissions_policy = permissions_policy::Policy::headers(&response.headers);
         env.requests_origin_cluster = requests_origin_cluster;
         env.navigation_history = options.history;
         env.referrer_policy = referrer_policy;

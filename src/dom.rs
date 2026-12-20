@@ -5206,6 +5206,30 @@ impl Dom {
             .unwrap_or_default()
     }
 
+    pub(crate) fn document_permissions(
+        &self,
+        document: NodeId,
+    ) -> &crate::http::permissions_policy::Policy {
+        static DEFAULT: std::sync::LazyLock<crate::http::permissions_policy::Policy> =
+            std::sync::LazyLock::new(Default::default);
+        self.properties
+            .permissions
+            .get(&document)
+            .unwrap_or(&DEFAULT)
+    }
+
+    pub(crate) fn set_document_permissions(
+        &mut self,
+        document: NodeId,
+        policy: crate::http::permissions_policy::Policy,
+    ) {
+        if policy.is_empty() {
+            self.properties.permissions.remove(&document);
+        } else {
+            self.properties.permissions.insert(document, policy);
+        }
+    }
+
     pub(crate) fn frame_sandbox(&self, frame: NodeId) -> crate::http::sandbox::Sandbox {
         use crate::http::sandbox::Sandbox;
         let inherited = self.document_sandbox(frame);
