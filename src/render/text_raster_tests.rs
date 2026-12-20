@@ -90,6 +90,38 @@ fn glyph_scene_with(scale: f64, synth_bold: bool) -> Scene {
 }
 
 #[test]
+fn canvas_text_unhinted_ink_keeps_font_units_until_double_precision_scaling() {
+    // HTML TextMetrics and OpenType §Converting FUnits to pixels.
+    // The fixture has 1000 units per em. Rounding 100 / 1000 to f32
+    // before measuring the outline introduces a visible API error.
+    let DisplayCommand::GlyphRun { mut shaped, .. } = glyph_scene(1.).primitives.remove(0) else {
+        unreachable!()
+    };
+    let font = ttf_parser::Face::parse(FONT, 0).unwrap();
+    let bbox = font
+        .glyph_bounding_box(font.glyph_index('F').unwrap())
+        .unwrap();
+    let scale = 100. / f64::from(font.units_per_em());
+    shaped.runs[0].font_size = 100.;
+    shaped.runs[0].glyphs[0].y -= 12.;
+    let text = crate::canvas_text::PreparedText {
+        shaped,
+        anchor_x: 0.,
+        baseline_y: 0.,
+        ascent: 80.,
+        descent: 20.,
+        em_ascent: 80.,
+        em_descent: 20.,
+        hanging: 64.,
+        alphabetic: 0.,
+        ideographic: -20.,
+    };
+    let metrics = text.metrics();
+    assert_eq!(metrics[5], f64::from(bbox.y_max) * scale + 12.);
+    assert_eq!(metrics[6], -f64::from(bbox.y_min) * scale - 12.);
+}
+
+#[test]
 fn mutated_glyph_snapshot_leaves_prior_scene_pixels_unchanged() {
     let old = glyph_scene(1.0);
     let mut changed = old.clone();

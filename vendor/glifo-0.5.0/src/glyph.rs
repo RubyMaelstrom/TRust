@@ -853,7 +853,7 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
         let font_embolden =
             scale_props.embolden_in_cache_units(font_embolden, self.prepared_run.run_size);
         let outline_to_nominal_scale =
-            f64::from(self.prepared_run.run_size / scale_props.cache_size);
+            f64::from(self.prepared_run.run_size) / f64::from(scale_props.cache_size);
         let outline_transform = self
             .prepared_run
             .glyph_transform
@@ -1284,7 +1284,7 @@ impl GlyphScaleProperties {
         } else {
             Self {
                 cache_size: upem,
-                draw_scale: f64::from(draw_font_size / upem),
+                draw_scale: f64::from(draw_font_size) / f64::from(upem),
             }
         }
     }
