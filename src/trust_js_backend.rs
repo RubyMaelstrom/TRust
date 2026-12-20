@@ -51377,6 +51377,36 @@ mod tests {
     }
 
     #[test]
+    fn selection_bounds_follow_clones_resets_and_sanitized_type_changes() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine, r#"(() => {
+            const form = document.body.appendChild(document.createElement("form"));
+            form.innerHTML = "<textarea>hi</textarea><input value=abc>";
+            const t = form.firstChild, i = form.lastChild;
+            function end(element, length) {
+                element.setSelectionRange(100, 100);
+                if (element.selectionStart !== length || element.selectionEnd !== length ||
+                    element.value.length !== length) throw new Error(element.tagName + " end " +
+                    element.selectionEnd + " length " + element.value.length + " expected " + length);
+            }
+            t.value = "a\r\n🙂b";
+            end(t,5);
+            const clone = t.cloneNode(true);
+            t.defaultValue = "x";
+            t.value = "a\n🙂b";
+            end(clone,5); end(t,5);
+            i.value = "  😀\r\n  ";
+            end(i,6);
+            i.type = "url"; end(i,2);
+            i.type = "text"; end(i,2);
+            form.reset();
+            end(t,1); end(i,3); end(clone,5);
+            t.append("😀"); end(t,3);
+            i.defaultValue = "abcde"; end(i,5);
+        })()"#, "selection length after control mutations").unwrap();
+    }
+
+    #[test]
     fn textarea_raw_value_is_separate_from_its_children() {
         // HTML #the-textarea-element: the raw value and dirty value flag;
         // the API value normalizes newlines; reset restores the child text

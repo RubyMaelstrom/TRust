@@ -99,10 +99,25 @@ pub(super) fn parse_non_negative_integer(value: &str) -> Option<usize> {
 
 #[derive(Clone, Debug)]
 pub(super) struct InputValue {
+    /// The selection APIs count UTF-16 units in the sanitized value.
+    api_units: u32,
     pub(super) value: String,
     pub(super) editing: Option<String>,
     pub(super) dirty: bool,
     bad_input: bool,
+}
+
+/// A dirty textarea keeps its raw text and the length of the API
+/// value together. The boxed slice and counter occupy the three words
+/// of the old String. A pristine textarea still follows its live children.
+#[derive(Clone, Debug)]
+pub(super) struct TextareaValue {
+    raw: Box<str>,
+    api_units: u32,
+}
+
+fn api_units(text: &str) -> u32 {
+    u32::try_from(super::engine_code_units(text)).unwrap_or(u32::MAX)
 }
 
 /// Element state that is not a content attribute. For form controls: an
@@ -149,7 +164,7 @@ pub(super) struct ElementState {
     pub(super) indeterminate: bool,
     pub(super) selected: Option<bool>,
     pub(super) selected_dirty: bool,
-    pub(super) raw_value: Option<String>,
+    pub(super) raw_value: Option<TextareaValue>,
     pub(super) defined: Option<bool>,
     pub(super) form_associated: bool,
     pub(super) custom_states: Vec<String>,
@@ -259,7 +274,7 @@ impl ElementState {
                         std::mem::size_of_val(item) + item.source.capacity()
                     })
             })
-            + self.raw_value.as_ref().map_or(0, String::capacity)
+            + self.raw_value.as_ref().map_or(0, |value| value.raw.len())
             + self.is_value.as_ref().map_or(0, String::capacity)
             + self.custom_states.capacity() * std::mem::size_of::<String>()
             + self
@@ -590,22 +605,23 @@ impl Dom {
             None => crate::form_encoding::textarea_api_value(view.textarea_child_text(id)),
         };
         let changed = view.textarea_value(id) != next;
-        if changed {
-            let length = (move_to_end || self.control_selections.contains_key(&id))
-                .then(|| super::engine_code_units(&next));
-            if let Some(length) = length {
-                self.selection_after_value_change(id, length, move_to_end);
-            }
+        let length = api_units(&next);
+        if changed && (move_to_end || self.control_selections.contains_key(&id)) {
+            self.selection_after_value_change(id, length, move_to_end);
         }
-        self.update_control_state(id, |state| state.raw_value = value);
+        self.update_control_state(id, |state| {
+            state.raw_value = value.map(|raw| TextareaValue {
+                raw: raw.into_boxed_str(),
+                api_units: length,
+            })
+        });
         if changed {
             self.touch_input_value(id);
         }
         changed
     }
 
-    fn selection_after_value_change(&mut self, id: NodeId, length: usize, move_to_end: bool) {
-        let len = u32::try_from(length).unwrap_or(u32::MAX);
+    fn selection_after_value_change(&mut self, id: NodeId, len: u32, move_to_end: bool) {
         let selection = self.control_selections.entry(id).or_default();
         if move_to_end {
             selection.start = len;
@@ -649,7 +665,7 @@ impl Dom {
         }
         if let Some(value) = &state.raw_value {
             out.push_str(" data-trust-textarea-value=\"");
-            out.push_str(&super::escape_attr(value));
+            out.push_str(&super::escape_attr(&value.raw));
             out.push('"');
         }
         if state.form_associated {
@@ -698,12 +714,20 @@ impl Dom {
                     "text" | "search" | "url" | "tel" | "password"
                 ) =>
             {
-                super::engine_code_units(&self.input_value(id))
+                self.input_values
+                    .get(&id)
+                    .map_or_else(|| api_units(&self.input_value(id)), |value| value.api_units)
             }
-            Some("textarea") => super::engine_code_units(&self.style_view().textarea_value(id)),
+            Some("textarea") => self
+                .element_states
+                .get(&id)
+                .and_then(|state| state.raw_value.as_ref())
+                .map_or_else(
+                    || api_units(&self.style_view().textarea_value(id)),
+                    |value| value.api_units,
+                ),
             _ => return None,
         };
-        let length = u32::try_from(length).unwrap_or(u32::MAX);
         let mut selection = self
             .control_selections
             .get(&id)
@@ -823,18 +847,20 @@ impl Dom {
                         self.attr(id, "multiple").is_some(),
                     )));
         let value_changed = self.input_value(id) != sanitized;
+        let units = api_units(&sanitized);
         let changed = value_changed || self.input_bad_input(id) != bad_input;
         if value_changed
             && matches!(ty.as_str(), "text" | "search" | "url" | "tel" | "password")
             && (!user || self.control_selections.contains_key(&id))
         {
-            self.selection_after_value_change(id, super::engine_code_units(&sanitized), !user);
+            self.selection_after_value_change(id, units, !user);
         }
         let editing = bad_input.then(|| value.to_string());
         let changed = changed || self.input_editing_value(id) != editing.as_deref();
         self.input_values.insert(
             id,
             InputValue {
+                api_units: units,
                 value: sanitized,
                 editing,
                 dirty: true,
@@ -949,6 +975,7 @@ impl Dom {
                 self.input_values.insert(
                     id,
                     InputValue {
+                        api_units: api_units(&value),
                         value,
                         dirty,
                         bad_input: false,
@@ -1003,6 +1030,7 @@ impl Dom {
             self.input_values.insert(
                 id,
                 InputValue {
+                    api_units: api_units(&value),
                     value,
                     dirty,
                     bad_input: false,
@@ -1267,7 +1295,7 @@ impl<'a> StyleView<'a> {
             .state
             .element_states
             .get(&id)
-            .and_then(|s| s.raw_value.as_deref())
+            .and_then(|s| s.raw_value.as_ref().map(|value| value.raw.as_ref()))
             .or_else(|| {
                 (!self.state.render_live)
                     .then(|| self.attr(id, "data-trust-textarea-value"))
