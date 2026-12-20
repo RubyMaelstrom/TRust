@@ -550,6 +550,9 @@ impl Device {
             ),
             "hover" | "any-hover" => Discrete("hover", &["hover", "none"]),
             "pointer" | "any-pointer" => Discrete("fine", &["fine", "coarse", "none"]),
+            // Media Queries 4 #scan. Both our graphical displays and
+            // the terminal present complete frames, never alternating fields.
+            "scan" => Discrete("progressive", &["interlace", "progressive"]),
             "update" => Discrete("fast", &["none", "slow", "fast"]),
             "overflow-block" => Discrete("scroll", &["none", "scroll", "paged"]),
             "overflow-inline" => Discrete("scroll", &["none", "scroll"]),
@@ -625,6 +628,11 @@ mod tests {
             ("SCREEN AND ( Color", true, "screen and (color)"),
             ("(example, all,), print", false, "not all, print"),
             ("(feature) and,all", true, "not all, all"),
+            ("(scan)", true, "(scan)"),
+            ("(scan:PROGRESSIVE)", true, "(scan: progressive)"),
+            ("(scan: interlace)", false, "(scan: interlace)"),
+            ("not (scan: interlace)", true, "not (scan: interlace)"),
+            ("(min-scan: progressive)", false, "not all"),
             ("(aspect-ratio:4/3)", true, "(aspect-ratio: 4 / 3)"),
             ("(aspect-ratio:1)", false, "(aspect-ratio: 1 / 1)"),
             (
