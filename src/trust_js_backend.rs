@@ -24301,68 +24301,39 @@ document.body.appendChild(injected);
 
         #[tokio::test]
         async fn iframe_parser_module_is_started_once() {
-            // HTML §4.12.1.1 gives every script element an `already
-            // started` flag: preparation returns immediately once it is set.
-            // A parser-created module therefore evaluates and fires `load`
-            // exactly once. Starting an ordered module twice also advances the
-            // parser's completion accounting twice and can expose iframe load
-            // before a later application module has finished.
-            let html = r##"<!doctype html><html><body>
-                <output id="result">waiting</output>
+            // HTML #prepare-the-script-element and #run-a-module-script.
+            // Record each start instead of overwriting a fixed value on
+            // repeated evaluation. Top-level await suspends the module,
+            // but the evaluation promise itself does not delay load.
+            let html = r##"<!doctype html><output>waiting</output>
                 <script>
-                    const frame = document.createElement("iframe");
+                    const frame = document.createElement("iframe"), order = [];
+                    window.record = name => order.push(name);
                     frame.srcdoc =
                         '<scr' + 'ipt type="module">' +
-                        'document.body.setAttribute("data-one", "ready");' +
+                        'parent.record("one");' +
                         '</scr' + 'ipt>' +
                         '<scr' + 'ipt type="module">' +
-                        'document.body.setAttribute("data-two", "ready");' +
+                        'parent.record("two");' +
                         '</scr' + 'ipt>' +
                         '<scr' + 'ipt type="module">' +
-                        'await new Promise(resolve => setTimeout(resolve, 20));' +
-                        'document.body.setAttribute("data-three", "ready");' +
+                        'parent.record("three");' +
+                        'await new Promise(resolve => { window.resume = resolve; });' +
+                        'parent.record("resumed");' +
                         '</scr' + 'ipt>';
-                    frame.addEventListener("load", function () {
-                        const body = frame.contentDocument.body;
-                        document.getElementById("result").textContent = [
-                            body.getAttribute("data-one"),
-                            body.getAttribute("data-two"),
-                            body.getAttribute("data-three")
-                        ].join("|");
+                    frame.addEventListener("load", () => {
+                        order.push("load");
+                        // Moving a started module cannot prepare it again.
+                        const doc = frame.contentDocument;
+                        for (const module of Array.from(doc.scripts)) doc.body.append(module);
+                        frame.contentWindow.resume();
+                        setTimeout(() => {
+                            document.querySelector("output").textContent = "message:" + order.join("|");
+                        }, 0);
                     });
                     document.body.appendChild(frame);
-                </script>
-            </body></html>"##;
-            let (_handle, mut events) = spawn_page(html.to_string(), PageEnv::bare(DEFAULT_URL));
-
-            let mut last_html = String::new();
-            let completed = tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    match events.recv().await {
-                        Some(PageEvt::Updated { html, outcome }) => {
-                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-                            if html.contains("<output id=\"result\">ready|ready|ready</output>") {
-                                break;
-                            }
-                            assert!(
-                                !html.contains("<output id=\"result\">ready|"),
-                                "iframe load preceded its final ordered module: {html}"
-                            );
-                            last_html = html;
-                        }
-                        Some(PageEvt::Trouble(errors)) => {
-                            panic!("iframe module once-only check failed: {errors:?}")
-                        }
-                        Some(_) => {}
-                        None => panic!("TRust JS actor closed before iframe module settled"),
-                    }
-                }
-            })
-            .await;
-            assert!(
-                completed.is_ok(),
-                "parser module ran or loaded more than once: {last_html}"
-            );
+                </script>"##;
+            check_frame_message_at(html, "one|two|three|load|resumed", DEFAULT_URL).await;
         }
     }
 }
