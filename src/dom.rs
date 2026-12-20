@@ -16994,6 +16994,11 @@ impl Dom {
             out.push_str(&value);
             out.push(';');
         }
+        if let Some(transform) = self.svg_motion_transform(id) {
+            out.push_str("transform:");
+            out.push_str(&transform);
+            out.push(';');
+        }
         out
     }
 

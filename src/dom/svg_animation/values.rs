@@ -6,7 +6,7 @@ use super::super::svg_path::{self, Data as PathData};
 use super::super::{
     animations::values::{Color, serialize_color},
     svg_geometry::Axis,
-    transitions::Easing,
+    transitions::cubic_bezier,
 };
 use super::transforms::{self, Transform};
 use super::{Dom, NodeId, timing::Sample};
@@ -410,7 +410,7 @@ enum Mode {
 /// significant. At a discontinuity, the last matching key wins.
 struct Keys {
     times: Vec<f64>,
-    splines: Vec<Easing>,
+    splines: Vec<[f64; 4]>,
     discrete: bool,
 }
 
@@ -482,7 +482,7 @@ impl Keys {
                 if points.iter().any(|v| !(0.0..=1.0).contains(v)) {
                     return None;
                 }
-                splines.push(Easing::Bezier(*a as f32, *b as f32, *c as f32, *d as f32));
+                splines.push([*a, *b, *c, *d]);
             }
             if splines.len() != count - 1 {
                 return None;
@@ -515,14 +515,12 @@ impl Keys {
         let t = ((progress - start) / (self.times[index + 1] - start)).clamp(0., 1.);
         (
             index,
-            self.splines
-                .get(index)
-                .map_or(t, |s| f64::from(s.sample(t as f32))),
+            self.splines.get(index).map_or(t, |s| cubic_bezier(t, *s)),
         )
     }
 }
 
-pub(super) struct Program {
+pub(super) struct AttributeEffect {
     name: String,
     kind: Kind,
     values: Vec<Value>,
@@ -534,7 +532,7 @@ pub(super) struct Program {
     base: Option<Value>,
 }
 
-impl Program {
+impl AttributeEffect {
     pub(super) fn parse(dom: &Dom, node: NodeId, target: NodeId, simple: f64) -> Option<Self> {
         let attr = |name| dom.get_attribute_ns(node, None, name);
         let tag = dom.tag_name(node)?;
@@ -758,8 +756,26 @@ impl Program {
             + self.values.capacity() * size_of::<Value>()
             + self.values.iter().map(Value::retained_bytes).sum::<usize>()
             + self.keys.times.capacity() * size_of::<f64>()
-            + self.keys.splines.capacity() * size_of::<Easing>()
+            + self.keys.splines.capacity() * size_of::<[f64; 4]>()
             + self.base.as_ref().map_or(0, Value::retained_bytes)
+    }
+}
+
+mod motion;
+
+/// Internal key, outside the attribute namespace. Motion is supplemental
+/// to the transform and never part of SVGAnimatedTransformList.
+pub(super) const MOTION: &str = "\0motion";
+pub(super) enum Program {
+    Attribute(Box<AttributeEffect>),
+    Motion(Box<motion::Motion>),
+}
+impl Program {
+    pub(super) fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Attribute(p) => std::mem::size_of_val(&**p) + p.retained_bytes(),
+            Self::Motion(p) => std::mem::size_of_val(&**p) + p.retained_bytes(),
+        }
     }
 }
 
@@ -769,7 +785,13 @@ pub(super) fn compile(dom: &Dom, graph: &super::Graph) -> Programs {
     let mut declarations = FxHashMap::default();
     let mut programs = Programs::default();
     for (node, target, simple) in graph.targets() {
-        let Some(program) = Program::parse(dom, node, target, simple) else {
+        if dom.tag_name(node) == Some("animateMotion") {
+            if let Some(motion) = motion::Motion::new(dom, node, target, simple) {
+                programs.insert(node, Program::Motion(Box::new(motion)));
+            }
+            continue;
+        }
+        let Some(program) = AttributeEffect::parse(dom, node, target, simple) else {
             continue;
         };
         if declarations
@@ -779,7 +801,7 @@ pub(super) fn compile(dom: &Dom, graph: &super::Graph) -> Programs {
         {
             continue;
         }
-        programs.insert(node, program);
+        programs.insert(node, Program::Attribute(Box::new(program)));
     }
     programs
 }
@@ -794,24 +816,36 @@ pub(super) fn compose(
     if effects.is_empty() || programs.is_empty() {
         return Values::default();
     }
+    use vello_cpu::kurbo::Affine;
     let mut stack = FxHashMap::default();
+    let mut motions = FxHashMap::default();
     for effect in effects {
-        let Some(p) = programs.get(&effect.node) else {
+        let Some(program) = programs.get(&effect.node) else {
             continue;
         };
-        let key = (effect.target, p.name.as_str());
-        let lower = stack.get(&key).map(|(_, value)| value);
-        let Some(value) = p.evaluate(dom, effect.target, effect.sample, lower) else {
-            continue;
+        let keys = match program {
+            Program::Motion(p) => {
+                let Some(matrix) = p.matrix(effect.sample) else {
+                    continue;
+                };
+                let entry = motions.entry(effect.target).or_insert(Affine::IDENTITY);
+                *entry = if p.sum { *entry * matrix } else { matrix };
+                &p.keys
+            }
+            Program::Attribute(p) => {
+                let key = (effect.target, p.name.as_str());
+                let lower = stack.get(&key).map(|(_, value)| value);
+                let Some(value) = p.evaluate(dom, effect.target, effect.sample, lower) else {
+                    continue;
+                };
+                stack.insert(key, (p.kind, value));
+                &p.keys
+            }
         };
-        stack.insert(key, (p.kind, value));
-        if effect.sample.running && !effect.paused && p.keys.times.len() > 1 {
-            if p.keys.discrete {
-                let i = p
-                    .keys
-                    .times
-                    .partition_point(|&t| t <= effect.sample.progress);
-                if let Some(&key) = p.keys.times.get(i) {
+        if effect.sample.running && !effect.paused && keys.times.len() > 1 {
+            if keys.discrete {
+                let i = keys.times.partition_point(|&t| t <= effect.sample.progress);
+                if let Some(&key) = keys.times.get(i) {
                     let at = now + (key - effect.sample.progress) * effect.duration;
                     if at > now {
                         *next = next.min(at);
@@ -823,6 +857,15 @@ pub(super) fn compose(
         }
     }
     let mut values = Values::default();
+    for (target, matrix) in motions {
+        let [a, b, c, d, e, f] = matrix.as_coeffs();
+        if matrix.as_coeffs().iter().all(|n| n.is_finite()) {
+            values
+                .entry(target)
+                .or_default()
+                .insert(MOTION.into(), format!("matrix({a} {b} {c} {d} {e} {f})"));
+        }
+    }
     for ((target, name), (kind, value)) in stack {
         if let Some(text) = value.serialize(kind) {
             values

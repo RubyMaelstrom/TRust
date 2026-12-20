@@ -371,7 +371,7 @@ fn property_ident(raw: &str) -> String {
 pub(super) enum Easing {
     Linear,
     Piecewise(std::sync::Arc<[ControlPoint]>),
-    Bezier(f32, f32, f32, f32),
+    Bezier(f64, f64, f64, f64),
     Steps(u32, bool, i32),
 }
 impl Easing {
@@ -397,18 +397,25 @@ impl Easing {
                     .strip_prefix("cubic-bezier(")
                     .and_then(|s| s.strip_suffix(')'))
                 {
-                    let n = s
-                        .split(',')
-                        .map(|s| s.trim().parse::<f32>().ok())
-                        .collect::<Option<Vec<_>>>()?;
-                    if n.len() != 4
-                        || n.iter().any(|n| !n.is_finite())
-                        || !(0. ..=1.).contains(&n[0])
-                        || !(0. ..=1.).contains(&n[2])
+                    let mut numbers = s.split(',').map(|part| {
+                        part.trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|n| n.is_finite() && n.abs() <= f64::from(f32::MAX))
+                    });
+                    let [x1, y1, x2, y2] = [
+                        numbers.next()??,
+                        numbers.next()??,
+                        numbers.next()??,
+                        numbers.next()??,
+                    ];
+                    if numbers.next().is_some()
+                        || !(0. ..=1.).contains(&x1)
+                        || !(0. ..=1.).contains(&x2)
                     {
                         return None;
                     }
-                    Self::Bezier(n[0], n[1], n[2], n[3])
+                    Self::Bezier(x1, y1, x2, y2)
                 } else {
                     let s = value.strip_prefix("steps(")?.strip_suffix(')')?;
                     let parts = s.split(',').map(str::trim).collect::<Vec<_>>();
@@ -437,28 +444,75 @@ impl Easing {
                     .clamp(0., n as f32 + delta as f32)
                     / (n as f32 + delta as f32)
             }
-            Self::Bezier(x1, y1, x2, y2) => {
-                if x == 0. || x == 1. {
-                    return x;
-                }
-                let curve = |t: f32, a: f32, b: f32| {
-                    3. * (1. - t).powi(2) * t * a + 3. * (1. - t) * t * t * b + t * t * t
-                };
-                let (mut lo, mut hi) = (0., 1.);
-                for _ in 0..20 {
-                    let mid = (lo + hi) * 0.5;
-                    if curve(mid, x1, x2) < x {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                // Y control points can overshoot; clamp only when the property's
-                // own range requires it, never the timing-function output.
-                curve((lo + hi) * 0.5, y1, y2)
-            }
+            Self::Bezier(x1, y1, x2, y2) => cubic_bezier(f64::from(x), [x1, y1, x2, y2])
+                .clamp(f64::from(f32::MIN), f64::from(f32::MAX))
+                as f32,
         }
     }
+}
+
+/// CSS Easing 2 #cubic-bezier-easing-functions. Input is x, not the
+/// curve parameter. For chained easing functions x can lie outside the
+/// unit interval, in which case extend the appropriate endpoint tangent.
+pub(super) fn cubic_bezier(x: f64, [x1, y1, x2, y2]: [f64; 4]) -> f64 {
+    if x == 0. || x == 1. {
+        return x;
+    }
+    if x < 0. {
+        return if x1 > 0. {
+            x * y1 / x1
+        } else if x2 > 0. {
+            x * y2 / x2
+        } else {
+            0.
+        };
+    }
+    if x > 1. {
+        return if x2 < 1. {
+            1. + (x - 1.) * (1. - y2) / (1. - x2)
+        } else if x1 < 1. {
+            1. + (x - 1.) * (1. - y1) / (1. - x1)
+        } else {
+            1.
+        };
+    }
+    if x1 == y1 && x2 == y2 {
+        return x;
+    }
+    let curve = |t: f64, a: f64, b: f64| {
+        let u = 1. - t;
+        3. * u * u * t * a + 3. * u * t * t * b + t * t * t
+    };
+    // Newton usually converges in a handful of steps. Keep a bracket for
+    // zero derivatives and use bisection if the tangent steps outside it.
+    // Stop on an exact root, in particular at symmetric keyframe midpoints.
+    let (mut lo, mut hi, mut t) = (0., 1., x);
+    for step in 0..42 {
+        let error = curve(t, x1, x2) - x;
+        if error.abs() <= 1e-13 * x.min(1. - x) {
+            break;
+        }
+        if error < 0. {
+            lo = t;
+        } else {
+            hi = t;
+        }
+        if step < 10 {
+            let u = 1. - t;
+            let slope = 3. * (u * u * x1 + 2. * u * t * (x2 - x1) + t * t * (1. - x2));
+            if slope > 0. {
+                let next = t - error / slope;
+                if next > lo && next < hi {
+                    t = next;
+                    continue;
+                }
+            }
+        }
+        t = (lo + hi) * 0.5;
+    }
+    // Overshoot is allowed. Only the animated property's own range
+    // constrains the interpolated value.
+    curve(t, y1, y2)
 }
 
 /// A <time> in seconds: a literal, or a math function resolving to <time>
@@ -2780,6 +2834,25 @@ mod tests {
         assert!(Easing::parse("linear(0%,1)").is_none());
         assert!(Easing::parse("linear(0% 0 20%,1)").is_none());
         assert!(Easing::parse("linear(0,1px)").is_none());
+    }
+
+    #[test]
+    fn cubic_bezier_recovers_exact_offsets_and_uses_endpoint_tangents() {
+        for p in [-1., 0., 0.125, 0.875, 1., 2.] {
+            let y = (8. * p - 1.) / 6.;
+            let easing = Easing::parse(&format!("cubic-bezier(0,{y},1,{y})")).unwrap();
+            assert_eq!(easing.sample(0.5), p as f32);
+        }
+        assert!(Easing::parse("cubic-bezier(0,0,1.000000001,0)").is_none());
+        assert_eq!(cubic_bezier(-0.5, [0., 1., 0.5, 2.]), -2.);
+        assert_eq!(cubic_bezier(-0.5, [0., 1., 0., 2.]), 0.);
+        assert_eq!(cubic_bezier(1.5, [0.5, 0., 1., 2.]), 2.);
+        assert_eq!(cubic_bezier(1.5, [1., 0., 1., 2.]), 1.);
+        assert_eq!(cubic_bezier(0.5, [1., 0., 0., 1.]), 0.5);
+        for x in [0.000001, 0.01, 0.37, 0.81, 0.99999] {
+            let v = cubic_bezier(x, [0., 1. / 3., 0., 2. / 3.]);
+            assert!((v - x.cbrt()).abs() < 1e-10, "x={x} v={v}");
+        }
     }
 
     #[test]

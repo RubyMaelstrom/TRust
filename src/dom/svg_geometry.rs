@@ -222,6 +222,10 @@ pub(crate) struct GeometryPath {
 }
 
 impl GeometryPath {
+    pub(super) fn elements(&self) -> &[PathEl] {
+        self.path.elements()
+    }
+
     fn empty() -> Self {
         Self {
             path: BezPath::new(),
@@ -721,6 +725,13 @@ impl Dom {
     /// accepted in the SVG transform syntax that the paint path also uses.
     fn svg_element_transform(&self, id: NodeId) -> Affine {
         if let Some(matrix) = self
+            .svg_motion_transform(id)
+            .as_deref()
+            .and_then(parse_svg_transform)
+        {
+            return matrix;
+        }
+        if let Some(matrix) = self
             .svg_animated_value(id, "transform")
             .and_then(parse_svg_transform)
         {
@@ -752,7 +763,9 @@ impl Dom {
                     }
                     None => Affine::IDENTITY,
                 };
-                position * self.svg_view_box_transform(id, viewport)
+                self.svg_element_transform(id)
+                    * position
+                    * self.svg_view_box_transform(id, viewport)
             }
             _ => self.svg_element_transform(id),
         }

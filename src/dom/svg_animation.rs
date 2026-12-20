@@ -328,6 +328,19 @@ impl Dom {
         values::property_value(self.tag_name(id)?, name, raw)
     }
 
+    pub(super) fn svg_motion_transform(&self, id: NodeId) -> Option<String> {
+        let motion = self.svg_animated_value(id, values::MOTION)?;
+        let original = self
+            .svg_animated_value(id, "transform")
+            .map(str::to_owned)
+            .or_else(|| transforms::base(self, id, "transform"));
+        Some(if let Some(original) = original {
+            format!("{original} {motion}")
+        } else {
+            motion.to_owned()
+        })
+    }
+
     /// Serialize only sampled SVG attributes into the isolated paint
     /// document. Keep authored attributes intact for selectors, mutation
     /// observers, serialization, cloneNode and SVGAnimated*.baseVal.
@@ -346,13 +359,19 @@ impl Dom {
         if properties.is_none() && path.is_none() {
             return std::borrow::Cow::Borrowed(attrs);
         }
+        let transform = self.svg_motion_transform(id);
         let mut presented = attrs.to_vec();
         for (name, value) in properties
             .into_iter()
             .flatten()
-            .filter(|(name, _)| *name != "d")
+            .filter(|(name, _)| {
+                *name != "d"
+                    && *name != values::MOTION
+                    && !(transform.is_some() && *name == "transform")
+            })
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .chain(path.as_deref().map(|path| ("d", path)))
+            .chain(transform.as_deref().map(|value| ("transform", value)))
         {
             // References are rewritten by the SVG dependency resolver.
             if name == "href" {

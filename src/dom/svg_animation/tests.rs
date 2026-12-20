@@ -387,3 +387,91 @@ fn animated_transform_vectors_accumulate_but_addition_post_multiplies() {
     assert_eq!(dom.svg_animated_value(b, "transform"), Some("scale(9 9)"));
     assert_eq!(dom.attr(a, "transform"), Some("scale(2)"));
 }
+
+#[test]
+fn motion_uses_arc_length_pacing_and_a_separate_transform_layer() {
+    let (mut dom, doc) = load(
+        r#"<svg id="svg" width="240" height="120">
+        <rect id="r" width="10" height="10" transform="translate(10 20)">
+            <animateMotion path="M0 0 H30 V100" dur="2s" rotate="auto" fill="freeze"/>
+        </rect>
+        <circle id="c" r="5"><animateMotion path="M10 10 C10 110 110 110 110 10" rotate="auto-reverse" dur="2s"/></circle>
+    </svg>"#,
+    );
+    let r = dom.get_by_id("r").unwrap();
+    let c = dom.get_by_id("c").unwrap();
+    seek(&mut dom, doc, 1.);
+    let equal = |node, expected: [f64; 6]| {
+        let matrix = dom.svg_ctm(node, false, (240., 120.)).unwrap();
+        for (n, target) in matrix.into_iter().zip(expected) {
+            assert!((n - target).abs() < 0.0001, "{matrix:?} vs {expected:?}");
+        }
+    };
+    equal(r, [0., 1., -1., 0., 40., 55.]);
+    equal(c, [-1., 0., 0., -1., 60., 85.]);
+    assert_eq!(dom.attr(r, "transform"), Some("translate(10 20)"));
+    assert_eq!(dom.svg_animated_value(r, "transform"), None);
+}
+
+#[test]
+fn motion_timing_reference_precedence_and_reversal_are_live() {
+    let (mut dom, doc) = load(
+        r##"<svg id="svg" width="200" height="100">
+        <line id="route" display="none" x2="120"/>
+        <rect id="a" width="10" height="10">
+          <animateMotion path="M10 50 H120" dur="4s" keyPoints="1;0" keyTimes="0;1"><mpath href="#route"/></animateMotion>
+        </rect>
+        <rect id="b" width="10" height="10">
+          <animateMotion values="0 0;50% 20;150 20" dur="4s" calcMode="discrete" keyTimes="0;0.25;1"/>
+        </rect>
+        <rect id="c" width="10" height="10">
+          <animateMotion path="M54 19 L54 19" dur="4s" rotate="auto"/>
+        </rect>
+    </svg>"##,
+    );
+    let point = |dom: &Dom, name| {
+        let m = dom
+            .svg_ctm(dom.get_by_id(name).unwrap(), false, (200., 100.))
+            .unwrap();
+        (m[4], m[5])
+    };
+    seek(&mut dom, doc, 1.);
+    assert_eq!(point(&dom, "a"), (90., 0.));
+    assert_eq!(point(&dom, "b"), (100., 20.));
+    assert_eq!(point(&dom, "c"), (54., 19.));
+    dom.set_attr(dom.get_by_id("route").unwrap(), "x2", "100");
+    dom.svg_advance(doc, 0., Action::Read);
+    assert_eq!(point(&dom, "a"), (75., 0.));
+    assert!(dom.svg_animation_next_change().is_none());
+}
+
+#[test]
+fn motion_pixels_and_container_bounds_account_for_addition_after_scale() {
+    let (mut dom, doc) = load(
+        r#"<svg id="svg" width="100" height="40">
+        <g id="g"><rect width="10" height="10" fill="red">
+          <animateTransform attributeName="transform" type="scale" values="2;2" dur="2s"/>
+          <animateMotion from="0,0" to="40,0" dur="2s"/>
+          <animateMotion values="5,2" additive="sum" dur="2s"/>
+        </rect></g>
+    </svg>"#,
+    );
+    seek(&mut dom, doc, 1.);
+    let group = dom.get_by_id("g").unwrap();
+    let bbox = dom.svg_bbox(
+        group,
+        super::super::svg_geometry::BoundingBoxOptions::OBJECT,
+        (100., 40.),
+    );
+    let root = dom.get_by_id("svg").unwrap();
+    assert_eq!(
+        bbox,
+        [50., 4., 20., 20.],
+        "{}",
+        dom.svg_render_markup(root, None).unwrap()
+    );
+    let (url, _) = dom.svg_image_data(root, None).unwrap();
+    let image = crate::img::decode_graphical(&crate::img::decode_data_url(&url).unwrap()).unwrap();
+    let alpha = |x: u32| image.rgba[((10 * image.width + x) * 4 + 3) as usize];
+    assert_eq!((alpha(10), alpha(60)), (0, 255));
+}
