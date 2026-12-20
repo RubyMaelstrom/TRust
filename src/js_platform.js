@@ -13490,6 +13490,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 duration: NaN, position: 0, seekable: false, playPromises: [], loadedData: false,
                 videoWidth: 0, videoHeight: 0, mediaTracks: [], played: [], playedFrom: null,
                 candidate: null, waitingForSource: false, delaying: false, pendingMediaTasks: 0,
+                firstSettlement: null, lastSettlement: null,
                 lazyFetch: null, lazyPoster: null,
                 timeCache: null, controlsUntil: 0, controlsKey: "",
                 // The resource fetch waiting for the user to request it
@@ -13532,7 +13533,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // Web IDL #js-double: a finite number, or a TypeError.
     function mediaDouble(value, what) {
-        const number = Number(value);
+        const number = +value;
         if (!Number.isFinite(number)) throw new TypeError(what + " must be a finite number");
         return number;
     }
@@ -13618,12 +13619,37 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function rejectPlayPromises(promises, name, message) {
         for (const promise of promises) promise.reject(new DOMException(message || "The play() request was interrupted", name));
     }
+    // HTML #media-element-load-algorithm, steps 3–5. Once a task
+    // takes play promises, a later load must still settle them, in task
+    // order, without firing the discarded events. Unlink before dispatch
+    // so a reentrant load() cannot settle the currently running task.
+    function queuePlayTask(element, state, promises, cancel, steps) {
+        if (!promises || !promises.length) return queueMediaTask(element, state, steps);
+        const entry = {cancel, next: null};
+        if (state.lastSettlement) state.lastSettlement.next = entry;
+        else state.firstSettlement = entry;
+        state.lastSettlement = entry;
+        queueMediaTask(element, state, function () {
+            state.firstSettlement = entry.next;
+            if (!entry.next) state.lastSettlement = null;
+            steps();
+        });
+    }
+    function settleReplacedPlayTasks(state) {
+        let entry = state.firstSettlement;
+        state.firstSettlement = state.lastSettlement = null;
+        while (entry) {
+            entry.cancel();
+            entry = entry.next;
+        }
+    }
     // #notify-about-playing
     function notifyAboutPlaying(element, state) {
         const promises = takePlayPromises(state);
-        queueMediaTask(element, state, function () {
+        const resolve = () => resolvePlayPromises(promises);
+        queuePlayTask(element, state, promises, resolve, function () {
             fireMediaEvent(element, "playing");
-            resolvePlayPromises(promises);
+            resolve();
         });
     }
     // #potentially-playing
@@ -13824,7 +13850,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const url = src === "" ? null : encodingParseForNode(src, element);
                 if (url) state.currentSrc = url[0];
                 if (!url) {
-                    queueMediaTask(element, state, () => mediaSourceFailure(element, state, takePlayPromises(state)));
+                    queueMediaFailure(element, state);
                     return;
                 }
                 fetchMediaResource(element, state, url[0], null, null);
@@ -13948,7 +13974,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function startMediaFetch(element, state, url, provider, candidate, type) {
         const failure = function () {
             if (candidate) failedWithElements(element, state, candidate);
-            else queueMediaTask(element, state, () => mediaSourceFailure(element, state, takePlayPromises(state)));
+            else queueMediaFailure(element, state);
         };
         if (!inlineMedia) {
             // No inline decoder: no usable media resource.
@@ -14043,6 +14069,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         updateControls(element, state);
         syncPlaying(element, state);
     }
+    function rejectUnsupportedMedia(promises) {
+        rejectPlayPromises(promises, "NotSupportedError", "The element has no supported sources");
+    }
+    function queueMediaFailure(element, state) {
+        const promises = takePlayPromises(state);
+        queuePlayTask(element, state, promises, () => rejectUnsupportedMedia(promises),
+            () => mediaSourceFailure(element, state, promises));
+    }
     // #dedicated-media-source-failure-steps
     function mediaSourceFailure(element, state, promises) {
         state.error = mediaError(4);
@@ -14052,13 +14086,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         closePlayer(element, state);
         const generation = state.generation;
         fireMediaEvent(element, "error");
-        rejectPlayPromises(promises, "NotSupportedError", "The element has no supported sources");
+        rejectUnsupportedMedia(promises);
         if (state.generation === generation) setMediaDelay(state, false);
     }
     // #media-element-load-algorithm
     function loadMediaElement(element) {
         const state = mediaState(element);
         const generation = ++state.generation;
+        settleReplacedPlayTasks(state);
         state.pendingMediaTasks = 0;
         state.stalled = false;
         state.fragmentEnd = Infinity;
@@ -14077,7 +14112,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         state.waitingToPlay = false;
         if (!inlineMedia) rememberMediaFailure(nodeIds.get(element), false);
         state.waitingForSource = false;
-        // Pending play promises are settled at once (step 4).
         if (state.network === NETWORK_LOADING || state.network === NETWORK_IDLE)
             queueMediaEvent(element, state, generation, "abort");
         if (state.network !== NETWORK_EMPTY) {
@@ -14137,10 +14171,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             notePlayed(state, state.playedFrom === null ? time : state.playedFrom, time);
             state.playedFrom = null;
             const promises = takePlayPromises(state);
-            queueMediaTask(element, state, function () {
+            const abort = () => rejectPlayPromises(promises, "AbortError", "The play() request was interrupted by a call to pause()");
+            queuePlayTask(element, state, promises, abort, function () {
                 fireMediaEvent(element, "timeupdate");
                 fireMediaEvent(element, "pause");
-                rejectPlayPromises(promises, "AbortError", "The play() request was interrupted by a call to pause()");
+                abort();
             });
             syncPlaying(element, state);
         }
@@ -14164,7 +14199,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             else notifyAboutPlaying(element, state);
         } else if (state.readyState >= HAVE_FUTURE_DATA) {
             const promises = takePlayPromises(state);
-            queueMediaTask(element, state, () => resolvePlayPromises(promises));
+            const resolve = () => resolvePlayPromises(promises);
+            queuePlayTask(element, state, promises, resolve, resolve);
         }
         state.canAutoplay = false;
         resumeDeferredFetch(element, state);
@@ -16596,7 +16632,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // resource selection algorithm fails.
             const candidate = state.candidate;
             const promises = candidate ? null : takePlayPromises(state);
-            queueMediaTask(element, state, function () {
+            queuePlayTask(element, state, promises, () => rejectUnsupportedMedia(promises), function () {
                 closePlayer(element, state);
                 if (candidate) failedWithElements(element, state, candidate);
                 else mediaSourceFailure(element, state, promises);

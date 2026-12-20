@@ -587,6 +587,106 @@ fn played_ranges_merge_on_loop_and_live_reads_do_not_mutate_prior_snapshots() {
 }
 
 #[test]
+fn play_settlements_survive_replacement_in_task_order_without_stale_events() {
+    let runtime = runtime();
+    let (mut engine, _tasks) = page(&runtime, "https://media.test/");
+    eval(
+        &mut engine,
+        r#"
+        globalThis.v=document.createElement("video");
+        document.body.append(v); v.muted=true;
+        globalThis.playLog=[];
+        v.onpause=v.onplaying=v.onerror=()=>playLog.push("stale");
+        for (let i=0;i<3;++i) {
+            v.play().then(()=>playLog.push("played"),e=>playLog.push(i+e.name));
+            v.pause();
+        }
+        v.load();
+    "#,
+        "replace during pause",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(
+        string_value(&mut engine, "playLog.join()"),
+        "0AbortError,1AbortError,2AbortError"
+    );
+    eval(
+        &mut engine,
+        r#"
+        playLog.length=0;
+        v.src="";
+        v.play().then(()=>playLog.push("played"),e=>playLog.push(e.name));
+        queueMicrotask(()=>{v.removeAttribute("src");v.load()});
+    "#,
+        "replace after failed selection",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(
+        string_value(&mut engine, "playLog.join()"),
+        "NotSupportedError"
+    );
+    eval(
+        &mut engine,
+        "while(__trust.hasPlatformTask())__trust.runPlatformTask()",
+        "drain stale tasks",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(
+        string_value(&mut engine, "playLog.join()"),
+        "NotSupportedError"
+    );
+    let conversion = string_value(
+        &mut engine,
+        r#"(()=>{
+        let count=0;
+        for(const key of ["volume","playbackRate","defaultPlaybackRate","currentTime"]){
+            for (const n of [1n,Object(1n),{valueOf(){return 1n}}]){
+                try{v[key]=n;}catch(e){if(e instanceof TypeError)count++}
+            }
+        }
+        return count;
+    })()"#,
+    );
+    assert_eq!(conversion, "12");
+}
+
+#[test]
+fn play_settlements_resolve_taken_promises_before_new_load_events() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page.html"));
+    eval(
+        &mut engine,
+        &format!(
+            r#"
+        globalThis.v=document.body.appendChild(document.createElement("video"));
+        v.muted=true; v.src="{base}/av1_mp3.mp4";
+    "#
+        ),
+        "prepare",
+    )
+    .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "v.readyState===4");
+    eval(
+        &mut engine,
+        r#"
+        globalThis.result=[];
+        v.onplaying=()=>result.push('stale');
+        v.play().then(()=>result.push('first'),e=>result.push(e.name));
+        v.play().then(()=>result.push('second'),e=>result.push(e.name));
+        v.load();
+    "#,
+        "replace",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(string_value(&mut engine, "result.join()"), "first,second");
+}
+
+#[test]
 fn a_video_loads_plays_and_ends() {
     let runtime = runtime();
     let base = serve(&runtime);
