@@ -22582,6 +22582,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             },
         });
     }
+    // Element Timing #sec-modifications-DOM, on every Element.
+    Object.defineProperty(Element.prototype, "elementTiming", {
+        configurable: true, enumerable: true,
+        get() {
+            requireElementReceiver(this);
+            return reflectedValue(this,"elementtiming") || "";
+        },
+        set(value) {
+            requireElementReceiver(this);
+            setReflectedValue(this,"elementtiming",idlDOMString(value));
+        }
+    });
     function tableReflector(C, names, prop, attr = prop.toLowerCase(), kind = "string", min = 0, max = 0) {
         Object.defineProperty(C.prototype, prop, {
             enumerable: true, configurable: true,
@@ -64253,12 +64265,37 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         report: reportCallbackFailure,
         notRestoredReasons:navigationController.notRestoredReasons,
         bufferFull(target) { dispatch(target,createTrustedEvent(Event,'resourcetimingbufferfull'),false); },
+        // Element Timing #sec-report-image-element uses the intersection
+        // of the target border box and its clips, even for a background
+        // whose tile or object-fit destination is smaller than the box.
+        // Text bounds already come from the union of the painted runs.
+        paintRect(node, image, x, y, width, height) {
+            if (image) {
+                const view = intersectionViewport();
+                const boxes = __dom_observer_boxes(node, null, view[0], view[1]);
+                if (boxes) {
+                    const clip = boxes[1];
+                    if (!clip || boxes[3]) return createDOMRectReadOnly(0,0,0,0);
+                    x = ioMax(0,clip[0]); y = ioMax(0,clip[1]);
+                    width = ioMin(view[2],clip[0]+clip[2])-x;
+                    height = ioMin(view[3],clip[1]+clip[3])-y;
+                    if (width < 0 || height < 0) return createDOMRectReadOnly(0,0,0,0);
+                }
+            }
+            return createDOMRectReadOnly(x,y,width,height);
+        },
+        // Use the selected request's density, even with a replaced or
+        // overridden HTMLImageElement.prototype.naturalWidth getter.
+        paintedImage(id, source) {
+            const state = imageState(wrap(id));
+            return state && state.url === source && state.current || null;
+        },
         paintElement(id, documentId) {
             // Paint Timing #exposed-for-paint-timing: connected, in this
             // active Document, and outside a shadow tree. Keep arena identity
             // rather than strongly retaining an otherwise collectable Element.
             if (!g.document || internalsFor(g.document).destroyed || nodeIds.get(g.document) !== documentId ||
-                !paintTimingConnected(id) || paintTimingNodeType(id) !== 1) return null;
+                !documentFullyActive(g.document) || !paintTimingConnected(id) || paintTimingNodeType(id) !== 1) return null;
             const element = wrap(id);
             return rootOfNode(element) === g.document ? element : null;
         }
@@ -64333,7 +64370,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const state = read(value);
         if (!state || (state.kind !== 'mark' && state.kind !== 'measure' &&
             state.kind !== 'resource' && state.kind !== 'navigation' &&
-            state.kind !== 'visibility-state' && state.kind !== 'paint' && state.kind !== 'largest-contentful-paint'))
+            state.kind !== 'visibility-state' && state.kind !== 'paint' && state.kind !== 'element' &&
+            state.kind !== 'largest-contentful-paint'))
             throw new TypeErrorCtor('Illegal PerformanceEntry invocation');
         return state;
     }
@@ -64400,8 +64438,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         for (let i=0;i<entries.length;i++) {
             const entry = entries[i], state = requireEntry(entry);
             // Performance Timeline #filter-buffer-map-by-name-and-type:
-            // LCP's registry entry is available only through observers.
-            if (fromTimeline && state.kind === 'largest-contentful-paint') continue;
+            // These registry entries are available only through observers.
+            if (fromTimeline && (state.kind === 'largest-contentful-paint' || state.kind === 'element')) continue;
             if ((name === null || state.name === name) && (type === null || state.kind === type)) append(out,entry);
         }
         apply(sort,out,[(a,b) => read(a).startTime - read(b).startTime]);
@@ -64516,6 +64554,34 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Largest Contentful Paint #sec-largest-contentful-paint-interface,
     // f79fc4c8; Paint Timing #sec-PaintTimingMixin, 053f575b. These entry
     // objects have no public constructor and immutable native paint records.
+    // Element Timing #sec-PerformanceElementTiming and Paint Timing
+    // #sec-PaintTimingMixin. [Default] toJSON (Web IDL #es-default-tojson)
+    // skips Element, which is not a JSON type, on both paint interfaces.
+    class PerformanceElementTiming extends PerformanceEntry {
+        constructor() { throw new TypeErrorCtor('Illegal constructor'); }
+        get renderTime() { return requireKind(this,'element').renderTime; }
+        get loadTime() { return requireKind(this,'element').loadTime; }
+        get intersectionRect() { return requireKind(this,'element').intersectionRect; }
+        get identifier() { return requireKind(this,'element').identifier; }
+        get naturalWidth() { return requireKind(this,'element').naturalWidth; }
+        get naturalHeight() { return requireKind(this,'element').naturalHeight; }
+        get id() { return requireKind(this,'element').id; }
+        get element() {
+            const state = requireKind(this,'element');
+            return state.expose(state.node,state.document);
+        }
+        get url() { return requireKind(this,'element').url; }
+        get paintTime() { return requireKind(this,'element').renderTime; }
+        get presentationTime() { requireKind(this,'element'); return null; }
+        toJSON() {
+            const state = requireKind(this,'element');
+            return {name:state.name,entryType:'element',startTime:state.startTime,duration:0,
+                navigationId:state.navigationId,renderTime:state.renderTime,loadTime:state.loadTime,
+                intersectionRect:state.intersectionRect,identifier:state.identifier,
+                naturalWidth:state.naturalWidth,naturalHeight:state.naturalHeight,id:state.id,url:state.url,
+                paintTime:state.renderTime,presentationTime:null};
+        }
+    }
     class LargestContentfulPaint extends PerformanceEntry {
         constructor() { throw new TypeErrorCtor('Illegal constructor'); }
         get loadTime() { return requireKind(this,'largest-contentful-paint').loadTime; }
@@ -64533,7 +64599,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const state = requireKind(this,'largest-contentful-paint');
             return {name:'',entryType:'largest-contentful-paint',startTime:state.startTime,duration:0,navigationId:state.navigationId,
                 loadTime:state.loadTime,renderTime:state.startTime,size:state.size,id:state.id,url:state.url,
-                element:state.expose(state.node,state.document),paintTime:state.startTime,presentationTime:null};
+                paintTime:state.startTime,presentationTime:null};
         }
     }
     const resourceNumbers = ['workerStart','redirectStart','redirectEnd','fetchStart',
@@ -64715,9 +64781,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Navigation Timing is Window-only; the supported list and observe()
     // filtering must agree in every global, including workers.
     const supportedTypes = freeze(worker ? ['mark','measure','resource']
-        : ['largest-contentful-paint','mark','measure','navigation','paint','resource','visibility-state']);
+        : ['element','largest-contentful-paint','mark','measure','navigation','paint','resource','visibility-state']);
     const supported = type => type === 'mark' || type === 'measure' || type === 'resource' ||
-        (!worker && (type === 'navigation' || type === 'paint' || type === 'visibility-state' || type === 'largest-contentful-paint'));
+        (!worker && (type === 'element' || type === 'navigation' || type === 'paint' || type === 'visibility-state' ||
+            type === 'largest-contentful-paint'));
     function observerOptions(value) {
         const input = dictionary(value);
         const bufferedValue = input == null ? undefined : input.buffered;
@@ -64822,6 +64889,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const entries = copy(state.buffer); state.buffer = [];
             const list = create(PerformanceObserverEntryList.prototype); write(list,{kind:'entry-list',entries});
             const dropped = (state.types.resource ? owner.resourceDropped : 0) +
+                (state.types.element ? owner.elementDropped : 0) +
                 (state.types['largest-contentful-paint'] ? owner.lcpDropped || 0 : 0);
             const options = state.requiresDropped ? {droppedEntriesCount:dropped} : {};
             state.requiresDropped = false;
@@ -64867,12 +64935,40 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 queueEntry(owner,entry);
             }
         };
+        installInterface(PerformanceElementTiming,'PerformanceElementTiming');
+        owner.elementCount = owner.elementDropped = 0;
+        // Element Timing #sec-report-element-timing: one rendering update,
+        // in the destination Document's realm, images followed by text.
+        const stringSlice = String.prototype.slice;
+        host.recordElementTiming = function (rows, at, documentId) {
+            const renderTime = floor(at * 10) / 10 - owner.timeOrigin;
+            for (let i=0;i<rows.length;i++) {
+                const row = rows[i], node = row[0], id = row[1], identifier = row[2], source = row[3];
+                const loaded = row[4], width = row[5], height = row[6];
+                const image = source !== '';
+                const current = image ? adapter.paintedImage(node,source) : null;
+                const naturalWidth = current ? floor(current[9] ?? current[0] / current[4]) : width;
+                const naturalHeight = current ? floor(current[10] ?? current[1] / current[4]) : height;
+                const url = apply(stringSlice,source,[0,5]) === 'data:' ? apply(stringSlice,source,[0,100]) : source;
+                const loadedAt = loaded ? floor(loaded * 10) / 10 - owner.timeOrigin : 0;
+                const loadTime = loadedAt > 0 ? loadedAt : 0;
+                const entry = create(PerformanceElementTiming.prototype);
+                write(entry,{kind:'element',name:image ? 'image-paint' : 'text-paint',renderTime,
+                    startTime:renderTime || loadTime,duration:0,navigationId:owner.navigationId,
+                    loadTime,id,identifier,url,naturalWidth,naturalHeight,
+                    intersectionRect:adapter.paintRect(node,image,row[7],row[8],row[9],row[10]),
+                    node,document:documentId,expose:adapter.paintElement});
+                notifyEntry(owner,entry);
+                if (owner.elementCount < 150) { append(owner.entries,entry); owner.elementCount++; }
+                else owner.elementDropped++;
+            }
+        };
         installInterface(LargestContentfulPaint,'LargestContentfulPaint');
         owner.lcp = {document:null,stopped:false,seen:new SetCtor(),size:0,width:0,height:0,count:0};
         const seenHas = Function.prototype.call.bind(Set.prototype.has);
         const seenAdd = Function.prototype.call.bind(Set.prototype.add);
         host.stopLargestContentfulPaint = function () { owner.lcp.stopped = true; };
-        host.recordLargestContentfulPaint = function (rows, at, documentId) {
+        host.recordLargestContentfulPaint = function (rows, at, documentId, firstPaints = false) {
             let lcp = owner.lcp;
             if (lcp.document !== documentId) {
                 lcp = owner.lcp = {document:documentId,stopped:false,seen:new SetCtor(),size:0,width:0,height:0,count:0};
@@ -64880,9 +64976,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (lcp.stopped) return;
             let candidate = null, size = lcp.size;
             for (let i=0;i<rows.length;i++) {
-                const row = rows[i], key = `${row[0]}:${row[8] === undefined ? row[4] : row[8]}`;
-                if (seenHas(lcp.seen,key)) continue;
-                seenAdd(lcp.seen,key);
+                const row = rows[i];
+                if (!firstPaints) {
+                    const key = `${row[0]}:${row[8] === undefined ? row[4] : row[8]}`;
+                    if (seenHas(lcp.seen,key)) continue;
+                    seenAdd(lcp.seen,key);
+                }
                 if (row[1] <= size) continue;
                 size = row[1]; candidate = row;
             }
@@ -65035,10 +65134,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!worker) {
             owner.lcp = {document:null,stopped:false,seen:new SetCtor(),size:0,width:0,height:0,count:0};
             owner.lcpDropped = 0;
+            owner.elementCount = owner.elementDropped = 0;
             owner.paints = 0;
             const remaining = [];
             for (let i=0;i<owner.entries.length;i++)
-                if (read(owner.entries[i]).kind !== 'largest-contentful-paint' && read(owner.entries[i]).kind !== 'paint') append(remaining,owner.entries[i]);
+                if (read(owner.entries[i]).kind !== 'largest-contentful-paint' &&
+                    read(owner.entries[i]).kind !== 'element' && read(owner.entries[i]).kind !== 'paint')
+                    append(remaining,owner.entries[i]);
             owner.entries = remaining;
         }
         installNavigation(data);

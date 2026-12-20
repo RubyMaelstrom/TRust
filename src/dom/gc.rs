@@ -200,6 +200,9 @@ impl Dom {
                 input_values,
                 form_reference_inputs,
                 parser_form_owners,
+                element_timing_targets,
+                painted_text,
+                painted_images,
                 element_states,
                 control_selections,
                 shadow_roots,
@@ -433,6 +436,8 @@ impl Dom {
         }
         map!(
             document_content_types,
+            painted_text,
+            painted_images,
             inactive_handler_attributes,
             document_modes,
             document_encodings,
@@ -458,6 +463,7 @@ impl Dom {
             pending_allocations,
             form_reference_inputs,
             hover_hosts,
+            element_timing_targets,
             paint_patch_hosts,
             render_clickables,
             hover_chain,

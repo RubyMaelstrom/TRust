@@ -1,4 +1,4 @@
-//! Paint Timing (FP, FCP) and Largest Contentful Paint (LCP).
+//! Paint Timing (FP, FCP), Largest Contentful Paint (LCP) and Element Timing.
 //!
 //! W3C local snapshots largest-contentful-paint@f79fc4c8 (2026-09-06),
 //! #sec-report-largest-contentful-paint / #sec-effective-visual-size, and
@@ -10,6 +10,8 @@
 //! Each active document reports its own paints in its Window's realm.
 //! A frame contributes its enclosing box, never its content, to its
 //! parent's first paint. LCP candidates belong to the top-level page.
+//! Element Timing 1b9eb2bd #sec-report-element-timing reuses this same
+//! paint pass, but reports marked elements in each document's own realm.
 
 use super::*;
 use crate::core::{CssPoint, CssSize, ViewportMetrics};
@@ -29,6 +31,9 @@ struct ImageData {
 #[derive(Clone, Debug)]
 struct Candidate {
     node: usize,
+    document: usize,
+    visible: CssRect,
+    natural: (u32, u32),
     size: f64,
     width: f32,
     height: f32,
@@ -69,11 +74,11 @@ fn exposed(dom: &Dom, node: usize) -> bool {
     if !dom.is_valid(node) || dom.tag_name(node).is_none() {
         return false;
     }
-    let mut root = node;
-    while let Some(parent) = dom.node(root).parent {
-        root = parent;
-    }
-    root == dom.document() && dom.owner_document(node) == Some(root)
+    let Some(owner) = dom.owner_document(node) else {
+        return false;
+    };
+    (owner == dom.document() || !dom.element_timing_targets.is_empty())
+        && dom.tree_scope(node) == owner
 }
 
 /// CSS 2.2 §10.1: inline text's containing block is its nearest block
@@ -398,6 +403,8 @@ impl FirstPaint {
 #[derive(Default)]
 struct PaintBatch {
     top: Option<FirstPaint>,
+    // Document -> Window context and the viewport origin in the scene.
+    element_frames: HashMap<usize, (u64, CssPoint)>,
     children: HashMap<usize, (u64, FirstPaint)>,
 }
 
@@ -425,12 +432,23 @@ impl PaintBatch {
                 let Some(document) = dom.frame_document(port.node) else {
                     continue;
                 };
-                if state.parser.child_paints.get(&context) == Some(&(document, 3))
-                    || !state.window_realms.contains_key(&context)
+                if !state.window_realms.contains_key(&context)
                     || port.viewport.width <= 0.
                     || port.viewport.height <= 0.
                     || render_blocked_until(state, document).is_some()
                 {
+                    continue;
+                }
+                if !dom.element_timing_targets.is_empty() {
+                    batch.element_frames.insert(
+                        document,
+                        (
+                            context,
+                            CssPoint::new(port.viewport.x - scroll.x, port.viewport.y - scroll.y),
+                        ),
+                    );
+                }
+                if state.parser.child_paints.get(&context) == Some(&(document, 3)) {
                     continue;
                 }
                 let area = CssRect::new(
@@ -816,6 +834,9 @@ fn collect_paints(
             effective_size(visible, concrete, viewport_rect, Some(&image)).unwrap_or((0., 0., 0.));
         result.push(Candidate {
             node,
+            document: dom.owner_document(node).unwrap_or(dom.document()),
+            visible,
+            natural: (image.width, image.height),
             size,
             width,
             height,
@@ -830,6 +851,9 @@ fn collect_paints(
             effective_size(visible, visible, viewport_rect, None).unwrap_or((0., 0., 0.));
         result.push(Candidate {
             node,
+            document: dom.owner_document(node).unwrap_or(dom.document()),
+            visible,
+            natural: (0, 0),
             size,
             width,
             height,
@@ -842,6 +866,128 @@ fn collect_paints(
     result
 }
 
+struct TimedElement {
+    index: usize,
+    identifier: String,
+    rect: CssRect,
+}
+
+struct ElementEntries {
+    document: usize,
+    context: u64,
+    rows: Vec<TimedElement>,
+}
+
+impl ElementEntries {
+    fn report(&self, ctx: &mut Ctx<'_>, candidates: &[Candidate], now: f64) {
+        let rows = ctx.make_array(
+            self.rows
+                .iter()
+                .map(|row| {
+                    let item = &candidates[row.index];
+                    let rect = row.rect;
+                    // Element Timing #dom-performanceelementtiming-url. URLs are
+                    // already serialized. Do not copy large data URLs into the VM.
+                    let url = if item.url.starts_with("data:") {
+                        item.url.get(..100).unwrap_or(&item.url)
+                    } else {
+                        &item.url
+                    };
+                    ctx.make_array(vec![
+                        Value::Num(item.node as f64),
+                        ctx.string(item.id.clone()),
+                        ctx.string(row.identifier.clone()),
+                        ctx.string(url.to_owned()),
+                        Value::Num(item.loaded_at),
+                        Value::Num(f64::from(item.natural.0)),
+                        Value::Num(f64::from(item.natural.1)),
+                        Value::Num(f64::from(rect.x)),
+                        Value::Num(f64::from(rect.y)),
+                        Value::Num(f64::from(rect.width)),
+                        Value::Num(f64::from(rect.height)),
+                    ])
+                })
+                .collect(),
+        );
+        call_trust_in_context(
+            ctx,
+            self.context,
+            "recordElementTiming",
+            &[rows, Value::Num(now), Value::Num(self.document as f64)],
+        );
+    }
+}
+
+// Paint Timing #mark-paint-timing processes images first, then text.
+// Retire repeated requests and text here, before allocating any JS arrays.
+// LCP stops at input. Element Timing can still observe later renders.
+fn first_paints(
+    dom: &mut Dom,
+    batch: &PaintBatch,
+    top_context: u64,
+    candidates: &mut Vec<Candidate>,
+) -> Vec<ElementEntries> {
+    let document = dom.document();
+    let mut entries: Vec<ElementEntries> = Vec::new();
+    dom.begin_paint_timing();
+    let mut count = 0;
+    candidates.retain(|item| {
+        let doc = item.document;
+        if doc != document && !batch.element_frames.contains_key(&doc) {
+            return false;
+        }
+        let fresh = if item.url.is_empty() {
+            dom.first_text_paint(item.node, doc)
+        } else {
+            dom.first_image_paint(item.node, doc, &item.request_key)
+        };
+        if !fresh {
+            return false;
+        }
+        if dom.element_timing_targets.contains(&item.node)
+            && let Some(identifier) = dom.get_attribute_ns(item.node, None, "elementtiming")
+        {
+            let (context, offset) = batch
+                .element_frames
+                .get(&doc)
+                .copied()
+                .unwrap_or((top_context, CssPoint::default()));
+            let zoom = dom.document_zoom(item.node) as f32;
+            let rect = CssRect::new(
+                (item.visible.x - offset.x) / zoom,
+                (item.visible.y - offset.y) / zoom,
+                item.visible.width / zoom,
+                item.visible.height / zoom,
+            );
+            let pos = entries
+                .iter()
+                .position(|group| group.document == doc)
+                .unwrap_or_else(|| {
+                    let pos = entries.len();
+                    entries.push(ElementEntries {
+                        document: doc,
+                        context,
+                        rows: Vec::new(),
+                    });
+                    pos
+                });
+            entries[pos].rows.push(TimedElement {
+                index: count,
+                identifier: identifier.into(),
+                rect,
+            });
+        }
+        count += 1;
+        true
+    });
+    // Queue the top document before its children. Each realm has a
+    // separate performance task queue and an independent time origin.
+    if let Some(i) = entries.iter().position(|group| group.document == document) {
+        entries[..=i].rotate_right(1);
+    }
+    entries
+}
+
 /// Report the end of an actual page rendering update. The private JS control
 /// owns per-Document first-paint sets, candidate selection and observer queues.
 pub(super) fn report(engine: &mut trust_js::Engine, paint: &crate::render::PagePaint) {
@@ -849,8 +995,13 @@ pub(super) fn report(engine: &mut trust_js::Engine, paint: &crate::render::PageP
         let demand = host_call_trust(cx, "paintTimingDemand", &[])
             .ok()?
             .as_num_opt()? as u8;
-        if demand == 0 && cx.host::<HostState>()?.frame_contexts.is_empty() {
-            return None;
+        if demand == 0 {
+            let state = cx.host::<HostState>()?;
+            if state.frame_contexts.is_empty()
+                && state.dom.borrow().element_timing_targets.is_empty()
+            {
+                return None;
+            }
         }
         let mut scroll = |name| {
             host_call_trust(cx, name, &[])
@@ -869,15 +1020,14 @@ pub(super) fn report(engine: &mut trust_js::Engine, paint: &crate::render::PageP
         return;
     };
     let dom = state.dom.borrow();
-    let document = dom.document();
     let viewport = state.viewport.get();
     let images = state.images.borrow();
     let store = state.network.as_ref().map(|network| network.cache.images());
     let mut batch = PaintBatch::from_page(state, &dom, paint, viewport, scroll, demand);
-    if demand == 0 && batch.children.is_empty() {
+    if demand == 0 && batch.children.is_empty() && dom.element_timing_targets.is_empty() {
         return;
     }
-    let candidates = collect_paints(
+    let mut candidates = collect_paints(
         &dom,
         paint,
         viewport,
@@ -943,36 +1093,51 @@ pub(super) fn report(engine: &mut trust_js::Engine, paint: &crate::render::PageP
         },
     );
     drop(images);
+    let document = dom.document();
     drop(dom);
+    // Frame eligibility also inspects the DOM. Take an exclusive borrow
+    // only to advance the weak paint history after sampling is complete.
+    let entries = first_paints(
+        &mut state.dom.borrow_mut(),
+        &batch,
+        state.top_context,
+        &mut candidates,
+    );
     engine.scope(|ctx| {
         batch.report(ctx, now);
-        if demand & 2 == 0 || candidates.is_empty() {
-            return;
-        }
-
-        let values = ctx.make_array(
-            candidates
-                .into_iter()
-                .map(|candidate| {
+        if demand & 2 != 0 && !candidates.is_empty() {
+            let values: Vec<_> = candidates
+                .iter()
+                .filter(|item| item.document == document)
+                .map(|item| {
                     ctx.make_array(vec![
-                        Value::Num(candidate.node as f64),
-                        Value::Num(candidate.size),
-                        Value::Num(f64::from(candidate.width)),
-                        Value::Num(f64::from(candidate.height)),
-                        ctx.string(candidate.url),
-                        Value::Num(candidate.loaded_at),
-                        ctx.string(candidate.id),
-                        Value::Num(document as f64),
-                        ctx.string(candidate.request_key),
+                        Value::Num(item.node as f64),
+                        Value::Num(item.size),
+                        Value::Num(f64::from(item.width)),
+                        Value::Num(f64::from(item.height)),
+                        ctx.string(item.url.clone()),
+                        Value::Num(item.loaded_at),
+                        ctx.string(item.id.clone()),
                     ])
                 })
-                .collect(),
-        );
-        let _ = host_call_trust(
-            ctx,
-            "recordLargestContentfulPaint",
-            &[values, Value::Num(now), Value::Num(document as f64)],
-        );
+                .collect();
+            if !values.is_empty() {
+                let rows = ctx.make_array(values);
+                let _ = host_call_trust(
+                    ctx,
+                    "recordLargestContentfulPaint",
+                    &[
+                        rows,
+                        Value::Num(now),
+                        Value::Num(document as f64),
+                        Value::Bool(true),
+                    ],
+                );
+            }
+        }
+        for group in entries {
+            group.report(ctx, &candidates, now);
+        }
     });
 }
 

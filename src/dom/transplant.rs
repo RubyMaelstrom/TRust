@@ -196,6 +196,9 @@ impl Dom {
             if self.form_reference_inputs.remove(&id) {
                 into.form_reference_inputs.insert(id);
             }
+            if self.element_timing_targets.remove(&id) {
+                into.element_timing_targets.insert(id);
+            }
             macro_rules! carry {
                 ($($table:ident),* $(,)?) => {
                     $(if let Some(value) = self.$table.remove(&id) {
@@ -206,6 +209,8 @@ impl Dom {
             carry!(
                 input_values,
                 parser_form_owners,
+                painted_text,
+                painted_images,
                 element_states,
                 inactive_handler_attributes,
                 control_selections,
@@ -385,6 +390,8 @@ mod tests {
         keys!(
             input_values,
             parser_form_owners,
+            painted_text,
+            painted_images,
             element_states,
             control_selections,
             shadow_roots,
@@ -410,6 +417,7 @@ mod tests {
             pending_allocations,
             form_reference_inputs,
             hover_hosts,
+            element_timing_targets,
             paint_patch_hosts,
             render_clickables,
             hover_chain,

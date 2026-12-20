@@ -92005,6 +92005,141 @@ mod tests {
     }
 
     #[test]
+    fn element_timing_exposure_reflection_and_rectangles_across_tiers() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = platform_engine_with_body();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            assert_eq!(
+                string_value(&mut engine, include_str!("fixtures/element_timing.mjs")),
+                "element-ok",
+                "{tier:?}"
+            );
+        }
+        let mut worker = worker_platform_engine();
+        assert_eq!(
+            string_value(
+                &mut worker,
+                "typeof PerformanceElementTiming + ':' + PerformanceObserver.supportedEntryTypes.includes('element')"
+            ),
+            "undefined:false"
+        );
+    }
+
+    #[test]
+    fn element_timing_registry_counts_extra_entries_without_dropping_observations() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const entries=[];
+            let dropped;
+            const observer=new PerformanceObserver((list,observer,options)=>{
+                entries.push(...list.getEntriesByType('element'));dropped=options.droppedEntriesCount;
+            });
+            observer.observe({type:'element'});
+            const rows=Array.from({length:153},(_,i)=>[document.body.__id,'',String(i),'',0,0,0,0,0,100,10]);
+            __trust.recordElementTiming(rows,performance.timeOrigin+7,document.__id);
+            if(entries.length) return 'synchronous';
+            __trust.runPerformanceTask();
+            const buffered=new PerformanceObserver(()=>{});
+            buffered.observe({type:'element',buffered:true});
+            const records=buffered.takeRecords();
+            observer.disconnect();buffered.disconnect();
+            return [entries.length,entries[152].identifier,dropped,records.length,records[149]===entries[149]].join(':');
+        })()"#
+            ),
+            "153:152:3:150:true"
+        );
+    }
+
+    #[test]
+    fn element_timing_actual_paints_follow_containing_blocks_and_document_lifetimes() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r#"
+            document.head.innerHTML='<style>body{margin:0}p{margin:0;font:18px sans-serif}</style>';
+            document.body.innerHTML='<p id=first elementtiming=heading>Hello <span elementtiming=inline>reader</span></p>'+
+                '<p id=late>Already painted</p><div style=display:none id=hidden elementtiming=hidden>Later</div>';
+            const watch = new PerformanceObserver(()=>{});
+            watch.observe({type:'element'});
+            void document.body.offsetHeight;
+        "#,"timed paragraphs").unwrap();
+        let paint = |engine: &mut trust_js::Engine| {
+            let state = engine.host_mut::<HostState>().unwrap();
+            let layout = crate::layout2::lay_out_graphical(
+                &state.dom.borrow(),
+                &state.base,
+                state.viewport.get(),
+                &[],
+                &Default::default(),
+                &state.images.borrow(),
+            );
+            largest_contentful_paint::report(engine, &layout.paint);
+        };
+        assert_eq!(string_value(&mut engine, "watch.takeRecords().length"), "0");
+        paint(&mut engine);
+        paint(&mut engine);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            const entries = watch.takeRecords(), e=entries[0];
+            [entries.length,e.name,e.identifier,e.element===document.querySelector('p'),
+                e.intersectionRect.width>40,e.intersectionRect.width<300].join()
+        "#
+            ),
+            "1,text-paint,heading,true,true,true"
+        );
+        eval(
+            &mut engine,
+            r#"
+            __trust.stopLargestContentfulPaint();
+            document.getElementById('first').textContent='Changed';
+            document.getElementById('late').elementTiming='too-late';
+            document.getElementById('hidden').style.display='block';
+        "#,
+            "post-LCP text",
+        )
+        .unwrap();
+        paint(&mut engine);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "watch.takeRecords().map(x=>x.identifier).join()"
+            ),
+            "hidden"
+        );
+        eval(
+            &mut engine,
+            r#"
+            const frame=document.createElement('iframe');
+            document.body.append(frame);__trust.hydrateFrames();
+            const sub=frame.contentWindow;
+            const local=new sub.PerformanceObserver(()=>{});
+            local.observe({type:'element'});
+            sub.document.body.innerHTML='<div elementtiming="child">Frame</div>';
+        "#,
+            "timed child document",
+        )
+        .unwrap();
+        paint(&mut engine);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            const child=local.takeRecords();
+            const own=child[0] instanceof sub.PerformanceElementTiming;
+            const attached=child[0].element===sub.document.querySelector('div');
+            frame.remove();
+            [watch.takeRecords().length,child.length,child[0].identifier,own,attached,child[0].element===null].join()
+        "#
+            ),
+            "0,1,child,true,true,true"
+        );
+    }
+
+    #[test]
     fn lcp_interface_candidates_exposure_and_observer_buffering() {
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
             let mut engine = platform_engine_with_body();

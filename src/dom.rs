@@ -85,6 +85,7 @@ pub(crate) mod mathml;
 pub(crate) mod media;
 pub(crate) mod media_tracks;
 mod microdata;
+mod paint_history;
 mod paint_journal;
 mod parallel_match;
 mod parallel_style;
@@ -825,6 +826,12 @@ pub struct Dom {
     /// Inputs with a possible explicit form owner. Membership follows element
     /// data, so it also covers a later type change or adoption into a tree.
     form_reference_inputs: FxHashSet<NodeId>,
+    /// Element Timing #sec-report-element-timing. Use a sparse set so a
+    /// page with no annotated elements can stop sampling after LCP.
+    pub(crate) element_timing_targets: FxHashSet<NodeId>,
+    painted_text: FxHashMap<NodeId, NodeId>,
+    painted_images: FxHashMap<NodeId, paint_history::PaintedImages>,
+    paint_timing_epoch: u64,
     /// HTML #form-owner. Sparse exceptions to ordinary ID and ancestor
     /// resolution created by parser recovery. See dom/form_owner.rs.
     parser_form_owners: FxHashMap<NodeId, NodeId>,
@@ -1515,6 +1522,10 @@ impl Dom {
             input_values,
             form_reference_inputs,
             parser_form_owners,
+            element_timing_targets,
+            painted_text,
+            painted_images,
+            paint_timing_epoch: _,
             element_states,
             media_fallbacks,
             control_selections,
@@ -1771,6 +1782,12 @@ impl Dom {
         }
         fixed_map!(input_values, (NodeId, input::InputValue));
         fixed_map!(form_reference_inputs, NodeId);
+        fixed_map!(element_timing_targets, NodeId);
+        fixed_map!(painted_text, (NodeId, NodeId));
+        fixed_map!(painted_images, (NodeId, paint_history::PaintedImages));
+        for history in painted_images.values() {
+            bytes = bytes.saturating_add(history.retained_bytes());
+        }
         fixed_map!(parser_form_owners, (NodeId, NodeId));
         fixed_map!(element_states, (NodeId, input::ElementState));
         for state in element_states.values() {
@@ -2250,6 +2267,10 @@ impl Dom {
             svg_resource_requests: RefCell::default(),
             input_values: FxHashMap::default(),
             form_reference_inputs: FxHashSet::default(),
+            element_timing_targets: FxHashSet::default(),
+            painted_text: Default::default(),
+            painted_images: Default::default(),
+            paint_timing_epoch: 0,
             parser_form_owners: FxHashMap::default(),
             element_states: FxHashMap::default(),
             media_fallbacks: RefCell::new(media::MediaFallbacks::default()),
@@ -3730,6 +3751,13 @@ impl Dom {
         old_class: Option<&str>,
         custom_data_value_only: bool,
     ) {
+        if name == "elementtiming" {
+            if self.get_attribute_ns(id, None, name).is_some() {
+                self.element_timing_targets.insert(id);
+            } else {
+                self.element_timing_targets.remove(&id);
+            }
+        }
         // Observe transient changes too, e.g. disabled then enabled
         // inside a single pointer listener, including on a fieldset.
         if self.switch_drag.is_some()
@@ -5136,6 +5164,13 @@ impl Dom {
         }
         if input_form_reference {
             self.form_reference_inputs.insert(id);
+        }
+        if let NodeData::Element { attrs, .. } = &self.nodes[id].data
+            && attrs
+                .iter()
+                .any(|a| a.name.ns.is_empty() && &*a.name.local == "elementtiming")
+        {
+            self.element_timing_targets.insert(id);
         }
         if let NodeData::Element { name, .. } = &self.nodes[id].data
             && name.ns == ns!(svg)
@@ -32747,6 +32782,9 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
                 let local_name = a.name.local.clone();
                 let namespace = a.name.ns.clone();
                 attrs.push(a);
+                if namespace.is_empty() && &*local_name == "elementtiming" {
+                    dom.element_timing_targets.insert(*target);
+                }
                 if self.live_effects.is_some() {
                     self.flush_pending_text_record();
                     dom.touch_attr(*target, &local_name);

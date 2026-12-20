@@ -23,7 +23,7 @@
     assert(Math.abs(entry.startTime - 100) < 0.11 && entry.renderTime === entry.startTime &&
         entry.paintTime === entry.startTime && entry.presentationTime === null, 'paint timestamps');
     const json = entry.toJSON();
-    assert(json.element === first && json.size === 1000 && json.paintTime === entry.paintTime, 'default toJSON');
+    assert(!('element' in json) && json.size === 1000 && json.paintTime === entry.paintTime, 'default toJSON');
     assert(performance.getEntriesByType('largest-contentful-paint').length === 0 &&
         !performance.getEntries().includes(entry) && performance.getEntriesByName('', 'largest-contentful-paint').length === 0,
         'observer-only registry availability');
@@ -34,7 +34,7 @@
     assert(entries.length === 1 && entries[0].url === 'https://image.test/photo.png' &&
         Math.abs(entries[0].loadTime - 50) < 0.11, 'image URL and load time');
     first.remove();
-    assert(entry.element === null && entry.id === 'first' && entry.size === 1000 && entry.toJSON().element === null,
+    assert(entry.element === null && entry.id === 'first' && entry.size === 1000 && !('element' in entry.toJSON()),
         'detachment changes element exposure, preserving candidate fields');
     const shadow = document.createElement('div'); document.body.append(shadow);
     shadow.attachShadow({mode:'open'}).append(first);
