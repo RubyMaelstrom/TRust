@@ -385,7 +385,7 @@ pub(crate) struct WebRequestOptions {
     pub history_navigation: bool,
     /// HTML #snapshotting-target-snapshot-params. A popup can inherit
     /// restrictions even when its response has no sandbox directive.
-    pub(crate) popup_sandboxed: bool,
+    pub(crate) popup_sandbox: sandbox::Sandbox,
     pub replaces_client_id: String,
     pub response_body: ResponseBodyPolicy,
     pub embedder_policy: cross_origin::EmbedderPolicy,
@@ -444,7 +444,7 @@ impl Default for WebRequestOptions {
             priority: "auto",
             reload_navigation: false,
             history_navigation: false,
-            popup_sandboxed: false,
+            popup_sandbox: sandbox::Sandbox::NONE,
             replaces_client_id: String::new(),
             response_body: ResponseBodyPolicy::default(),
             embedder_policy: Default::default(),
@@ -2834,7 +2834,7 @@ pub(crate) async fn fetch_navigation_with_type(
         navigation_type,
         replaces_client_id,
         false,
-        false,
+        sandbox::Sandbox::NONE,
     )
     .await
     .map(|(response, _)| response)
@@ -2850,10 +2850,10 @@ pub(crate) async fn fetch_navigation_response(
     navigation_type: NavigationType,
     replaces_client_id: &str,
     stream: bool,
-    popup_sandboxed: bool,
+    popup_sandbox: sandbox::Sandbox,
 ) -> Result<(Response, Option<BodyStream>), String> {
     let mut request = navigation_request(url.clone(), body, initiator);
-    request.web.popup_sandboxed = popup_sandboxed;
+    request.web.popup_sandbox = popup_sandbox;
     request.web.reload_navigation = navigation_type == NavigationType::Reload;
     request.web.history_navigation = navigation_type == NavigationType::BackForward;
     request.web.replaces_client_id = replaces_client_id.to_owned();
@@ -3976,8 +3976,12 @@ async fn fetch_redirecting_inner(
         // HTML #create-navigation-params-by-fetching checks the union
         // of the snapshot and CSP flags before following *each* redirect.
         if top_level
-            && (request.web.popup_sandboxed
-                || sandbox::Sandbox::headers(&response.headers).bits() != 0)
+            && request
+                .web
+                .popup_sandbox
+                .union(sandbox::Sandbox::headers(&response.headers))
+                .bits()
+                != 0
             && opener::Value::obtain(&response.headers, potentially_trustworthy(&response.url))
                 != opener::Value::UnsafeNone
         {
@@ -4225,7 +4229,12 @@ async fn fetch_redirecting_inner(
                 .iter()
                 .find(|(n, _)| n.eq_ignore_ascii_case("referer"))
                 .map_or("", |(_, v)| v.as_str());
-            opener_redirects.push(opener::Policy::response_with_referrer(&response, referrer));
+            opener_redirects.push(opener::Policy::for_navigation(
+                &response,
+                referrer,
+                request.web.popup_sandbox,
+                None,
+            ));
         }
         update_navigation_metadata_for_redirect(&mut request, &target);
         if let Some(updated) =
@@ -8442,6 +8451,7 @@ async fn execute_js_with_presentation(
             group
                 .as_ref()
                 .is_some_and(crate::js::TraversableLink::shared),
+            traversable.popup_sandbox,
         )
     }) {
         None
@@ -11681,7 +11691,6 @@ pub(crate) fn blank_response(url: &Url) -> Response {
 /// of the replaced Document's content policies.
 #[derive(Debug)]
 pub(crate) struct ScriptDocument {
-    pub(crate) opener_policy: opener::Value,
     pub(crate) embedder_policy: cross_origin::EmbedderPolicy,
     pub(crate) html: String,
     pub(crate) policies: Vec<embedding::ContentPolicy>,
@@ -11702,7 +11711,6 @@ impl ScriptDocument {
             policy,
         );
         self.embedder_policy.inherit_into(&mut response);
-        self.opener_policy.inherit_into(&mut response);
         for p in &self.policies {
             let header = if p.report_only {
                 "content-security-policy-report-only"
@@ -14611,7 +14619,7 @@ mod tests {
                 socket.write_all(fields.as_bytes()).await.unwrap();
             });
             let mut request = navigation_request(url.clone(), None, None);
-            request.web.popup_sandboxed = popup;
+            request.web.popup_sandbox = sandbox::Sandbox::attribute(popup.then_some(""));
             let (response, stream) = fetch_navigation_exchange(&request, true).await.unwrap();
             redirect.await.unwrap();
             assert_eq!(

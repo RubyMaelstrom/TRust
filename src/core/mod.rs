@@ -6093,7 +6093,7 @@ async fn fetch_protocol_interactive(
         ))));
     }
     if let Link::Http(url) = target {
-        let popup_sandboxed = window_environment.borrow().traversable.popup_sandbox.bits() != 0;
+        let popup_sandbox = window_environment.borrow().traversable.popup_sandbox;
         let (mut response, body) = if let Some(source) = initiator
             && let Some(script) = source.script_document.as_ref()
         {
@@ -6117,14 +6117,14 @@ async fn fetch_protocol_interactive(
                 intent.timing_type(),
                 replaces_client_id,
                 stream_new_document && group.is_none() && matches!(url.scheme(), "http" | "https"),
-                popup_sandboxed,
+                popup_sandbox,
             )
             .await?
         };
         // Network responses were checked before each redirect. Check
         // locally generated responses too, before admitting any scripts.
         if response.status == 0
-            || popup_sandboxed
+            || popup_sandbox.bits() != 0
                 && http::opener::Policy::for_response(&response).value
                     != http::opener::Value::UnsafeNone
         {

@@ -7,6 +7,7 @@ use super::reporting::{OpenerTarget, response_url};
 use super::{
     Response,
     cross_origin::{self, EmbedderPolicy},
+    sandbox::Sandbox,
 };
 use std::sync::Arc;
 use url::{Origin, Url};
@@ -71,18 +72,6 @@ impl Value {
         }
     }
 
-    pub(super) fn inherit_into(self, response: &mut Response) {
-        let value = match self {
-            Self::SameOrigin | Self::SameOriginPlusCoep => "same-origin",
-            Self::SameOriginAllowPopups => "same-origin-allow-popups",
-            Self::NoopenerAllowPopups => "noopener-allow-popups",
-            Self::UnsafeNone => return,
-        };
-        response
-            .headers
-            .push(("cross-origin-opener-policy".into(), value.into()));
-    }
-
     pub(crate) fn isolates(self) -> bool {
         self == Self::SameOriginPlusCoep
     }
@@ -110,18 +99,36 @@ pub(crate) struct Policy {
 
 impl Policy {
     pub(crate) fn for_response(response: &Response) -> Self {
-        Self::response_with_referrer(response, &response.referrer)
+        Self::for_navigation(response, &response.referrer, Sandbox::NONE, None)
     }
 
-    pub(super) fn response_with_referrer(response: &Response, referrer: &str) -> Self {
+    /// HTML #determining-the-origin and #process-a-navigate-fetch.
+    /// A redirect has its own origin. In particular, a sandbox without
+    /// allow-same-origin must not disclose a same-site URL as same-origin.
+    pub(crate) fn for_navigation(
+        response: &Response,
+        referrer: &str,
+        inherited: Sandbox,
+        blank: Option<&super::BlankDocument>,
+    ) -> Self {
         let secure = response.service_client.as_ref().map_or_else(
             || super::potentially_trustworthy(&response.url),
             |doc| doc.client().secure_context(),
         );
-        let origin = response
-            .service_client
-            .as_ref()
-            .map_or_else(|| response.url.origin(), |doc| doc.client().origin());
+        let flags = inherited.union(Sandbox::headers(&response.headers));
+        let origin = if flags.contains(Sandbox::ORIGIN)
+            || blank
+                .is_some_and(|source| Sandbox::policies(&source.policies).contains(Sandbox::ORIGIN))
+        {
+            Origin::new_opaque()
+        } else if let Some(source) = blank {
+            source.origin.clone()
+        } else {
+            response
+                .service_client
+                .as_ref()
+                .map_or_else(|| response.url.origin(), |doc| doc.client().origin())
+        };
         let mut result = Value::obtain(&response.headers, secure).bind(origin);
         result.report_only = Value::read(&response.headers, secure, true);
         result.document = Some(Arc::new(Document {
@@ -255,6 +262,24 @@ pub(crate) struct Selection {
     pub(crate) replacement: Option<crate::agent_cluster::Group>,
 }
 impl Selection {
+    /// HTML #evaluate-a-javascript:-url uses the existing opener
+    /// policy without a fetch. Reporting #initialize-endpoint-list
+    /// scopes resolved destinations to the response of each global.
+    pub(crate) fn script(active: &Policy, response: &Response) -> Self {
+        let policy = Policy {
+            document: Some(Arc::new(Document {
+                url: response.url.clone(),
+                referrer: clean_referrer(&response.referrer),
+                endpoints: [None, None],
+            })),
+            ..active.clone()
+        };
+        Self {
+            policy,
+            replacement: None,
+        }
+    }
+
     /// HTML #enforce-a-response's-opener-policy. Process all redirects
     /// even after the first switch, as each may have its own endpoint.
     pub(crate) fn new(
@@ -390,6 +415,72 @@ mod tests {
         let plain = Policy::default();
         assert!(!opener.virtual_switch(&plain, true));
         assert!(opener.virtual_switch(&plain, false));
+    }
+
+    #[test]
+    fn coop_sandboxed_response_does_not_borrow_its_network_urls_origin() {
+        let url = Url::parse("https://a.example.test/private").unwrap();
+        let mut response = super::super::blank_response(&url);
+        response.headers.push((
+            "Content-Security-Policy-Report-Only".into(),
+            "sandbox".into(),
+        ));
+        assert_eq!(
+            Policy::for_response(&response).known_origin(),
+            Some(&url.origin())
+        );
+        response
+            .headers
+            .push(("Content-Security-Policy".into(), "sandbox".into()));
+        let first = Policy::for_response(&response);
+        let second = Policy::for_response(&response);
+        assert_ne!(first.known_origin(), Some(&url.origin()));
+        assert_ne!(first.known_origin(), second.known_origin());
+        assert!(!first.is_source(Some(&url)));
+        response.headers.push((
+            "Content-Security-Policy".into(),
+            "sandbox allow-same-origin".into(),
+        ));
+        assert_eq!(
+            Policy::for_response(&response).known_origin(),
+            Some(&url.origin())
+        );
+        let popup = Policy::for_navigation(
+            &response,
+            "",
+            Sandbox::attribute(Some("allow-scripts")),
+            None,
+        );
+        assert!(!popup.is_source(Some(&url)));
+    }
+
+    #[test]
+    fn coop_javascript_replacement_keeps_both_dispositions_but_no_previous_sink() {
+        let url = Url::parse("https://a.example.test/page").unwrap();
+        let mut response = super::super::blank_response(&url);
+        response.headers.extend([
+            (
+                "Cross-Origin-Opener-Policy".into(),
+                "same-origin-allow-popups".into(),
+            ),
+            (
+                "Cross-Origin-Opener-Policy-Report-Only".into(),
+                r#"same-origin;report-to="log""#.into(),
+            ),
+            ("Reporting-Endpoints".into(), r#"log="/report""#.into()),
+        ]);
+        let mut active = Policy::for_response(&response);
+        active.virtual_group = 31;
+        assert!(active.reports_access());
+        let current = url.join("new#part").unwrap();
+        let selection = Selection::script(&active, &super::super::blank_response(&current));
+        assert!(selection.replacement.is_none());
+        let replaced = selection.policy;
+        assert_eq!(replaced.address(), Some(&current));
+        assert_eq!(replaced.report_only, Value::SameOrigin);
+        assert_eq!(replaced.value, Value::SameOriginAllowPopups);
+        assert_eq!(replaced.virtual_group, 31);
+        assert!(!replaced.reports_access());
     }
 
     #[test]

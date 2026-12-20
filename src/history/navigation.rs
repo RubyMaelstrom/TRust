@@ -82,6 +82,7 @@ pub(crate) struct Snapshot {
     opener: opener::Policy,
     initial_blank: bool,
     source: bool,
+    script_replacement: bool,
     selection: std::sync::OnceLock<opener::Selection>,
     mode: Mode,
     previous: Slot,
@@ -250,6 +251,7 @@ impl Cursor {
             agent_group: self.agent_group.clone(),
             opener: self.opener.clone(),
             initial_blank: self.initial_blank,
+            script_replacement: initiator.is_some_and(|i| i.script_document.is_some()),
             // HTML #create-navigation-params-by-fetching. An opaque
             // caller has no URL referrer even if its client URL matches.
             source: self
@@ -296,16 +298,25 @@ impl Snapshot {
     /// The receiving actor and the frontend must make the same
     /// decision. Canceled loads and no-content responses never publish
     /// a new policy or lose the active Document's group.
-    pub(crate) fn select_group(&self, response: &crate::http::Response) -> bool {
-        self.select_in_group(response, false)
+    #[cfg(test)]
+    fn select_group(&self, response: &crate::http::Response) -> bool {
+        self.select_in_group(response, false, Default::default())
     }
 
-    pub(crate) fn select_in_group(&self, response: &crate::http::Response, shared: bool) -> bool {
+    pub(crate) fn select_in_group(
+        &self,
+        response: &crate::http::Response,
+        shared: bool,
+        popup: crate::http::sandbox::Sandbox,
+    ) -> bool {
         if matches!(response.status, 204 | 205) {
             return false;
         }
         self.selection
             .get_or_init(|| {
+                if self.script_replacement {
+                    return opener::Selection::script(&self.opener, response);
+                }
                 let redirects = response
                     .timing
                     .as_ref()
@@ -315,7 +326,12 @@ impl Snapshot {
                     &self.opener,
                     self.initial_blank,
                     redirects,
-                    opener::Policy::for_response(response),
+                    opener::Policy::for_navigation(
+                        response,
+                        &response.referrer,
+                        popup,
+                        self.blank(&response.url),
+                    ),
                     shared.then(|| opener::Navigation {
                         source: self.source,
                         previous: self
@@ -604,6 +620,36 @@ mod tests {
     }
 
     #[test]
+    fn coop_script_replacement_bypasses_fetch_selection_only_for_that_entry() {
+        let url = address("script");
+        let mut cursor = Cursor::default();
+        let mut response = crate::http::blank_response(&url);
+        response
+            .headers
+            .push(("Cross-Origin-Opener-Policy".into(), "same-origin".into()));
+        let first = plan(&mut cursor, Mode::Push, &url, &[], &[]);
+        assert!(first.select_group(&response));
+        cursor.complete(Some(&url), false);
+        let mut initiator = crate::http::NavigationInitiator::document(&url, Default::default());
+        initiator.script_document = Some(Arc::new(crate::http::ScriptDocument {
+            embedder_policy: Default::default(),
+            html: "<title>script</title>".to_owned(),
+            policies: vec![],
+            referrer: String::new(),
+        }));
+        let next = cursor
+            .prepare::<Slot>(Mode::Replace, Some(&url), &[], &[], |s| s, Some(&initiator))
+            .unwrap();
+        let synthetic = crate::http::blank_response(&url);
+        assert!(!next.select_group(&synthetic));
+        assert_eq!(next.opener().value, opener::Value::SameOrigin);
+        cursor.complete(Some(&url), false);
+        let reload = plan(&mut cursor, Mode::Reload, &url, &[], &[]);
+        assert!(reload.select_group(&synthetic));
+        assert_eq!(reload.opener().value, opener::Value::UnsafeNone);
+    }
+
+    #[test]
     fn about_blank_history_retains_the_source_only_for_its_own_entry() {
         let here = address("page");
         let url = crate::http::parse_about_blank("ABOUT:blank?q#part").unwrap();
@@ -633,12 +679,20 @@ mod tests {
             .prepare::<Slot>(Mode::Replace, Some(&url), &[], &[], |s| s, Some(&initiator))
             .unwrap();
         assert!(snapshot.active(&url, true).is_none());
+        assert!(!snapshot.select_group(&crate::http::blank_response(&url)));
+        assert_eq!(snapshot.opener().known_origin(), Some(&source.origin));
         assert!(snapshot.bootstrap(&url, &url.origin(), false).is_none());
         let view = snapshot.bootstrap(&url, &here.origin(), false).unwrap();
         assert!(!view.header.contains("private"));
         cursor.complete(Some(&url), false);
         let reload = plan(&mut cursor, Mode::Reload, &url, &[], &[]);
         assert_eq!(reload.blank(&url).unwrap().creation, here);
+        assert!(!reload.select_in_group(
+            &crate::http::blank_response(&url),
+            false,
+            crate::http::sandbox::Sandbox::attribute(Some(""))
+        ));
+        assert_ne!(reload.opener().known_origin(), Some(&source.origin));
         let old = cursor.current.clone();
         let other = plan(&mut cursor, Mode::Push, &here, &[], &[]);
         assert!(other.blank(&url).is_none());

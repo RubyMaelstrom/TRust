@@ -413,7 +413,7 @@ pub(crate) fn start_page(
     history: crate::history::Load,
 ) -> Response {
     if let Some(snapshot) = history.as_ref() {
-        snapshot.select_group(&response);
+        snapshot.select_in_group(&response, false, window.borrow().traversable.popup_sandbox);
     }
     let pending_timing = response
         .timing

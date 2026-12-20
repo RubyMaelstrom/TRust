@@ -12530,10 +12530,6 @@ mod desktop {
             let dom = page.dom.borrow();
             let policies = dom.content_policies(dom.document()).to_vec();
             source.script_document = Some(Arc::new(crate::http::ScriptDocument {
-                opener_policy: page
-                    .engine
-                    .host::<HostState>()
-                    .map_or_else(Default::default, |state| state.opener_policy.value),
                 embedder_policy: page
                     .engine
                     .host::<HostState>()
