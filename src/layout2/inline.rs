@@ -404,6 +404,9 @@ fn textarea_extent(
 /// One shaped text run of a multiline control's content.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ControlLine {
+    /// UTF-16 positions in the textarea's API value. These belong
+    /// to the editor, not to a DOM selection of the element's children.
+    pub sources: Vec<TextSourceSpan>,
     pub x: f32,
     pub y: f32,
     pub shaped: crate::text::ShapedText,
@@ -833,7 +836,11 @@ impl Piece {
             + self.control_text.as_ref().map_or(0, |text| {
                 text.lines
                     .iter()
-                    .map(|line| std::mem::size_of::<ControlLine>() + line.shaped.retained_bytes())
+                    .map(|line| {
+                        std::mem::size_of::<ControlLine>()
+                            + line.shaped.retained_bytes()
+                            + line.sources.capacity() * std::mem::size_of::<TextSourceSpan>()
+                    })
                     .sum()
             })
             + self.text_style.as_ref().map_or(0, |style| {
@@ -3290,7 +3297,14 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             })
             .and_then(|length| length.resolve(Some(width)))
             .unwrap_or(0.0);
-        let content = [Inline::Text(text.to_string(), TextOrigin::NONE)];
+        let content = [Inline::Text(
+            text.to_string(),
+            if placeholder {
+                TextOrigin::NONE
+            } else {
+                TextOrigin::of(node)
+            },
+        )];
         let mut ifc = Ifc::new(
             self.dom,
             self.base,
@@ -3365,7 +3379,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         let mut runs = Vec::new();
         let mut top = 0.0;
         let visible_start = scroll_top - padding[TOP] - ctx.font_size.max(0.0);
-        for line in &lines {
+        for line in lines {
             if top >= visible + scroll_top {
                 break;
             }
@@ -3374,12 +3388,13 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 top = next;
                 continue;
             }
-            for piece in &line.pieces {
-                if let Some(shaped) = piece.shaped.as_ref().filter(|s| !s.runs.is_empty()) {
+            for piece in line.pieces {
+                if let Some(shaped) = piece.shaped.filter(|s| !s.runs.is_empty()) {
                     runs.push(ControlLine {
                         x: piece.x + piece.paint_x - scroll_left,
                         y: top + piece.y + piece.paint_y - scroll_top,
-                        shaped: shaped.clone(),
+                        shaped,
+                        sources: piece.sources,
                     });
                 }
             }

@@ -23418,6 +23418,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // CSSOM View §5: force canonical layout and select boxes in topmost-first
         // paint order, after transforms, clips, scrolling, and pointer-events.
         elementFromPoint(x, y) { documentReceiver(this); return documentElementFromPoint(this, x, y, arguments.length); }
+        caretPositionFromPoint(x, y, options = undefined) {
+            documentReceiver(this);
+            if (arguments.length < 2) throw new ReceiverTypeError("2 arguments required");
+            return caretPositionAt(this, idlDouble(x), idlDouble(y), options);
+        }
         elementsFromPoint(x, y) { documentReceiver(this); return documentElementsFromPoint(this, x, y, arguments.length); }
         createEvent(type) {
             documentReceiver(this);
@@ -23506,6 +23511,75 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function frameDocument(frame) {
         return internalsOf(frame).contentDoc || (internalsFor(frame).contentDoc = createFrameDocument(frame));
+    }
+
+    // CSSOM View §5. A caret position snapshots one boundary point,
+    // without altering the Selection, focus, or an editor's live cursor.
+    const caretCreate = Object.create;
+    const caretRoots = idlSequence(shadowReceiver);
+    function caretState(object) {
+        const state = internalsOf(object).caretPosition;
+        if (!state) throw new ReceiverTypeError("Illegal invocation");
+        return state;
+    }
+    class CaretPosition {
+        constructor() { throw new ReceiverTypeError("Illegal constructor"); }
+        get offsetNode() { return caretState(this).node; }
+        get offset() { return caretState(this).offset; }
+        getClientRect() {
+            const {node, offset, widget} = caretState(this);
+            // The ordinary case is the bounding rectangle of a collapsed
+            // Range. Only Text and CDATA endpoints can contribute a box.
+            const id = nodeIds.get(node);
+            if (__dom_is_connected(id)) {
+                const view = pointViewport(nodeDocumentForRegistry(node), 0, 0);
+                if (view) {
+                    const rect = widget ? __dom_caret(id, 0, 0, view[1], view[2], offset) :
+                        __dom_text_rects(id, offset, offset, view[1], view[2]);
+                    if (rect && rect.length) return createDOMRect(rect[0],rect[1],rect[2],rect[3]);
+                }
+            }
+            return createDOMRect(0,0,0,0);
+        }
+    }
+    for (const key of ["offsetNode", "offset", "getClientRect"])
+        Object.defineProperty(CaretPosition.prototype, key, {enumerable:true});
+    Object.defineProperty(CaretPosition.prototype, Symbol.toStringTag, {value:"CaretPosition", configurable:true});
+    Object.defineProperty(g, "CaretPosition", {value:CaretPosition, configurable:true, writable:true});
+    Object.defineProperty(Document.prototype, "caretPositionFromPoint", {enumerable:true});
+    function caretPositionAt(doc, x, y, options) {
+        if (options != null && typeof options !== "object" && typeof options !== "function")
+            throw new ReceiverTypeError("Expected CaretPositionFromPointOptions");
+        const value = options?.shadowRoots;
+        const roots = value === undefined ? [] : caretRoots(value);
+        const view = pointViewport(doc, x, y);
+        if (!view) return null;
+        const raw = __dom_elements_from_point(view[0], x, y, view[1], view[2], null, true);
+        if (!raw || !raw.length) return null;
+        const hit = __dom_caret(raw[0], x, y, view[1], view[2], null);
+        if (!hit) return null;
+        let node = wrapForDocument(doc, hit[0]), offset = hit[1];
+        const widget = hit[2];
+        // Resolve the insertion point in its original tree first. Each
+        // unlisted shadow boundary moves the position before the host.
+        if (!widget) {
+            while (node) {
+                const root = rangeRoot(node);
+                if (!isShadowReceiver(root)) break;
+                let allowed = false;
+                for (let i = 0; i < roots.length; i++) {
+                    if (shadowInclusiveContains(root, roots[i])) { allowed = true; break; }
+                }
+                if (allowed) break;
+                const host = internalsOf(root).host;
+                offset = rangeIndex(host);
+                node = rangeParent(host);
+            }
+        }
+        if (!node) return null;
+        const result = caretCreate(CaretPosition.prototype);
+        internalsFor(result).caretPosition = {node, offset, widget};
+        return result;
     }
 
     // CSSOM View §5 `elementFromPoint()` / `elementsFromPoint()`. The native

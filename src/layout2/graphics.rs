@@ -2830,37 +2830,17 @@ fn paint_fragment_in_scope(
                     None => {
                         let mut origin = content_origin;
                         if form_piece && style_node != NO_NODE {
-                            // CSS Text 3 #text-indent-property: the control's
-                            // inner line inherits indentation, including
-                            // negative lengths. Move its text, never its
-                            // content clip or hit target.
-                            let indent = builder
-                                .dom
-                                .computed_value_resolved(style_node, "text-indent")
-                                .and_then(|v| {
-                                    Len::parse(
-                                        &v,
-                                        Units::used(builder.dom, style_node),
-                                        Vp {
-                                            w: builder.viewport_w,
-                                            h: builder.viewport_h,
-                                        },
-                                    )
-                                })
-                                .and_then(|v| v.resolve(Some(piece.paint_width)))
-                                .unwrap_or(0.0);
-                            origin.x += indent;
-                            let spare = (piece.paint_width - indent - label.advance).max(0.0);
-                            let align = if placeholder {
-                                super::style::placeholder_align(builder.dom, style_node)
-                            } else {
-                                super::style::block_align(builder.dom, style_node)
-                            };
-                            origin.x += match align {
-                                super::style::Align2::Center => spare / 2.0,
-                                super::style::Align2::Right => spare,
-                                _ => 0.0,
-                            };
+                            origin.x += control_text_inset(
+                                builder.dom,
+                                style_node,
+                                piece,
+                                label.advance,
+                                placeholder,
+                                Vp {
+                                    w: builder.viewport_w,
+                                    h: builder.viewport_h,
+                                },
+                            );
                         }
                         vec![(origin, label)]
                     }
@@ -7291,6 +7271,38 @@ pub(crate) fn control_text_paint(dom: &Dom, node: NodeId) -> (PaintColor, PaintC
         .and_then(parse_opacity)
         .unwrap_or(1.0);
     (fill(PaintStyle::Element(node)), fill(placeholder), opacity)
+}
+
+pub(super) fn control_text_inset(
+    dom: &Dom,
+    style_node: NodeId,
+    piece: &Piece,
+    advance: f32,
+    placeholder: bool,
+    vp: Vp,
+) -> f32 {
+    // CSS Text 3 #text-indent-property: the control's
+    // inner line inherits indentation, including
+    // negative lengths. Move its text, never its
+    // content clip or hit target.
+    let indent = dom
+        .computed_value_resolved(style_node, "text-indent")
+        .and_then(|v| Len::parse(&v, Units::used(dom, style_node), vp))
+        .and_then(|v| v.resolve(Some(piece.paint_width)))
+        .unwrap_or(0.0);
+
+    let spare = (piece.paint_width - indent - advance).max(0.0);
+    let align = if placeholder {
+        super::style::placeholder_align(dom, style_node)
+    } else {
+        super::style::block_align(dom, style_node)
+    };
+    indent
+        + match align {
+            super::style::Align2::Center => spare / 2.0,
+            super::style::Align2::Right => spare,
+            _ => 0.0,
+        }
 }
 
 /// The hit region of one painted run of an inline piece's text.

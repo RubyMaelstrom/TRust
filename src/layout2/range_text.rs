@@ -18,11 +18,13 @@ use crate::text::ShapedText;
 
 use super::flow::{Frag, FragKind, LineFrag, TopFrag};
 use super::inline::Piece;
+mod caret;
 
 #[derive(Debug, Default)]
 pub(super) struct Index {
     lines: Vec<IndexedLine>,
     text: FxHashMap<NodeId, IndexedText>,
+    caret_pieces: OnceLock<caret::Pieces>,
 }
 
 #[derive(Debug)]
@@ -136,6 +138,9 @@ impl Index {
             let line_id = self.lines.len();
             let mut has_text = false;
             for (piece_index, piece) in line.laid_pieces().iter().enumerate() {
+                if piece.item.kind == crate::layout2::ItemKind::Form {
+                    has_text = true;
+                }
                 for (span_index, span) in piece.sources.iter().enumerate() {
                     has_text = true;
                     let pieces = &mut self.text.entry(span.node).or_default().pieces;
@@ -278,7 +283,8 @@ impl Index {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        self.lines.capacity() * size_of::<IndexedLine>()
+        self.caret_pieces.get().map_or(0, caret::Pieces::bytes)
+            + self.lines.capacity() * size_of::<IndexedLine>()
             + self
                 .lines
                 .iter()

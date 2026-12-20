@@ -23956,6 +23956,7 @@ host_functions! {
     ("__eme", 5, media_host::eme, []),
     ("__match_media", 3, host_match_media, []),
     ("__dom_rect", 1, guarded_rect, [0]),
+    ("__dom_caret", 6, guarded_caret, [0]),
     ("__dom_text_rects", 5, guarded_text_rects, [0]),
     ("__dom_resize_box", 4, guarded_resize_box, [0]),
     ("__dom_observer_margin", 1, host_observer_margin, []),
@@ -25297,6 +25298,7 @@ node_access_guards! {
     guarded_editable_model = host_editable_model, [0, 1, 3], Invalidate;
     guarded_offset_style = host_offset_style, [0], Invalidate;
     guarded_rect = host_rect, [0], Invalidate;
+    guarded_caret = host_caret, [0], Invalidate;
     guarded_text_rects = host_text_rects, [0], Invalidate;
     guarded_resize_box = host_resize_box, [0], Invalidate;
     guarded_observer_visible = host_observer_visible, [0, 1], Invalidate;
@@ -42136,7 +42138,8 @@ fn host_text_rects<'s>(
     };
     let number = |index: usize| args.get(index).and_then(Value::as_num_opt).unwrap_or(0.);
     let units = number(1) as u32..number(2) as u32;
-    let scroll = CssPoint::new(number(3) as f32, number(4) as f32);
+    let zoom = dom.borrow().document_zoom(node);
+    let scroll = CssPoint::new((number(3) * zoom) as f32, (number(4) * zoom) as f32);
     let cache = ensure_host_geometry(ctx, "text range rects", None);
 
     let rects = {
@@ -42155,9 +42158,63 @@ fn host_text_rects<'s>(
     };
     let mut values = Vec::with_capacity(rects.len() * 4);
     for rect in rects {
-        values.extend([rect.x, rect.y, rect.width, rect.height].map(|n| Value::Num(f64::from(n))));
+        values.extend(
+            [rect.x, rect.y, rect.width, rect.height].map(|n| Value::Num(f64::from(n) / zoom)),
+        );
     }
     Ok(ctx.make_array(values))
+}
+
+/// CSSOM View §5. A hit returns a DOM boundary point. A later
+/// getClientRect call for a replaced text control supplies its fixed
+/// offset and obtains a fresh rectangle in its document viewport.
+fn host_caret<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    use crate::core::CssPoint;
+    let handle = host_dom(ctx);
+    let Some(target) = ({
+        let dom = handle.borrow();
+        host_arg_node(&dom, args, 0).filter(|&node| dom.is_connected(node))
+    }) else {
+        return Ok(Value::Null);
+    };
+    let cache = ensure_host_geometry(ctx, "caret position", None);
+    let dom = handle.borrow();
+    let zoom = dom.document_zoom(target);
+    let coord = |i: usize| (args.get(i).and_then(Value::as_num_opt).unwrap_or(0.) * zoom) as f32;
+    let position = CssPoint::new(coord(1), coord(2));
+    let scroll = CssPoint::new(coord(3), coord(4));
+    let offset = args.get(5).and_then(Value::as_num_opt).map(|n| n as u32);
+    let cache = cache.borrow();
+    let Some(layout) = &cache.fragments else {
+        return Ok(Value::Null);
+    };
+    let origin = dom
+        .frame_owner(target)
+        .and_then(|frame| cache.frame_viewports.get(&frame))
+        .map_or(CssPoint::default(), |r| CssPoint::new(r.x, r.y));
+    let Some((point, rect)) = layout.caret_location(&dom, target, position, offset, scroll, origin)
+    else {
+        return Ok(Value::Null);
+    };
+    let widget = dom.tag_name(point.node).is_some();
+    drop(cache);
+    drop(dom);
+    if offset.is_some() {
+        return Ok(ctx.make_array(
+            [rect.x, rect.y, rect.width, rect.height]
+                .map(|v| Value::Num(f64::from(v) / zoom))
+                .to_vec(),
+        ));
+    }
+    Ok(ctx.make_array(vec![
+        Value::Num(point.node as f64),
+        Value::Num(f64::from(point.offset)),
+        Value::Bool(widget),
+    ]))
 }
 
 /// CSSOM View §6 bounding-box backing, sourced directly from canonical layout fragments.
@@ -60589,7 +60646,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 336, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 337, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -82732,6 +82789,108 @@ mod tests {
             string_value(&mut engine, "frameTraversalResult"),
             "true|true|true|A,B|A,B|B|true"
         );
+    }
+
+    #[test]
+    fn caret_position_from_point_uses_text_offsets_and_fresh_range_rectangles() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            document.body.innerHTML='<span style="font:20px monospace;position:absolute;top:40px;left:20px;transform:scale(1.5);transform-origin:0 0">AB😀CD</span>';
+            const box=document.body.firstChild,node=box.firstChild;
+            const range=document.createRange();
+            range.setStart(node,4);range.collapse(true);
+            const r=range.getBoundingClientRect(),selection=getSelection(),before=selection.rangeCount;
+            const p=document.caretPositionFromPoint(r.left+.1,r.top+r.height/2);
+            if(!p)return 'no caret';
+            const rect=p.getClientRect(),second=p.getClientRect();
+            const log=[p instanceof CaretPosition, Object.prototype.toString.call(p),p.offsetNode===node,p.offset,
+                rect instanceof DOMRect,second!==rect,rect.left===r.left,rect.height===r.height,
+                selection.rangeCount===before];
+            box.style.left='50px';
+            log.push(Math.round(p.getClientRect().left-rect.left),p.offset);
+            box.remove();
+            log.push(p.offsetNode===node,p.getClientRect().height,document.caretPositionFromPoint(-1,0)===null,
+                document.implementation.createHTMLDocument().caretPositionFromPoint(10,10)===null);
+            const errors=[()=>new CaretPosition(),()=>CaretPosition.prototype.getClientRect.call({}),
+                ()=>document.caretPositionFromPoint(0),()=>document.caretPositionFromPoint(NaN,0),
+                ()=>document.caretPositionFromPoint(0,0,3),()=>document.caretPositionFromPoint(0,0,{shadowRoots:[document]})];
+            log.push(errors.every(fn=>{try{fn();return false;}catch(e){return e instanceof TypeError;}}));
+            return log.join('|');
+        })()"#,
+        );
+        assert_eq!(
+            result,
+            "true|[object CaretPosition]|true|4|true|true|true|true|true|30|4|true|0|true|true|true"
+        );
+    }
+
+    #[test]
+    fn caret_position_from_point_rescopes_nested_closed_and_allowed_roots() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            document.body.innerHTML='<main>x<div></div>z</main>';
+            const main=document.querySelector("main");
+            const outer=main.children[0].attachShadow({mode:'closed'});
+            outer.innerHTML='a<div></div>';
+            const inner=outer.children[0].attachShadow({mode:'closed'});
+            inner.innerHTML='<span>text</span>';
+            const span=inner.firstChild,r=span.getBoundingClientRect();
+            const read=allowed=>document.caretPositionFromPoint(r.left+1,r.top+r.height/2,{shadowRoots:allowed});
+            const a=read([]),b=read(new Set([outer])),c=read([inner]);
+            return [a?.offsetNode===main,a?.offset,b?.offsetNode===outer,b?.offset,
+                c?.offsetNode===span.firstChild,c?.offset].join("/");
+        })()"#,
+        );
+        assert_eq!(result, "true/1/true/1/true/0");
+    }
+
+    #[test]
+    fn caret_position_from_point_maps_wraps_hard_breaks_and_masked_utf16_values() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            document.body.innerHTML='<style>textarea,input{font:20px/20px monospace;padding:0;border:0;display:block}</style>'+
+                '<textarea style="width:4.1ch;height:60px;overflow-wrap:anywhere">12345678\n90123456</textarea>'+
+                '<input type=password value="a😀b" style="width:200px;height:24px">';
+            const a=document.querySelector('textarea'),r=a.getBoundingClientRect();
+            a.setSelectionRange(2,3);
+            const initial=document.activeElement;
+            const caret=(x,y)=>document.caretPositionFromPoint(r.left+x,r.top+y);
+            const first=caret(1,10),wrap=caret(1,30),next=caret(13,50);
+            const b=document.querySelector('input'),rb=b.getBoundingClientRect();
+            const end=document.caretPositionFromPoint(rb.right-1,rb.top+10);
+            const cr=next?.getClientRect();
+            return [first?.offsetNode===a,first?.offset,wrap?.offset,next?.offset,
+                cr?.left>r.left+5,cr?.bottom>r.top+50,end?.offsetNode===b,end?.offset,
+                a.selectionStart,a.selectionEnd,initial===document.activeElement].join('/');
+        })()"#,
+        );
+        assert_eq!(result, "true/0/4/10/true/true/true/4/2/3/true");
+    }
+
+    #[test]
+    fn caret_position_from_point_unscales_frame_coordinates_and_range_metrics() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            const frame=document.createElement("iframe");
+            frame.style.cssText='width:180px;height:90px;border:0;zoom:2';
+            frame.srcdoc='<!doctype html><body style="margin:0"><span style="font:16px monospace">abcd</span>';
+            document.body.appendChild(frame);__trust.hydrateFrames();
+            const d=frame.contentDocument,n=d.querySelector('span').firstChild,r=d.createRange();
+            r.setStart(n,2);r.collapse(true);
+            const rect=r.getBoundingClientRect();
+            const p=d.caretPositionFromPoint(rect.left+.1,rect.top+rect.height/2);
+            return [rect.left>10&&rect.left<30,p?.offsetNode===n,p?.offset,p?.getClientRect().left===rect.left].join('/');
+        })()"#,
+        );
+        assert_eq!(result, "true/true/2/true");
     }
 
     #[test]

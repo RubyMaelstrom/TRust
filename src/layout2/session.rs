@@ -138,6 +138,57 @@ impl LayoutFragments {
             .map(Vec::as_slice)
     }
 
+    fn text_displacement(
+        &self,
+        dom: &Dom,
+        owner: Option<NodeId>,
+        viewport_scroll: crate::core::CssPoint,
+        frame_origin: crate::core::CssPoint,
+    ) -> crate::core::CssPoint {
+        let (offset, pinned) = owner.map_or((crate::core::CssPoint::default(), false), |owner| {
+            let tree = self.scroll_tree(dom);
+            (
+                tree.content_offset_at(dom, owner, viewport_scroll),
+                tree.viewport_fixed(owner),
+            )
+        });
+        let scroll = if pinned {
+            crate::core::CssPoint::default()
+        } else {
+            viewport_scroll
+        };
+        crate::core::CssPoint::new(
+            offset.x - frame_origin.x - scroll.x,
+            offset.y - frame_origin.y - scroll.y,
+        )
+    }
+
+    /// Reuse the exact line fragments, owner placement and source spans
+    /// that Range.getClientRects uses for text boundaries.
+    pub(crate) fn caret_location(
+        &self,
+        dom: &Dom,
+        target: NodeId,
+        point: crate::core::CssPoint,
+        offset: Option<u32>,
+        viewport_scroll: crate::core::CssPoint,
+        frame_origin: crate::core::CssPoint,
+    ) -> Option<(crate::core::TextPoint, crate::render::CssRect)> {
+        self.range_text
+            .get_or_init(|| range_text::Index::new(&self.root, &self.fixed, &self.top_layer))
+            .caret(
+                dom,
+                target,
+                point,
+                offset,
+                Vp {
+                    w: self.viewport.width,
+                    h: self.viewport.height,
+                },
+                |owner| self.text_displacement(dom, owner, viewport_scroll, frame_origin),
+            )
+    }
+
     pub(crate) fn text_range_rects(
         &self,
         dom: &Dom,
@@ -150,23 +201,7 @@ impl LayoutFragments {
         self.range_text
             .get_or_init(|| range_text::Index::new(&self.root, &self.fixed, &self.top_layer))
             .rects(node, data, units, |owner| {
-                let (offset, pinned) =
-                    owner.map_or((crate::core::CssPoint::default(), false), |owner| {
-                        let tree = self.scroll_tree(dom);
-                        (
-                            tree.content_offset_at(dom, owner, viewport_scroll),
-                            tree.viewport_fixed(owner),
-                        )
-                    });
-                let scroll = if pinned {
-                    crate::core::CssPoint::default()
-                } else {
-                    viewport_scroll
-                };
-                crate::core::CssPoint::new(
-                    offset.x - frame_origin.x - scroll.x,
-                    offset.y - frame_origin.y - scroll.y,
-                )
+                self.text_displacement(dom, owner, viewport_scroll, frame_origin)
             })
     }
 
