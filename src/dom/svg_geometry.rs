@@ -33,14 +33,15 @@
 //! character hidden: usvg excludes `visibility: hidden` clusters from the text
 //! bounding box and layout output while keeping the layout of the rest.
 
+mod hit;
+
 use std::borrow::Cow;
 use std::collections::HashSet;
 
 use html5ever::ns;
 use resvg::usvg;
 use vello_cpu::kurbo::{
-    self, Affine, BezPath, ParamCurve, ParamCurveArclen, ParamCurveNearest, PathEl, Point, Rect,
-    Shape,
+    self, Affine, BezPath, ParamCurve, ParamCurveArclen, PathEl, Point, Rect, Shape,
 };
 
 use super::{
@@ -56,8 +57,6 @@ const MAX_RESOURCES: usize = 64;
 const MAX_RESOURCE_BYTES: usize = 4 << 20;
 /// Accuracy (user units) of arc-length measurement along curves.
 const ARC_LENGTH_ACCURACY: f64 = 1e-6;
-/// Distance (user units) within which a point counts as lying on a path.
-const ON_PATH_TOLERANCE: f64 = 1e-6;
 
 /// A subpixel dash interval can generate an unbounded stroke outline,
 /// including for a short path when the author length is very large.
@@ -236,6 +235,8 @@ enum Purpose {
     Path,
     Text,
     TextCells,
+    // One paint-order tree for all the interaction areas in a viewport.
+    Hit,
 }
 
 impl Purpose {
@@ -244,7 +245,7 @@ impl Purpose {
     }
 
     fn clipped(self) -> bool {
-        matches!(self, Self::BoundingBox(options) if options.clipped)
+        self == Self::Hit || matches!(self, Self::BoundingBox(options) if options.clipped)
     }
 }
 
@@ -323,7 +324,7 @@ impl GeometryPath {
         } else {
             winding != 0
         };
-        inside || near_path(&closed, point)
+        inside || crate::render::hit_geometry::on_path(&closed, point)
     }
 
     /// SVG 2 #__svg__SVGGeometryElement__isPointInStroke: in or on the stroke
@@ -343,7 +344,7 @@ impl GeometryPath {
             0.01,
         );
         let point = Point::new(x, y);
-        outline.winding(point) != 0 || near_path(&outline, point)
+        outline.winding(point) != 0 || crate::render::hit_geometry::on_path(&outline, point)
     }
 }
 
@@ -375,15 +376,6 @@ fn implicitly_closed(path: &BezPath) -> BezPath {
         closed.close_path();
     }
     closed
-}
-
-fn near_path(path: &BezPath, point: Point) -> bool {
-    let tolerance = ON_PATH_TOLERANCE * ON_PATH_TOLERANCE;
-    path.segments()
-        .any(|segment| segment.nearest(point, ARC_LENGTH_ACCURACY).distance_sq <= tolerance)
-        || path.elements().iter().any(|element| {
-            matches!(element, PathEl::MoveTo(start) if start.distance_squared(point) <= tolerance)
-        })
 }
 
 /// Typographic characters of a text content element, in logical order, with
@@ -951,7 +943,7 @@ impl Dom {
         purpose: Purpose,
         outer: (f64, f64),
     ) -> Option<std::rc::Rc<usvg::Tree>> {
-        let markup = self.svg_geometry_document(id, purpose, outer)?;
+        let (markup, _) = self.svg_geometry_document(id, purpose, outer)?;
         crate::img::document_svg_geometry_tree(
             &markup,
             self.svg_geometry_fonts(id),
@@ -1165,7 +1157,16 @@ impl Dom {
         let Some((path, transform)) = first_path(group, usvg::Transform::identity()) else {
             return GeometryPath::empty();
         };
-        let affine = to_affine(transform);
+        self.svg_path_data(id, path, to_affine(transform), include_stroke)
+    }
+
+    fn svg_path_data(
+        &self,
+        id: NodeId,
+        path: &usvg::Path,
+        affine: Affine,
+        include_stroke: bool,
+    ) -> GeometryPath {
         let mut bez = BezPath::new();
         for segment in path.data().segments() {
             use usvg::tiny_skia_path::PathSegment;
@@ -1296,7 +1297,7 @@ impl Dom {
         target: NodeId,
         purpose: Purpose,
         outer: (f64, f64),
-    ) -> Option<String> {
+    ) -> Option<(String, Vec<NodeId>)> {
         if !self.is_svg_element(target) {
             return None;
         }
@@ -1342,7 +1343,8 @@ impl Dom {
             }
             node = self.svg_parent(current);
         }
-        let copy = GeometryCopy {
+        let mut copy = GeometryCopy {
+            targets: Vec::new(),
             target,
             outer,
             purpose,
@@ -1367,10 +1369,10 @@ impl Dom {
         body.push_str("\">");
         if children_only {
             for child in self.child_iter(target) {
-                self.write_svg_geometry_copy(child, &copy, false, &mut body);
+                self.write_svg_geometry_copy(child, &mut copy, false, &mut body);
             }
         } else {
-            self.write_svg_geometry_copy(copy_root, &copy, false, &mut body);
+            self.write_svg_geometry_copy(copy_root, &mut copy, false, &mut body);
         }
         body.push_str("</g>");
         for _ in &chain {
@@ -1404,11 +1406,14 @@ impl Dom {
             }
         }
         let defs = self.svg_geometry_resources(copy_root, &body);
-        Some(format!(
-            "<svg xmlns=\"{SVG_NS}\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
+        Some((
+            format!(
+                "<svg xmlns=\"{SVG_NS}\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
              width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" \
              style=\"{}\"><defs>{defs}</defs>{body}</svg>",
-            escape_attr(&root_style)
+                escape_attr(&root_style)
+            ),
+            copy.targets,
         ))
     }
 
@@ -1666,7 +1671,7 @@ impl Dom {
     fn write_svg_geometry_copy(
         &self,
         id: NodeId,
-        copy: &GeometryCopy,
+        copy: &mut GeometryCopy,
         in_text: bool,
         out: &mut String,
     ) {
@@ -1691,6 +1696,27 @@ impl Dom {
             return;
         }
         let is_target = id == copy.target;
+        let hits = copy.purpose == Purpose::Hit;
+        // SVG 2 #RenderingTree. Resource definitions are pulled into
+        // the private defs in svg_geometry_resources, never hit directly.
+        if hits
+            && (matches!(
+                tag,
+                "defs"
+                    | "symbol"
+                    | "marker"
+                    | "clipPath"
+                    | "mask"
+                    | "pattern"
+                    | "linearGradient"
+                    | "radialGradient"
+                    | "filter"
+                    | "view"
+                    | "metadata"
+            ) || self.inside_skipped_contents(id))
+        {
+            return;
+        }
         // The queried element and the ancestors copied with it answer as if
         // rendered; any other `display: none` element is not rendered and so
         // does not contribute (coords.html#BoundingBoxes).
@@ -1710,7 +1736,22 @@ impl Dom {
         } else {
             tag
         };
+        let serial = if hits {
+            let index = copy.targets.len();
+            copy.targets.push(id);
+            Some(index)
+        } else {
+            None
+        };
         let keep_attr = |local: &str| -> bool {
+            if hits
+                && matches!(
+                    local,
+                    "id" | "pointer-events" | "cursor" | "fill-opacity" | "stroke-opacity"
+                )
+            {
+                return false;
+            }
             if stand_in {
                 return match local {
                     "id" | "x" | "y" | "width" | "height" => true,
@@ -1739,6 +1780,9 @@ impl Dom {
         };
         out.push('<');
         out.push_str(element);
+        if let Some(index) = serial {
+            write_attr(out, "id", &format!("hit{index}"));
+        }
         if stand_in {
             let [x, y, w, h] = self.svg_positioning_rectangle(id, copy.outer);
             for (name, value) in [("x", x), ("y", y), ("width", w), ("height", h)] {
@@ -1778,9 +1822,26 @@ impl Dom {
             write_attr(out, local, &value);
         }
         let mut style = String::new();
-        if !stand_in {
+        if !stand_in || hits {
             for (property, value) in self.svg_element_declarations(id) {
+                if stand_in
+                    && !matches!(
+                        property.as_str(),
+                        "transform"
+                            | "transform-origin"
+                            | "transform-box"
+                            | "translate"
+                            | "scale"
+                            | "rotate"
+                            | "clip-path"
+                    )
+                {
+                    continue;
+                }
                 let keep = match property.as_str() {
+                    "pointer-events" | "cursor" | "fill-opacity" | "stroke-opacity" if hits => {
+                        false
+                    }
                     "font-size" => false,
                     "visibility" | "opacity" | "filter" | "mask" => false,
                     "display" => !forced,
@@ -1798,6 +1859,24 @@ impl Dom {
                 if keep {
                     push_declaration(&mut style, &property, &value);
                 }
+            }
+        }
+        if hits
+            && !stand_in
+            && matches!(
+                tag,
+                "rect" | "circle" | "ellipse" | "line" | "path" | "polygon" | "polyline"
+            )
+        {
+            // Geometry exists for fill and stroke pointer values even if
+            // the corresponding paint is none. In the unpainted case the
+            // renderer would otherwise discard the rule or stroke style.
+            let mode = hit::PointerEvents::of(self, id);
+            if mode.force_fill() {
+                push_declaration(&mut style, "fill", "#000");
+            }
+            if mode.force_stroke() {
+                push_declaration(&mut style, "stroke", "#000");
             }
         }
         self.push_computed_font_size(id, &mut style);
@@ -1858,6 +1937,9 @@ impl Dom {
 }
 
 struct GeometryCopy {
+    /// Positions in the private hit document, in traversal order. IDs in
+    /// author markup never address an arbitrary node in the host arena.
+    targets: Vec<NodeId>,
     target: NodeId,
     outer: (f64, f64),
     purpose: Purpose,

@@ -329,6 +329,7 @@ impl TextDecoration {
 /// Spans do not overlap inside a text chunk.
 #[derive(Clone, Debug)]
 pub struct TextSpan {
+    pub(crate) source_element: Option<Arc<str>>,
     pub(crate) text_transform: String,
     pub(crate) language: Option<String>,
     pub(crate) preserve_spaces: bool,

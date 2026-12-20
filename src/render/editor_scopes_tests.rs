@@ -19,6 +19,7 @@ fn fixture() -> (Scene, RichEditorPresentation, EditorVisual) {
         Primitive::PushTransform(Affine2d::translate(12.0, 9.0)),
         Primitive::PushTransform(Affine2d::scale(1.5, 1.5)),
         Primitive::HitRegion(HitRegion {
+            geometry: None,
             rect: region,
             node: 11,
             scroll_target: None,

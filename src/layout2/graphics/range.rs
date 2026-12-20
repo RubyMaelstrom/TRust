@@ -120,6 +120,7 @@ pub(super) fn paint(
     let pushed = clip.is_some_and(|clip| builder.push_hard_clip(clip));
     if dom.point_hit_testable(node) {
         builder.commands.push(DisplayCommand::HitRegion(HitRegion {
+            geometry: None,
             rect: content,
             node,
             scroll_target: builder.hit_scroll_target(node),
@@ -316,6 +317,7 @@ fn paint_part(
         && style.value(dom, "pointer-events").as_deref() != Some("none");
     if hit {
         builder.commands.push(DisplayCommand::HitRegion(HitRegion {
+            geometry: None,
             rect,
             node,
             scroll_target: builder.hit_scroll_target(node),

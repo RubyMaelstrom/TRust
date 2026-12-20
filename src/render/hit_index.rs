@@ -548,7 +548,6 @@ impl PageHitIndex {
                     if candidate.bounds.contains(local)
                         && candidate
                             .region
-                            .rect
                             .contains(candidate.inverse.map_point(local))
                     {
                         self.candidates.push(entry);
@@ -659,6 +658,9 @@ impl PageHitIndex {
                 opaque |= is_opaque;
             }
             bytes += entry.region.cursor.as_ref().map_or(0, String::capacity);
+            if let Some(geometry) = &entry.region.geometry {
+                bytes = bytes.saturating_add(geometry.retained_bytes());
+            }
         }
         (bytes, opaque)
     }
@@ -670,6 +672,7 @@ mod tests {
 
     fn hit(node: usize, rect: CssRect) -> Primitive {
         Primitive::HitRegion(HitRegion {
+            geometry: None,
             rect,
             node,
             scroll_target: None,

@@ -416,6 +416,7 @@ fn append_media_controls(
         }
     }
     commands.push(Primitive::HitRegion(HitRegion {
+        geometry: None,
         rect: layout.bar,
         node: hit.node,
         scroll_target: hit.scroll_target,
@@ -943,6 +944,7 @@ mod tests {
                 Primitive::PushClip(PaintShape::Rect(CssRect::new(0., 0., 100., 100.))),
                 Primitive::PopTransform,
                 Primitive::HitRegion(HitRegion {
+                    geometry: None,
                     rect: CssRect::new(100., 0., 100., 100.),
                     node: 7,
                     scroll_target: None,

@@ -344,6 +344,7 @@ pub fn paint_doc_selected(
                 selection,
             });
             paint.primitives.push(DisplayCommand::HitRegion(HitRegion {
+                geometry: None,
                 rect,
                 node: line_index + 1,
                 scroll_target: None,

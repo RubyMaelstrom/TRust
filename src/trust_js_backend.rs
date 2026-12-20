@@ -79209,6 +79209,64 @@ mod tests {
     }
 
     #[test]
+    fn inline_svg_hits_track_pointer_visibility_and_live_paint_order() {
+        let mut engine = svg_fixture_engine(Tier::Bytecode);
+        let value = string_value(
+            &mut engine,
+            r##"(()=>{
+            document.body.innerHTML='<style>body{margin:0}svg{display:block;width:240px;height:140px}</style>'+
+              '<svg id="root"><rect id="below" width="180" height="130"/>'+
+              '<g id="group" transform="translate(10 0)"><rect id="above" x="20" y="10" width="60" height="60"/></g></svg>';
+            const [root,below,group,above]=['root','below','group','above'].map(id=>document.getElementById(id));
+            const result=[document.elementsFromPoint(40,40).slice(0,3).map(n=>n.id).join(',')];
+            const hit=(x=40,y=40)=>result.push(document.elementFromPoint(x,y).id);
+            above.setAttribute('visibility','hidden'); hit();
+            above.setAttribute('pointer-events','painted'); hit();
+            above.style.fill='none'; hit();
+            above.style.pointerEvents='all'; hit();
+            above.style.pointerEvents='visibleStroke'; above.style.visibility='visible'; hit();
+            above.style.strokeWidth='10px'; hit(30,40);
+            above.style.pointerEvents='none'; hit(30,40);
+            root.style.pointerEvents='none'; above.style.pointerEvents='auto';
+            above.style.fill='transparent'; hit();
+            group.setAttribute('transform','translate(110 0)'); hit(); hit(150,40);
+            root.style.pointerEvents='auto'; group.style.display='none'; hit(150,40);
+            group.style.display='inline'; root.insertBefore(group,below); hit(150,40);
+            document.body.inert=true; hit(150,40);
+            return result.join('|');
+            })()"##,
+        );
+        assert_eq!(
+            value,
+            "above,below,root|below|above|below|above|below|above|below|above||above|below|below|"
+        );
+    }
+
+    #[test]
+    fn inline_svg_hits_respect_text_ownership_and_shadow_boundaries() {
+        let mut engine = svg_fixture_engine(Tier::Bytecode);
+        let value = string_value(
+            &mut engine,
+            r##"(()=>{
+            const host=document.createElement('div');
+            document.body.append(host);
+            const shadow=host.attachShadow({mode:'closed'});
+            shadow.innerHTML='<svg width="280" height="120"><text id="owner" x="10" y="40" font-size="24">A<tspan x="90">B</tspan></text></svg>';
+            const text=shadow.querySelector('text'), span=shadow.querySelector('tspan');
+            const root=shadow.querySelector('svg').getBoundingClientRect();
+            const result=[];
+            for (const i of [0,1]) {
+                const rect=text.getExtentOfChar(i);
+                const x=root.x+rect.x+rect.width/2,y=root.y+rect.y+rect.height/2;
+                result.push(shadow.elementFromPoint(x,y)===(i?span:text), document.elementFromPoint(x,y)===host);
+            }
+            return result.join('|');
+            })()"##,
+        );
+        assert_eq!(value, "true|true|true|true");
+    }
+
+    #[test]
     fn svg_geometry_resolved_sizes_and_animation_share_the_view_box() {
         let mut engine = svg_fixture_engine(Tier::Bytecode);
         assert_eq!(

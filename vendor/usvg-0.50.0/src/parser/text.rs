@@ -288,6 +288,10 @@ fn collect_text_chunks_impl(
         let visibility: Visibility = parent.find_attribute(AId::Visibility).unwrap_or_default();
 
         let span = TextSpan {
+            // The owner of a glyph cell can be a nested tspan or textPath.
+            // Keep its identity only for consumers requesting cluster data.
+            source_element: (state.opt.retain_text_clusters && !parent.element_id().is_empty())
+                .then(|| Arc::from(parent.element_id())),
             text_transform: parent
                 .find_attribute::<&str>(AId::TextTransform)
                 .unwrap_or("none")

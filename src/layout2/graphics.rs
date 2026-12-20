@@ -539,6 +539,49 @@ impl<'a> Builder<'a> {
         }
     }
 
+    // SVG 2 #hit-testing. Graphics in an inline SVG are targets in this
+    // document. A referenced SVG image still has only its host image box.
+    fn svg_hits(
+        &mut self,
+        root: NodeId,
+        object: CssRect,
+        clip: PaintShape,
+        inherited: Option<&crate::doc::Link>,
+    ) {
+        // Hit targets depend on the SVG descendants and referenced resources.
+        paint_cache::taint(paint_cache::Taint::Svg);
+        let targets = self.dom.svg_hit_targets(root, object);
+        if targets.is_empty() {
+            return;
+        }
+        let scroll_target = self.hit_scroll_target(root);
+        let scope = self.marquee_scope(root, true);
+        if let Some(scope) = scope.clone() {
+            self.push_marquee_scope(scope);
+        }
+        self.commands.push(DisplayCommand::PushClip(clip));
+        for target in targets {
+            let node = target.node;
+            let link = self
+                .dom
+                .svg_link(node, root, self.base)
+                .or_else(|| inherited.cloned());
+            self.commands.push(DisplayCommand::HitRegion(HitRegion {
+                rect: target.rect,
+                geometry: Some(target.geometry),
+                node,
+                scroll_target,
+                actor: interaction_actor(self.dom, node),
+                link,
+                cursor: cursor_value(self.dom, node).or_else(|| Some("auto".to_owned())),
+            }));
+        }
+        self.commands.push(DisplayCommand::PopClip);
+        if scope.is_some() {
+            self.pop_marquee_scope();
+        }
+    }
+
     // HTML #image-map-processing-model. Areas have no CSS boxes of
     // their own. Put their hit regions in the image's transform and clip
     // stacks in reverse tree order. The earliest matching one wins even
@@ -573,6 +616,7 @@ impl<'a> Builder<'a> {
                 self.commands.push(DisplayCommand::PushClip(shape));
             }
             self.commands.push(DisplayCommand::HitRegion(HitRegion {
+                geometry: None,
                 rect,
                 node,
                 scroll_target,
@@ -2724,6 +2768,7 @@ fn paint_fragment_in_scope(
             builder.note_media_hit(node);
             builder.push_box_hit(
                 HitRegion {
+                    geometry: None,
                     rect: hit_rect,
                     node,
                     scroll_target: builder.hit_scroll_target(clip_node),
@@ -2799,7 +2844,12 @@ fn paint_fragment_in_scope(
             } else if style_node == NO_NODE {
                 piece.item.invisible
             } else {
+                // SVG visibility is inherited. A visible descendant can
+                // override it, and some SVG pointer values ignore it.
                 builder.dom.visibility_hidden(style_node)
+                    && !(node != NO_NODE
+                        && builder.dom.tag_name(node) == Some("svg")
+                        && builder.dom.namespace_uri(node) == Some("http://www.w3.org/2000/svg"))
             } {
                 continue;
             }
@@ -3525,7 +3575,8 @@ fn paint_fragment_in_scope(
                         builder.pop_marquee_scope();
                     }
                 }
-                // Hit testing follows the element's box, not the object.
+                let object = snap_to_device_pixels(rect, ratio);
+                // Hit testing of the outermost element follows its box.
                 let server_map = node != NO_NODE
                     && builder.dom.tag_name(node) == Some("img")
                     && builder.dom.attr(node, "ismap").is_some();
@@ -3539,6 +3590,7 @@ fn paint_fragment_in_scope(
                     builder.push_clipped_marquee_content(
                         node,
                         DisplayCommand::HitRegion(HitRegion {
+                            geometry: None,
                             rect,
                             node,
                             scroll_target: builder.hit_scroll_target(node),
@@ -3553,8 +3605,21 @@ fn paint_fragment_in_scope(
                         && builder.dom.tag_name(node) == Some("img")
                         && builder.dom.attr(node, "usemap").is_some()
                     {
-                        builder.image_map(node, content, content_clip);
+                        builder.image_map(node, content, content_clip.clone());
                     }
+                }
+                // A descendant can override pointer-events:none on its host.
+                if !skips_contents
+                    && node != NO_NODE
+                    && builder.dom.tag_name(node) == Some("svg")
+                    && builder.dom.namespace_uri(node) == Some("http://www.w3.org/2000/svg")
+                {
+                    builder.svg_hits(
+                        node,
+                        object,
+                        content_clip.unwrap_or(PaintShape::Rect(content)),
+                        piece.item.link.as_ref(),
+                    );
                 }
             }
             if writing_transform.is_some() {
@@ -3693,6 +3758,7 @@ fn paint_atomic_box(
     if builder.dom.point_hit_testable(node) {
         builder.push_box_hit(
             HitRegion {
+                geometry: None,
                 rect,
                 node,
                 scroll_target: builder.hit_scroll_target(node),
@@ -6592,6 +6658,7 @@ fn inline_hit(builder: &mut Builder<'_>, node: NodeId, rect: CssRect, shape: Pai
     };
     builder.push_box_hit(
         HitRegion {
+            geometry: None,
             node,
             rect,
             link,
@@ -7565,6 +7632,7 @@ fn push_label_hit_region(
         builder.push_marquee_content(
             marquee_owner,
             DisplayCommand::HitRegion(HitRegion {
+                geometry: None,
                 rect,
                 node,
                 scroll_target: builder.hit_scroll_target(node),

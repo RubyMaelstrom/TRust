@@ -126,6 +126,8 @@ impl PositionedGlyph {
 /// visibility.
 #[derive(Clone, Debug)]
 pub struct Span {
+    /// ID of the element that owns this run, when retaining text clusters.
+    pub source_element: Option<Arc<str>>,
     /// The fill of the span.
     pub fill: Option<Fill>,
     /// The stroke of the span.
@@ -431,6 +433,7 @@ pub(crate) fn layout_text(
                     .collect();
 
                 spans.push(Span {
+                    source_element: span.source_element.clone(),
                     fill,
                     stroke: span.stroke.clone(),
                     paint_order: span.paint_order,

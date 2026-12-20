@@ -22,6 +22,8 @@ mod editor_scopes_tests;
 pub mod filter_graph;
 mod frame_images;
 pub mod headless;
+pub(crate) mod hit_geometry;
+pub use hit_geometry::HitGeometry;
 mod hit_index;
 mod observer_clip;
 pub(crate) use observer_clip::observer_clip_bounds;
@@ -934,6 +936,9 @@ impl DisplayCommand {
             }
             DisplayCommand::HitRegion(region) => {
                 let mut bytes = region.cursor.as_ref().map_or(0, String::capacity);
+                if let Some(geometry) = &region.geometry {
+                    bytes = bytes.saturating_add(geometry.retained_bytes());
+                }
                 if let Some(link) = &region.link {
                     let (link_bytes, link_opaque) = link.retained_memory();
                     bytes = bytes.saturating_add(link_bytes);
@@ -1431,6 +1436,9 @@ pub struct TextShadowPaint {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HitRegion {
     pub rect: CssRect,
+    /// Optional precise geometry inside an inclusive bound. Ordinary CSS
+    /// boxes use the rectangle directly and retain no path data.
+    pub geometry: Option<Arc<HitGeometry>>,
     pub node: usize,
     /// Inclusive nearest scrollport in the hit box's containing-block chain.
     pub scroll_target: Option<usize>,
@@ -1445,6 +1453,18 @@ pub struct HitRegion {
 }
 
 impl HitRegion {
+    fn contains(&self, point: CssPoint) -> bool {
+        let Some(geometry) = self.geometry.as_deref() else {
+            return self.rect.contains(point);
+        };
+        // Like the spatial index, allow for the f32 conversion of an edge.
+        point.x >= self.rect.x.next_down()
+            && point.y >= self.rect.y.next_down()
+            && point.x <= (self.rect.x + self.rect.width).next_up()
+            && point.y <= (self.rect.y + self.rect.height).next_up()
+            && geometry.contains(point)
+    }
+
     fn page_hit(&self, transform: Affine2d) -> PageHit {
         PageHit {
             rect: transformed_bounds(self.rect, transform),
@@ -3583,9 +3603,9 @@ impl Scene {
                 DisplayCommand::HitRegion(region)
                     if *clips.last().unwrap()
                         && eligible(region)
-                        && transform.inverse().is_some_and(|inverse| {
-                            region.rect.contains(inverse.map_point(point))
-                        }) =>
+                        && transform
+                            .inverse()
+                            .is_some_and(|inverse| region.contains(inverse.map_point(point))) =>
                 {
                     hit = Some((region, transform));
                 }
@@ -3631,7 +3651,7 @@ impl Scene {
                     .then(|| state.transform.inverse())
                     .flatten()
                     .map(|inverse| inverse.map_point(point))
-                    .filter(|local| region.rect.contains(*local));
+                    .filter(|local| region.contains(*local));
                 hit.map(|_| {
                     seen.insert(region.node);
                     region.page_hit(state.transform)
@@ -6594,6 +6614,7 @@ mod tests {
             color: PaintColor::Foreground,
         });
         paint.primitives.push(DisplayCommand::HitRegion(HitRegion {
+            geometry: None,
             rect: CssRect::default(),
             node: 1,
             scroll_target: None,
@@ -6766,6 +6787,7 @@ mod tests {
                 color: PaintColor::Accent,
             },
             DisplayCommand::HitRegion(HitRegion {
+                geometry: None,
                 rect: CssRect::new(20., 80., 30., 20.),
                 node: 9,
                 scroll_target: None,
@@ -8843,6 +8865,7 @@ mod tests {
                 20.0, 10.0,
             )));
         page.primitives.push(DisplayCommand::HitRegion(HitRegion {
+            geometry: None,
             rect: CssRect::new(0.0, 0.0, 100.0, 20.0),
             node: 7,
             scroll_target: None,
@@ -8874,6 +8897,7 @@ mod tests {
         let mut page = PagePaint::default();
         for (node, y) in [(7, 2000.0), (8, 0.0), (7, 2010.0), (9, 10.0)] {
             page.primitives.push(DisplayCommand::HitRegion(HitRegion {
+                geometry: None,
                 rect: CssRect::new(10.0, y, 40.0, 30.0),
                 node,
                 scroll_target: None,
@@ -8899,6 +8923,7 @@ mod tests {
         let mut page = PagePaint::default();
         let rect = CssRect::new(10.0, 10.0, 40.0, 30.0);
         page.primitives.push(DisplayCommand::HitRegion(HitRegion {
+            geometry: None,
             rect,
             node: 7,
             scroll_target: None,
@@ -8909,6 +8934,7 @@ mod tests {
         // A later-painted anonymous glyph/SVG box has geometry but no semantic
         // identity. The button remains the pointer target through that paint.
         page.primitives.push(DisplayCommand::HitRegion(HitRegion {
+            geometry: None,
             rect,
             node: crate::layout2::NO_NODE,
             scroll_target: None,

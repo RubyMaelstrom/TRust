@@ -236,8 +236,8 @@ fn nested_svg_document_still_paints_after_a_presentation_relayout() {
 #[test]
 fn inline_svg_geometry_and_hit_testing_follow_its_painted_box() {
     // CSSOM View measures the svg's border box; the replaced content paints
-    // in its content box; a pointer over its padding or content hits the svg
-    // element itself (no synthesized stand-in node).
+    // in its content box. The shape wins over its filled area. Only the
+    // enclosing svg is sensitive in the padding.
     let dom = Dom::parse_document(FIXTURE);
     let svg = svg_by_class(&dom, "box");
     let layout = crate::layout2::lay_out_graphical(
@@ -272,7 +272,14 @@ fn inline_svg_geometry_and_hit_testing_follow_its_painted_box() {
         (21., 21., 40., 40.)
     );
     let mut index = PageHitIndex::new(&layout.paint);
-    for point in [CssPoint::new(41., 41.), CssPoint::new(18., 41.)] {
+    let red = dom
+        .descendants(svg)
+        .find(|&id| dom.tag_name(id) == Some("rect"))
+        .unwrap();
+    for (point, expected) in [
+        (CssPoint::new(41., 41.), red),
+        (CssPoint::new(18., 41.), svg),
+    ] {
         let hits = index.query(
             &layout.paint,
             CssSize::new(SIZE.0, SIZE.1),
@@ -280,7 +287,86 @@ fn inline_svg_geometry_and_hit_testing_follow_its_painted_box() {
             point,
             0.,
         );
-        assert_eq!(hits.first().map(|hit| hit.node), Some(svg), "{point:?}");
+        assert_eq!(
+            hits.first().map(|hit| hit.node),
+            Some(expected),
+            "{point:?}"
+        );
+        assert!(hits.iter().any(|hit| hit.node == svg));
+    }
+}
+
+#[test]
+fn inline_svg_hits_use_the_same_geometry_in_the_index_and_scene() {
+    let dom = Dom::parse_document(
+        r##"<!doctype html><style>
+      body{margin:0}svg{display:block;width:200px;height:120px}
+      #front{fill:none;stroke:transparent;stroke-width:4}
+    </style><svg id="root" viewBox="0 0 100 60">
+      <defs><circle id="model" cx="10" cy="10" r="8"/>
+        <clipPath id="half"><rect width="8" height="25"/></clipPath>
+      </defs>
+      <rect id="base" width="100" height="60"/>
+      <a href="page"><circle id="front" cx="20" cy="20" r="10"/></a>
+      <g transform="translate(45,5)" clip-path="url(#half)">
+        <rect id="slice" width="20" height="20" opacity="0"/>
+      </g>
+      <use id="instance" href="#model" x="65"/>
+      <path id="ring" fill-rule="evenodd" d="M54 32h30v22h-30zM60 35h18v16h-18z"/>
+      <path id="dashes" d="M5 45H40" stroke-width="3" stroke-dasharray="5 5" stroke="red" fill="none"/>
+      <rect id="omitted" display="none" x="0" y="0" width="100" height="60"/>
+    </svg>"##,
+    );
+    let layout = crate::layout2::lay_out_graphical(
+        &dom,
+        &base(),
+        crate::layout2::Viewport::new(SIZE.0, SIZE.1),
+        &[],
+        &HashMap::new(),
+        &crate::layout2::ImageSizes::new(),
+    );
+    let viewport = CssSize::new(SIZE.0, SIZE.1);
+    let mut index = PageHitIndex::new(&layout.paint);
+    for (x, y, id) in [
+        (20., 20., "base"),
+        (30., 20., "front"),
+        (32., 20., "front"),
+        (50., 16., "slice"),
+        (58., 16., "base"),
+        (75., 10., "instance"),
+        (56., 43., "ring"),
+        (65., 43., "base"),
+        (6., 45., "dashes"),
+        (12., 45., "base"),
+    ] {
+        let pt = CssPoint::new(x * 2., y * 2.);
+        let expected = dom.get_by_id(id).unwrap();
+        let hits = index.query(&layout.paint, viewport, CssPoint::default(), pt, 0.);
+        let scene =
+            crate::render::page_element_hits_at(&layout.paint, viewport, CssPoint::default(), pt);
+        let nodes =
+            |list: &[crate::render::PageHit]| list.iter().map(|h| h.node).collect::<Vec<_>>();
+        assert_eq!(nodes(&hits), nodes(&scene), "{pt:?}");
+        assert_eq!(
+            hits.first().map(|h| h.node),
+            Some(expected),
+            "{pt:?} {id} {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .all(|h| h.node != dom.get_by_id("model").unwrap())
+        );
+        if id == "front" {
+            let hit = crate::render::page_activation_hit_at(
+                &layout.paint,
+                viewport,
+                CssPoint::default(),
+                pt,
+            )
+            .unwrap();
+            assert_eq!(hit.node, expected);
+            assert!(hit.link.is_some());
+        }
     }
 }
 
