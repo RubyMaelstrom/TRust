@@ -311,7 +311,11 @@ impl Loader {
                 .0
         } else {
             if !matches!(url.scheme(), "http" | "https")
-                || !crate::http::subresource_allowed(self.env.client(&self.page), url)
+                || !crate::http::client_subresource_allowed(
+                    self.env.client(&self.page),
+                    &self.page,
+                    url,
+                )
             {
                 return Err(ModuleFailure::Fetch);
             }

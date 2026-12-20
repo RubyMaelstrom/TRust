@@ -11359,6 +11359,24 @@ fn data_frame_document(url: &Url) -> Option<String> {
     Some(decode_nested_document_body(url, content_type, &bytes, None).text)
 }
 
+/// Fetch #populate-request-from-client keeps the policy container separate
+/// from the environment's origin. A sandbox can make an origin opaque
+/// without changing a known loopback network source (Local Network Access
+/// #integration-with-html). Use the document's creation URL for this one
+/// address-space check only. Never use an author-supplied base URL or
+/// confer access to local files, cookies or same-origin data.
+pub(crate) fn client_subresource_allowed(origin: &Url, creation: &Url, target: &Url) -> bool {
+    if origin.scheme() == "about"
+        && matches!(creation.scheme(), "http" | "https")
+        && matches!(target.scheme(), "http" | "https")
+        && loopback_url(creation)
+        && loopback_url(target)
+    {
+        return subresource_allowed(creation, target);
+    }
+    subresource_allowed(origin, target)
+}
+
 /// A public page must not pivot us into fetching subresources (scripts,
 /// page-initiated fetch/XHR) from private address space; same-host is
 /// always fine (localhost dev included). Known ad/tracker networks are

@@ -27477,7 +27477,14 @@ fn prepare_uncounted_client_request(
     // scheme/host of the API base URL (notably blob: dedicated workers).
     let origin = request_origin_for_context(state, context, page);
     if !matches!(resolved.scheme(), "http" | "https" | "file")
-        || !crate::http::subresource_allowed(&origin, &resolved)
+        || !crate::http::client_subresource_allowed(
+            &origin,
+            state
+                .window_request_urls
+                .get(&context)
+                .unwrap_or(&state.base),
+            &resolved,
+        )
     {
         return None;
     }
@@ -33227,7 +33234,7 @@ fn host_ws_open<'s>(
                 "http"
             })
             .ok()?;
-        if !crate::http::subresource_allowed(&origin, &http_equivalent)
+        if !crate::http::client_subresource_allowed(&origin, &client, &http_equivalent)
             || crate::http::content_filter::websocket(&resolved, &origin)
         {
             return None;
@@ -35512,7 +35519,7 @@ fn fetch_resolved_module(
     }
     let client = environment.client(page);
     if !matches!(resolved.scheme(), "http" | "https")
-        || !crate::http::subresource_allowed(client, &resolved)
+        || !crate::http::client_subresource_allowed(client, page, &resolved)
     {
         return None;
     }
@@ -71264,6 +71271,66 @@ mod tests {
         let fetch = futures::future::ready(Ok(response)).boxed().shared();
         assert!(fetch.clone().now_or_never().is_some());
         cache.seed_pending(url, fetch);
+    }
+
+    #[tokio::test]
+    async fn sandboxed_localhost_loads_keep_the_opaque_client_and_local_network_scope() {
+        use crate::http::{CredentialsMode, RequestMode};
+        let local = url::Url::parse("http://site.localhost.:8080/sandbox").unwrap();
+        let remote = url::Url::parse("https://public.example/frame").unwrap();
+        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = HostState::new(
+            Rc::new(RefCell::new(Dom::new())),
+            Rc::new(RealmClock::new()),
+        );
+        state.enable_network(
+            local.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(crate::http::PageCache::default()),
+            events,
+        );
+        state.realm_origins.insert(0, url::Origin::new_opaque());
+        state.sandboxed_origins.insert(0);
+        state.window_request_urls.insert(0, local.clone());
+        let prepare = |state: &mut HostState, target: &str, mode| {
+            prepare_client_request(
+                state,
+                0,
+                &local,
+                target,
+                "GET".into(),
+                None,
+                vec![],
+                Some((mode, CredentialsMode::SameOrigin)),
+            )
+        };
+        let (_, _, request) = prepare(&mut state, "/child", RequestMode::Cors).unwrap();
+        assert_eq!(
+            request
+                .fetch_policy
+                .unwrap()
+                .origin
+                .origin()
+                .ascii_serialization(),
+            "null"
+        );
+        assert_eq!(
+            request
+                .cookie_context
+                .unwrap()
+                .client
+                .unwrap()
+                .origin()
+                .ascii_serialization(),
+            "null"
+        );
+        assert!(prepare(&mut state, "/child", RequestMode::SameOrigin).is_none());
+        assert!(prepare(&mut state, "http://child.localhost/", RequestMode::NoCors).is_some());
+        assert!(prepare(&mut state, "file:///local", RequestMode::NoCors).is_none());
+        // A local URL used only for relative resolution cannot turn a
+        // public document into a loopback client.
+        state.window_request_urls.insert(0, remote);
+        assert!(prepare(&mut state, "/child", RequestMode::NoCors).is_none());
     }
 
     #[test]
