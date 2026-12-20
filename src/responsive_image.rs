@@ -573,6 +573,15 @@ fn parse_sizes(
         _ => dom.attr(element, "sizes"),
     }
     .unwrap_or_default();
+    let fallback = viewport.width.max(0.0);
+    if raw.is_empty() || raw.eq_ignore_ascii_case("100vw") {
+        return fallback;
+    }
+    if raw.eq_ignore_ascii_case("auto") {
+        return img
+            .and_then(|img| auto_source_size(dom, img, viewport))
+            .unwrap_or(fallback);
+    }
     // CSS Syntax 3 #parse-comma-separated-list-of-component-values.
     // Work on slices and stop at the first match. In particular a comma
     // inside min(), an escaped dimension, and an implicitly closed
@@ -594,16 +603,14 @@ fn parse_sizes(
                 }
                 let Some((start, auto)) = last else { return Ok(None) };
                 let condition = p.slice(entry..start);
-                if auto {
-                    return Ok(if condition.is_empty() {
-                        img.and_then(|img| auto_source_size(dom, img, viewport))
-                    } else {
-                        None
-                    });
-                }
-                let Some(size) = crate::dom::source_size_length(p.slice_from(start), vp) else {
-                    return Ok(None);
+                // A picture's source can include a media condition here.
+                // Eligibility for auto still comes from the associated img.
+                let size = if auto {
+                    img.and_then(|img| auto_source_size(dom, img, viewport))
+                } else {
+                    crate::dom::source_size_length(p.slice_from(start), vp)
                 };
+                let Some(size) = size else { return Ok(None) };
                 let matches = condition.is_empty()
                     || dom.media_condition(element, condition, vp, vp, device_pixel_ratio);
                 Ok(matches.then_some(size))
@@ -616,7 +623,7 @@ fn parse_sizes(
             break;
         }
     }
-    viewport.width.max(0.0) // the specified 100vw fallback
+    fallback
 }
 
 /// HTML #parsing-a-sizes-attribute. The live actor records the
@@ -1021,6 +1028,26 @@ mod tests {
     }
 
     #[test]
+    fn picture_sizes_applies_source_conditions_to_eligible_auto_widths() {
+        for (condition, attrs, width) in [
+            (
+                "(width >= 800px)",
+                r#"loading="lazy" sizes="auto, 1px""#,
+                320.,
+            ),
+            ("(width <= 800px)", r#"loading="lazy" sizes="auto""#, 960.),
+            ("(width >= 800px)", r#"loading="eager" sizes="auto""#, 960.),
+            ("(width >= 800px)", r#"loading="lazy" sizes="1px""#, 960.),
+            ("(unknown)", r#"loading="lazy" sizes="auto""#, 960.),
+        ] {
+            let html = format!(
+                r#"<picture><source sizes="{condition} AuTo, 960px" srcset="a.png 960w"><img {attrs} width="320"></picture>"#
+            );
+            assert_eq!(select_at(&html, 1200., 1.).density, 960. / width, "{html}");
+        }
+    }
+
+    #[test]
     fn leading_whitespace_prevents_auto_sizes_state() {
         let selected = select_at(
             r#"<img loading="lazy" sizes=" auto, 320px" width="800" srcset="small.webp 320w, large.webp 1280w">"#,
@@ -1118,6 +1145,8 @@ mod tests {
             ("(width: 1px) 30px, calc(10px + 5px", 15.),
             ("/* before */20px/**/, 40px", 20.),
             ("-20px, 30px", 30.),
+            ("max(40px, calc(-1px / 0)), 60px", 40.),
+            ("not (max-width: 0px) cover 10px 1000px, 10px", 10.),
             ("1/**/px, 30px", 30.),
             ("calc(40% + 2px), 50px", 50.),
             ("var(--x), 80px", 80.),
@@ -1135,6 +1164,21 @@ mod tests {
                 image.density
             );
         }
+    }
+
+    #[test]
+    fn sizes_math_clamps_only_the_final_length() {
+        let size = |text| crate::dom::source_size_length(text, (800., 500.));
+        assert_eq!(size("-1px"), None);
+        assert_eq!(size("calc(0)"), None);
+        assert_eq!(size("calc(-1px / 0)"), Some(0.));
+        assert_eq!(size("calc(-1px)"), Some(0.));
+        assert_eq!(size("min(-100px, 1px)"), Some(0.));
+        assert_eq!(size("calc(min(-100px, 1px) + 120px)"), Some(20.));
+        assert_eq!(size("calc(0px / 0)"), Some(0.));
+        assert_eq!(size("calc(0px - 0px)"), Some(0.));
+        assert!(size("calc(1px / 0)").is_some_and(|n| n.is_finite() && n > 800.));
+        assert_eq!(size("clamp(10px, -20px, 20px)"), Some(10.));
     }
 
     #[test]

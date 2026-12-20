@@ -339,6 +339,9 @@ pub(crate) fn observer_margin(text: &str) -> Option<([f64; 4], u8, String)> {
 }
 
 pub(crate) fn source_size_length(text: &str, viewport: (f32, f32)) -> Option<f32> {
+    // HTML #parsing-a-sizes-attribute and CSS Values 4 #numeric-functions.
+    // Reject a negative literal, but clamp a top-level calculation to the
+    // non-negative range only after resolving the complete expression.
     media_number(text, &Kind::Length, viewport, 0.).map(|n| n as f32)
 }
 
