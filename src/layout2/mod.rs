@@ -9359,6 +9359,111 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn base_checkable_mark_is_the_middle_child_and_unchecked_reserves_its_box() {
+        let html = r#"<!DOCTYPE html><style>
+        input {appearance:base;width:100px;height:40px;line-height:1}
+        input::before {content:"L"}
+        input::checkmark {content:"M"}
+        input::after {content:"R"}
+        </style><input id=c type=checkbox checked><input id=d type=checkbox>"#;
+        let dom = Dom::parse_document(html);
+        let layout = lay_graphical(html, 400., &ImageSizes::new());
+        for name in ["c", "d"] {
+            let rect = layout.boxes[&dom.get_by_id(name).unwrap()];
+            assert_eq!((rect.width, rect.height), (100., 40.));
+        }
+        let text = layout
+            .paint
+            .primitives
+            .iter()
+            .filter_map(|primitive| match primitive {
+                crate::render::Primitive::GlyphRun { shaped, .. } => Some(shaped.text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(text, "LMRLR");
+        let [l, m, r] = ["L", "M", "R"].map(|glyph| graphical_text(&layout, glyph).0);
+        assert!(l < m && m < r);
+    }
+
+    #[test]
+    fn file_selector_button_and_selection_text_are_separate_inline_boxes() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+        input{field-sizing:content}
+        input::file-selector-button {background:green;color:white;width:122px;height:36px}
+        input.disappear::file-selector-button {display:none}
+        </style><input id=f type=file>"#,
+        );
+        let file = dom.get_by_id("f").unwrap();
+        dom.set_input_files(file, vec!["plan.txt".into()]);
+        let base = Url::parse("http://e.com/").unwrap();
+        let layout = |dom: &Dom| {
+            let (forms, controls) = crate::http::extract_forms_arena(dom, &base, None);
+            lay_out_graphical(
+                dom,
+                &base,
+                Viewport::new(680., 380.),
+                &forms,
+                &controls,
+                &ImageSizes::new(),
+            )
+        };
+        let before = layout(&dom);
+        let filename = graphical_text(&before, "plan.txt").0;
+        let button = graphical_text(&before, crate::doc::FILE_BUTTON_LABEL).0;
+        assert!(filename < button);
+        assert!(before.boxes[&file].height >= 36.);
+        dom.set_attr(file, "class", "disappear");
+        let after = layout(&dom);
+        graphical_text(&after, "plan.txt");
+        assert!(after.paint.primitives.iter().all(|p|!matches!(p,
+            crate::render::Primitive::GlyphRun{shaped,..} if shaped.text.contains(crate::doc::FILE_BUTTON_LABEL))));
+        assert!(after.boxes[&file].width + 120. <= before.boxes[&file].width);
+    }
+
+    #[test]
+    fn custom_select_picker_generates_children_without_replacing_the_button() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            select,::picker(select){appearance:base}
+            select::picker(select)::before {content:"Start";display:block}
+            select::picker(select)::after {content:"Finish";display:block}
+            select::picker(select)::placeholder {color:red}
+            </style><select id=s><option>Item</select>"#,
+        );
+        let id = dom.get_by_id("s").unwrap();
+        dom.set_picker_open(id, true);
+        let base = Url::parse("http://e.com/").unwrap();
+        let (forms, controls) = crate::http::extract_forms_arena(&dom, &base, None);
+        let layout = lay_out_graphical(
+            &dom,
+            &base,
+            Viewport::new(520., 460.),
+            &forms,
+            &controls,
+            &ImageSizes::new(),
+        );
+        let layer = layout
+            .paint
+            .top_layer
+            .iter()
+            .flat_map(|layer| &layer.primitives)
+            .filter_map(|p| match p {
+                crate::render::Primitive::GlyphRun { shaped, .. } => Some(shaped.text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(
+            layer.starts_with("Start") && layer.contains("Item") && layer.ends_with("Finish"),
+            "{layer:?}"
+        );
+        graphical_text(&layout, "Item");
+        assert!(!layout.paint.primitives.iter().any(|p| matches!(p,
+            crate::render::Primitive::GlyphRun{shaped,..} if shaped.text.contains("Start"))));
+    }
+
+    #[test]
     fn checkbox_and_radio_have_one_native_appearance() {
         // WHATWG HTML Rendering §15.5.10: each checkable input is a single
         // widget, drawn as the largest square in its content box. A generic
@@ -10207,6 +10312,20 @@ b</xmp></body>"#;
             } else {
                 assert_eq!(b.top + b.height, origin.top - 1.);
             }
+            assert_eq!(inline::select_indicator_side(&dom, select), None);
+            let hits = crate::render::page_element_hits_at(
+                &layout.paint,
+                crate::core::CssSize::new(480., 300.),
+                Default::default(),
+                crate::core::CssPoint::new(
+                    (b.left + b.width / 2.) as f32,
+                    (b.top + b.height / 2.) as f32,
+                ),
+            );
+            assert!(
+                hits.iter().any(|hit| hit.node == last),
+                "missing top-layer option {last}: {hits:?}"
+            );
             let second_label = |p: &crate::render::Primitive| {
                 matches!(p,crate::render::Primitive::GlyphRun {shaped,..}
                 if shaped.text.contains("Second"))

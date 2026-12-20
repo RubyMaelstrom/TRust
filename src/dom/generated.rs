@@ -354,6 +354,11 @@ fn events(dom: &Dom) -> Vec<Event> {
             if dom.base_dropdown(id) {
                 stack.push((id, Some(PseudoEl::PickerIcon), Some(index)));
             }
+            let picker =
+                dom.tag_name(id) == Some("select") && dom.select_popover_order(id).is_some();
+            if picker {
+                stack.push((id, Some(PseudoEl::PickerAfter), Some(index)));
+            }
             stack.push((id, Some(PseudoEl::After), Some(index)));
             for child in dom
                 .flat_children(id)
@@ -371,6 +376,12 @@ fn events(dom: &Dom) -> Vec<Event> {
                         Some(index)
                     },
                 ));
+            }
+            if picker {
+                stack.push((id, Some(PseudoEl::PickerBefore), Some(index)));
+            }
+            if dom.tag_name(id) == Some("input") && dom.base_checkable(id) {
+                stack.push((id, Some(PseudoEl::Checkmark), Some(index)));
             }
             stack.push((id, Some(PseudoEl::Before), Some(index)));
             if dom.tag_name(id) == Some("option") && dom.base_select_content(id) {

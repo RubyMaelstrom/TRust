@@ -73,6 +73,14 @@ impl Dom {
                 || (self.style_view().picker_open(select) && self.custom_select_picker(select)))
     }
 
+    pub(crate) fn css_widget_surface(&self, id: NodeId) -> bool {
+        match self.tag_name(id) {
+            Some("select") => self.base_select(id),
+            Some(tag @ ("button" | "input" | "textarea")) => ComputeView(self).css_control(id, tag),
+            _ => false,
+        }
+    }
+
     pub(crate) fn base_select(&self, id: NodeId) -> bool {
         ComputeView(self).base_select(id)
     }
@@ -202,9 +210,12 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             // The picker has to be addressable before its own appearance
             // can be computed (CSS Forms #picker-pseudo).
             PseudoEl::SelectPicker => self.select_has_popup(id),
+            PseudoEl::PickerBefore | PseudoEl::PickerAfter => self.custom_select_picker(id),
+            PseudoEl::FileSelectorButton => self.is_file_input(id),
             PseudoEl::PickerIcon => self.base_dropdown(id),
             PseudoEl::Checkmark => {
-                self.tag_name(id) == Some("option") && self.base_select_content(id)
+                (self.tag_name(id) == Some("option") && self.base_select_content(id))
+                    || self.base_checkable(id)
             }
             _ => true,
         }
@@ -213,6 +224,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     pub(super) fn select_ua_display(&self, id: NodeId) -> Option<&'static str> {
         match self.tag_name(id)? {
             "select" if self.base_dropdown(id) => Some("inline-flex"),
+            "input" if self.base_checkable(id) => Some("inline-flex"),
             "button" if self.base_select_button(id) => Some("contents"),
             "option" if self.base_select_content(id) => Some("flex"),
             _ => None,

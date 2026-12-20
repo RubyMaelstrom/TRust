@@ -1078,8 +1078,9 @@ impl Dom {
 
     /// Whether `id`'s `which` pseudo-element declares animations.
     fn pseudo_declares_animation(&self, id: NodeId, which: PseudoEl) -> bool {
-        self.pseudo_style(id, which, "animation-name").is_some()
-            || self.pseudo_style(id, which, "animation").is_some()
+        self.cascaded_maps(id)
+            .pseudo(which)
+            .is_some_and(|map| map.contains_key("animation-name") || map.contains_key("animation"))
     }
 
     /// CSS Animations 1 #animation-name: the coordinated animation list,
@@ -1528,13 +1529,16 @@ impl Dom {
     /// animations (CSS Animations 1 #animations applies to both).
     fn animation_targets(&self, id: NodeId) -> Vec<StyleTarget> {
         let mut targets = vec![(id, None)];
-        if self.tag_name(id).is_some() {
+        if let Some(tag) = self.tag_name(id) {
+            // One lookup per element, including pages with thousands
+            // of unanimated siblings and a single keyframe animation.
+            let maps = self.cascaded_maps(id);
             targets.extend(
-                PseudoEl::ALL
-                    .into_iter()
+                PseudoEl::candidates(tag)
                     .filter(|&which| {
-                        self.pseudo_declares_animation(id, which)
-                            && self.pseudo_generated(id, which)
+                        maps.pseudo(which).is_some_and(|map| {
+                            map.contains_key("animation-name") || map.contains_key("animation")
+                        }) && self.pseudo_generated(id, which)
                     })
                     .map(|which| (id, Some(which))),
             );

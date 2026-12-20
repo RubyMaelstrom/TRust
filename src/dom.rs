@@ -77,6 +77,7 @@ pub(crate) mod html_parser;
 mod image_map;
 pub(crate) mod individual;
 mod input;
+mod input_appearance;
 mod invalidation;
 pub(crate) mod mathml;
 pub(crate) mod media;
@@ -9762,8 +9763,13 @@ impl Dom {
             // These UA declarations sit between author and inheritance.
             let ua = matches!(
                 (which, name),
-                (PseudoEl::Placeholder | PseudoEl::SelectPicker, "color")
-                    | (PseudoEl::Checkmark, "visibility")
+                (
+                    PseudoEl::Placeholder | PseudoEl::SelectPicker | PseudoEl::FileSelectorButton,
+                    "color"
+                ) | (
+                    PseudoEl::FileSelectorButton,
+                    "text-align" | "white-space" | "text-wrap-mode"
+                ) | (PseudoEl::Checkmark, "visibility")
             );
             let inherited = prop_index(name).is_some_and(|i| PROPS[i].inherited);
             let inherits = !animated
@@ -10245,6 +10251,10 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             }
             "select" if self.base_select(id) => None,
             "button" if self.base_select_button(id) => None,
+            "input" if self.base_checkable(id) => Some("max(1em, 24px)"),
+            "input" if self.css_control(id, "input") => None,
+            "button" if self.css_control(id, "button") => None,
+            "textarea" if self.css_control(id, "textarea") => None,
             "input" | "button" | "select" => Some("13.333333px"),
             "textarea" => Some("medium"),
             // HTML Rendering #tables-2: quirks-mode tables reset the font.
@@ -10444,6 +10454,16 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
 
     fn ua_default(&self, id: NodeId, name: &str) -> Option<String> {
         let tag = self.tag_name(id)?;
+        if tag == "input"
+            && let Some(value) = self.checkable_ua(id, name)
+        {
+            return Some(value.into());
+        }
+        if matches!(tag, "input" | "textarea" | "button")
+            && let Some(value) = self.basic_control_ua(id, tag, name)
+        {
+            return Some(value);
+        }
         if matches!(tag, "select" | "option" | "optgroup" | "legend" | "button")
             && self.namespace_uri(id) == Some(HTML_NAMESPACE)
         {
@@ -10740,18 +10760,19 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             // HTML Rendering #flow-content-3 and #phrasing-content-3; every
             // engine's UA stylesheet also makes textarea monospace.
             "font-family"
-                if matches!(
-                    tag,
-                    "pre"
-                        | "listing"
-                        | "plaintext"
-                        | "xmp"
-                        | "code"
-                        | "kbd"
-                        | "samp"
-                        | "tt"
-                        | "textarea"
-                ) =>
+                if !(tag == "textarea" && self.css_control(id, tag))
+                    && matches!(
+                        tag,
+                        "pre"
+                            | "listing"
+                            | "plaintext"
+                            | "xmp"
+                            | "code"
+                            | "kbd"
+                            | "samp"
+                            | "tt"
+                            | "textarea"
+                    ) =>
             {
                 "monospace"
             }
@@ -10851,7 +10872,8 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             "color" if tag == "hr" => "gray",
             "color"
                 if self.namespace_uri(id) == Some("http://www.w3.org/1999/xhtml")
-                    && let Some(color) = self.ua_control_color(id, tag) =>
+                    && let Some(color) = self.ua_control_color(id, tag)
+                    && !self.css_control(id, tag) =>
             {
                 color
             }
@@ -12415,9 +12437,16 @@ impl Dom {
                 self.base_dropdown(id) && self.pseudo_content_items(id, which).is_some()
             }
             PseudoEl::Checkmark => {
-                self.tag_name(id) == Some("option")
-                    && self.base_select_content(id)
+                matches!(self.tag_name(id), Some("input" | "option"))
                     && self.pseudo_content_items(id, which).is_some()
+            }
+            PseudoEl::PickerBefore | PseudoEl::PickerAfter => {
+                self.pseudo_generated(id, PseudoEl::SelectPicker)
+                    && self.pseudo_content_items(id, which).is_some()
+            }
+            PseudoEl::FileSelectorButton => {
+                ComputeView(self).is_file_input(id)
+                    && self.pseudo_layout_value(id, which, "display").as_deref() != Some("none")
             }
             // A highlight pseudo-element generates no box.
             PseudoEl::Selection => false,
@@ -12558,7 +12587,10 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         // CSS Forms 1 #basic-appearance. A control's parts, other
         // than the popup picker, share its appearance. This is a UA
         // important declaration, separate from author inheritance.
-        if prop == "appearance" && matches!(which, PseudoEl::Checkmark | PseudoEl::PickerIcon) {
+        if prop == "appearance"
+            && (matches!(which, PseudoEl::Checkmark | PseudoEl::PickerIcon)
+                || (which == PseudoEl::FileSelectorButton && self.base_input(id)))
+        {
             return self.computed_value_resolved(id, prop);
         }
         // CSS Cascade 5 #cascade-origin: transitions, then animations,
@@ -12630,6 +12662,15 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let ua_value = || {
             if which == PseudoEl::Backdrop {
                 return self.backdrop_ua_value(id, prop);
+            }
+            if which == PseudoEl::FileSelectorButton {
+                return self.file_button_ua(id, prop);
+            }
+            if matches!(which, PseudoEl::Checkmark | PseudoEl::PickerIcon) && prop == "box-sizing" {
+                return Some("border-box".into());
+            }
+            if which == PseudoEl::Checkmark && self.tag_name(id) == Some("input") {
+                return self.checkmark_ua(id, prop);
             }
             if matches!(
                 which,
@@ -18364,23 +18405,29 @@ impl Dom {
                 out.push('"');
             }
         }
-        if matches!(self.tag_name(id), Some("option" | "select")) {
-            let whiches: &[PseudoEl] = if self.tag_name(id) == Some("option") {
-                &[PseudoEl::Checkmark]
-            } else {
-                &[PseudoEl::SelectPicker, PseudoEl::PickerIcon]
-            };
-            for &which in whiches {
-                let style = self.baked_pseudo_style(id, which);
-                if !style.is_empty() {
-                    out.push(' ');
-                    out.push_str(which.baked_style_attr());
-                    out.push_str("=\"");
-                    out.push_str(&escape_attr(&style));
-                    out.push('"');
-                }
+        let parts: &[PseudoEl] = match self.tag_name(id) {
+            Some("option") => &[PseudoEl::Checkmark],
+            Some("select") => &[
+                PseudoEl::SelectPicker,
+                PseudoEl::PickerIcon,
+                PseudoEl::PickerBefore,
+                PseudoEl::PickerAfter,
+            ],
+            Some("input") if ComputeView(self).is_file_input(id) => &[PseudoEl::FileSelectorButton],
+            Some("input") if self.base_checkable(id) => &[PseudoEl::Checkmark],
+            _ => &[],
+        };
+        for &which in parts {
+            let style = self.baked_pseudo_style(id, which);
+            if !style.is_empty() {
+                out.push(' ');
+                out.push_str(which.baked_style_attr());
+                out.push_str("=\"");
+                out.push_str(&escape_attr(&style));
+                out.push('"');
             }
         }
+
         if self.style_view().is_range_control(id) {
             for which in [
                 PseudoEl::SliderTrack,
@@ -20796,6 +20843,9 @@ pub enum PseudoEl {
     SelectPicker,
     PickerIcon,
     Checkmark,
+    PickerBefore,
+    PickerAfter,
+    FileSelectorButton,
 }
 
 /// A marquee's pause clock (HTML #dom-marquee-stop): when it was stopped, if
@@ -20816,7 +20866,11 @@ impl PseudoEl {
 
     /// CSS Forms 1 #slider-pseudos places the fill inside the track box.
     fn style_parent(self) -> Option<Self> {
-        (self == Self::SliderFill).then_some(Self::SliderTrack)
+        match self {
+            Self::SliderFill => Some(Self::SliderTrack),
+            Self::PickerBefore | Self::PickerAfter => Some(Self::SelectPicker),
+            _ => None,
+        }
     }
 
     /// The attribute carrying the pseudo's declarations into a
@@ -20838,6 +20892,9 @@ impl PseudoEl {
             PseudoEl::SelectPicker => "data-trust-select-picker-style",
             PseudoEl::PickerIcon => "data-trust-picker-icon-style",
             PseudoEl::Checkmark => "data-trust-checkmark-style",
+            PseudoEl::PickerBefore => "data-trust-picker-before-style",
+            PseudoEl::PickerAfter => "data-trust-picker-after-style",
+            PseudoEl::FileSelectorButton => "data-trust-file-button-style",
         }
     }
 
@@ -20856,6 +20913,13 @@ impl PseudoEl {
                 Some(("data-trust-picker-icon", "data-trust-picker-icon-items"))
             }
             PseudoEl::Checkmark => Some(("data-trust-checkmark", "data-trust-checkmark-items")),
+            PseudoEl::PickerBefore => {
+                Some(("data-trust-picker-before", "data-trust-picker-before-items"))
+            }
+            PseudoEl::PickerAfter => {
+                Some(("data-trust-picker-after", "data-trust-picker-after-items"))
+            }
+            PseudoEl::FileSelectorButton => None,
             PseudoEl::FirstLetter
             | PseudoEl::Placeholder
             | PseudoEl::FirstLine
@@ -20870,7 +20934,7 @@ impl PseudoEl {
     }
 
     /// Every pseudo-element TRust generates boxes for.
-    pub(crate) const ALL: [PseudoEl; 14] = [
+    pub(crate) const ALL: [PseudoEl; 17] = [
         PseudoEl::Before,
         PseudoEl::After,
         PseudoEl::FirstLetter,
@@ -20885,7 +20949,27 @@ impl PseudoEl {
         PseudoEl::SelectPicker,
         PseudoEl::PickerIcon,
         PseudoEl::Checkmark,
+        PseudoEl::PickerBefore,
+        PseudoEl::PickerAfter,
+        PseudoEl::FileSelectorButton,
     ];
+
+    /// A tag's name cannot change while it owns an effect. Filter only
+    /// on that invariant, never on dynamic appearance, type, selectedness
+    /// or open state. Old effects still need cancellation after a change.
+    fn candidates(tag: &str) -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().filter(move |which| match which {
+            Self::SelectPicker | Self::PickerIcon | Self::PickerBefore | Self::PickerAfter => {
+                tag == "select"
+            }
+            Self::FileSelectorButton => tag == "input",
+            Self::Checkmark => matches!(tag, "input" | "option"),
+            Self::Placeholder => matches!(tag, "input" | "textarea"),
+            Self::SliderThumb | Self::SliderTrack | Self::SliderFill => tag == "input",
+            Self::DetailsContent => tag == "details",
+            _ => true,
+        })
+    }
 
     /// The pseudo-element's selector, as the `pseudoElement` attribute of
     /// its `AnimationEvent` and `TransitionEvent` (CSS Animations 1
@@ -20908,6 +20992,9 @@ impl PseudoEl {
             PseudoEl::SelectPicker => "::picker(select)",
             PseudoEl::PickerIcon => "::picker-icon",
             PseudoEl::Checkmark => "::checkmark",
+            PseudoEl::PickerBefore => "::picker(select)::before",
+            PseudoEl::PickerAfter => "::picker(select)::after",
+            PseudoEl::FileSelectorButton => "::file-selector-button",
         }
     }
 
@@ -20930,6 +21017,9 @@ impl PseudoEl {
             PseudoEl::SelectPicker => 12,
             PseudoEl::PickerIcon => 13,
             PseudoEl::Checkmark => 14,
+            PseudoEl::PickerBefore => 15,
+            PseudoEl::PickerAfter => 16,
+            PseudoEl::FileSelectorButton => 17,
         }
     }
 }
@@ -21670,6 +21760,10 @@ impl Compound {
             u32::from(matches!(&self.tag, Some(t) if t != "*"))
                 + u32::from(self.pseudo.is_some())
                 + u32::from(self.slider_track_origin.is_some())
+                + u32::from(matches!(
+                    self.pseudo,
+                    Some(PseudoEl::PickerBefore | PseudoEl::PickerAfter)
+                ))
                 + u32::from(self.inert_pseudo_element)
                 + u32::from(self.part.is_some()),
         );
@@ -22619,7 +22713,10 @@ fn parse_compound(
                             }
                             Some(PseudoEl::SelectPicker)
                         }
-                        "picker-icon" | "checkmark" if arg.is_some() => return None,
+                        "picker-icon" | "checkmark" | "file-selector-button" if arg.is_some() => {
+                            return None;
+                        }
+                        "file-selector-button" => Some(PseudoEl::FileSelectorButton),
                         "picker-icon" => Some(PseudoEl::PickerIcon),
                         "checkmark" => Some(PseudoEl::Checkmark),
                         _ => None,
@@ -22672,6 +22769,30 @@ fn parse_compound(
                         && compound.pseudo.is_none()
                         && !compound.inert_pseudo_element;
                     if !slotted_only {
+                        // HTML renders the select popover as a div.
+                        // Its generated children belong to the picker,
+                        // never to the select's own button-slot box
+                        // (CSS Pseudo 4 #element-backed).
+                        if compound.pseudo == Some(PseudoEl::SelectPicker) {
+                            match name.as_str() {
+                                "before" if arg.is_none() => {
+                                    compound.pseudo = Some(PseudoEl::PickerBefore)
+                                }
+                                "after" if arg.is_none() => {
+                                    compound.pseudo = Some(PseudoEl::PickerAfter)
+                                }
+                                "marker" | "placeholder" if arg.is_none() && double_colon => {
+                                    compound.never = true;
+                                    compound.inert_pseudo_element = true;
+                                }
+                                "picker" if double_colon && select_part.is_some() => {
+                                    compound.never = true;
+                                    compound.inert_pseudo_element = true;
+                                }
+                                _ => return None,
+                            }
+                            continue;
+                        }
                         // CSS Forms 1 #slider-pseudos defines the fill as
                         // the track's sub-pseudo-element (Selectors 4
                         // #sub-pseudo-elements). Record each state separately.
@@ -22752,8 +22873,8 @@ fn parse_compound(
                         continue;
                     }
                     if unrendered_pseudo_element(&name, arg.is_some()) {
-                        // Defined pseudo-elements we do not render (e.g. CSS
-                        // Pseudo 4 ::file-selector-button) are still valid: their
+                        // Defined pseudo-elements we do not render are
+                        // still valid. Their
                         // presence must not invalidate a strict selector
                         // list such as `h1, p::first-line`.
                         compound.never = true;
@@ -23161,6 +23282,9 @@ pub(crate) fn form_pseudo_element(name: &str) -> Option<PseudoEl> {
     match name {
         "picker-icon" => Some(PseudoEl::PickerIcon),
         "checkmark" => Some(PseudoEl::Checkmark),
+        "file-selector-button" => Some(PseudoEl::FileSelectorButton),
+        "picker(select)::before" => Some(PseudoEl::PickerBefore),
+        "picker(select)::after" => Some(PseudoEl::PickerAfter),
         _ => {
             if let Some(argument) = name
                 .strip_prefix("picker(")
@@ -23208,7 +23332,6 @@ fn unrendered_pseudo_element(name: &str, functional: bool) -> bool {
                 | "placeholder"
                 | "-moz-placeholder"
                 | "marker"
-                | "file-selector-button"
                 | "slider-fill"
                 | "slider-thumb"
                 | "slider-track"
@@ -27292,7 +27415,12 @@ impl StyleView<'_> {
                 Some(PseudoEl::Marker) => &mut marker,
                 Some(PseudoEl::Placeholder) => &mut placeholder,
                 Some(
-                    which @ (PseudoEl::SelectPicker | PseudoEl::PickerIcon | PseudoEl::Checkmark),
+                    which @ (PseudoEl::SelectPicker
+                    | PseudoEl::PickerIcon
+                    | PseudoEl::Checkmark
+                    | PseudoEl::PickerBefore
+                    | PseudoEl::PickerAfter
+                    | PseudoEl::FileSelectorButton),
                 ) => other_pseudos.entry(which).or_default(),
                 _ => continue,
             };

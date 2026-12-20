@@ -2276,15 +2276,15 @@ impl Dom {
                 }
             }
             for id in candidates {
-                if self.tag_name(id).is_none() {
+                let Some(tag) = self.tag_name(id) else {
                     continue;
-                }
+                };
                 let participates = self.transition_target(&mut state, &mut pass, (id, None));
                 // CSS Transitions 1 #starting applies to generated
                 // pseudo-elements too. Under a non-rendered element,
                 // retire previously tracked pseudos (and cancel running
                 // transitions) without computing styles of new ones.
-                for which in PseudoEl::ALL {
+                for which in PseudoEl::candidates(tag) {
                     let target = (id, Some(which));
                     if state.before.contains_key(&target)
                         || participates && self.transition_pseudo_tracked(id, which)

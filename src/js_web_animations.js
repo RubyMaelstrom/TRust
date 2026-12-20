@@ -134,7 +134,8 @@ function installWebAnimations(g, api) {
             value === ":first-line" || value === ":first-letter") value = ":" + value;
         if (!apply(includes, ["::before","::after","::first-line","::first-letter",
             "::marker","::placeholder","::backdrop","::details-content","::selection",
-            "::slider-thumb","::slider-track","::slider-fill","::picker(select)","::picker-icon","::checkmark"], [value]))
+            "::slider-thumb","::slider-track","::slider-fill","::picker(select)","::picker-icon","::checkmark","::file-selector-button",
+            "::picker(select)::before","::picker(select)::after"], [value]))
             throw new DOMException("Invalid target pseudo-element", "SyntaxError");
         return value;
     }

@@ -1629,9 +1629,16 @@ fn build_sc(fragment: &Frag, builder: &mut Builder<'_>) {
     // scrollport remains fixed in its own coordinate system instead of being
     // scaled/translated along with the page layer.
     let scroll_depth = match fragment.paint.pseudo {
-        // CSS Position 4 #top-styling: ::backdrop is a root sibling. It
-        // escapes the originating element's overflow clip.
-        Some((_, PseudoEl::Backdrop)) => 0,
+        // CSS Position 4 #top-styling. The backdrop and the select
+        // popover are root siblings. Generated picker labels also
+        // escape the button's ancestor scroll and clip chain.
+        Some((
+            _,
+            PseudoEl::Backdrop
+            | PseudoEl::SelectPicker
+            | PseudoEl::PickerBefore
+            | PseudoEl::PickerAfter,
+        )) => 0,
         // CSS Pseudo 4 #generated-content: other generated children follow
         // their originating element's overflow before applying a transform.
         Some((origin, _)) => builder.push_scroll_content_chain(origin),
@@ -2450,8 +2457,19 @@ fn paint_fragment_in_scope(
     let skips_contents = fragment.paint.skips_contents
         || (matches!(style, Some(PaintStyle::Element(_)))
             && builder.content_skipped(style_node, true));
-    // The backdrop is a root sibling for both clipping and scrolling (CSS Position 4 #backdrop).
-    let clip_node = if matches!(style, Some(PaintStyle::Pseudo(_, PseudoEl::Backdrop))) {
+    // Match the root-sibling exception in build_sc. Reinstating an
+    // ancestor's scrollport here cuts off the layer during raster and
+    // hit testing even though the measured child rectangles are correct.
+    let clip_node = if matches!(
+        style,
+        Some(PaintStyle::Pseudo(
+            _,
+            PseudoEl::Backdrop
+                | PseudoEl::SelectPicker
+                | PseudoEl::PickerBefore
+                | PseudoEl::PickerAfter
+        ))
+    ) {
         NO_NODE
     } else if fragment.node == NO_NODE && fragment.paint.split_inline != NO_NODE {
         fragment.paint.split_inline
@@ -3675,6 +3693,7 @@ fn paint_native_control_surface(fragment: &Frag, radii: CornerRadii, builder: &m
     // CSS box into an input/textarea with a UA background and border.
     if !is_control
         || has_internal_widget
+        || builder.dom.css_widget_surface(node)
         || builder
             .dom
             .computed_value_resolved(node, "appearance")

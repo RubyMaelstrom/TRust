@@ -5423,9 +5423,10 @@ pub(super) const SELECT_INDICATOR_WIDTH: f32 = 18.0;
 pub(super) fn select_indicator_side(dom: &Dom, node: NodeId) -> Option<usize> {
     if dom.tag_name(node) != Some("select")
         || dom.select_size(node) != 1
+        || dom.attr(node, "multiple").is_some()
         || dom
             .computed_value_resolved(node, "appearance")
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("none"))
+            .is_some_and(|value| matches!(value.trim(), "none" | "base" | "base-select"))
     {
         return None;
     }

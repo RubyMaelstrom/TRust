@@ -510,6 +510,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         // state, slot assignment and the nearest select's picker style.
         // The ordinary shared key does not include those dependencies.
         if (tag == "select" && self.base_select(id))
+            || (matches!(tag, "input" | "button" | "textarea") && self.css_control(id, tag))
             || (tag == "button" && self.base_select_button(id))
             || (matches!(tag, "option" | "legend") && self.base_select_content(id))
         {

@@ -1168,6 +1168,9 @@ impl Builder<'_> {
         }
         // HTML #the-select-element-2: the base appearance is a real
         // container. Its field remains in the form for submission.
+        if tag == "input" && (self.dom.base_checkable(id) || self.dom.is_file_input(id)) {
+            return Replaced::No;
+        }
         if tag == "select" && self.dom.base_select(id) {
             return Replaced::No;
         }
@@ -1774,7 +1777,21 @@ impl Builder<'_> {
         let mut children = self.child_nodes(id);
         children.retain(|&child| Some(child) != button);
         let outer = std::mem::replace(&mut self.items_parent, false);
-        let content = self.build_child_list(&children);
+        let mut content = self.build_child_list(&children);
+        if let Some(child) = self.pseudo(id, PseudoEl::PickerBefore) {
+            match child {
+                Built::Hoist(kids) => {
+                    content.splice(0..0, kids);
+                }
+                other => content.insert(0, other),
+            }
+        }
+        if let Some(child) = self.pseudo(id, PseudoEl::PickerAfter) {
+            match child {
+                Built::Hoist(kids) => content.extend(kids),
+                other => content.push(other),
+            }
+        }
         self.items_parent = outer;
         let mut style = BoxStyle::of_pseudo(self.dom, id, which, self.vp);
         if !style.position.out_of_flow() {
@@ -1835,6 +1852,25 @@ impl Builder<'_> {
         out
     }
 
+    fn file_children(&self, id: NodeId) -> Vec<Built> {
+        // HTML #the-input-element-as-a-file-upload-control: file names
+        // followed by a separately styleable button. Static edits can
+        // change the frontend's field value after parsing.
+        let label = self
+            .controls
+            .get(&id)
+            .and_then(|&(form, field)| self.forms.get(form)?.fields.get(field))
+            .map(|field| field.label.clone())
+            .unwrap_or_else(|| crate::doc::file_selection_summary(&self.dom.input_file_names(id)));
+        let mut out = vec![Built::Inline(Inline::Text(label, TextOrigin::NONE))];
+        match self.pseudo(id, PseudoEl::FileSelectorButton) {
+            Some(Built::Hoist(kids)) => out.extend(kids),
+            Some(button) => out.push(button),
+            None => {}
+        }
+        out
+    }
+
     fn children_inner(&mut self, id: NodeId) -> Vec<Built> {
         let disclosure = self.dom.tag_name(id) == Some("details")
             && self.dom.namespace_uri(id) == Some("http://www.w3.org/1999/xhtml");
@@ -1850,7 +1886,17 @@ impl Builder<'_> {
         } else {
             self.child_nodes(id)
         };
-        let mut out = if dropdown {
+        let mut out = if tag == Some("input") && self.dom.base_checkable(id) {
+            // CSS Forms 1 #checkmark. Between ::before and ::after on
+            // checkboxes and radios, before ::before on options.
+            match self.pseudo(id, PseudoEl::Checkmark) {
+                Some(Built::Hoist(kids)) => kids,
+                Some(mark) => vec![mark],
+                None => Vec::new(),
+            }
+        } else if tag == Some("input") && self.dom.is_file_input(id) {
+            self.file_children(id)
+        } else if dropdown {
             self.select_children(id)
         } else if let Some(label) = label {
             vec![Built::Inline(Inline::Text(
@@ -1918,7 +1964,13 @@ impl Builder<'_> {
     /// originating element remains the inheritance source in
     /// `pseudo_layout_value` and the surrounding inline context.
     fn pseudo(&self, id: NodeId, which: PseudoEl) -> Option<Built> {
-        let content = self.dom.pseudo_content_items(id, which)?;
+        let content = if which == PseudoEl::FileSelectorButton {
+            vec![crate::dom::GeneratedContent::Text(
+                crate::doc::FILE_BUTTON_LABEL.into(),
+            )]
+        } else {
+            self.dom.pseudo_content_items(id, which)?
+        };
         let kids: Vec<Inline> = content
             .into_iter()
             .filter_map(|item| match item {
