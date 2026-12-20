@@ -429,9 +429,23 @@ impl Dom {
         if !self.is_connected(id) {
             return Vec::new();
         }
-        let mut names: Vec<_> = PROPS.iter().map(|p| p.name.to_owned()).collect();
-        names.sort();
-        names.dedup();
+        // CSSOM #dom-window-getcomputedstyle and Typed OM
+        // #computed-stylepropertymapreadonly-objects. Enumerate supported
+        // longhands once, including the logical aliases. The CSS `all`
+        // reset excludes direction and unicode-bidi, but CSSOM does not.
+        static STANDARD: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+        let standard = STANDARD.get_or_init(|| {
+            let mut names: Vec<_> = all_longhand_names()
+                .iter()
+                .map(String::as_str)
+                .chain(["direction", "unicode-bidi"])
+                .chain(LOGICAL_LONGHANDS.iter().copied())
+                .collect();
+            names.sort_unstable();
+            names.dedup();
+            names
+        });
+        let mut names: Vec<_> = standard.iter().map(|s| (*s).to_owned()).collect();
         let mut custom = FxHashSet::default();
         let document = self.registration_document(id);
         if let Some(registry) = self.style_index().properties.get(&document) {

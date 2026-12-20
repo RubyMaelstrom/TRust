@@ -1924,56 +1924,12 @@ impl Flow<'_> {
                         self.dom.computed_value_resolved(it.node, p)
                     }
                 };
-                // grid-area: row-start / col-start / row-end / col-end with
-                // the §8.4 backfill (a lone ident names the whole area).
-                let ga = icv("grid-area").unwrap_or_default();
-                let parts: Vec<&str> = if ga.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    ga.split('/').map(str::trim).collect()
-                };
-                let part = |i: usize| parts.get(i).copied();
-                let backfill = |i: usize, from: Option<&str>| -> LineRaw {
-                    match part(i) {
-                        Some(v) => parse_grid_line(Some(v)),
-                        None => match from {
-                            Some(v) if matches!(parse_grid_line(Some(v)), LineRaw::Name(_)) => {
-                                parse_grid_line(Some(v))
-                            }
-                            _ => LineRaw::Auto,
-                        },
-                    }
-                };
-                let mut rs = backfill(0, None);
-                let mut cs = backfill(1, part(0));
-                let mut re = backfill(2, part(0));
-                let mut ce = backfill(3, part(1).or(part(0)));
-                if let Some(v) = icv("grid-row") {
-                    let (a, b2) = v
-                        .split_once('/')
-                        .map_or((v.as_str(), None), |(a, b2)| (a, Some(b2)));
-                    rs = parse_grid_line(Some(a));
-                    re = parse_grid_line(b2);
-                }
-                if let Some(v) = icv("grid-column") {
-                    let (a, b2) = v
-                        .split_once('/')
-                        .map_or((v.as_str(), None), |(a, b2)| (a, Some(b2)));
-                    cs = parse_grid_line(Some(a));
-                    ce = parse_grid_line(b2);
-                }
-                if let Some(v) = icv("grid-row-start") {
-                    rs = parse_grid_line(Some(&v));
-                }
-                if let Some(v) = icv("grid-row-end") {
-                    re = parse_grid_line(Some(&v));
-                }
-                if let Some(v) = icv("grid-column-start") {
-                    cs = parse_grid_line(Some(&v));
-                }
-                if let Some(v) = icv("grid-column-end") {
-                    ce = parse_grid_line(Some(&v));
-                }
+                // The cascade already expanded grid-area, grid-row and
+                // grid-column in declaration order, including var() values.
+                let rs = parse_grid_line(icv("grid-row-start").as_deref());
+                let re = parse_grid_line(icv("grid-row-end").as_deref());
+                let cs = parse_grid_line(icv("grid-column-start").as_deref());
+                let ce = parse_grid_line(icv("grid-column-end").as_deref());
                 (
                     resolve_axis(cs, ce, explicit_cols, &col_names),
                     resolve_axis(rs, re, explicit_rows, &row_names),

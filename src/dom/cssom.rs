@@ -1551,6 +1551,20 @@ fn border_side(values: &[&str]) -> String {
     }
 }
 
+// CSSOM #serialize-a-css-value. Drop trailing grid lines only when
+// parsing the shorter form would reproduce each omitted longhand.
+fn serialize_grid_placement(lines: &[&str]) -> String {
+    let mut n = lines.len();
+    while n > 1 {
+        let from = if n == 4 { 1 } else { 0 };
+        if lines[n - 1] != grid_line_default(lines[from]) {
+            break;
+        }
+        n -= 1;
+    }
+    lines[..n].join(" / ")
+}
+
 fn get(property: &str, declarations: &[(String, String, bool)]) -> String {
     let names = property_names(property);
     let values: Option<Vec<_>> = names
@@ -1654,7 +1668,7 @@ fn get(property: &str, declarations: &[(String, String, bool)]) -> String {
             }
             .unwrap_or_default()
         }
-        "grid-row" | "grid-column" | "grid-area" => v.join(" / "),
+        "grid-row" | "grid-column" | "grid-area" => serialize_grid_placement(&v),
         "gap"
         | "place-items"
         | "place-self"
@@ -2202,6 +2216,11 @@ fn resolved_shorthand_of(name: &str, longhand: &dyn Fn(&str) -> Option<String>) 
         None => String::new(),
     };
     Some(match name {
+        "grid-row" | "grid-column" | "grid-area" => {
+            let names = property_names(name);
+            let values: Vec<_> = names.iter().map(|n| longhand(n)).collect::<Option<_>>()?;
+            serialize_grid_placement(&values.iter().map(String::as_str).collect::<Vec<_>>())
+        }
         "transition" => {
             let values = all(&transitions::LONGHANDS)?;
             serialize_transitions(&values.iter().map(String::as_str).collect::<Vec<_>>())
@@ -2925,6 +2944,152 @@ mod tests {
                 text,
                 "{name}: {value}"
             );
+        }
+    }
+
+    #[test]
+    fn typed_logical_corner_mapping_uses_both_axes_and_source_order() {
+        // CSS Logical 1 #border-radius and CSS Writing Modes 4
+        // #logical-to-physical. The two radii stay horizontal/vertical.
+        let mut dom = Dom::parse_document("<!doctype html><div id=target></div>");
+        let id = dom.get_by_id("target").unwrap();
+        for (mode, dir, orientation, corner) in [
+            ("horizontal-tb", "ltr", "mixed", "top-left"),
+            ("horizontal-tb", "rtl", "mixed", "top-right"),
+            ("vertical-rl", "ltr", "mixed", "top-right"),
+            ("vertical-rl", "rtl", "mixed", "bottom-right"),
+            ("vertical-lr", "rtl", "mixed", "bottom-left"),
+            ("vertical-lr", "rtl", "upright", "top-left"),
+            ("sideways-lr", "ltr", "mixed", "bottom-left"),
+            ("sideways-rl", "rtl", "mixed", "bottom-right"),
+        ] {
+            let key = format!("border-{corner}-radius");
+            let axes = format!(
+                "writing-mode:{mode};direction:{dir};text-orientation:{orientation};font-size:10px;"
+            );
+            let logical = "border-start-start-radius";
+            dom.set_attr(id, "style", &format!("{axes}{key}:1px;{logical}:2em 30%"));
+            for name in [&*key, logical] {
+                assert_eq!(
+                    dom.cssom_resolved_value(id, name).as_deref(),
+                    Some("20px 30%"),
+                    "{axes} {name}"
+                );
+                assert_eq!(dom.typed_computed(id, name)[2], "direct");
+            }
+            dom.set_attr(id, "style", &format!("{axes}{logical}:2em 30%;{key}:1px"));
+            assert_eq!(
+                dom.cssom_resolved_value(id, logical).as_deref(),
+                Some("1px"),
+                "{axes} {key}"
+            );
+        }
+        let names = dom.cssom_computed_names(id, None);
+        for name in [
+            "border-end-end-radius",
+            "border-block-end-width",
+            "direction",
+            "margin-inline-start",
+            "unicode-bidi",
+        ] {
+            assert_eq!(names.iter().filter(|n| *n == name).count(), 1, "{name}");
+        }
+        assert!(names.windows(2).all(|w| w[0] < w[1]));
+        assert!(
+            !names
+                .iter()
+                .any(|p| matches!(p.as_str(), "border-radius" | "grid-column" | "margin"))
+        );
+    }
+
+    #[test]
+    fn grid_placement_shorthands_expand_before_cascade_and_serialize_minimally() {
+        for (key, value, canonical) in [
+            ("grid-area", "hero / hero / hero / hero", "hero"),
+            ("grid-area", "a / b / a / b", "a / b"),
+            ("grid-area", "a / b / auto / b", "a / b / auto"),
+            ("grid-area", "1 / 2 / 4 / 5", "1 / 2 / 4 / 5"),
+            ("grid-row", "3 / auto", "3"),
+            ("grid-column", "span 2 / auto", "span 2"),
+            ("grid-row", "title / auto", "title / auto"),
+            ("grid-column", "side", "side"),
+        ] {
+            let parsed = expanded(key, value);
+            assert_eq!(
+                parsed.len(),
+                if key == "grid-area" { 4 } else { 2 },
+                "{key}:{value}"
+            );
+            assert_eq!(get(key, &parsed), canonical, "{key}:{value}");
+        }
+        for invalid in ["auto /", "2/3/4/5/6", "span", "a/0", "foo / -1 span"] {
+            assert!(expanded("grid-area", invalid).is_empty(), "{invalid}");
+        }
+        let d = Dom::parse_document(
+            r#"<style>
+            #a {grid-row-start:9;grid-column:2/4;grid-area:hero;grid-column-end:5}
+            #b {grid-area:1/2/3/4!important;grid-row:7/8;grid-column:span 2!important}
+            #c {--lines:2 / 3 / 4 / 5;grid-area:var(--lines);grid-row-end:6}
+            </style><div id=a></div><div id=b></div><div id=c></div><div id=d></div>"#,
+        );
+        for (id, want) in [
+            ("a", "hero / hero / hero / 5"),
+            ("b", "1 / span 2 / 3"),
+            ("c", "2 / 3 / 6 / 5"),
+            ("d", "auto"),
+        ] {
+            let node = d.get_by_id(id).unwrap();
+            assert_eq!(
+                d.cssom_resolved_value(node, "grid-area").as_deref(),
+                Some(want),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_line_widths_use_computed_lengths_and_reject_percentages() {
+        let mut dom = Dom::parse_document(
+            "<!doctype html><div id=box style='font-size:10px;border:thick none;border-block-start-width:.77em;border-bottom-width:.2px'></div>",
+        );
+        dom.set_device_pixel_ratio(2.);
+        let id = dom.get_by_id("box").unwrap();
+        for (key, expected) in [
+            ("border-top-width", "7.5px"),
+            ("border-block-start-width", "7.5px"),
+            ("border-left-width", "5px"),
+            ("border-bottom-width", "0.5px"),
+        ] {
+            assert_eq!(
+                dom.cssom_resolved_value(id, key).as_deref(),
+                Some("0px"),
+                "{key}"
+            );
+            assert_eq!(dom.typed_computed(id, key)[1][0], expected, "{key}");
+        }
+        for key in [
+            "border-top-width",
+            "border-width",
+            "border-inline-start-width",
+            "outline-width",
+            "column-rule-width",
+            "column-width",
+        ] {
+            for value in ["1%", "calc(0% + 0%)", "-1px", "-2em", "1deg"] {
+                assert!(!supports(key, value), "{key}: {value}");
+            }
+            for value in ["0", "0px", "0.5em", "calc(1px - 4px)"] {
+                assert!(supports(key, value), "{key}: {value}");
+            }
+        }
+        for key in [
+            "border-radius",
+            "border-start-start-radius",
+            "border-top-right-radius",
+        ] {
+            assert!(supports(key, "5% 2em"), "{key}");
+            assert!(supports(key, "calc(-1px)"), "{key}");
+            assert!(!supports(key, "5% -2em"), "{key}");
         }
     }
 

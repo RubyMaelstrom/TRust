@@ -142,7 +142,21 @@ impl super::Dom {
             return Value::Null;
         }
         let custom = name.starts_with("--");
+        let physical = ComputeView(self).logical_property(id, None, name);
+        let name = physical.as_deref().unwrap_or(name);
         let value = match name {
+            // CSS Borders 4 #border-width / Typed OM #computed-stylepropertymapreadonly-objects.
+            // CSSOM normally returns zero for hidden borders. Typed OM
+            // exposes the snapped computed length even on those sides.
+            "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width" => {
+                let width = self
+                    .computed_value_resolved(id, name)
+                    .unwrap_or_else(|| "medium".into());
+                Some(self.cssom_line_width(id, &width))
+            }
             "line-height" => self
                 .computed_value_resolved(id, name)
                 .or_else(|| Some("normal".into())),
@@ -178,6 +192,17 @@ impl super::Dom {
             return json!([sep, items, kind]);
         }
         let public = self.cssom_serialize_resolved(id, name, &value);
+        if matches!(
+            name,
+            "border-top-left-radius"
+                | "border-top-right-radius"
+                | "border-bottom-right-radius"
+                | "border-bottom-left-radius"
+        ) {
+            // CSS Backgrounds 3 #border-radius. Computed corners are
+            // pairs, even when CSSOM can serialize equal radii just once.
+            return json!(["", [public], "direct"]);
+        }
         iterations(name, &public, false)
     }
 }

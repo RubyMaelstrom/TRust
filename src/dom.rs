@@ -8404,6 +8404,17 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     fn logical_property(&self, id: NodeId, pseudo: Option<PseudoEl>, name: &str) -> Option<String> {
         let default = logical_to_physical(name)?;
         let sides = self.flow_relative_sides(id, pseudo);
+        // CSS Logical 1 #border-radius. The first index is block,
+        // the second inline. A physical property always names the
+        // vertical side first, even when the block axis is horizontal.
+        if !sides.horizontal && default.ends_with("-radius") {
+            let block = usize::from(default.starts_with("border-bottom-"));
+            let inline = usize::from(default.ends_with("-right-radius"));
+            return Some(format!(
+                "border-{}-{}-radius",
+                sides.inline[inline], sides.block[block]
+            ));
+        }
         // CSS Logical 1 #box pairs each logical longhand with the
         // corresponding physical declaration in the element's writing mode.
         Some(
@@ -9420,8 +9431,8 @@ impl Dom {
                 (collapse, false) => collapse.to_string(),
             });
         }
-        // CSS Backgrounds 3 #border-width: the computed width is an absolute
-        // length, and zero when the side's style is none or hidden.
+        // CSS Backgrounds 3 #border-width. CSSOM exposes the used
+        // width here. The computed width is independent of the style.
         if let Some(side) = name
             .strip_prefix("border-")
             .and_then(|rest| rest.strip_suffix("-width"))
@@ -9439,7 +9450,7 @@ impl Dom {
                 .unwrap_or_else(|| "medium".into());
             return Some(self.cssom_line_width(id, &width));
         }
-        if name == "outline-width" {
+        if matches!(name, "outline-width" | "column-rule-width") {
             let width = self
                 .computed_value_resolved(id, name)
                 .unwrap_or_else(|| "medium".into());
@@ -24193,15 +24204,12 @@ const PROPS: &[PropDef] = &[
     prop("grid-auto-flow", false, true),
     prop("grid-auto-columns", false, true),
     prop("grid-auto-rows", false, true),
-    prop("grid-column", false, true),
-    prop("grid-row", false, true),
-    // css-grid-1 placement longhands + named areas (consumed by layout2's
-    // real §8 placement; the shorthands above stay for older content).
+    // CSS Grid 2 §8.4. Expand all three placement shorthands before
+    // the cascade compares individual lines.
     prop("grid-column-start", false, true),
     prop("grid-column-end", false, true),
     prop("grid-row-start", false, true),
     prop("grid-row-end", false, true),
-    prop("grid-area", false, true),
     prop("grid-template-areas", false, true),
     // css-align-3 self/items alignment (flex + grid item alignment).
     prop("align-self", false, true),
@@ -24265,6 +24273,10 @@ fn cssom_initial_value(name: &str) -> Option<&'static str> {
         "stroke" => Some("none"),
         "lighting-color" => Some("white"),
         "d" | "path-length" => Some("none"),
+        "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end"
+        | "grid-auto-columns" | "grid-auto-rows" => Some("auto"),
+        "grid-auto-flow" => Some("row"),
+        "grid-template-rows" | "grid-template-columns" | "grid-template-areas" => Some("none"),
         "text-decoration-line" => Some("none"),
         "text-decoration-style" => Some("solid"),
         "text-decoration-thickness" | "text-underline-offset" | "accent-color" => Some("auto"),
@@ -24789,52 +24801,68 @@ fn parse_alpha(v: &str) -> Option<f32> {
     }
 }
 
-/// Identify a logical longhand and its horizontal LTR counterpart for grammar
-/// recognition. Cascade mapping uses the element's computed axes.
-fn logical_to_physical(prop: &str) -> Option<&'static str> {
-    Some(match prop {
-        "scroll-padding-inline-start" => "scroll-padding-left",
-        "scroll-padding-inline-end" => "scroll-padding-right",
-        "scroll-padding-block-start" => "scroll-padding-top",
-        "scroll-padding-block-end" => "scroll-padding-bottom",
-        "scroll-margin-inline-start" => "scroll-margin-left",
-        "scroll-margin-inline-end" => "scroll-margin-right",
-        "scroll-margin-block-start" => "scroll-margin-top",
-        "scroll-margin-block-end" => "scroll-margin-bottom",
-        "margin-inline-start" => "margin-left",
-        "margin-inline-end" => "margin-right",
-        "margin-block-start" => "margin-top",
-        "margin-block-end" => "margin-bottom",
-        "padding-inline-start" => "padding-left",
-        "padding-inline-end" => "padding-right",
-        "padding-block-start" => "padding-top",
-        "padding-block-end" => "padding-bottom",
-        "border-inline-start-width" => "border-left-width",
-        "border-inline-end-width" => "border-right-width",
-        "border-block-start-width" => "border-top-width",
-        "border-block-end-width" => "border-bottom-width",
-        "border-inline-start-style" => "border-left-style",
-        "border-inline-end-style" => "border-right-style",
-        "border-block-start-style" => "border-top-style",
-        "border-block-end-style" => "border-bottom-style",
-        "border-inline-start-color" => "border-left-color",
-        "border-inline-end-color" => "border-right-color",
-        "border-block-start-color" => "border-top-color",
-        "border-block-end-color" => "border-bottom-color",
-        "inset-inline-start" => "left",
-        "inset-inline-end" => "right",
-        "inset-block-start" => "top",
-        "inset-block-end" => "bottom",
-        "inline-size" => "width",
-        "block-size" => "height",
-        "min-inline-size" => "min-width",
-        "min-block-size" => "min-height",
-        "max-inline-size" => "max-width",
-        "max-block-size" => "max-height",
-        "contain-intrinsic-inline-size" => "contain-intrinsic-width",
-        "contain-intrinsic-block-size" => "contain-intrinsic-height",
-        _ => return None,
-    })
+// CSS Logical 1 #box. CSSOM enumeration and the matcher must
+// recognize exactly the same set of logical longhand names.
+macro_rules! logical_longhands {
+    ($($logical:literal => $physical:literal,)*) => {
+        const LOGICAL_LONGHANDS: &[&str] = &[$($logical,)*];
+
+        /// Recognize a logical longhand and its horizontal LTR counterpart
+        /// for validation. The cascade maps it using the element's axes.
+        fn logical_to_physical(prop: &str) -> Option<&'static str> {
+            Some(match prop {
+                $($logical => $physical,)*
+                _ => return None,
+            })
+        }
+    };
+}
+
+logical_longhands! {
+    "scroll-padding-inline-start" => "scroll-padding-left",
+    "scroll-padding-inline-end" => "scroll-padding-right",
+    "scroll-padding-block-start" => "scroll-padding-top",
+    "scroll-padding-block-end" => "scroll-padding-bottom",
+    "scroll-margin-inline-start" => "scroll-margin-left",
+    "scroll-margin-inline-end" => "scroll-margin-right",
+    "scroll-margin-block-start" => "scroll-margin-top",
+    "scroll-margin-block-end" => "scroll-margin-bottom",
+    "margin-inline-start" => "margin-left",
+    "margin-inline-end" => "margin-right",
+    "margin-block-start" => "margin-top",
+    "margin-block-end" => "margin-bottom",
+    "padding-inline-start" => "padding-left",
+    "padding-inline-end" => "padding-right",
+    "padding-block-start" => "padding-top",
+    "padding-block-end" => "padding-bottom",
+    "border-inline-start-width" => "border-left-width",
+    "border-inline-end-width" => "border-right-width",
+    "border-block-start-width" => "border-top-width",
+    "border-block-end-width" => "border-bottom-width",
+    "border-inline-start-style" => "border-left-style",
+    "border-inline-end-style" => "border-right-style",
+    "border-block-start-style" => "border-top-style",
+    "border-block-end-style" => "border-bottom-style",
+    "border-inline-start-color" => "border-left-color",
+    "border-inline-end-color" => "border-right-color",
+    "border-block-start-color" => "border-top-color",
+    "border-block-end-color" => "border-bottom-color",
+    "inset-inline-start" => "left",
+    "inset-inline-end" => "right",
+    "inset-block-start" => "top",
+    "inset-block-end" => "bottom",
+    "inline-size" => "width",
+    "block-size" => "height",
+    "min-inline-size" => "min-width",
+    "min-block-size" => "min-height",
+    "max-inline-size" => "max-width",
+    "max-block-size" => "max-height",
+    "contain-intrinsic-inline-size" => "contain-intrinsic-width",
+    "contain-intrinsic-block-size" => "contain-intrinsic-height",
+    "border-start-start-radius" => "border-top-left-radius",
+    "border-start-end-radius" => "border-top-right-radius",
+    "border-end-start-radius" => "border-bottom-left-radius",
+    "border-end-end-radius" => "border-bottom-right-radius",
 }
 
 fn logical_mapping_group(property: &str) -> Option<(&'static str, bool)> {
@@ -24859,6 +24887,10 @@ fn logical_mapping_group(property: &str) -> Option<(&'static str, bool)> {
         "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
             "border-color"
         }
+        "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-left-radius"
+        | "border-bottom-right-radius" => "border-radius",
         "width" | "height" => "size",
         "min-width" | "min-height" => "min-size",
         "max-width" | "max-height" => "max-size",
@@ -25051,6 +25083,64 @@ fn parse_border_image(value: &str) -> Option<Vec<(String, String)>> {
     ])
 }
 
+const GRID_PLACEMENT: [&str; 4] = [
+    "grid-row-start",
+    "grid-column-start",
+    "grid-row-end",
+    "grid-column-end",
+];
+
+// CSS Grid 2 #placement-shorthands. Only a lone custom identifier
+// propagates into an omitted edge. A span or an integer defaults to auto.
+fn grid_line_default(start: &str) -> &str {
+    if properties::ident(start).is_some_and(|s| {
+        properties::custom_ident(&s)
+            && !s.eq_ignore_ascii_case("span")
+            && !s.eq_ignore_ascii_case("auto")
+    }) {
+        start
+    } else {
+        "auto"
+    }
+}
+
+fn expand_grid_placement(name: &str, value: &str) -> Vec<(String, String)> {
+    let names: &[usize] = match name {
+        "grid-row" => &[0, 2],
+        "grid-column" => &[1, 3],
+        _ => &[0, 1, 2, 3],
+    };
+    if wide_keyword(value).is_some() {
+        return names
+            .iter()
+            .map(|&i| (GRID_PLACEMENT[i].to_owned(), value.to_owned()))
+            .collect();
+    }
+    if properties::grammar::valid(name, value) != Some(true) {
+        return Vec::new();
+    }
+    let parts = split_top_level(value, '/');
+    let first = parts[0].trim();
+    let second = parts
+        .get(1)
+        .map_or_else(|| grid_line_default(first), |part| part.trim());
+    let mut result = Vec::with_capacity(names.len());
+    for (at, &i) in names.iter().enumerate() {
+        let line = match at {
+            0 => first,
+            1 => second,
+            2 => parts
+                .get(2)
+                .map_or_else(|| grid_line_default(first), |part| part.trim()),
+            _ => parts
+                .get(3)
+                .map_or_else(|| grid_line_default(second), |part| part.trim()),
+        };
+        result.push((GRID_PLACEMENT[i].into(), line.into()));
+    }
+    result
+}
+
 fn expand_box_shorthand(prop: &str, value: &str) -> Vec<(String, String)> {
     // CSS Values 5 §9.5 (formerly Variables 1 §3): a var() can expand
     // into multiple components, so no longhand can be parsed in advance.
@@ -25079,6 +25169,9 @@ fn expand_box_shorthand(prop: &str, value: &str) -> Vec<(String, String)> {
             .iter()
             .map(|name| (name.clone(), keyword.clone()))
             .collect();
+    }
+    if matches!(prop, "grid-row" | "grid-column" | "grid-area") {
+        return expand_grid_placement(prop, value);
     }
     if prop == "contain-intrinsic-size" {
         let [width, height] = if wide_keyword(value).is_some() {
@@ -29380,6 +29473,10 @@ fn property_rejects_unitless_nonzero_length(property: &str) -> bool {
             | "border-top-right-radius"
             | "border-bottom-right-radius"
             | "border-bottom-left-radius"
+            | "border-start-start-radius"
+            | "border-start-end-radius"
+            | "border-end-start-radius"
+            | "border-end-end-radius"
             | "outline-width"
             | "outline-offset"
             | "column-rule-width"

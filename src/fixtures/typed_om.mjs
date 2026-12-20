@@ -116,6 +116,33 @@
     const before=map.get("width");
     before.value=99;
     check(map.get("width").value===50, "read snapshots");
+    // An invisible border has a nonzero computed width and zero used
+    // width. Read both interfaces again after changing only the style.
+    map.set("border-inline-start-width", "thick");
+    check(computed.get("border-left-width").value===5 &&
+        computed.get("border-inline-start-width").value===5 &&
+        getComputedStyle(article).borderLeftWidth==="0px","computed border without a style");
+    map.set("border-left-style","solid");
+    check(getComputedStyle(article).borderLeftWidth==="5px","visible border");
+    map.set("border-left-style","hidden");
+    check(computed.get("border-left-width").value===5 &&
+        getComputedStyle(article).borderLeftWidth==="0px","hidden border");
+    throws("TypeError",()=>map.set("border-left-width", CSS.percent(0)));
+    check(computed.get("border-left-width").value===5,"invalid unit is atomic");
+    map.set("border-left-width",CSS.em(-2));
+    check(map.get("border-left-width") instanceof CSSMathSum &&
+        computed.get("border-left-width").value===0,"negative width becomes a clamped calculation");
+    map.set("border-start-end-radius", CSS.percent(20));
+    check(map.get("border-start-end-radius").value===20 &&
+        computed.get("border-top-right-radius").constructor===CSSStyleValue &&
+        String(computed.get("border-start-end-radius"))==="20%","computed radius pair");
+    map.set("writing-mode","vertical-rl");
+    check(getComputedStyle(article).borderBottomRightRadius==="20%","vertical corner");
+    map.set("direction","rtl");
+    check(getComputedStyle(article).borderTopRightRadius==="20%" &&
+        [...computed.keys()].includes("border-start-end-radius"),"logical corner enumeration");
+    for(const key of ["border","writing-mode","direction","border-start-end-radius"])
+        map.delete(key);
     article.style.lineHeight="1.5";
     check(computed.get("line-height").unit==="number", "computed line height");
     map.set("transition-duration",CSS.s(1),"2s");

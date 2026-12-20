@@ -397,6 +397,23 @@ pub(in crate::dom) fn valid(property: &str, value: &str) -> Option<bool> {
             self_alignment(p, Axis::AlignItems)
                 && (p.is_exhausted() || self_alignment(p, Axis::JustifyItems))
         }),
+        // CSS Backgrounds 3 #border-width and #border-radius. A
+        // percentage is a radius, never a line width. Math functions
+        // clamp at computed-value time instead of rejecting negatives.
+        "border-top-width"
+        | "border-right-width"
+        | "border-bottom-width"
+        | "border-left-width"
+        | "outline-width"
+        | "column-rule-width" => all(value, line_width),
+        "column-width" => lower == "auto" || all(value, |p| component(p, Kind::Length, Some(0.0))),
+        "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-left-radius"
+        | "border-bottom-right-radius" => all(value, |p| {
+            component(p, Kind::LengthPercentage, Some(0.0))
+                && (p.is_exhausted() || component(p, Kind::LengthPercentage, Some(0.0)))
+        }),
         "border-spacing" => all(value, |p| {
             component(p, Kind::Length, Some(0.0))
                 && (p.is_exhausted() || component(p, Kind::Length, Some(0.0)))

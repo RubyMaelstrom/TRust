@@ -1351,7 +1351,7 @@ function installTypedOM(g, api) {
             word==="revert" || word==="revert-layer";
     }
     // Single-value grammar arms which assign a bare zero a length unit.
-    const lengthZero= /^(?:(?:min-|max-)?(?:width|height|inline-size|block-size)|margin-.+|padding-.+|inset-.+|(?:top|bottom|left|right)|border-.+-width|outline-width|outline-offset|column-width|column-rule-width|(?:column|row)-gap|flex-basis|font-size|letter-spacing|word-spacing|perspective|text-indent|text-underline-offset|vertical-align|scroll-(?:margin|padding)-.+|(?:cx|cy|x|y|r|rx|ry))$/;
+    const lengthZero= /^(?:(?:min-|max-)?(?:width|height|inline-size|block-size)|(?:margin|padding|inset)(?:-.+)?|(?:top|bottom|left|right)|border-(?:(?:(?:top|bottom|right|left|(?:block|inline)(?:-(?:start|end))?)-)?width|(?:(?:top|bottom)-(?:left|right)|(?:start|end)-(?:start|end))-radius)|outline-width|outline-offset|column-width|column-rule-width|(?:column|row)-gap|flex-basis|font-size|letter-spacing|word-spacing|perspective|text-indent|text-underline-offset|vertical-align|scroll-(?:margin|padding)-.+|(?:cx|cy|x|y|r|rx|ry))$/;
     const colorProperty=/(?:^|-)color$/;
     const testRE=RegExp.prototype.test;
     function reify(name,text,shorthand) {
@@ -1371,8 +1371,11 @@ function installTypedOM(g, api) {
         }
         if (ident && input.length===3 && input[1]===" " && input[2]?.[0]==="i") {
             const last=asciiLower(input[2][1]);
-            if ((name==="background-repeat" || name==="mask-repeat") && ident===last)
-                return new CSSKeywordValue(ident);
+            if (name==="background-repeat" || name==="mask-repeat") {
+                if (ident===last) return new CSSKeywordValue(ident);
+                if (ident==="repeat" && last==="no-repeat") return new CSSKeywordValue("repeat-x");
+                if (ident==="no-repeat" && last==="repeat") return new CSSKeywordValue("repeat-y");
+            }
             if ((name==="align-items" || name==="align-self" || name==="justify-self" || name==="justify-items")
                 && ident==="first" && last==="baseline") return new CSSKeywordValue("baseline");
         }
