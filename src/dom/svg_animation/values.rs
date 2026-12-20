@@ -8,6 +8,7 @@ use super::super::{
     svg_geometry::Axis,
     transitions::Easing,
 };
+use super::transforms::{self, Transform};
 use super::{Dom, NodeId, timing::Sample};
 use color::{ColorSpaceTag as Space, DynamicColor, HueDirection};
 use rustc_hash::FxHashMap;
@@ -17,6 +18,7 @@ const MAX_COMPONENTS: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
+    Transform(Transform),
     Path,
     Number,
     Integer,
@@ -149,6 +151,7 @@ impl Kind {
         };
         let finite = |v: &[f64]| v.iter().all(|n| n.is_finite());
         Some(match self {
+            Self::Transform(t) => Value::List(t.vector(s)?),
             Self::Path => Value::Path(PathData::from_attribute(s)?),
             Self::Number | Self::Integer | Self::Opacity => {
                 let n = if let Some(percent) = s
@@ -261,7 +264,7 @@ impl Kind {
     }
 }
 
-fn numbers(text: &str) -> Option<Vec<f64>> {
+pub(super) fn numbers(text: &str) -> Option<Vec<f64>> {
     if text.ends_with(',') {
         return None;
     }
@@ -535,7 +538,7 @@ impl Program {
     pub(super) fn parse(dom: &Dom, node: NodeId, target: NodeId, simple: f64) -> Option<Self> {
         let attr = |name| dom.get_attribute_ns(node, None, name);
         let tag = dom.tag_name(node)?;
-        if !matches!(tag, "set" | "animate") {
+        if !matches!(tag, "set" | "animate" | "animateTransform") {
             return None;
         }
         let raw = attr("attributeName")?;
@@ -546,7 +549,11 @@ impl Program {
         } else {
             raw
         };
-        let kind = Kind::attribute(dom.tag_name(target)?, name)?;
+        let kind = if tag == "animateTransform" {
+            Kind::Transform(Transform::parse(attr("type"), dom.tag_name(target)?, name)?)
+        } else {
+            Kind::attribute(dom.tag_name(target)?, name)?
+        };
         let parse = |text: &str| kind.parse(dom, target, name, text);
         let set = tag == "set";
         let mut to_only = false;
@@ -594,7 +601,16 @@ impl Program {
         };
         let accumulate =
             !set && !to_only && attr("accumulate").is_some_and(|s| s.trim_ascii() == "sum");
-        let base = if (to_only || sum) && kind == Kind::Path {
+        let base = if let Kind::Transform(t) = kind {
+            if to_only {
+                Some(Value::List(
+                    transforms::base(dom, target, name)
+                        .map_or_else(|| t.identity(), |v| t.underlying(&v)),
+                ))
+            } else {
+                None
+            }
+        } else if (to_only || sum) && kind == Kind::Path {
             let css = dom.computed_value_resolved(target, name)?;
             Some(Value::Path(PathData::from_css(&css, true)?))
         } else if to_only || sum {
@@ -636,7 +652,10 @@ impl Program {
         let distances = if mode == Mode::Paced && !to_only {
             values
                 .windows(2)
-                .map(|pair| pair[0].distance(&pair[1]))
+                .map(|pair| match (kind, &pair[0], &pair[1]) {
+                    (Kind::Transform(t), Value::List(a), Value::List(b)) => Some(t.distance(a, b)),
+                    _ => pair[0].distance(&pair[1]),
+                })
                 .collect::<Option<Vec<f64>>>()
         } else {
             None
@@ -708,6 +727,19 @@ impl Program {
             && let Some(added) = value.add(&current(self.values.last()?)?, sample.iteration)
         {
             value = added;
+        }
+        if let Kind::Transform(t) = self.kind {
+            let mut operation = t.format(&value.serialize(self.kind)?);
+            if self.sum {
+                let previous = match lower {
+                    Some(Value::Text(list)) => Some(std::borrow::Cow::Borrowed(list.as_str())),
+                    _ => transforms::base(dom, target, &self.name).map(std::borrow::Cow::Owned),
+                };
+                if let Some(previous) = previous {
+                    operation = format!("{previous} {operation}");
+                }
+            }
+            return Some(Value::Text(operation));
         }
         if self.sum {
             let added = underlying().and_then(|base| base.add(&value, 1.));
@@ -803,6 +835,9 @@ pub(super) fn compose(
 }
 
 pub(super) fn property_value(target: &str, name: &str, raw: &str) -> Option<String> {
+    if name == "transform" {
+        return transforms::matrix(raw);
+    }
     match Kind::attribute(target, name)? {
         Kind::Path => Some(svg_path::css_path(raw)),
         Kind::Length => Some(format!("{raw}px")),

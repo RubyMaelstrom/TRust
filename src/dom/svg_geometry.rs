@@ -573,6 +573,12 @@ impl Dom {
     /// (SVG 2 coords.html#TransformProperty); CSS `px`/`deg` units are
     /// accepted in the SVG transform syntax that the paint path also uses.
     fn svg_element_transform(&self, id: NodeId) -> Affine {
+        if let Some(matrix) = self
+            .svg_animated_value(id, "transform")
+            .and_then(parse_svg_transform)
+        {
+            return matrix;
+        }
         let css = self
             .cascaded(id, "transform")
             .map(|value| self.resolve_vars(id, &value))

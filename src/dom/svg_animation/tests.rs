@@ -347,3 +347,43 @@ fn svg_animation_repaints_changed_pixels_then_restores_the_underlying_image() {
     assert_eq!(sample(&mut dom, 1.), ([0; 4], [0, 0, 255, 255]));
     assert_eq!(sample(&mut dom, 2.), red);
 }
+
+#[test]
+fn animated_transform_vectors_accumulate_but_addition_post_multiplies() {
+    let (mut dom, doc) = load(
+        r#"<svg id="svg" width="200" height="150">
+        <rect id="a" transform="scale(2)" width="10" height="10">
+          <animateTransform attributeName="transform" from="10" to="30" dur="2s" additive="sum"/>
+        </rect>
+        <rect id="b" width="10" height="10">
+          <animateTransform attributeName="transform" type="scale" from="2" to="3" dur="2s" repeatCount="3" accumulate="sum" fill="freeze"/>
+        </rect>
+        <rect id="c" width="10" height="10">
+          <animateTransform attributeName="transform" type="rotate" from="0 30 40" to="10 30 40" dur="1s" repeatCount="3" accumulate="sum"/>
+        </rect>
+        <linearGradient id="d"><animateTransform attributeName="gradientTransform" type="translate" values="10;10 30;50 30" dur="2s" calcMode="paced"/></linearGradient>
+    </svg>"#,
+    );
+    let a = dom.get_by_id("a").unwrap();
+    let b = dom.get_by_id("b").unwrap();
+    let c = dom.get_by_id("c").unwrap();
+    let d = dom.get_by_id("d").unwrap();
+    seek(&mut dom, doc, 1.);
+    assert_eq!(
+        dom.svg_animated_value(a, "transform"),
+        Some("scale(2) translate(20 0)")
+    );
+    let ctm = dom.svg_ctm(a, false, (200., 150.)).unwrap();
+    assert_eq!(ctm, [2., 0., 0., 2., 40., 0.]);
+    assert_eq!(
+        dom.svg_animated_value(c, "transform"),
+        Some("rotate(10 60 80)")
+    );
+    assert_eq!(
+        dom.svg_animated_value(d, "gradientTransform"),
+        Some("translate(15 30)")
+    );
+    seek(&mut dom, doc, 6.);
+    assert_eq!(dom.svg_animated_value(b, "transform"), Some("scale(9 9)"));
+    assert_eq!(dom.attr(a, "transform"), Some("scale(2)"));
+}
