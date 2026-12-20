@@ -1206,6 +1206,7 @@ pub(super) fn accepts_longhand(property: &str, value: &str) -> bool {
         "visibility" => one_of("visible hidden force-hidden collapse"),
         "box-sizing" => one_of("content-box border-box"),
         "field-sizing" => one_of("fixed content"),
+        "text-rendering" => one_of("auto optimizespeed optimizelegibility geometricprecision"),
         // CSS UI 4 #appearance-switching, including the compatibility values.
         "appearance" => one_of(
             "none auto base base-select searchfield textarea checkbox radio menulist listbox meter progress-bar button textfield menulist-button",
@@ -2563,6 +2564,37 @@ pub(crate) fn serialize_selector_text(text: &str) -> String {
                 Err(_) => return,
             };
             match token {
+                // CSSOM #serialize-a-selector. Omit an unqualified
+                // universal in a compound, preserving namespace prefixes,
+                // isolated universals and attribute/string contents.
+                cssparser::Token::Delim('*') if !out.ends_with('|') => {
+                    let state = parser.state();
+                    let followed = matches!(
+                        parser.next_including_whitespace_and_comments(),
+                        Ok(cssparser::Token::Colon
+                            | cssparser::Token::Delim('.')
+                            | cssparser::Token::IDHash(_)
+                            | cssparser::Token::SquareBracketBlock)
+                    );
+                    parser.reset(&state);
+                    if !followed {
+                        out.push('*');
+                    }
+                }
+                cssparser::Token::Function(name)
+                    if out.ends_with("::") && name.eq_ignore_ascii_case("picker") =>
+                {
+                    let mut names = Vec::new();
+                    let _ = parser.parse_nested_block(|nested| {
+                        while let Ok(value) = nested.expect_ident_cloned() {
+                            names.push(value.to_ascii_lowercase());
+                        }
+                        Ok::<_, cssparser::ParseError<()>>(())
+                    });
+                    out.push_str("picker(");
+                    out.push_str(&names.join(" "));
+                    out.push(')');
+                }
                 cssparser::Token::QuotedString(text) => {
                     let _ = cssparser::serialize_string(&text, out);
                 }
@@ -2605,7 +2637,7 @@ pub(crate) fn serialize_selector_text(text: &str) -> String {
             }
         }
     }
-    if !text.contains(['[', '"', '\'']) {
+    if !text.contains(['[', '"', '\'', '*']) && !text.contains("::") {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len() + 8);

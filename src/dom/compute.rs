@@ -492,10 +492,25 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         {
             return true;
         }
+        let mut child = id;
         let mut parent = self.style_parent(id);
         while let Some(node) = parent {
-            match self.effective_display(node).as_deref() {
-                Some("contents") => parent = self.style_parent(node),
+            // HTML #the-select-element-2. Only the button slot's boxes
+            // participate in the dropdown's flex formatting context.
+            // Other children belong to the separate popover.
+            let display = if self.tag_name(node) == Some("select")
+                && self.base_dropdown(node)
+                && self.select_button(node) != Some(child)
+            {
+                self.pseudo_layout_value(node, PseudoEl::SelectPicker, "display")
+            } else {
+                self.effective_display(node)
+            };
+            match display.as_deref() {
+                Some("contents") => {
+                    child = node;
+                    parent = self.style_parent(node);
+                }
                 Some(display) => {
                     return matches!(display, "flex" | "inline-flex" | "grid" | "inline-grid")
                         || display

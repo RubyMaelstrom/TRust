@@ -139,7 +139,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             && base(self.pseudo_layout_value(id, PseudoEl::SelectPicker, "appearance"))
     }
 
-    fn select_button(&self, id: NodeId) -> Option<NodeId> {
+    pub(super) fn select_button(&self, id: NodeId) -> Option<NodeId> {
         self.child_iter(id)
             .find(|&child| self.style_view().nodes.is_element(child))
             .filter(|&first| {
@@ -458,6 +458,96 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_select_slotted_pseudo_styles_apply_to_the_assigned_control() {
+        let mut dom = Dom::parse_document(
+            r#"<div id=h><select id=s style="appearance:base">
+            <option>A</option></select></div>"#,
+        );
+        let h = dom.get_by_id("h").unwrap();
+        let s = dom.get_by_id("s").unwrap();
+        let root = dom.attach_shadow(h);
+        let slot = dom.create_element("slot");
+        dom.append(root, slot);
+        dom.set_adopted_styles(
+            root,
+            r#"slot::slotted(select)::picker(SELECT) {appearance:base}
+            ::slotted(*)::picker-icon {content:"Open"}"#,
+        );
+        assert!(dom.custom_select_picker(s));
+        assert_eq!(
+            dom.pseudo_content(s, PseudoEl::PickerIcon).as_deref(),
+            Some("Open")
+        );
+        assert_eq!(dom.pseudo_content(slot, PseudoEl::PickerIcon), None);
+        dom.set_attr(slot, "name", "other");
+        assert!(!dom.custom_select_picker(s));
+        assert_eq!(
+            dom.pseudo_content(s, PseudoEl::PickerIcon).as_deref(),
+            Some("▾")
+        );
+    }
+
+    #[test]
+    fn custom_select_popup_content_is_independent_of_the_button_flex_context() {
+        let mut dom = Dom::parse_document(
+            r#"<div style="text-rendering:optimizelegibility"><style>
+            select,::picker(select){appearance:base}
+            select select { appearance:auto }
+            </style><select id=s><option id=o>One</option></select></div>"#,
+        );
+        let s = dom.get_by_id("s").unwrap();
+        let inner = dom.create_element("select");
+        dom.append(s, inner);
+        assert_eq!(
+            dom.cssom_resolved_value(inner, "display").as_deref(),
+            Some("inline-block")
+        );
+        assert_eq!(
+            dom.cssom_resolved_value(inner, "text-rendering").as_deref(),
+            Some("optimizelegibility")
+        );
+        assert_eq!(
+            dom.cssom_pseudo_resolved_value(s, PseudoEl::PickerIcon, "appearance")
+                .as_deref(),
+            Some("base")
+        );
+        let option = dom.get_by_id("o").unwrap();
+        assert_eq!(
+            dom.cssom_pseudo_resolved_value(option, PseudoEl::Checkmark, "text-rendering")
+                .as_deref(),
+            Some("optimizelegibility")
+        );
+    }
+
+    #[test]
+    fn custom_select_selector_syntax_and_serialization_keep_nested_contents() {
+        for (raw, canonical) in [
+            ("*::picker( SELECT )", "::picker(select)"),
+            ("::slotted(*)::picker-icon", "::slotted(*)::picker-icon"),
+            ("*.x > *::checkmark", ".x > ::checkmark"),
+            (
+                r#"*|*[data-x="*::picker(SELECT)"]::picker(SELECT)"#,
+                r#"*|*[data-x="*::picker(SELECT)"]::picker(select)"#,
+            ),
+        ] {
+            assert!(super::super::SelectorList::parse(raw).is_some(), "{raw}");
+            assert_eq!(cssom::serialize_selector_text(raw), canonical);
+        }
+        for raw in [
+            "::picker",
+            "::picker()",
+            "::picker(option)",
+            "::picker(select,select)",
+            "::picker-icon()",
+            "::checkmark()",
+            "::before::picker(select)",
+            "::picker(select) *",
+        ] {
+            assert!(super::super::SelectorList::parse(raw).is_none(), "{raw}");
+        }
+    }
 
     #[test]
     fn select_base_appearance_keeps_picker_and_button_independent() {

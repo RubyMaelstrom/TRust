@@ -12555,6 +12555,12 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 _ => None,
             };
         }
+        // CSS Forms 1 #basic-appearance. A control's parts, other
+        // than the popup picker, share its appearance. This is a UA
+        // important declaration, separate from author inheritance.
+        if prop == "appearance" && matches!(which, PseudoEl::Checkmark | PseudoEl::PickerIcon) {
+            return self.computed_value_resolved(id, prop);
+        }
         // CSS Cascade 5 #cascade-origin: transitions, then animations,
         // override the pseudo-element's normal author declarations.
         if let Some(value) = self.pseudo_origin(id, which, prop) {
@@ -22725,12 +22731,12 @@ fn parse_compound(
                     // and a top-layer element's ::backdrop (CSS Positioned
                     // Layout 4 #backdrop) are rendered; those of a ::slotted()
                     // element stay inert.
+                    && select_part.is_none()
                     && !((name == "marker"
                         || name == "details-content"
                         || name == "backdrop"
                         || name == "selection"
                         || placeholder_pseudo_element(&name)
-                        || select_part.is_some()
                         || slider_pseudo_element(&name).is_some())
                         && compound.slotted.is_none())
                 {
@@ -23632,6 +23638,9 @@ const PROPS: &[PropDef] = &[
     prop("accent-color", true, false),
     // CSS UI 4 #appearance-switching: author rules can restyle a widget.
     prop("appearance", false, true),
+    // SVG 2 #TextRenderingProperty. Text descendants inherit the hint
+    // even through an element to which it doesn't directly apply.
+    prop("text-rendering", true, true),
     // CSS Forms 1 #field-sizing.
     prop("field-sizing", false, true),
     // SVG 2 §6.6 presentation attributes participate in the CSS cascade.
@@ -27282,6 +27291,9 @@ impl StyleView<'_> {
                 Some(PseudoEl::After) => &mut after,
                 Some(PseudoEl::Marker) => &mut marker,
                 Some(PseudoEl::Placeholder) => &mut placeholder,
+                Some(
+                    which @ (PseudoEl::SelectPicker | PseudoEl::PickerIcon | PseudoEl::Checkmark),
+                ) => other_pseudos.entry(which).or_default(),
                 _ => continue,
             };
             let weight = r.weight(self, id, scoped_host(r));
