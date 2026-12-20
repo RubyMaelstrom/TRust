@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Image button loading and dimensions</title>
+<style>
+    input { border: 0; padding: 0 }
+    #hidden { display: none }
+</style>
+<h1>Image button checks</h1>
+<div id="hidden"></div>
+<output>Checking image requests</output>
+<script>
+const output = document.querySelector('output');
+const button = document.createElement('input');
+const vector = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 600 200'></svg>";
+const events = [];
+const sizes = [];
+const measure = () => sizes.push(button.width + 'x' + button.height);
+function change(update) {
+    return new Promise(resolve => {
+        function finished(event) {
+            button.removeEventListener('load', finished);
+            button.removeEventListener('error', finished);
+            events.push([event.type, event.isTrusted, event.bubbles, event.cancelable].join(':'));
+            resolve();
+        }
+        button.addEventListener('load', finished);
+        button.addEventListener('error', finished);
+        update();
+    });
+}
+(async () => {
+    button.alt = 'Check';
+    button.src = vector;
+    await change(() => button.type = 'image');
+    measure();
+    button.width = 30;
+    document.getElementById('hidden').appendChild(button);
+    measure();
+    document.body.appendChild(button);
+    measure();
+    button.type = 'text';
+    measure();
+    button.type = 'image';
+    button.style.display = 'none';
+    measure();
+    button.removeAttribute('width');
+    button.type = 'text';
+    button.src = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='60'></svg>";
+    await change(() => button.type = 'image');
+    measure();
+    await change(() => button.src = 'data:image/png;base64,AAAA');
+    measure();
+    button.src = '';
+    await new Promise(resolve => setTimeout(resolve, 10));
+    output.textContent = 'done' + ' ' + sizes.join('|') + ' ' + events.join('|');
+})().catch(error => output.textContent = 'done' + ' ' + error);
+</script>

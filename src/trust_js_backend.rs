@@ -7516,7 +7516,8 @@ mod desktop {
             let mut images: Vec<_> = subtree
                 .into_iter()
                 .filter(|&node| {
-                    dom.is_image_element(node) && dom.owner_document(node) == Some(dom.document())
+                    dom.starts_image_request(node)
+                        && dom.owner_document(node) == Some(dom.document())
                 })
                 .collect();
             images.sort_unstable();
@@ -17917,6 +17918,58 @@ mod desktop {
                 page_result(html, env).await,
                 "true|true|false|false|false|resize|a:false|b:false|frame"
             );
+        }
+
+        #[tokio::test]
+        async fn image_button_type_changes_preserve_the_source_and_use_svg_default_sizes() {
+            let mut env = PageEnv::bare("https://example.test/buttons");
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = include_str!("fixtures/image_buttons.html");
+            assert_eq!(
+                page_result(html, env).await,
+                "300x100|30x100|30x10|0x0|30x100|60x150|0x0 load:true:false:false|load:true:false:false|error:true:false:false"
+            );
+        }
+
+        #[tokio::test]
+        async fn image_button_parser_and_script_requests_have_input_initiators_and_owner_urls() {
+            let server = crate::http::referer_server::Server::start(|_| {
+                (
+                    "image/png".into(),
+                    "Cache-Control: no-store\r\n".into(),
+                    crate::img::red_png(),
+                )
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/start", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><base href="/first/"><button>hold</button>
+            <input id=parser type=image hidden alt="button" src="from-parser.png" onload="this.dataset.loaded = event.isTrusted">
+            <output></output>
+            <script>
+            const dynamic=document.createElement('input');
+            dynamic.type='image';
+            dynamic.hidden=true;
+            const loaded=new Promise(resolve=>dynamic.onload=resolve);
+            dynamic.src='dynamic.png';
+            document.querySelector('base').href='/second/';
+            window.addEventListener('load',async()=>{
+              const event=await loaded;
+              const times=performance.getEntriesByType('resource').filter(e=>e.initiatorType==='input');
+              const paths=times.map(t=>new URL(t.name).pathname).sort();
+              document.querySelector('output').textContent='done'+' '+[
+                parser.dataset.loaded,parser.width,parser.height,event.isTrusted,dynamic.width,
+                paths.join(',')
+              ].join('|');
+            });
+            </script>"#;
+            assert_eq!(
+                page_result(html, env).await,
+                "true|4|4|true|4|/first/dynamic.png,/first/from-parser.png"
+            );
+            assert!(server.referer("/first/dynamic.png").is_some());
+            assert!(server.referer("/first/from-parser.png").is_some());
+            assert_eq!(server.referer("/second/dynamic.png"), None);
         }
 
         #[tokio::test]

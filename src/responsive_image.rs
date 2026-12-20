@@ -157,6 +157,11 @@ fn select_candidate(
             dimension_source,
         }))
     };
+    // HTML #image-button-state-(type=image) has exactly one URL,
+    // encoding-parsed against the owning Document when fetching starts.
+    if dom.tag_name(img) == Some("input") && dom.starts_image_request(img) {
+        return resolve(dom.attr(img, "src").unwrap_or_default(), 1., img);
+    }
     // SVG 2 #ImageElementHrefAttribute and #processingURL-fetch.
     // SVG image has one URL, without HTML's source sets and sizes.
     if dom.tag_name(img) == Some("image") && dom.is_image_element(img) {

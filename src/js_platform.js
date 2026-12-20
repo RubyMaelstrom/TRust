@@ -21292,6 +21292,45 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         });
         return result;
     }
+    // HTML #image-button-state-(type=image). Type changes back into
+    // this state only fetch again when the src value changed. Each
+    // requested resource has its own task. Only the latest selection
+    // can supply natural dimensions to the control.
+    function updateImageButton(input, settingSource = false) {
+        if (inputTypeOf(input) !== "image") return;
+        const id = nodeIds.get(input);
+        const src = contentAttribute(id, "src");
+        const previous = imageState(input);
+        if (!settingSource && (previous ? previous.src === src : src === null)) return;
+        const source = __image_current_src(id, false, false);
+        if (source === null) return;
+        const state = { src, current: null };
+        imageApply(imageSet, imageSlots, [input, state]);
+        // An empty value or a failed URL parse starts no fetch.
+        if (!source || typeof source !== "string") {
+            imageNative("adopt", id, null, true);
+            return;
+        }
+        const frame = trust.__activeFrame || null;
+        elementLoadDelays++;
+        const complete = function (result) {
+            try {
+                const current = imageState(input) === state;
+                imageNative("adopt", current ? id : null, result ? result[6] : null, current);
+                if (current) state.current = result;
+                const type = result ? "load" : "error";
+                controlSelectionTasks.push({frame, fn() {
+                    dispatch(input, createTrustedEvent(Event, type), false);
+                }});
+            } finally {
+                releaseElementLoadDelay();
+            }
+        };
+        try {
+            const fetch = imageNative("load", id);
+            imageApply(imageThen, fetch, [complete, function () { complete(null); }]);
+        } catch (_) { complete(null); }
+    }
     // `environment`: HTML #img-environment-changes, which keeps the current
     // request until a newly selected source loads and fires no error event.
     function updateImageData(image, environment = false, omitUnchanged = false) {
@@ -21483,6 +21522,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const relevant = !!(adopted && adopted[i]);
             const image = wrap(id);
             if (!image) continue;
+            if (htmlElementName(image) === "input") {
+                updateImageButton(image);
+                continue;
+            }
             if (!relevant && (imageState(image) || !imageHasSource(image, id))) {
                 // No update: an element without a source has a broken request.
                 attachEarlyImageDecodes(image, imageState(image));
@@ -27777,6 +27820,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (localName === "embed" || localName === "object") embeddedAttribute(element, n);
         if (n === "src" || n === "srcdoc") { if (localName === "iframe" || localName === "frame") queueFrameNavigation(element, null, n); }
         if (localName === "img" && imageRelevantAttribute(lower, imagePolicy, old, v)) updateImageData(element);
+        if (localName === "input" && (lower === "type" || lower === "src"))
+            updateImageButton(element, lower === "src");
         if (localName === "source") pictureSourceAttributeChanged(element, lower);
         if (lower === "loading" && localName === "img" && v.toLowerCase() !== "lazy") resumeLazyImage(element);
         if (lower === "loading" && localName === "iframe" && v.toLowerCase() !== "lazy") resumeLazyFrame(element);
@@ -27841,6 +27886,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (localName === "embed" || localName === "object") embeddedAttribute(element, n);
         if (n === "src" || n === "srcdoc") { if (localName === "iframe" || localName === "frame") queueFrameNavigation(element, null, n); }
         if (localName === "img" && imageRelevantAttribute(lower, imagePolicy, old, null)) updateImageData(element);
+        if (localName === "input" && (lower === "type" || lower === "src"))
+            updateImageButton(element, lower === "src");
         if (localName === "source") pictureSourceAttributeChanged(element, lower);
         // HTML #lazy-loading-attributes: the Eager state resumes a lazy load.
         if (lower === "loading" && localName === "img") resumeLazyImage(element);
@@ -30130,11 +30177,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #dom-input-width / #dom-input-height and #input-img-dimensions.
     function inputImageDimension(input, axis) {
         if (htmlElementName(input) !== "input" || asciiLower(reflectedValue(input, "type") || "") !== "image") return 0;
-        const rendered = imageNative("dimension", nodeIds.get(input), axis);
-        if (typeof rendered === "number") return rendered;
-        const value = reflectedValue(input, axis ? "height" : "width");
-        const parsed = value === null ? null : htmlNonNegativeInteger(value);
-        return parsed === null ? 0 : Math.min(parsed, 4294967295);
+        return imageDimension(input, axis ? 1 : 0);
     }
     reflectedGetterOverrides.set("HTMLInputElement.width", function () { return inputImageDimension(this, false); });
     reflectedGetterOverrides.set("HTMLInputElement.height", function () { return inputImageDimension(this, true); });

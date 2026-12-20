@@ -15836,7 +15836,8 @@ impl Dom {
     }
 
     pub(crate) fn mark_image_broken(&mut self, id: NodeId) {
-        if self.tag_name(id) != Some("img")
+        if !self.is_valid(id)
+            || !matches!(self.tag_name(id), Some("img" | "input"))
             || self.image_broken(id)
             || (self.requested_image(id).is_none()
                 && !crate::responsive_image::uses_srcset_or_picture(self, id))
@@ -16020,9 +16021,19 @@ impl Dom {
         }
     }
 
+    /// HTML #image-button-state-(type=image). Image buttons share the
+    /// parser's image queue, but are not CanvasImageSource objects.
+    pub(crate) fn starts_image_request(&self, id: NodeId) -> bool {
+        self.is_image_element(id)
+            || (self.tag_name(id) == Some("input")
+                && self.is_html_element(id)
+                && self.attr(id, "src").is_some()
+                && self.input_type(id) == "image")
+    }
+
     /// HTML #when-to-obtain-images and SVG 2 #ImageElement.
     fn note_created_image(&mut self, id: NodeId) {
-        if self.is_image_element(id) {
+        if self.starts_image_request(id) {
             self.created_images.push((id, false));
             self.created_images_generation = self.created_images_generation.wrapping_add(1);
         }
@@ -31325,7 +31336,7 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
                 {
                     html_parser::Effect::SelectInserted(node)
                 }
-                Some("img" | "image") if dom.is_image_element(node) => {
+                Some("img" | "image" | "input") if dom.starts_image_request(node) => {
                     html_parser::Effect::Image(node)
                 }
                 Some("video" | "audio") => html_parser::Effect::MediaCreated(node),

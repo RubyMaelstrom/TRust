@@ -12648,15 +12648,23 @@ fn collect_image_urls_for_boxes(
             .filter(|source| !source.is_empty());
         // HTML #image-button-state-(type=image): the button's image.
         let image_button = (tag == Some("input") && dom.input_type(id) == "image")
-            .then(|| dom.attr(id, "src"))
+            .then(|| {
+                crate::responsive_image::requested_or_select(
+                    dom,
+                    id,
+                    base,
+                    viewport,
+                    device_pixel_ratio,
+                )
+            })
             .flatten()
-            .map(str::trim)
-            .filter(|source| !source.is_empty());
-        let raw = poster.or(image_button).map(crate::dom::display_text);
+            .filter(crate::responsive_image::loadable_source);
+        let raw = poster.map(crate::dom::display_text);
         let Some(src) = selected
             .as_ref()
             .map(|selected| selected.source.as_str())
             .or(svg.as_deref())
+            .or_else(|| image_button.as_ref().map(|image| image.source.as_str()))
             .or(raw.as_deref())
         else {
             continue;

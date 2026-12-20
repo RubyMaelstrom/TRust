@@ -665,18 +665,25 @@ pub(super) fn call<'s>(
                 }
                 dom.take_navigation_image(id, &selected.source)
             });
-            (
-                selected,
-                dom.attr(id, "crossorigin").map(str::to_string),
-                dom.attr(id, "referrerpolicy")
-                    .and_then(crate::referrer_policy::ReferrerPolicy::parse_attribute),
-                navigation,
-                if dom.tag_name(id) == Some("image") {
-                    "image"
-                } else {
-                    "img"
-                },
-            )
+            // HTML #image-button-state-(type=image): this request
+            // uses no-CORS with credentials included and an input
+            // initiator. Neither img-only policy attribute applies.
+            if dom.tag_name(id) == Some("input") {
+                (selected, None, None, navigation, "input")
+            } else {
+                (
+                    selected,
+                    dom.attr(id, "crossorigin").map(str::to_string),
+                    dom.attr(id, "referrerpolicy")
+                        .and_then(crate::referrer_policy::ReferrerPolicy::parse_attribute),
+                    navigation,
+                    if dom.tag_name(id) == Some("image") {
+                        "image"
+                    } else {
+                        "img"
+                    },
+                )
+            }
         } else {
             (None, None, Default::default(), None, "img")
         }

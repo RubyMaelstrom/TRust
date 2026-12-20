@@ -1118,13 +1118,9 @@ impl Builder<'_> {
         if tag == "input" && self.dom.input_type(id) == "image" {
             return Replaced::Atom(AtomKind::Img {
                 url: self
-                    .dom
-                    .attr(id, "src")
-                    .map(str::trim)
-                    .filter(|src| !src.is_empty())
-                    .and_then(|src| self.base.join(&crate::dom::display_text(src)).ok())
-                    .filter(|url| self.dom.image_permitted(id, url.as_str()))
-                    .map(|url| url.to_string()),
+                    .image_src(id)
+                    .map(|selection| selection.source)
+                    .filter(|url| self.dom.image_permitted(id, url)),
                 density: 1.0,
                 dimension_source: id,
                 alt: self
