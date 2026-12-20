@@ -84674,6 +84674,10 @@ mod tests {
 
     #[test]
     fn iframe_viewport_units_follow_content_size_through_resize_and_hiding() {
+        // CSS Values 4 #viewport-relative-lengths still resolve in
+        // a rendered zero-sized viewport. CSSOM #dom-window-getcomputedstyle
+        // returns no declarations if the container has no layout box
+        // (HTML #being-rendered), even for the child's own Window.
         let mut engine = platform_engine_with_body();
         let value = string_value(
             &mut engine,
@@ -84693,6 +84697,10 @@ mod tests {
     f.style.width = "200px";
     f.style.height = "120px";
     result.push(sizes());
+    f.style.width = f.style.height = "0px";
+    result.push(sizes());
+    f.style.width = "200px";
+    f.style.height = "120px";
     f.style.display = "none";
     result.push(sizes());
     f.style.display = "block";
@@ -84703,7 +84711,13 @@ mod tests {
         );
         assert_eq!(
             value,
-            "30,16,30px/30,16,30px/17,30,17px|20,12,20px/20,12,20px/13,20,13px|0,0,0px/0,0,0px/0,0,1px|20,12,20px/20,12,20px/13,20,13px"
+            concat!(
+                "30,16,30px/30,16,30px/17,30,17px|",
+                "20,12,20px/20,12,20px/13,20,13px|",
+                "0,0,0px/0,0,0px/1,0,1px|",
+                "0,0,/0,0,/0,0,|",
+                "20,12,20px/20,12,20px/13,20,13px"
+            )
         );
     }
 
