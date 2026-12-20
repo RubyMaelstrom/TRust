@@ -175,10 +175,12 @@ fn argument<'i>(p: &mut Parser<'i>, kind: Argument) -> ParseResult<f64> {
             1.,
         ),
         Argument::Angle => (math::parse(p, &Kind::Angle, &context, 0)?, "deg", 1.),
-        Argument::Scale => match p.try_parse(|p| math::parse(p, &Kind::Number, &context, 0)) {
-            Ok(number) => (number, "", 1.),
-            Err(_) => (math::parse(p, &Kind::Percentage, &context, 0)?, "%", 0.01),
-        },
+        Argument::Scale => {
+            match p.try_parse(|p| math::parse(p, &Kind::NumberPercentage, &context, 0)) {
+                Ok(number) => (number, "", 1.),
+                Err(_) => (math::parse(p, &Kind::Percentage, &context, 0)?, "%", 0.01),
+            }
+        }
     };
     computed
         .strip_suffix(unit)

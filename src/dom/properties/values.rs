@@ -728,7 +728,9 @@ fn parse_transform<'i>(p: &mut Parser<'i>, ctx: &Context<'_>, depth: usize) -> P
                         .map_err(|_| cssparser::ParseError::custom(()))?;
                     args.push(math::number(number / 100.));
                 } else {
-                    args.push(parse(p, kind, ctx, depth + 1)?);
+                    // A number from a scale percentage context can
+                    // retain a percent hint (Typed OM #cssnumericvalue-match).
+                    args.push(parse(p, &Kind::NumberPercentage, ctx, depth + 1)?);
                 }
             } else {
                 args.push(parse(p, kind, ctx, depth + 1)?);

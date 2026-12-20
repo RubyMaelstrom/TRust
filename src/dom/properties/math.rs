@@ -20,6 +20,7 @@ enum Node {
     Keyword(String),
     Value(f64, &'static str),
     Sum(Vec<Node>),
+    Negate(Box<Node>),
     Product(Box<Node>, Box<Node>, bool),
     Function {
         name: String,
@@ -75,9 +76,21 @@ fn unit(dim: Dim) -> &'static str {
 }
 
 impl Node {
+    /// CSS Values 4 #calc-simplification, Negate, is distinct from a
+    /// product by -1. A subtraction keeps its sign in a serialized sum.
+    fn negate(self) -> Self {
+        match self {
+            Self::Value(v, unit) => Self::Value(-v, unit),
+            Self::Negate(child) => *child,
+            Self::Sum(values) => Self::Sum(values.into_iter().map(Self::negate).collect()),
+            child => Self::Negate(Box::new(child)),
+        }
+    }
+
     fn contains_percentage(&self) -> bool {
         match self {
             Self::Keyword(_) => false,
+            Self::Negate(n) => n.contains_percentage(),
             Self::Value(_, u) => *u == "%",
             Self::Sum(v) | Self::Function { args: v, .. } => {
                 v.iter().any(Self::contains_percentage)
@@ -88,6 +101,7 @@ impl Node {
     fn text(&self) -> String {
         match self {
             Self::Keyword(value) => value.clone(),
+            Self::Negate(n) => format!("(-1 * {})", n.text()),
             Self::Value(v, u) if !v.is_finite() && !u.is_empty() => {
                 format!("({} * 1{u})", number(*v))
             }
@@ -97,6 +111,9 @@ impl Node {
                 for (index, value) in values.iter().enumerate() {
                     if index == 0 {
                         out.push_str(&value.text());
+                    } else if let Self::Negate(child) = value {
+                        out.push_str(" - ");
+                        out.push_str(&child.text());
                     } else if let Self::Value(n, u) = value
                         && *n < 0.
                     {
@@ -182,7 +199,7 @@ impl Numeric {
             value => vec![value],
         };
         let other = if subtract {
-            other.scale(-1., false).node
+            other.node.negate()
         } else {
             other.node
         };
@@ -223,7 +240,9 @@ impl Numeric {
         let apply = |n: f64| if divide { n / factor } else { n * factor };
         self.node = match self.node {
             Node::Value(n, u) => Node::Value(apply(n), u),
-            Node::Sum(v) => Node::Sum(
+            // Distribute only over a sum of numeric values. Functions
+            // still waiting for a basis must remain inside the product.
+            Node::Sum(v) if v.iter().all(|child| matches!(child, Node::Value(..))) => Node::Sum(
                 v.into_iter()
                     .map(|n| {
                         Self {
@@ -236,6 +255,12 @@ impl Numeric {
                     })
                     .collect(),
             ),
+            Node::Product(mut n, right, false) if matches!(&*n, Node::Value(_, "")) => {
+                if let Node::Value(v, _) = &mut *n {
+                    *v = apply(*v);
+                }
+                Node::Product(n, right, false)
+            }
             node if divide => {
                 Node::Product(Box::new(node), Box::new(Node::Value(factor, "")), true)
             }
@@ -456,15 +481,31 @@ fn value<'i>(
     if depth > MAX_DEPTH {
         return Err(cssparser::ParseError::custom(()));
     }
-    let value = match p.next()?.clone() {
-        Token::Number { value, .. } => Numeric::literal(value.into(), NUMBER, ""),
+    // CSS Syntax 3 #consume-number. Within a calculation preserve
+    // the precision of each operand through unit conversion and sums.
+    // The lexer has already validated the syntax and decoded escapes.
+    p.skip_whitespace();
+    let start = p.position();
+    let token = p.next()?.clone();
+    let precise = |rounded: f64, suffix: usize| {
+        if !group {
+            return rounded;
+        }
+        let raw = p.slice_from(start);
+        raw.get(..raw.len().saturating_sub(suffix))
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(rounded)
+    };
+    let value = match token {
+        Token::Number { value, .. } => Numeric::literal(precise(value.into(), 0), NUMBER, ""),
         Token::Percentage { unit_value, .. } => {
+            let percent = precise(f64::from(unit_value) * 100., 1);
             if hint == Some(LENGTH)
                 && let Some(basis) = ctx.inline_unit.and_then(|scale| scale("%"))
             {
-                Numeric::literal(f64::from(unit_value) * 100. * basis, LENGTH, "px")
+                Numeric::literal(percent * basis, LENGTH, "px")
             } else {
-                Numeric::literal(f64::from(unit_value) * 100., hint.unwrap_or(PERCENT), "%")
+                Numeric::literal(percent, hint.unwrap_or(PERCENT), "%")
             }
         }
         Token::Dimension {
@@ -496,7 +537,7 @@ fn value<'i>(
                     "px",
                 ),
             };
-            Numeric::literal(f64::from(value) * scale, dim, unit)
+            Numeric::literal(precise(f64::from(value), raw.len()) * scale, dim, unit)
         }
         Token::Ident(name) if group => {
             let n = match name.to_ascii_lowercase().as_str() {
@@ -728,6 +769,37 @@ fn function<'i>(
         let mut result = Numeric::literal(n, dim, unit(dim));
         result.percent = percent;
         return Ok(result);
+    }
+    // CSS Values 4 #calc-simplification, Min and Max. Only merge
+    // magnitudes that have a known common basis. A percentage in a
+    // length context must wait for used-value time.
+    if matches!(name, "min" | "max") {
+        let mut reduced: Vec<Numeric> = Vec::with_capacity(args.len());
+        for arg in args {
+            if let Node::Value(n, unit) = &arg.node
+                && (*unit != "%" || hint.is_none())
+                && let Some(Numeric {
+                    node: Node::Value(old, _),
+                    ..
+                }) = reduced
+                    .iter_mut()
+                    .find(|v| matches!(&v.node, Node::Value(_, u) if u == unit))
+            {
+                *old = if name == "min" {
+                    css_min(*old, *n)
+                } else {
+                    css_max(*old, *n)
+                };
+            } else {
+                reduced.push(arg);
+            }
+        }
+        if reduced.len() == 1 {
+            let mut only = reduced.pop().unwrap();
+            only.percent = percent;
+            return Ok(only);
+        }
+        args = reduced;
     }
     let mut nodes: Vec<_> = args
         .into_iter()

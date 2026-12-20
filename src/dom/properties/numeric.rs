@@ -811,6 +811,49 @@ mod tests {
     }
 
     #[test]
+    fn css_math_simplification_keeps_grouping_precision_and_deferred_percentages() {
+        for (text, expected) in [
+            (
+                "calc(2 * (min(10px, 20%) + max(1rem, 2%)))",
+                "calc(2 * (min(10px, 20%) + max(1rem, 2%)))",
+            ),
+            ("calc(2 * (1em + 2px))", "calc(2em + 4px)"),
+            (
+                "calc(2 * (.2 * min(1em, 1px)) + 1px)",
+                "calc(1px + (0.4 * min(1em, 1px)))",
+            ),
+            (
+                "calc(0px - clamp(1px, 1em, 1vh))",
+                "calc(0px - clamp(1px, 1em, 1vh))",
+            ),
+            (
+                "calc(10px - (2% - min(1em, 2vw)))",
+                "calc(-2% + 10px + min(1em, 2vw))",
+            ),
+            ("calc(-80px + 25.4mm)", "calc(16px)"),
+            ("min(1% + 1px)", "calc(1% + 1px)"),
+            ("max(2px, 1%, 4px, 2%)", "max(4px, 1%, 2%)"),
+        ] {
+            assert_eq!(
+                specified("margin-left", text).as_deref(),
+                Some(expected),
+                "{text}"
+            );
+        }
+        assert!(supports(
+            "transform",
+            "scale(progress(1%, (10% - 10%), 100%))"
+        ));
+        let (matrix, _) =
+            super::super::matrix::transform_list_matrix("scale(progress(1%,0%,100%))").unwrap();
+        assert!((matrix[0] - 0.01).abs() < 1e-7);
+        assert_eq!(
+            specified("orphans", "calc(pow(2, sign(1em - 18px)))").as_deref(),
+            Some("pow(2, sign(1em - 18px))")
+        );
+    }
+
+    #[test]
     fn css_progress_type_checking_and_computed_endpoints() {
         for value in [
             "progress(5%, 0px, 10px)",
