@@ -24,6 +24,9 @@ use url::Url;
 pub(super) struct MediaFallbacks {
     entries: Vec<Entry>,
     presentations: HashMap<NodeId, MediaPresentation>,
+    // Only the live media consumer owns the frame. A retained layout
+    // snapshot must not prolong that consumer or its source.
+    stream_canvases: HashMap<NodeId, std::sync::Weak<crate::render::CanvasImage>>,
     captions: HashMap<NodeId, Rc<CaptionState>>,
 }
 
@@ -73,6 +76,8 @@ struct Entry {
 impl MediaFallbacks {
     pub(super) fn retained_bytes(&self) -> usize {
         self.presentations.capacity() * std::mem::size_of::<(NodeId, MediaPresentation)>()
+            + self.stream_canvases.capacity()
+                * std::mem::size_of::<(NodeId, std::sync::Weak<crate::render::CanvasImage>)>()
             + self.captions.capacity() * std::mem::size_of::<(NodeId, Rc<CaptionState>)>()
             + self
                 .captions
@@ -191,6 +196,30 @@ impl Dom {
             .copied()
     }
 
+    pub(crate) fn stream_canvas(&self, media: NodeId) -> Option<crate::render::CanvasImage> {
+        let frame = self
+            .media_fallbacks
+            .borrow()
+            .stream_canvases
+            .get(&media)?
+            .upgrade()?;
+        Some((*frame).clone())
+    }
+
+    pub(crate) fn set_stream_canvas(
+        &mut self,
+        media: NodeId,
+        frame: Option<&std::sync::Arc<crate::render::CanvasImage>>,
+    ) {
+        let canvas = &mut self.media_fallbacks.get_mut().stream_canvases;
+        if let Some(frame) = frame {
+            canvas.insert(media, std::sync::Arc::downgrade(frame));
+        } else if canvas.remove(&media).is_none() {
+            return;
+        }
+        self.replaced_pixels_changed(media);
+    }
+
     /// Set or clear a media element's presentation. A changed natural size
     /// changes the replaced box (relayout); a new surface or poster state
     /// changes only its pixels.
@@ -281,6 +310,9 @@ impl Dom {
         }
         let mut to = into.media_fallbacks.borrow_mut();
         for media in moving {
+            if let Some(frame) = from.stream_canvases.remove(&media) {
+                to.stream_canvases.insert(media, frame);
+            }
             if let Some(presentation) = from.presentations.remove(&media) {
                 to.presentations.insert(media, presentation);
             }

@@ -35,13 +35,18 @@ use crate::media::player::{AudioMode, ErrorKind, Event, Input, Options, Player, 
 use crate::media::resource::{FileSource, HttpSource, NetworkEvent};
 use crate::media::{Micros, micros_to_seconds, seconds_to_micros};
 
+#[path = "media_host/capture.rs"]
+mod capture;
+
 /// A player's report, carried to the actor as a host task.
 pub(super) enum MediaTask {
+    Frame,
     Player(Event, u64),
     Network(NetworkEvent),
 }
 
 struct Entry {
+    watch: capture::Watch,
     player: Player,
     node: usize,
     context: u64,
@@ -88,6 +93,7 @@ struct SourceEntry {
 
 #[derive(Default)]
 pub(super) struct MediaHost {
+    capture: capture::Capture,
     players: HashMap<u64, Entry>,
     sources: HashMap<u64, SourceEntry>,
     /// Clear Key CDM instances, by MediaKeys id (Encrypted Media Extensions).
@@ -104,6 +110,10 @@ pub(super) struct MediaHost {
 }
 
 impl MediaHost {
+    pub(super) fn sweep_capture(&mut self) {
+        self.capture.sweep();
+    }
+
     /// Only a surface owned by this agent and this element can supply a
     /// frame. Treat unknown response state as opaque until CORS is known.
     pub(super) fn canvas_frame(
@@ -111,7 +121,9 @@ impl MediaHost {
         node: usize,
         raw: bool,
     ) -> Option<(crate::canvas::Bitmap, bool)> {
-        let entry = self.players.values().find(|entry| entry.node == node)?;
+        let Some(entry) = self.players.values().find(|entry| entry.node == node) else {
+            return self.capture.bitmap(node, raw).map(|bitmap| (bitmap, true));
+        };
         let (frame, _) = entry.player.surface().current()?;
         let clean = !entry.taint.opaque();
         Some((super::image_bitmap_host::video(&frame, raw)?, clean))
@@ -124,7 +136,7 @@ impl MediaHost {
     }
 
     pub(super) fn has_element_state(&self) -> bool {
-        self.has_players() || !self.taps.is_empty()
+        self.has_players() || !self.taps.is_empty() || self.capture.active()
     }
 
     /// The media element player `id` plays for.
@@ -135,6 +147,7 @@ impl MediaHost {
     /// Stop the players of the elements `gone` names (their Documents were
     /// destroyed, HTML #destroy-a-document), and forget their audio taps.
     pub(super) fn release_elements(&mut self, gone: impl Fn(usize) -> bool) {
+        self.capture.release(&gone);
         self.players.retain(|&id, entry| {
             if !gone(entry.node) {
                 return true;
@@ -906,7 +919,8 @@ fn start<'s>(
     taint: Taint,
     deferred: bool,
 ) -> f64 {
-    let player_sender = std::sync::Mutex::new(sender);
+    let player_sender = Arc::new(std::sync::Mutex::new(sender));
+    let watch = capture::Watch::new(player_sender.clone());
     let context = {
         let dom = host_dom(ctx);
         let dom = dom.borrow();
@@ -965,6 +979,7 @@ fn start<'s>(
             id,
             Entry {
                 player,
+                watch,
                 node,
                 context,
                 source: None,
@@ -1002,6 +1017,11 @@ pub(super) fn control<'s>(
     let b = args.get(4).cloned().unwrap_or(Value::Undefined);
     let number = |value: &Value| value.as_num_opt().unwrap_or(0.0);
     let flag = |value: &Value| matches!(value.kind(), ValueKind::Bool(true));
+    if op.starts_with("capture") {
+        return Ok(node.map_or(Value::Undefined, |node| {
+            capture::control(ctx, node, id, &op, &a, &b)
+        }));
+    }
     if op == "temporal" {
         let source = host_arg_string(ctx, args, 3);
         let Some(fragment) = crate::media::fragment::temporal(&source) else {
@@ -1191,7 +1211,12 @@ pub(super) fn dispatch(
     let Some((node, context, opaque)) = engine
         .host_mut::<HostState>()
         .and_then(|state| state.media.players.get(&id))
-        .map(|entry| (entry.node, entry.context, entry.taint.opaque()))
+        .map(|entry| {
+            if matches!(task, MediaTask::Frame) {
+                entry.watch.acknowledge();
+            }
+            (entry.node, entry.context, entry.taint.opaque())
+        })
     else {
         // The element moved on to another resource.
         return Ok(());
@@ -1199,7 +1224,8 @@ pub(super) fn dispatch(
     let string = TrustValue::from_text;
     if logging() {
         match &task {
-            MediaTask::Player(Event::Time(_) | Event::TextTracks(_), _)
+            MediaTask::Frame
+            | MediaTask::Player(Event::Time(_) | Event::TextTracks(_), _)
             | MediaTask::Network(NetworkEvent::Progress) => {}
             MediaTask::Player(event, _) => media_log!("player {id}: {event:?}"),
             MediaTask::Network(event) => media_log!("player {id}: network {event:?}"),
@@ -1213,6 +1239,7 @@ pub(super) fn dispatch(
         TrustValue::Undefined,
     ];
     match task {
+        MediaTask::Frame => args[1] = string("frame"),
         MediaTask::Network(event) => {
             args[1] = string("network");
             args[2] = string(match event {

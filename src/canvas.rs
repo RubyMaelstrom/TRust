@@ -2148,6 +2148,16 @@ impl Canvas {
         self.changed();
     }
 
+    /// Capturing a paint never treats a readback or a state-only
+    /// change as new pixels (Media Capture from DOM Elements).
+    pub(crate) fn capture_key(&self) -> (u64, u64) {
+        self.webgl_front
+            .as_ref()
+            .map_or((self.image_handle.0, self.bitmap_revision), |front| {
+                (front.handle.0, front.generation)
+            })
+    }
+
     pub(crate) fn image(&mut self) -> Option<crate::render::CanvasImage> {
         // WebGL §2.2: clearing an unpreserved drawing buffer after presentation
         // does not clear the frame that the compositor is currently displaying.

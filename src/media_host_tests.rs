@@ -468,6 +468,214 @@ fn showing_tracks_gate_autoplay_but_leave_explicit_play_and_pause_alone() {
 }
 
 #[test]
+fn stream_capture_tracks_have_real_brands_identity_and_independent_lifetimes() {
+    let runtime = runtime();
+    let (mut engine, _tasks) = page(&runtime, "https://media.example/page");
+    eval(&mut engine,r#"
+        const c=document.createElement('canvas');
+        const empty = new MediaStream(), s=c.captureStream(0), [t]=s.getTracks();
+        const d=new MediaStream([t,t]), same=new MediaStream(s), copy=s.clone(), u=copy.getTracks()[0];
+        const attempt=f=>{try{f();return 'allowed'}catch(e){return e.name}};
+        log.push([empty.active,empty.getTracks().length,d.getVideoTracks().length,
+            same.getTrackById(t.id)===t,t.canvas===c,t.kind,t.enabled,t.readyState,
+            t instanceof MediaStreamTrack,t instanceof CanvasCaptureMediaStreamTrack,
+            u!==t,u.id!==t.id,u.canvas===c,u.id.length,s.id!==same.id].join());
+        log.push([attempt(()=>new MediaStreamTrack()),attempt(()=>new MediaStream([{}])),
+            attempt(()=>new MediaStream(null)),attempt(()=>c.captureStream(-1)),
+            attempt(()=>c.captureStream(NaN)),attempt(()=>new MediaStreamTrackEvent("x",{})),
+            attempt(()=>MediaStream.prototype.getTracks.call({})),
+            attempt(()=>CanvasCaptureMediaStreamTrack.prototype.requestFrame.call({}))].join());
+        const event=new MediaStreamTrackEvent('test',{track:t,bubbles:true});
+        log.push([event.track===t,event.isTrusted,event.bubbles].join());
+        const first=s.getTracks(); first.length=0;
+        empty.onaddtrack=e=>log.push([e.type,e.track===t,e.isTrusted,empty.active].join());
+        empty.onremovetrack=e=>log.push([e.type,e.track===t,e.isTrusted,empty.active].join());
+        empty.addTrack(t); empty.addTrack(t); empty.removeTrack(t); empty.removeTrack(t);
+        t.onended=()=>log.push("unexpected-event");
+        t.stop(); t.stop(); t.enabled=false;
+        log.push([s.getTracks().length,s.active,d.active,copy.active,u.enabled,t.readyState,t.enabled,
+            t.clone().readyState,Object.keys(t.getSettings()).length].join());
+        u.stop();
+    "#,"capture identities").unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(
+        string_value(&mut engine, "log.join('|')"),
+        "false,0,1,true,true,video,true,live,true,true,true,true,true,36,true|\
+         TypeError,TypeError,TypeError,NotSupportedError,TypeError,TypeError,TypeError,TypeError|\
+         true,false,true|addtrack,true,true,true|removetrack,true,true,false|1,false,false,true,true,ended,false,ended,0"
+    );
+}
+
+#[test]
+fn stream_capture_provider_overrides_restore_attributes_after_detachment() {
+    let runtime = runtime();
+    let (mut engine, _tasks) = page(&runtime, "https://media.example/page");
+    eval(
+        &mut engine,
+        r#"
+        const v=document.createElement('video');
+        v.preload='metadata';
+        v.defaultPlaybackRate=0.75;
+        v.playbackRate=2;
+        const s=new MediaStream();
+        v.srcObject=s; v.playbackRate=4; v.defaultPlaybackRate=.25; v.currentTime=3; v.fastSeek(1);
+        v.preload='auto'; v.loop=true;
+    "#,
+        "assign stream",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[v.srcObject===s,v.currentSrc,v.currentTime,v.seeking,v.preload,v.playbackRate,v.defaultPlaybackRate,v.loop,v.readyState,v.buffered.length,v.seekable.length,v.played.length,v.played.start(0),v.played.end(0)].join()"
+        ),
+        "true,,0,false,none,1,1,true,0,0,0,1,0,0"
+    );
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "v.srcObject=null;[v.preload,v.playbackRate,v.defaultPlaybackRate,v.srcObject===null].join()"
+        ),
+        "metadata,0.75,0.75,true"
+    );
+}
+
+#[test]
+fn stream_capture_uses_painted_samples_keeps_alpha_and_obeys_manual_requests() {
+    let runtime = runtime();
+    let (mut engine, mut tasks) = page(&runtime, "https://media.example/page");
+    eval(
+        &mut engine,
+        r#"
+        const c=document.createElement('canvas');
+        c.width=12; c.height=8;
+        const paint=c.getContext('2d'), s=c.captureStream(0), t=s.getTracks()[0];
+        const v=document.body.appendChild(document.createElement('video'));
+        const out=document.createElement('canvas').getContext('2d',{willReadFrequently:true});
+        function pixel(){
+            out.clearRect(0,0,12,8);
+            out.drawImage(v,0,0);
+            return Array.from(out.getImageData(1,1,1,1).data).join();
+        }
+        function nextPaint(color) {
+            paint.clearRect(0,0,12,8);
+            paint.fillStyle=color; paint.fillRect(0,0,12,8);
+            __trust.runRenderingFrame(__trust.now()+16);
+            while (__trust.hasPlatformTask()) __trust.runPlatformTask();
+        }
+        v.muted=true;
+        v.loop=true;
+        v.onplaying=()=>log.push("playing");
+        v.onended=()=>log.push("ended");
+        v.srcObject=s;
+        v.play().then(()=>log.push("resolved"),e=>log.push(e.name));
+    "#,
+        "attach stream",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    eval(
+        &mut engine,
+        r#"
+        paint.getImageData(0,0,1,1);
+        __trust.runRenderingFrame(__trust.now()+16);
+        while (__trust.hasPlatformTask()) __trust.runPlatformTask();
+    "#,
+        "readback is not a new paint",
+    )
+    .unwrap();
+    assert_eq!(string_value(&mut engine, "v.readyState"), "0");
+    eval(
+        &mut engine,
+        "nextPaint('rgba(0,255,0,0.5)')",
+        "first sampled paint",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[v.readyState,v.videoWidth,v.videoHeight,v.duration,v.videoTracks[0]?.id===t.id,log.join(),pixel()].join()"
+        ),
+        "4,12,8,Infinity,true,playing,resolved,0,255,0,128"
+    );
+    assert_eq!(
+        string_value(&mut engine, "nextPaint('red');pixel()"),
+        "0,255,0,128"
+    );
+    assert_eq!(
+        string_value(&mut engine, "t.requestFrame();nextPaint('blue');pixel()"),
+        "0,0,255,255"
+    );
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "t.enabled=false;while(__trust.hasPlatformTask())__trust.runPlatformTask();pixel()"
+        ),
+        "0,0,0,255"
+    );
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "t.enabled=true;while(__trust.hasPlatformTask())__trust.runPlatformTask();pixel()"
+        ),
+        "0,0,255,255"
+    );
+    eval(&mut engine, "t.stop()", "end stream").unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.includes('ended')");
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[v.ended,v.paused,v.duration===v.currentTime,s.active,v.loop].join()"
+        ),
+        "true,true,true,false,true"
+    );
+}
+
+#[test]
+fn stream_capture_event_order_and_new_tracks_after_a_player_restarts() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page.html"));
+    eval(
+        &mut engine,
+        r#"
+        const v=document.body.appendChild(document.createElement("video"));
+        const s=v.captureStream();
+        s.onaddtrack=e=>{
+            log.push(e.type);
+            e.track.onended=()=>log.push("track-end");
+        };
+        s.onremovetrack=e=>log.push("removed:"+e.track.readyState);
+        v.muted=true;
+        v.src="av1.mp4"; v.play();
+    "#,
+        "capture playback",
+    )
+    .unwrap();
+    run_until(
+        &runtime,
+        &mut engine,
+        &mut tasks,
+        "log.includes('removed:ended')",
+    );
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[log.join(),v.ended,s.active,s.getTracks().length].join()"
+        ),
+        "addtrack,track-end,removed:ended,true,false,0"
+    );
+    eval(&mut engine, "v.play();", "restart").unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "s.active");
+    assert_eq!(
+        string_value(&mut engine, "[s.getTracks()[0].kind,log.join()].join()"),
+        "video,addtrack,track-end,removed:ended,addtrack"
+    );
+}
+
+#[test]
 fn computed_inline_replaced_sizes_track_box_sizing_and_media_metadata() {
     let runtime = runtime();
     let base = serve(&runtime);

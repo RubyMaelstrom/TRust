@@ -485,7 +485,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML §8.10: animation-frame callbacks belong to a per-target callback
     // map, not the timer task source. `q` preserves insertion order; `deadline`
     // represents the next rendering opportunity selected by the host.
-    const animationFrames = { q: [], deadline: null, webDeadline: null, webLogical: false, webObserved: false, invoking: false };
+    const animationFrames = { q: [], deadline: null, captureDeadline: null, webDeadline: null, webLogical: false, webObserved: false, invoking: false };
     // The absolute epoch at prelude boot. Rust keeps the shared monotonic
     // clock; synchronization can only advance it for one-shot snapshots.
     // Stale timer samples must not shift it behind native fetch timestamps.
@@ -2319,6 +2319,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // and observers discarded and its Window's settings released.
     trust.destroyTopLevelDocument = function (closing) {
         if (cfg.parentWindow) return;
+        if (trust.mediaStreams) trust.mediaStreams.retired();
         if (closing) {
             navigableRecord.closed = true;
             if (traversableRecord)
@@ -3362,6 +3363,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!l.fns) { l.fns = []; l.caps = []; l.capN = 0; }
         l.push(entry); l.fns.push(fn); l.caps.push(o.capture);
         updateListenerDiscovery(listenerRegistryTarget(target), t);
+        if ((t==="mute" || t==="unmute" || t==="ended" || t==="addtrack" || t==="removetrack") && trust.mediaStreams)
+            trust.mediaStreams.listeners(target);
         if (o.capture) { listenerAgent.captures++; l.capN++; l.lifetime.captures++; }
         // DOM #add-an-event-listener step 6: the signal's abort steps
         // remove this listener.
@@ -3384,6 +3387,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         l.splice(i, 1); l.fns.splice(i, 1); l.caps.splice(i, 1);
         const registryTarget = listenerRegistryTarget(target);
         updateListenerDiscovery(registryTarget, t);
+        if ((t==="mute" || t==="unmute" || t==="ended" || t==="addtrack" || t==="removetrack") && trust.mediaStreams)
+            trust.mediaStreams.listeners(target);
         if (!l.length) {
             const listeners = getListenerMap(registryTarget);
             listeners.delete(t);
@@ -13508,7 +13513,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function mediaState(element) {
         let state = mediaStates.get(element);
         if (!state) {
-            state = {generation: 0, network: NETWORK_EMPTY, error: null, currentSrc: "", provider: null,
+            state = {generation: 0, network: NETWORK_EMPTY, error: null, currentSrc: "", provider: null, stream: null, capturers: null,
                 volume: 1, mutedState: "default", playbackRate: 1, defaultPlaybackRate: 1,
                 selectorFlags: 0, stalled: false, rateMuted: false,
                 fragmentEnd: Infinity, fragmentPaused: false,
@@ -13631,6 +13636,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Stop the current player, if any (the media element load algorithm's
     // "stop the fetching process", and replacement of the resource).
     function closePlayer(element, state) {
+        if (state.stream) trust.mediaStreams.detach(state);
         forgetAutoplayObserver(state);
         detachMediaSource(element, state);
         state.deferredFetch = null;
@@ -13710,6 +13716,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // #playing-the-media-resource: whether the player should run.
     function syncPlaying(element, state) {
+        if (state.capturers) trust.mediaStreams.update(state);
+        if (state.stream) trust.mediaStreams.sync(state.stream);
         noteMediaAudible(element, state);
         if (state.player < 0) return;
         state.waitingToPlay = !state.paused && !state.ended && !textTracksReady(state);
@@ -13719,6 +13727,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // The current playback position for script: the player's clock while
     // it runs, stable within one task (#official-playback-position).
     function currentPosition(element, state) {
+        if (state.stream) {
+            if (state.timeCache===null) {
+                state.timeCache=trust.mediaStreams.position(state.stream);
+                imageMicrotask(()=>{state.timeCache=null;});
+            }
+            return state.timeCache;
+        }
         if (state.player < 0 || state.paused || state.seeking || state.readyState === HAVE_NOTHING) return state.position;
         if (state.timeCache === null) {
             const time = mediaControl(element, state, "time");
@@ -14024,6 +14039,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             });
             return;
         }
+        if (provider!==null && trust.mediaStreams.isStream(provider))
+            return trust.mediaStreams.attach(element,state,provider);
         // A MediaSource media provider object or object URL
         // (#mediasource-attach).
         const mediaSource = provider !== null ? mseRecords.get(provider) : mediaSourceURLs.get(url);
@@ -14179,7 +14196,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             state.videoWidth = state.videoHeight = 0;
             state.loadedData = false;
         }
-        if (state.playbackRate !== state.defaultPlaybackRate) {
+        if (!trust.mediaStreams.assigned(state) && state.playbackRate !== state.defaultPlaybackRate) {
             setMediaRate(element, state, state.defaultPlaybackRate);
             queueMediaEvent(element, state, generation, "ratechange");
         }
@@ -14227,7 +14244,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         forgetAutoplayObserver(state);
         state.fragmentPaused = false;
         if (state.network === NETWORK_EMPTY) selectMediaResource(element, state);
-        if (state.ended && state.playbackRate >= 0) seekMedia(element, state, 0, false);
+        if (state.ended && state.stream) {
+            state.stream.restart=true;
+            state.stream.changed();
+        } else if (state.ended && state.playbackRate >= 0) seekMedia(element, state, 0, false);
         if (state.paused) {
             state.paused = false;
             publishMediaSelectors(state);
@@ -14278,6 +14298,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #dom-media-seekable and MSE #htmlmediaelement-extensions-seekable.
     // Both supported resource types expose at most one seekable interval.
     function mediaSeekRange(state) {
+        if (state.stream) return null;
         const source = state.mediaSource;
         if (source === null) {
             return state.readyState < HAVE_METADATA || !state.seekable ? null : [0, state.duration];
@@ -14294,6 +14315,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // #dom-media-seek
     function seekMedia(element, state, time, approximate) {
+        if (state.stream) return;
         setShowPoster(element, state, false);
         if (state.readyState === HAVE_NOTHING) return;
         const range = mediaSeekRange(state);
@@ -14312,6 +14334,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             state.playedFrom = null;
         }
         state.seeking = true;
+        if (state.capturers) trust.mediaStreams.update(state);
         publishMediaSelectors(state);
         state.timeCache = null;
         state.fragmentPaused = false;
@@ -14329,7 +14352,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function mediaReachedEnd(element, state) {
         if (state.seeking || state.fragmentPaused || reachedFragmentEnd(element, state, state.duration)) return;
         if (Number.isFinite(state.duration)) state.position = state.duration;
-        if (element.hasAttribute("loop")) {
+        if (!state.stream && contentAttribute(nodeIds.get(element),"loop")!==null) {
             if (!state.paused && state.playedFrom !== null)
                 notePlayed(state, state.playedFrom, state.position);
             state.playedFrom = null;
@@ -14337,6 +14360,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return;
         }
         state.ended = true;
+        if (state.capturers) trust.mediaStreams.retire(state);
         forgetAutoplayObserver(state);
         // HTML #ready-states. Ended playback has no future data.
         // Set ended first so the drop cannot queue a spurious waiting.
@@ -14378,6 +14402,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const previous = state.readyState;
         if (previous === next) return;
         state.readyState = next;
+        if (state.capturers) trust.mediaStreams.update(state);
+        if (state.stream) trust.mediaStreams.sync(state.stream);
         publishMediaSelectors(state);
         if (next === HAVE_NOTHING) resetTextTrackClock(element, state);
         if (state.network === NETWORK_EMPTY) return;
@@ -14487,6 +14513,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Only tracks belonging to this resource disappear. In particular
     // forgetting tracks fires no removetrack events, even synchronously.
     function forgetMediaTracks(element, state) {
+        if (state.capturers) trust.mediaStreams.retire(state);
         if (state.inBand !== null) {
             for (const track of state.inBand.values()) {
                 const record = trackSlots.get(track);
@@ -14533,6 +14560,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         processMediaReport(element, state, kind, a, b, c);
     };
     function processMediaReport(element, state, kind, a, b, c) {
+        if (state.capturers && (kind==="frame" || kind==="seeked" || kind==="error" || kind==="network"))
+            trust.mediaStreams.update(state);
+        if (kind==="frame") return;
         // #seeking aborts any previous seek, including completion
         // reports already queued behind another media element task.
         if ((kind === "seeked" || kind === "time" || kind === "cue" || kind === "ended")
@@ -14722,14 +14752,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // #dom-media-getstartdate: the timeline offset is NaN.
         getStartDate() { mediaRecord(this); return new Date(NaN); }
-        // #dom-media-srcobject: MediaProvider is (MediaStream or MediaSource
-        // or Blob); this user agent has Blob, and MediaSource where media
-        // plays inline.
+        // #dom-media-srcobject: MediaProvider is (MediaStream or MediaSource or Blob).
         get srcObject() { return mediaRecord(this).provider; }
         set srcObject(value) {
             const state = mediaRecord(this);
             if (value === undefined || value === null) value = null;
-            else if (!fileAPI.isBlob(value) && !(inlineMedia && mseRecords.get(value)?.type === "MediaSource"))
+            else if (!fileAPI.isBlob(value) && !trust.mediaStreams.isStream(value) && !(inlineMedia && mseRecords.get(value)?.type === "MediaSource"))
                 throw new TypeError("srcObject must be a MediaProvider");
             state.provider = value;
             loadMediaElement(this);
@@ -14749,7 +14777,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // #dom-media-ended: ended playback, forwards.
         get ended() {
             const state = mediaRecord(this);
-            return state.ended && state.readyState >= HAVE_METADATA && !this.hasAttribute("loop");
+            return state.ended && state.readyState >= HAVE_METADATA &&
+                (state.stream!==null || contentAttribute(nodeIds.get(this),"loop")===null);
         }
         get seeking() { return mediaRecord(this).seeking; }
         get duration() { return mediaRecord(this).duration; }
@@ -14758,6 +14787,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // estimated as the whole timeline once metadata is in.
         get buffered() {
             const state = mediaRecord(this);
+            if (trust.mediaStreams.assigned(state)) return emptyTimeRanges();
             // MSE #htmlmediaelement-extensions-buffered
             if (state.mediaSource !== null)
                 return cachedRanges(state.mediaSource, __media_source("buffered", state.mediaSource.id, -1));
@@ -14766,6 +14796,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         get played() {
             const state = mediaRecord(this);
+            if (trust.mediaStreams.assigned(state)) return timeRanges([[0,currentPosition(this,state)]]);
             if (state.paused || state.playedFrom === null) return timeRanges(state.played);
             const snapshot = {played: state.played.slice()};
             notePlayed(snapshot, state.playedFrom, currentPosition(this, state));
@@ -14798,6 +14829,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         set currentTime(value) {
             const state = mediaRecord(this);
             value = mediaDouble(value, "currentTime");
+            if (trust.mediaStreams.assigned(state)) return;
             if (state.readyState === HAVE_NOTHING) state.defaultStart = value;
             else seekMedia(this, state, value, false);
         }
@@ -14838,10 +14870,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // #dom-media-defaultplaybackrate, #dom-media-playbackrate and
         // #rateUpdate. Negative rates (backwards playback) are not supported
         // (as in Chrome and Firefox).
-        get playbackRate() { return mediaRecord(this).playbackRate; }
+        get playbackRate() {
+            const state=mediaRecord(this);
+            return trust.mediaStreams.assigned(state)?1:state.playbackRate;
+        }
         set playbackRate(value) {
             const state = mediaRecord(this);
             value = mediaDouble(value, "playbackRate");
+            if (trust.mediaStreams.assigned(state)) return;
             if (inlineMedia && value < 0)
                 throw new DOMException("Backwards playback is not supported", "NotSupportedError");
             if (state.playbackRate === value) return;
@@ -14850,10 +14886,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const element = this;
             queueMediaTask(element, state, () => fireMediaEvent(element, "ratechange"));
         }
-        get defaultPlaybackRate() { return mediaRecord(this).defaultPlaybackRate; }
+        get defaultPlaybackRate() {
+            const state=mediaRecord(this);
+            return trust.mediaStreams.assigned(state)?1:state.defaultPlaybackRate;
+        }
         set defaultPlaybackRate(value) {
             const state = mediaRecord(this);
             value = mediaDouble(value, "defaultPlaybackRate");
+            if (trust.mediaStreams.assigned(state)) return;
             if (inlineMedia && value < 0)
                 throw new DOMException("Backwards playback is not supported", "NotSupportedError");
             if (state.defaultPlaybackRate === value) return;
@@ -15045,6 +15085,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             value = !!value;
             if (record.enabled === value) return;
             record.enabled = value;
+            if (record.media) {
+                const state=mediaState(record.media);
+                if (state.capturers) trust.mediaStreams.update(state);
+                if (state.stream) state.stream.changed();
+            }
             if (record.media) trackChanged(record, record.media.audioTracks);
             if (record.sourceBuffer) mseTrackSelection(record.sourceBuffer);
         }
@@ -15061,6 +15106,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             value = !!value;
             if (record.selected === value) return;
             record.selected = value;
+            if (record.media) {
+                const state=mediaState(record.media);
+                if (state.capturers) trust.mediaStreams.update(state);
+                if (state.stream) state.stream.changed();
+            }
             if (record.media) trackChanged(record, record.media.videoTracks);
             if (record.sourceBuffer) mseTrackSelection(record.sourceBuffer);
         }
@@ -20395,7 +20445,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function canvasElementCall(canvas) {
         const id = nodeIds.get(canvas);
-        return (op, n, payload) => canvasNative(id, op, n || [], payload);
+        return (op,n,payload) => {
+            const result=canvasNative(id,op,n || [],payload);
+            if (trust.mediaStreams?.hasCanvas) trust.mediaStreams.canvasChanged(id);
+            return result;
+        };
     }
     class HTMLCanvasElement extends HTMLElement {
         // HTML #dom-canvas-getcontext.
@@ -46329,7 +46383,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #update-the-rendering: the context lost steps run after the
         // fullscreen steps and before the animation frame callbacks.
         canvasContextLostSteps();
-        return runAnimationFrameCallbacks(frameTime, false);
+        const count=runAnimationFrameCallbacks(frameTime, false);
+        if (animationFrames.captureDeadline!==null) trust.mediaStreams.paint();
+        return count;
     };
     // Background fetch (dispatch/at-rest, resident actor): the request runs OFF
     // the JS thread so the dispatch doesn't block on the wire. `bgFetch(id)`
@@ -46408,11 +46464,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         for (const t of timers.q) {
             if (t.every === null && t.at <= limit && (!best || t.at < best.at)) best = t;
         }
-        if (animationFrames.deadline !== null && animationFrames.deadline <= limit &&
-            (!best || animationFrames.deadline <= best.at)) {
-            timers.now = Math.max(timers.now, observedNow, animationFrames.deadline);
+        const capture=animationFrames.captureDeadline, callback=animationFrames.deadline;
+        const paint=callback===null ? capture : capture===null ? callback : Math.min(callback,capture);
+        if (paint!==null && paint<=limit && (!best || paint<=best.at)) {
+            timers.now = Math.max(timers.now,observedNow,paint);
             __clockSync();
-            return runAnimationFrameCallbacks(timers.now) > 0;
+            const ran=runAnimationFrameCallbacks(timers.now)>0;
+            if (animationFrames.captureDeadline!==null) {
+                trust.mediaStreams.paint();
+                return true;
+            }
+            return ran;
         }
         if (!best) return false;
         timers.q.splice(timers.q.indexOf(best), 1);
@@ -46457,6 +46519,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function animationFrameDeadline() {
         if (documentVisibility === "hidden") return null;
         let deadline = animationFrames.deadline;
+        const capture = animationFrames.captureDeadline;
+        if (capture !== null && (deadline===null || capture < deadline)) deadline=capture;
         const web = animationFrames.webDeadline;
         if (web !== null && (deadline === null || web < deadline)) deadline = web;
         if (deadline === null || (ioCheckAt !== null && ioCheckAt < deadline)) deadline = ioCheckAt;
@@ -46484,7 +46548,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // Animation frame callbacks keep a page resident while it is hidden.
     trust.hasAnimationFrameCallbacks = function () {
-        if (animationFrames.q.length || animationFrames.webDeadline !== null) return true;
+        if (animationFrames.q.length || animationFrames.webDeadline !== null || animationFrames.captureDeadline!==null) return true;
         for (const childTrust of childWindowTrusts)
             if (childTrust.hasAnimationFrameCallbacks()) return true;
         return false;
@@ -51306,6 +51370,34 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     /*__STREAMS_END__*/
     const markupStreams = g.__streams_api;
     const AbortSignal = g.AbortSignal;
+    trust.mediaStreams=installMediaStreams(g,{
+        shared:internalsFor(internalSlots),slots:privateSlots,createTrustedEvent,dispatch,domString,nodeIds,
+        uuid:cryptoRandomUUID,queue:__queue_dom_task,now:currentTime,frames:animationFrames,
+        getHandler:getEventHandlerAttribute,setHandler:setEventHandlerAttribute,mediaRecord,
+        hasStreamListener(object) { return !!(lsFor(object,"addtrack")?.length || lsFor(object,"removetrack")?.length); },
+        hasTrackListener(object) {
+            return !!(lsFor(object,"mute")?.length || lsFor(object,"unmute")?.length || lsFor(object,"ended")?.length);
+        },
+        requireCanvas(canvas) { requireElementKind(canvas,"HTMLCanvasElement"); },
+        active(element) { return documentFullyActive(nodeDocumentOf(element)); },
+        video(element) { return htmlElementName(element)==="video"; },
+        autoplay(element) { return contentAttribute(nodeIds.get(element),"autoplay")!==null; },
+        end:mediaReachedEnd,mediaTask:queueMediaTask,fire:queueFire,ready:setReadyState,addTracks:addMediaTracks,
+        local(element,state) {
+            setMediaNetwork(state,NETWORK_IDLE);
+            setMediaDelay(state,false);
+        },
+        tick(element,state) {
+            timeMarchesOn(element,state,true);
+            queueFire(element,state,"timeupdate");
+            updateControls(element,state);
+        },
+        removed(element,state,entry) {
+            entry.record.media=null;
+            const list=entry.kind==="audio"?state.audioTracks:state.videoTracks;
+            if (list) queueMediaTask(element,state,()=>dispatch(list,createTrustedEvent(TrackEvent,"removetrack",{track:entry.track}),false));
+        }
+    });
     installWebAnimations(g, {
         trust, internalsFor, internalsOf, nodeIds, nodeDocumentForRegistry,
         documentFullyActive, domString, trustOf, createTrustedEvent, dispatch,

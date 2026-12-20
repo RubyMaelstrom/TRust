@@ -3528,6 +3528,7 @@ impl HostGc for HostState {
         self.wasm.sweep_gc();
         self.live_ranges.sweep();
         self.domains.sweep();
+        self.media.sweep_capture();
         self.parser.sweep_fragments(self.task_events.as_ref());
         for (_, state) in &mut self.traversables.parked {
             state.parser.sweep_fragments(self.task_events.as_ref());
@@ -4039,6 +4040,11 @@ fn platform_prelude_override() -> Option<&'static str> {
             std::env::var_os("TRUST_PRELUDE_FILE")
                 .map(|path| {
                     std::fs::read_to_string(path).ok().map(|mut source| {
+                        if source.contains("installMediaStreams(g,")
+                            && !source.contains("function installMediaStreams(")
+                        {
+                            source = format!("{}\n{source}", include_str!("js_media_streams.js"));
+                        }
                         if source.contains("installWebAnimations(g,")
                             && !source.contains("function installWebAnimations(")
                         {

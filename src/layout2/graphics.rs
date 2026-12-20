@@ -639,6 +639,15 @@ impl<'a> Builder<'a> {
             {
                 return Some(self.image(resolve_image_source(self.base, poster)));
             }
+            if presentation.surface == 0
+                && let Some(canvas) = self.dom.stream_canvas(node)
+            {
+                let handle = canvas.handle;
+                if self.image_handles.insert(handle) {
+                    self.canvas_images.push((node, canvas));
+                }
+                return Some(handle);
+            }
             return (self.dom.tag_name(node) == Some("video"))
                 .then(|| ImageHandle::for_video(presentation.surface));
         }

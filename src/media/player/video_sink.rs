@@ -21,6 +21,7 @@ use crate::media::frame::VideoFrame;
 pub struct VideoSurface {
     id: u64,
     state: Mutex<SurfaceState>,
+    capture: OnceLock<Mutex<Option<FrameListener>>>,
 }
 
 #[derive(Default)]
@@ -29,6 +30,7 @@ struct SurfaceState {
     serial: u64,
 }
 
+type FrameListener = Arc<dyn Fn() + Send + Sync>;
 type Waker = Arc<dyn Fn(u64) + Send + Sync>;
 
 fn registry() -> &'static Mutex<HashMap<u64, Weak<VideoSurface>>> {
@@ -62,6 +64,7 @@ impl VideoSurface {
         let surface = Arc::new(Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             state: Mutex::default(),
+            capture: OnceLock::new(),
         });
         let mut surfaces = registry().lock().unwrap_or_else(|e| e.into_inner());
         surfaces.retain(|_, weak| weak.strong_count() > 0);
@@ -83,6 +86,21 @@ impl VideoSurface {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).serial
     }
 
+    /// Notify an observing media stream only when a new picture is
+    /// published. Ordinary players do not acquire another mutex.
+    pub(crate) fn watch_capture(&self, listener: Option<FrameListener>) {
+        *self
+            .capture
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = listener;
+    }
+
+    pub(crate) fn show_capture(&self, frame: Arc<VideoFrame>) {
+        self.publish(frame);
+        self.notify();
+    }
+
     /// Show `frame` as a player would (tests of the presentation paths).
     #[cfg(test)]
     pub(crate) fn show_for_test(&self, frame: VideoFrame) {
@@ -99,6 +117,12 @@ impl VideoSurface {
     }
 
     fn notify(&self) {
+        if let Some(watch) = self.capture.get() {
+            let notify = watch.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(notify) = notify {
+                notify();
+            }
+        }
         let waker = waker().lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(waker) = waker {
             waker(self.id);
