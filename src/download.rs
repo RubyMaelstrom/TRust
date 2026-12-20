@@ -524,10 +524,20 @@ fn is_javascript_mime(mime: &str) -> bool {
 /// MIME Sniffing #minimize-a-supported-mime-type: timing exposes a processing
 /// category, never MIME parameters or an arbitrary server-selected subtype.
 pub(crate) fn minimized_mime_type(value: &str) -> String {
-    let Some(mime) = parse_mime(value) else {
+    // Fetch #concept-header-extract-mime-type. Use the last valid,
+    // non-wildcard type, splitting only at unquoted commas. The common
+    // single field needs neither a list nor its irrelevant parameters.
+    let parsed = if value.contains(',') {
+        crate::document_encoding::extract_mime_type(value)
+    } else {
+        crate::document_encoding::parse_mime_type(
+            value.split_once(';').map_or(value, |(essence, _)| essence),
+        )
+    };
+    let Some((name, _)) = parsed else {
         return String::new();
     };
-    let mime = essence(&mime);
+    let mime = name.as_str();
     if is_javascript_mime(mime) {
         return String::from("text/javascript");
     }
@@ -535,7 +545,7 @@ pub(crate) fn minimized_mime_type(value: &str) -> String {
         return String::from("application/json");
     }
     if mime == "image/svg+xml" {
-        return mime.to_string();
+        return name;
     }
     if matches!(mime, "application/xml" | "text/xml") || mime.ends_with("+xml") {
         return String::from("application/xml");
@@ -560,7 +570,7 @@ pub(crate) fn minimized_mime_type(value: &str) -> String {
                 | "application/x-font-opentype"
         )
     {
-        return mime.to_string();
+        return name;
     }
     String::new()
 }
@@ -1349,6 +1359,24 @@ mod tests {
         let unlabelled = response("", &bytes, vec![]);
         assert_eq!(computed_mime_type(&unlabelled), "image/avif");
         assert_eq!(minimized_mime_type("image/avif; codecs=av01"), "image/avif");
+    }
+
+    #[test]
+    fn resource_timing_extracts_the_last_valid_mime_type_before_minimization() {
+        assert_eq!(
+            minimized_mime_type("text/html, application/ld+json, */*, broken"),
+            "application/json"
+        );
+        assert_eq!(
+            minimized_mime_type("image/png; hint=\"a,text/html\""),
+            "image/png"
+        );
+        assert_eq!(
+            minimized_mime_type("text/plain, IMAGE/SVG+XML"),
+            "image/svg+xml"
+        );
+        assert_eq!(minimized_mime_type("\u{c}text/html"), "");
+        assert_eq!(minimized_mime_type("*/*"), "");
     }
 
     #[test]

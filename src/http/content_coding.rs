@@ -85,6 +85,43 @@ fn lenient(decoder: &mut Decompressor, input: &[u8], finish: bool) -> Result<Vec
     Ok(output.bytes)
 }
 
+/// RFC 9110 §§5.6.1.2 and 8.4. The ordered list may span several
+/// header lines. Empty members do not count. Iterate over the combined
+/// field without allocating a Vec or lowercasing an untrusted string.
+pub(super) fn codings(headers: &super::Headers) -> impl DoubleEndedIterator<Item = &str> + Clone {
+    headers
+        .get("content-encoding")
+        .map_or("", String::as_str)
+        .split(',')
+        .map(|s| s.trim_matches([' ', '\t']))
+        .filter(|s| !s.is_empty())
+}
+
+pub(super) fn supported(name: &str) -> Option<&'static str> {
+    ["gzip", "x-gzip", "deflate", "br", "zstd"]
+        .into_iter()
+        .find(|coding| name.eq_ignore_ascii_case(coding))
+}
+
+/// Fetch #concept-http-network-fetch, filteredCoding. Only supported
+/// registry entries can escape as individual names. In particular the
+/// identity token is reserved for Accept-Encoding, not a response coding.
+pub(super) fn timing_encoding(headers: &super::Headers) -> &'static str {
+    let mut result = "";
+    for name in codings(headers) {
+        if !name.bytes().all(super::is_http_token) {
+            // Fetch #extract-header-list-values fails for invalid ABNF.
+            return "";
+        }
+        result = if result.is_empty() {
+            supported(name).unwrap_or("@unknown")
+        } else {
+            "multiple"
+        };
+    }
+    result
+}
+
 /// The decoding pipeline for one response's `Content-Encoding`.
 pub(crate) struct ContentDecoder {
     /// Applied in order to the transmitted bytes: the last listed coding first.
@@ -95,22 +132,13 @@ pub(crate) struct ContentDecoder {
 impl ContentDecoder {
     pub(crate) fn new(headers: &super::Headers) -> Self {
         let mut stages = Vec::new();
-        let codings = headers
-            .get("content-encoding")
-            .map_or_else(Vec::new, |value| {
-                value
-                    .split(',')
-                    .map(|coding| coding.trim().to_ascii_lowercase())
-                    .filter(|coding| !coding.is_empty())
-                    .collect::<Vec<_>>()
-            });
-        for coding in codings.iter().rev() {
-            let stage = match coding.as_str() {
-                "identity" => continue,
-                "gzip" | "x-gzip" => Decompressor::new("gzip").map(Stage::Decompress),
-                "br" => Decompressor::new("brotli").map(Stage::Decompress),
-                "deflate" => Some(Stage::Deflate(Deflate::Sniffing(Vec::new()))),
-                "zstd" => Some(Stage::Zstd(Box::new(Zstd::new()))),
+        for coding in codings(headers).rev() {
+            let stage = match supported(coding) {
+                None if coding.eq_ignore_ascii_case("identity") => continue,
+                Some("gzip" | "x-gzip") => Decompressor::new("gzip").map(Stage::Decompress),
+                Some("br") => Decompressor::new("brotli").map(Stage::Decompress),
+                Some("deflate") => Some(Stage::Deflate(Deflate::Sniffing(Vec::new()))),
+                Some("zstd") => Some(Stage::Zstd(Box::new(Zstd::new()))),
                 _ => None,
             };
             let Some(stage) = stage else {
@@ -236,9 +264,37 @@ mod tests {
     }
 
     #[test]
+    fn resource_timing_filters_content_coding_names_and_lists() {
+        for (name, expected) in [
+            ("", ""),
+            ("GZip", "gzip"),
+            (" \tX-gZip  ", "x-gzip"),
+            ("BR", "br"),
+            ("dEfLaTE", "deflate"),
+            ("zstd", "zstd"),
+            ("identity", "@unknown"),
+            ("private-value", "@unknown"),
+            ("gzip, br", "multiple"),
+            ("gzip,foo", "multiple"),
+            ("gzip, \t,,", "gzip"),
+            ("not a token", ""),
+            ("gzip, br, bad?", ""),
+        ] {
+            assert_eq!(timing_encoding(&headers(name)), expected, "{name:?}");
+        }
+        let mut fields = headers("gzip");
+        fields.append("content-encoding".into(), "br".into());
+        assert_eq!(timing_encoding(&fields), "multiple");
+    }
+
+    #[test]
     fn unsupported_codings_leave_the_bytes_unchanged() {
         let data = gzip(b"payload");
         assert_eq!(decode_in_pieces("compress, gzip", &data, 3).unwrap(), data);
+        assert_eq!(
+            super::super::decode_content_encoding(&headers("compress, gzip"), data.clone()),
+            data
+        );
         assert_eq!(decode_in_pieces("x-unknown", b"raw", 1).unwrap(), b"raw");
     }
 

@@ -6643,7 +6643,7 @@ fn response_from_parts(
 ) -> Response {
     timing.response_status = status;
     timing.content_type = headers.get("content-type").cloned().unwrap_or_default();
-    timing.content_encoding = headers.get("content-encoding").cloned().unwrap_or_default();
+    timing.content_encoding = content_coding::timing_encoding(&headers).into();
     // Redirect processing also consumes response headers (notably
     // Referrer-Policy). Preserve those, in order and with duplicates (Fetch
     // #concept-header-list), while still hiding the forbidden response-header
@@ -7659,33 +7659,32 @@ async fn read_to_eof<R: AsyncRead + Unpin>(io: &mut BufReader<R>) -> Result<Vec<
 /// sees the raw bytes. Truncated streams are tolerated like a missing TLS
 /// close_notify: keep whatever decoded.
 fn decode_content_encoding(headers: &Headers, body: Vec<u8>) -> Vec<u8> {
-    let Some(enc) = headers.get("content-encoding") else {
+    // Fetch #handle-content-codings. Do not partially decode a stack
+    // with an unsupported inner coding. The incremental path uses the
+    // same set and order. A single supported coding needs no allocation.
+    let codings = content_coding::codings(headers);
+    if codings
+        .clone()
+        .any(|s| !s.eq_ignore_ascii_case("identity") && content_coding::supported(s).is_none())
+    {
         return body;
-    };
-    // A response MAY stack codings (applied left-to-right); undo them
-    // right-to-left. In practice it's a single coding.
-    let codings: Vec<String> = enc
-        .split(',')
-        .map(|c| c.trim().to_ascii_lowercase())
-        .filter(|c| !c.is_empty())
-        .collect();
+    }
     let mut body = body;
-    for coding in codings.iter().rev() {
-        body = match coding.as_str() {
-            "identity" => body,
-            "gzip" | "x-gzip" => inflate_tolerant(flate2::read::GzDecoder::new(body.as_slice())),
-            "deflate" => decode_deflate(&body),
-            "br" => inflate_tolerant(brotli_decompressor::Decompressor::new(
+    for coding in codings.rev() {
+        body = match content_coding::supported(coding) {
+            Some("gzip" | "x-gzip") => {
+                inflate_tolerant(flate2::read::GzDecoder::new(body.as_slice()))
+            }
+            Some("deflate") => decode_deflate(&body),
+            Some("br") => inflate_tolerant(brotli_decompressor::Decompressor::new(
                 body.as_slice(),
                 16384,
             )),
-            "zstd" => match content_coding::decode_whole_zstd(&body) {
+            Some("zstd") => match content_coding::decode_whole_zstd(&body) {
                 Some(decoded) => decoded,
                 None => break,
             },
-            // Unknown: can't undo it, so stop and hand back what we have (any
-            // remaining leftward codings stay applied).
-            _ => break,
+            _ => continue, // identity
         };
     }
     body
