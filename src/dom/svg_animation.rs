@@ -334,8 +334,12 @@ impl Dom {
         values::property_value(self.tag_name(id)?, name, raw)
     }
 
+    pub(super) fn svg_supplemental_transform(&self, id: NodeId) -> Option<&str> {
+        self.svg_animated_value(id, values::MOTION)
+    }
+
     pub(super) fn svg_motion_transform(&self, id: NodeId) -> Option<String> {
-        let motion = self.svg_animated_value(id, values::MOTION)?;
+        let motion = self.svg_supplemental_transform(id)?;
         let original = self
             .svg_animated_value(id, "transform")
             .map(str::to_owned)

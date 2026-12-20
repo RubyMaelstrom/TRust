@@ -3,9 +3,8 @@
 //! `SVGGraphicsElement.getBBox/getCTM/getScreenCTM`, the
 //! `SVGGeometryElement` path queries and the `SVGTextContentElement` text
 //! metrics read geometry that `Dom` derives with the inline-SVG paint
-//! pipeline (`dom::svg_geometry`). This adapter supplies the one input the
-//! DOM cannot know by itself — the size of the outermost `svg` element's
-//! viewport, which CSS layout determines — and converts results to values.
+//! pipeline. This adapter supplies the viewport and transforms from CSS
+//! layout, then converts results to values in the current realm.
 //! The platform performs the Web IDL argument conversion and brand checks.
 
 use super::{Ctx, Value, ensure_host_geometry, host_arg_node, host_dom};
@@ -89,6 +88,68 @@ fn svg_view_box_is_valid(value: &str) -> bool {
         .is_ok_and(|view_box| view_box.w > 0.0 && view_box.h > 0.0)
 }
 
+/// Share the layout transform and the scroll placement used by
+/// getBoundingClientRect. Map nested documents into their own viewport
+/// before converting out of the embedding document's zoom.
+fn viewport_matrix<'s>(
+    ctx: &mut Ctx<'s>,
+    id: usize,
+    screen: bool,
+    args: &[Value<'s>],
+) -> Option<[f64; 6]> {
+    use crate::core::CssPoint;
+    let handle = host_dom(ctx);
+    let root = {
+        let dom = handle.borrow();
+        if !dom.is_connected(id) {
+            return None;
+        }
+        let root = dom.svg_outermost(id)?;
+        // The common getCTM path needs no CSS layout. A screen query
+        // always needs its ancestor boxes, including the current scroll.
+        if !screen
+            && dom.svg_foreign_container(id).is_none()
+            && ["transform", "translate", "rotate", "scale"]
+                .iter()
+                .all(|name| dom.computed_value_resolved(root, name).is_none())
+        {
+            return None;
+        }
+        root
+    };
+    let cache = ensure_host_geometry(ctx, "svg-matrix", Some(root));
+    let cached = cache.borrow();
+    let fragments = cached.fragments.as_ref()?;
+    let dom = handle.borrow();
+    let mut matrix = fragments.svg_viewport_matrix(&dom, id, root, screen)?;
+    if screen {
+        let zoom = dom.document_zoom(id);
+        let coord = |index| {
+            args.get(index)
+                .and_then(Value::as_num_opt)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.)
+        };
+        let scroll = CssPoint::new((coord(2) * zoom) as f32, (coord(3) * zoom) as f32);
+        let (offset, fixed) = fragments.scroll_placement_at(&dom, root, scroll);
+        matrix[4] += f64::from(offset.x);
+        matrix[5] += f64::from(offset.y);
+        if let Some(owner) = dom.frame_owner(root) {
+            let view = cached.frame_viewports.get(&owner)?;
+            matrix[4] -= f64::from(view.x);
+            matrix[5] -= f64::from(view.y);
+        }
+        for v in &mut matrix {
+            *v /= zoom;
+        }
+        if !fixed {
+            matrix[4] -= coord(2);
+            matrix[5] -= coord(3);
+        }
+    }
+    Some(matrix)
+}
+
 /// `__svg_geometry(node, operation, a, b, c)`. Returns `null` for a stale or
 /// inaccessible node, for a matrix of a node outside the document, and for a
 /// substring that starts past the last addressable character.
@@ -123,6 +184,11 @@ pub(super) fn call<'s>(
             .borrow()
             .svg_base_path_segments(id, normalize, distance);
         return Ok(ctx.string_from_engine_text(serde_json::to_string(&segments).unwrap()));
+    }
+    if matches!(operation, CTM | SCREEN_CTM)
+        && let Some(matrix) = viewport_matrix(ctx, id, operation == SCREEN_CTM, args)
+    {
+        return Ok(ctx.make_array(matrix.into_iter().map(Value::Num).collect()));
     }
     let outer = outer_viewport(
         ctx,

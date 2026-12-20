@@ -772,6 +772,15 @@ impl Dom {
             .unwrap_or(Affine::IDENTITY)
     }
 
+    /// Positioning rectangle of embedded CSS content (SVG 2 #Placement).
+    pub(crate) fn svg_foreign_origin(&self, id: NodeId, outer: (f64, f64)) -> (f64, f64) {
+        let [w, h, _] = self.svg_length_context(id, outer);
+        (
+            self.svg_length_attr(id, "x", 0., Axis::X, (w, h)),
+            self.svg_length_attr(id, "y", 0., Axis::Y, (w, h)),
+        )
+    }
+
     /// The transform from the coordinate space of one element to that of its
     /// parent. For an `svg` element this is the viewport transform: its
     /// `x`/`y` position when nested, then its `viewBox` mapping.
@@ -805,13 +814,43 @@ impl Dom {
     /// outermost `svg` element's viewport; the caller adds the CSS box offset.
     /// `None` for a node not in the document.
     pub(crate) fn svg_ctm(&self, id: NodeId, screen: bool, outer: (f64, f64)) -> Option<[f64; 6]> {
+        self.svg_ctm_with_boxes(id, screen, outer, |_| None)
+    }
+
+    /// SVG 2 #__svg__SVGGraphicsElement__getScreenCTM. A CSS layout
+    /// box supplies its content origin and the transformation about the
+    /// correct reference box. Never apply the same transform twice.
+    pub(crate) fn svg_ctm_with_boxes(
+        &self,
+        id: NodeId,
+        screen: bool,
+        outer: (f64, f64),
+        placed: impl Fn(NodeId) -> Option<(Affine, (f64, f64))>,
+    ) -> Option<[f64; 6]> {
         if !self.is_svg_element(id) || !self.is_connected(id) {
             return None;
         }
         let mut ctm = Affine::IDENTITY;
         let mut current = Some(id);
         while let Some(node) = current {
-            ctm = self.svg_local_coordinate_transform(node, outer) * ctm;
+            let local = if self.tag_name(node) == Some("svg")
+                && let Some((placement, size)) = placed(node)
+            {
+                // The CSS transform, including an animated property, is
+                // part of the layout box. A supplemental motion or an
+                // unmapped SVG attribute still acts in user space.
+                let extra = if self.computed_value_resolved(node, "transform").is_some() {
+                    self.svg_supplemental_transform(node)
+                        .and_then(parse_svg_transform)
+                        .unwrap_or(Affine::IDENTITY)
+                } else {
+                    self.svg_element_transform(node)
+                };
+                placement * extra * self.svg_view_box_transform(node, size)
+            } else {
+                self.svg_local_coordinate_transform(node, outer)
+            };
+            ctm = local * ctm;
             if !screen
                 && node != id
                 && matches!(

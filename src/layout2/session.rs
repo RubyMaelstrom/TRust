@@ -97,10 +97,22 @@ impl LayoutFragments {
         })
     }
 
+    pub(crate) fn svg_viewport_matrix(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+        root: NodeId,
+        screen: bool,
+    ) -> Option<[f64; 6]> {
+        self.svg_viewports
+            .get_or_init(|| measure::SvgViewports::new(dom, self))
+            .matrix(self, dom, node, root, screen)
+    }
+
     pub(crate) fn svg_client_box(&self, dom: &Dom, node: NodeId, root: NodeId) -> Option<PxRect> {
         self.svg_viewports
             .get_or_init(|| measure::SvgViewports::new(dom, self))
-            .client_box(dom, node, root)
+            .client_box(self, dom, node, root)
     }
 
     pub(crate) fn svg_observer_clip(
@@ -113,7 +125,7 @@ impl LayoutFragments {
     ) -> Option<crate::render::CssRect> {
         self.svg_viewports
             .get_or_init(|| measure::SvgViewports::new(dom, self))
-            .observer_clip(dom, node, root, until, rect)
+            .observer_clip(self, dom, node, root, until, rect)
     }
 
     pub(crate) fn single_border_box(&self, node: NodeId) -> Option<PxRect> {
@@ -326,6 +338,37 @@ impl LayoutFragments {
             padding[3],
             padding[0],
         ])
+    }
+
+    /// SVG 2 #Placement. Inside foreignObject the embedded SVG has a
+    /// CSS box, including border and padding. Its transform-origin uses
+    /// the border or the content box (CSS Transforms 1 #transform-box).
+    pub(super) fn embedded_svg_placement(
+        &self,
+        dom: &Dom,
+        id: NodeId,
+        container: NodeId,
+        outer: (f64, f64),
+    ) -> Option<(crate::render::Affine2d, (f64, f64))> {
+        use crate::render::{Affine2d, CssRect};
+        let [w, h, bw, bh, left, top] = self.embedded_svg_box(dom, id, container, outer)?;
+        let vp = Vp {
+            w: self.viewport.width,
+            h: self.viewport.height,
+        };
+        let style = style::BoxStyle::of(dom, id, vp);
+        let x = left + style.border[3];
+        let y = top + style.border[0];
+        let transform = style.transform.as_ref().map_or(Affine2d::IDENTITY, |t| {
+            t.matrix_for_boxes(CssRect::new(0., 0., bw, bh), CssRect::new(x, y, w, h))
+        });
+        let zoom = dom.effective_zoom(id);
+        let parent = dom.effective_zoom(container) as f32;
+        let placement = Affine2d::scale(1. / parent, 1. / parent)
+            .then(transform)
+            .then(Affine2d::translate(x, y))
+            .then(Affine2d::scale(zoom as f32, zoom as f32));
+        Some((placement, (f64::from(w) / zoom, f64::from(h) / zoom)))
     }
 
     /// Resize Observer 1 #calculate-box-size and #content-rect.

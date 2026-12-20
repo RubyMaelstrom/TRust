@@ -168,11 +168,14 @@ impl Transform {
     /// the origin relative to the fragment means relocating cached fragments
     /// cannot leave a stale, baked-in transform origin behind.
     pub(super) fn matrix(&self, fragment: &Frag) -> Affine2d {
-        let reference = if self.content_box {
-            fragment.content_box()
-        } else {
-            CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h)
-        };
+        self.matrix_for_boxes(
+            CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h),
+            fragment.content_box(),
+        )
+    }
+
+    pub(super) fn matrix_for_boxes(&self, border: CssRect, content: CssRect) -> Affine2d {
+        let reference = if self.content_box { content } else { border };
         let origin = CssPoint::new(
             reference.x + self.origin[0].resolve(Some(reference.width)).unwrap_or(0.),
             reference.y + self.origin[1].resolve(Some(reference.height)).unwrap_or(0.),

@@ -112,6 +112,21 @@
     const local = new DOMPoint(5, 5).matrixTransform($('r').getScreenCTM().inverse());
     check(near(local.x, -8.5) && near(local.y, -20), 'd3.pointer-style client to user space');
 
+    // The two rotations compose in different coordinate systems. A
+    // bounding-rect origin alone cannot reproduce the rotated axes.
+    const placement=document.createElement("div");
+    placement.style.cssText="position:absolute;left:20px;top:30px;transform-origin:0 0;transform:scale(2,3)";
+    placement.innerHTML='<svg width="100" height="60" style="display:block;transform:rotate(90deg);transform-origin:0 0;padding-left:10px"><rect x="3" y="4" width="5" height="6"/></svg>';
+    document.body.append(placement);
+    const transformed=placement.firstElementChild, shape=transformed.firstElementChild;
+    const screenMatrix=shape.getScreenCTM();
+    check(matrix(screenMatrix,[0,3,-2,0,20,60]),"css screen axes "+showMatrix(screenMatrix));
+    const shapeBox=shape.getBoundingClientRect();
+    check(box(shapeBox,0,69,12,15),"composed svg bounds "+show(shapeBox));
+    transformed.style.transform="rotate(180deg)";
+    check(matrix(transformed.getScreenCTM(),[-2,0,0,-3,0,30]),"changed CSS transform "+showMatrix(transformed.getScreenCTM()));
+    placement.remove();
+
     // Paths: length, point at length, fill and stroke hit tests.
     const poly = $('poly');
     check(near(poly.getTotalLength(), 90), 'polyline length');

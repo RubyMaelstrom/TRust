@@ -37,19 +37,20 @@ fn border_rect(frag: &Frag, transform: Affine2d) -> PxRect {
     }
 }
 
-/// Rectangle-only projection for an immutable layout result. CSSOM View
-/// #dom-element-getboundingclientrect permits the single-border-box case to
-/// avoid a composed-tree/scrolling-area projection, but not to substitute one
-/// fragment for several. `None` marks a node needing complete measurement.
-///
-/// Build once on the second distinct rectangle query, not once per element:
-/// N geometry reads after one layout must not perform N fragment-tree walks.
-/// The owner is the completed layout, never the mutable DOM or a global epoch.
+/// CSS transforms act on document-relative layout coordinates. Keep
+/// the element's own transform separate for local viewport queries.
+#[derive(Clone, Copy, Debug)]
+struct SvgViewport {
+    content: CssRect,
+    parent: Affine2d,
+    local: Affine2d,
+}
+
 /// The initial SVG viewport and its enclosing CSS transform. The fragment
 /// tree stores one replaced box for a whole inline SVG. Index those boxes
 /// on the first geometry query for a descendant, once per retained layout.
 #[derive(Debug, Default)]
-pub(super) struct SvgViewports(FxHashMap<NodeId, (CssRect, Affine2d)>);
+pub(super) struct SvgViewports(FxHashMap<NodeId, SvgViewport>);
 
 impl SvgViewports {
     pub(super) fn new(dom: &Dom, layout: &super::LayoutFragments) -> Self {
@@ -72,7 +73,8 @@ impl SvgViewports {
                 if f.flow.hidden {
                     continue;
                 }
-                let transform = parent.then(super::transform::matrix(f));
+                let local = super::transform::matrix(f);
+                let transform = parent.then(local);
                 if let FragKind::Line(line) = &f.kind {
                     for p in line.laid_pieces() {
                         if p.replaced_box.is_some() && is_svg(p.item.node) {
@@ -82,11 +84,22 @@ impl SvgViewports {
                                 p.paint_width,
                                 p.paint_height,
                             );
-                            result.0.insert(p.item.node, (viewport, transform));
+                            result.0.entry(p.item.node).or_insert(SvgViewport {
+                                content: viewport,
+                                parent: transform,
+                                local: Affine2d::IDENTITY,
+                            });
                         }
                     }
                 } else if is_svg(f.node) && matches!(f.kind, FragKind::Block) {
-                    result.0.insert(f.node, (f.content_box(), transform));
+                    result.0.insert(
+                        f.node,
+                        SvgViewport {
+                            content: f.content_box(),
+                            parent: *parent,
+                            local,
+                        },
+                    );
                 }
                 if !f.children.is_empty() {
                     pending.push((f.children.iter(), transform));
@@ -97,18 +110,76 @@ impl SvgViewports {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        self.0.capacity() * std::mem::size_of::<(NodeId, (CssRect, Affine2d))>()
+        self.0.capacity() * std::mem::size_of::<(NodeId, SvgViewport)>()
+    }
+
+    /// SVG 2 #__svg__SVGGraphicsElement__getScreenCTM and CSS
+    /// Transforms 1 #transformation-matrix-computation. The viewport
+    /// position is transformed along with its axes. A bounding rectangle
+    /// alone loses the orientation and is not a coordinate frame.
+    pub(super) fn matrix(
+        &self,
+        layout: &super::LayoutFragments,
+        dom: &Dom,
+        node: NodeId,
+        root: NodeId,
+        screen: bool,
+    ) -> Option<[f64; 6]> {
+        use vello_cpu::kurbo::Affine;
+        let &SvgViewport {
+            content,
+            parent,
+            local,
+        } = self.0.get(&root)?;
+        let zoom = dom.effective_zoom(root);
+        let outer = (
+            f64::from(content.width) / zoom,
+            f64::from(content.height) / zoom,
+        );
+        let affine = |m: Affine2d| Affine::new(m.0.map(f64::from));
+        dom.svg_ctm_with_boxes(node, screen, outer, |id| {
+            if id == root {
+                let origin = (f64::from(content.x), f64::from(content.y));
+                let local = affine(local) * Affine::translate(origin);
+                let placement = if screen {
+                    affine(parent) * local * Affine::scale(zoom)
+                } else {
+                    Affine::scale(1. / zoom)
+                        * Affine::translate((-origin.0, -origin.1))
+                        * local
+                        * Affine::scale(zoom)
+                };
+                return Some((placement, outer));
+            }
+            let container = dom.svg_foreign_container(id)?;
+            let (placement, size) = layout.embedded_svg_placement(dom, id, container, outer)?;
+            let origin = dom.svg_foreign_origin(container, outer);
+            Some((Affine::translate(origin) * affine(placement), size))
+        })
     }
 
     /// CSSOM View #dom-element-getclientrects, SVG 2 #BoundingBoxes.
     /// The SVG matrix maps to the outermost viewport. Apply its origin
     /// and the CSS transforms of its ancestors before taking the bounds.
-    pub(super) fn client_box(&self, dom: &Dom, node: NodeId, root: NodeId) -> Option<PxRect> {
-        self.geometry(dom, node, root, false)
+    pub(super) fn client_box(
+        &self,
+        layout: &super::LayoutFragments,
+        dom: &Dom,
+        node: NodeId,
+        root: NodeId,
+    ) -> Option<PxRect> {
+        self.geometry(layout, dom, node, root, false)
     }
 
-    fn geometry(&self, dom: &Dom, node: NodeId, root: NodeId, clipped: bool) -> Option<PxRect> {
-        let &(viewport, css) = self.0.get(&root)?;
+    fn geometry(
+        &self,
+        layout: &super::LayoutFragments,
+        dom: &Dom,
+        node: NodeId,
+        root: NodeId,
+        clipped: bool,
+    ) -> Option<PxRect> {
+        let viewport = self.0.get(&root)?.content;
         let mut current = node;
         while current != root {
             if matches!(
@@ -133,8 +204,12 @@ impl SvgViewports {
             }
             current = dom.node(current).parent?;
         }
-        let outer = (f64::from(viewport.width), f64::from(viewport.height));
-        let matrix = dom.svg_ctm(node, true, outer)?;
+        let zoom = dom.effective_zoom(root);
+        let outer = (
+            f64::from(viewport.width) / zoom,
+            f64::from(viewport.height) / zoom,
+        );
+        let matrix = self.matrix(layout, dom, node, root, true)?;
         let rect = dom.svg_bbox(
             node,
             crate::dom::svg_geometry::BoundingBoxOptions {
@@ -144,9 +219,7 @@ impl SvgViewports {
             outer,
         );
         let [x, y, w, h] = rect.map(|v| v as f32);
-        let m = css
-            .then(Affine2d::translate(viewport.x, viewport.y))
-            .then(Affine2d(matrix.map(|v| v as f32)));
+        let m = Affine2d(matrix.map(|v| v as f32));
         let area = super::transform::bounds(m, CssRect::new(x, y, w, h));
         Some(PxRect {
             left: area.x.into(),
@@ -163,6 +236,7 @@ impl SvgViewports {
     /// restricts the visible area, never the observed object's client rect.
     pub(super) fn observer_clip(
         &self,
+        layout: &super::LayoutFragments,
         dom: &Dom,
         node: NodeId,
         root: NodeId,
@@ -173,7 +247,7 @@ impl SvgViewports {
         while current != root && Some(current) != until {
             if dom.attr(current, "clip-path").is_some() || dom.author_declares(current, "clip-path")
             {
-                let clip = self.geometry(dom, current, root, true)?;
+                let clip = self.geometry(layout, dom, current, root, true)?;
                 area = super::spatial::overlap(
                     area,
                     CssRect::new(
@@ -206,8 +280,12 @@ impl SvgViewports {
         };
         let (clip_x, clip_y) = (clip_axis("overflow-x"), clip_axis("overflow-y"));
         if clip_x || clip_y {
-            let &(viewport, css) = self.0.get(&root)?;
-            let port = super::transform::bounds(css, viewport);
+            let &SvgViewport {
+                content,
+                parent,
+                local,
+            } = self.0.get(&root)?;
+            let port = super::transform::bounds(parent.then(local), content);
             area = super::spatial::overlap(
                 area,
                 CssRect::new(
@@ -222,6 +300,14 @@ impl SvgViewports {
     }
 }
 
+/// Rectangle-only projection for an immutable layout result. CSSOM View
+/// #dom-element-getboundingclientrect permits the single-border-box case to
+/// avoid a composed-tree/scrolling-area projection, but not to substitute one
+/// fragment for several. `None` marks a node needing complete measurement.
+///
+/// Build once on the second distinct rectangle query, not once per element:
+/// N geometry reads after one layout must not perform N fragment-tree walks.
+/// The owner is the completed layout, never the mutable DOM or a global epoch.
 #[derive(Debug, Default)]
 pub(super) struct SingleBoxIndex {
     boxes: rustc_hash::FxHashMap<NodeId, Option<PxRect>>,

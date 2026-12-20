@@ -31162,25 +31162,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const matrix = __svg_geometry(svgElementId(this, SVG_GRAPHICS_ELEMENTS), SVG_GEOMETRY_CTM);
             return matrix ? svgMatrix(matrix) : null;
         },
-        // types.html#__svg__SVGGraphicsElement__getScreenCTM: the matrix to
-        // the outermost svg element's viewport, preceded by the offset of
-        // that element's content box in the document's viewport.
+        // SVG 2 #__svg__SVGGraphicsElement__getScreenCTM. The host
+        // combines the CSS and SVG coordinate systems before projection.
         getScreenCTM() {
             const id = svgElementId(this, SVG_GRAPHICS_ELEMENTS);
-            const matrix = __svg_geometry(id, SVG_GEOMETRY_SCREEN_CTM);
-            if (!matrix) return null;
-            const name = __dom_element_name(id);
-            const outermost = name[0] === "svg" && svgAncestors(id)[1] === null ? id : svgAncestors(id)[1];
-            let x = 0, y = 0;
-            if (outermost !== null) {
-                const box = clientBoxRect(wrap(outermost));
-                if (box) {
-                    const padding = (side) => parseFloat(__dom_computed(outermost, "padding-" + side)) || 0;
-                    x = box.x + (__dom_scroll_get(outermost, 7) || 0) + padding("left");
-                    y = box.y + (__dom_scroll_get(outermost, 6) || 0) + padding("top");
-                }
-            }
-            return svgMatrix([matrix[0], matrix[1], matrix[2], matrix[3], matrix[4] + x, matrix[5] + y]);
+            const view = this.ownerDocument && this.ownerDocument.defaultView || g;
+            const matrix = __svg_geometry(id, SVG_GEOMETRY_SCREEN_CTM, view.scrollX || 0, view.scrollY || 0);
+            return matrix ? svgMatrix(matrix) : null;
         },
     });
     const SVGGeometryElement = svgInterface("SVGGeometryElement", SVGGraphicsElement);
