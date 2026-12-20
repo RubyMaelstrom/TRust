@@ -19,8 +19,8 @@ pub(super) struct FlowInfo {
     pub baseline: Option<f32>,
     pub inline_box: bool,
     pub hidden: bool,
-    /// An atomic inline box that `text-overflow: ellipsis` hides (CSS
-    /// Overflow 3 #text-overflow). Unlike `hidden`, ellipsing affects only
+    /// An empty paint clip or a box hidden by `text-overflow: ellipsis`
+    /// (CSS Overflow 3 #text-overflow). Unlike `hidden`, this only affects
     /// rendering: the box keeps its CSSOM geometry and scrollable overflow.
     pub elided: bool,
     pub clamp_container: bool,
@@ -29,7 +29,12 @@ pub(super) struct FlowInfo {
     pub float_clip_end: Option<f32>,
     /// Content-height limits for an automatically sized block.
     pub auto_height: Option<[f32; 2]>,
-    pub margin_bottom: f32,
+    /// Physical TRBL margins at layout's percentage basis. The overflow
+    /// walk also needs the leading sides for reversed scroll origins.
+    pub margin: [f32; 4],
+    /// Flex and grid item margins contribute even in a non-scroller
+    /// (CSS Overflow 3 #scrollable-overflow-calculation).
+    pub item_margins: bool,
     /// The box's own relative/transform translation, excluded from flow size.
     pub offset_y: f32,
     /// An absolutely positioned box whose containing block is a positioned
@@ -109,8 +114,11 @@ fn walk(children: &mut [Frag], top: f32, budget: &mut Budget) -> f32 {
             }
             _ => {}
         }
-        bottom = bottom
-            .max(fragment.y - fragment.flow.offset_y + fragment.h + fragment.flow.margin_bottom);
+        bottom = bottom.max(
+            fragment.y - fragment.flow.offset_y
+                + fragment.h
+                + fragment.flow.margin[super::style::BOTTOM],
+        );
     }
     if budget.clamped {
         // Atomic inline boxes and floats are appended after their line

@@ -853,6 +853,8 @@ impl Flow<'_> {
                         });
                 }
             }
+            fragment.flow.margin = m;
+            fragment.flow.item_margins = true;
             let frag_sizes = axes.physical_size(fragment.w, fragment.h);
             let (rx, ry) = self.paint_offset(s, area_w, Some(area_h), &mut fragment);
             let mut offsets = [positions[0][p.cols.start], positions[1][p.rows.start]];

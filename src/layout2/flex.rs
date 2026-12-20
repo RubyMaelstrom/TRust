@@ -18,9 +18,9 @@ use super::value::{Len, Vp};
 
 /// Container-level flex style, resolved once per container.
 pub(crate) struct FlexStyle {
-    /// Main axis is horizontal (`row`/`row-reverse`).
+    /// Physical main axis is horizontal (a column in vertical writing).
     pub row: bool,
-    /// Main-axis direction is reversed (`row-reverse`/`column-reverse`).
+    /// Main-start is the physical right or bottom edge.
     pub reverse: bool,
     pub wrap: bool,
     /// Cross-start is the physical bottom/right edge, including both the
@@ -138,7 +138,7 @@ impl FlexStyle {
             if id == super::NO_NODE && pseudo.is_none() {
                 self.cross_normal_reverse
             } else {
-                !self.row && horizontal_rtl(value_of)
+                WritingAxes::new(value_of).reverse[usize::from(self.row)]
             }
         } else {
             self.cross_normal_reverse
@@ -160,10 +160,31 @@ impl FlexStyle {
     }
 }
 
-fn horizontal_rtl(value_of: impl Fn(&str) -> Option<String>) -> bool {
-    value_of("direction").as_deref() == Some("rtl")
-        && !value_of("writing-mode")
-            .is_some_and(|mode| mode.starts_with("vertical-") || mode.starts_with("sideways-"))
+/// CSS Writing Modes 4 §7. Use the same physical start edges in flex
+/// placement and scroll-origin calculations, including sideways-lr.
+pub(super) struct WritingAxes {
+    pub vertical: bool,
+    pub reverse: [bool; 2],
+    line_left_at_bottom: bool,
+}
+
+impl WritingAxes {
+    pub fn new(value_of: impl Fn(&str) -> Option<String>) -> Self {
+        let rtl = value_of("direction").as_deref() == Some("rtl");
+        let mode = value_of("writing-mode").unwrap_or_default();
+        let vertical = mode.starts_with("vertical-") || mode.starts_with("sideways-");
+        let line_left_at_bottom = mode == "sideways-lr";
+        let reverse = if vertical {
+            [mode.ends_with("-rl"), rtl ^ line_left_at_bottom]
+        } else {
+            [rtl, false]
+        };
+        Self {
+            vertical,
+            reverse,
+            line_left_at_bottom,
+        }
+    }
 }
 
 /// Read a container's flex style.
@@ -204,17 +225,18 @@ pub(crate) fn container_style(dom: &Dom, id: NodeId, u: Units, vp: Vp) -> FlexSt
     } else {
         (wrap_v.contains("wrap"), false)
     };
-    // CSS Flexbox 1 #flex-direction-property / #flex-wrap-property:
-    // horizontal writing's inline-start follows direction. A row's main
-    // axis and a column's cross axis therefore reverse in RTL, independently
-    // of the explicit row/column-reverse and wrap-reverse keywords.
-    let horizontal_rtl = horizontal_rtl(cv);
-    let physical_reverse = reverse ^ (row && horizontal_rtl);
-    let physical_cross_reverse = wrap_reverse ^ (!row && horizontal_rtl);
-    // CSS Box Alignment 3 #positional-values: `flex-start`/`flex-end` name
-    // the main-start/main-end sides, `start`/`end` the container's own
-    // writing-mode edges, so they swap in a reversed container. `left` and
-    // `right` are physical in a row and behave as `start` in a column.
+    // Flexbox 1 §5.1–5.2. Rows follow the inline axis and columns
+    // follow the block axis. The physical solvers take X or Y as main.
+    // Retain the logical orientation for gap selection (CSS Gaps 1).
+    let axes = WritingAxes::new(cv);
+    let horizontal = row ^ axes.vertical;
+    let main = usize::from(!horizontal);
+    let physical_reverse = reverse ^ axes.reverse[main];
+    let cross_normal_reverse = axes.reverse[1 - main];
+    let physical_cross_reverse = wrap_reverse ^ cross_normal_reverse;
+    // CSS Align 3 #positional-values. In vertical rows "left" is
+    // line-left. In horizontal columns neither left/right edge applies.
+    let left_at_end = physical_reverse ^ (!horizontal && axes.line_left_at_bottom);
     let (start, end) = if reverse {
         (Justify::End, Justify::Start)
     } else {
@@ -226,22 +248,21 @@ pub(crate) fn container_style(dom: &Dom, id: NodeId, u: Units, vp: Vp) -> FlexSt
         "flex-end" => Justify::End,
         "start" => start,
         "end" => end,
-        "left" if row => {
-            if physical_reverse {
+        "left" if horizontal || row => {
+            if left_at_end {
                 Justify::End
             } else {
                 Justify::Start
             }
         }
-        "left" => start,
-        "right" if row => {
-            if physical_reverse {
+        "right" if horizontal || row => {
+            if left_at_end {
                 Justify::Start
             } else {
                 Justify::End
             }
         }
-        "right" => start,
+        "left" | "right" => start,
         "center" => Justify::Center,
         "space-between" => Justify::Between,
         "space-around" => Justify::Around,
@@ -289,11 +310,11 @@ pub(crate) fn container_style(dom: &Dom, id: NodeId, u: Units, vp: Vp) -> FlexSt
         (row_gap, col_gap)
     };
     FlexStyle {
-        row,
+        row: horizontal,
         reverse: physical_reverse,
         wrap,
         wrap_reverse: physical_cross_reverse,
-        cross_normal_reverse: !row && horizontal_rtl,
+        cross_normal_reverse,
         justify,
         align_items,
         align_items_value,
@@ -591,6 +612,93 @@ pub(crate) fn align_content_offsets(align: AlignContent, free: f32, n: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertical_flex_axes_keep_gaps_and_justification_logical() {
+        for (mode, dir, flow, justify, expected) in [
+            (
+                "vertical-rl",
+                "ltr",
+                "row",
+                "flex-start",
+                [(80., 0.), (80., 26.)],
+            ),
+            (
+                "vertical-lr",
+                "rtl",
+                "row",
+                "flex-start",
+                [(0., 80.), (0., 54.)],
+            ),
+            (
+                "vertical-rl",
+                "rtl",
+                "row-reverse",
+                "flex-start",
+                [(80., 0.), (80., 26.)],
+            ),
+            (
+                "vertical-lr",
+                "ltr",
+                "row-reverse",
+                "start",
+                [(0., 26.), (0., 0.)],
+            ),
+            (
+                "vertical-lr",
+                "ltr",
+                "column",
+                "flex-start",
+                [(0., 0.), (24., 0.)],
+            ),
+            (
+                "vertical-rl",
+                "rtl",
+                "column",
+                "flex-start",
+                [(80., 80.), (56., 80.)],
+            ),
+            (
+                "vertical-lr",
+                "ltr",
+                "column-reverse",
+                "flex-start",
+                [(80., 0.), (56., 0.)],
+            ),
+            (
+                "vertical-rl",
+                "ltr",
+                "column",
+                "left",
+                [(24., 0.), (0., 0.)],
+            ),
+            ("sideways-lr", "ltr", "row", "left", [(0., 80.), (0., 54.)]),
+            ("sideways-lr", "rtl", "row", "right", [(0., 0.), (0., 26.)]),
+        ] {
+            let mut dom = Dom::parse_document(&format!(
+                r#"<style>body{{margin:0}}
+                #box{{display:flex;writing-mode:{mode};direction:{dir};flex-direction:{flow};justify-content:{justify};gap:4px 6px;align-items:flex-start;width:100px;height:100px}}
+                #box>div{{flex:none;width:20px;height:20px}}</style><div id=box><div id=a></div><div id=b></div></div>"#
+            ));
+            dom.set_viewport_px(200., 200.);
+            let measured = crate::layout2::measure_retained_layout(
+                &dom,
+                &url::Url::parse("https://flex.test/").unwrap(),
+                crate::layout2::Viewport::new(200., 200.),
+                &[],
+                &Default::default(),
+                &Default::default(),
+            );
+            for (id, expected) in ["a", "b"].into_iter().zip(expected) {
+                let rect = measured.boxes[&dom.get_by_id(id).unwrap()];
+                assert_eq!(
+                    (rect.left, rect.top),
+                    expected,
+                    "{mode} {dir} {flow} {justify} {id}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn servo_sticky_rtl_flex_axes_and_physical_justification_follow_direction() {

@@ -46061,6 +46061,138 @@ mod tests {
     }
 
     #[test]
+    fn scroll_area_distinguishes_margin_padding_and_border_edges() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            document.body.innerHTML='<div><div></div></div>';
+            const sc=document.body.firstChild, item=sc.firstChild;
+            sc.style.cssText='display:flow-root;width:80px;height:80px;padding:1px 4px 8px 16px;border:3px solid';
+            item.style.cssText='width:300px;height:300px;margin:-100px';
+            const extent=()=>sc.scrollWidth+'x'+sc.scrollHeight;
+            const out=[extent()];
+            sc.style.overflow='auto';
+            out.push(extent());
+            sc.style.direction='rtl';
+            out.push(extent());
+            sc.style.direction='ltr';
+            sc.style.display='flex';
+            item.style.flex='none';
+            out.push(extent());
+            sc.style.flexDirection='row-reverse';
+            out.push(extent());
+            item.style.margin='2px 10px 3px 4px';
+            out.push(extent());
+            sc.style.flexDirection='column-reverse';
+            out.push(extent());
+            return out.join("|");
+        })()"#,
+        );
+        assert_eq!(
+            result,
+            "216x201|216x201|204x201|216x201|204x201|334x314|334x314"
+        );
+    }
+
+    #[test]
+    fn scroll_area_of_vertical_flex_and_grid_uses_the_intrinsic_inline_minimum() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            document.body.innerHTML='<div><div style="width:300px;height:300px;margin:-100px"></div></div>';
+            const box=document.body.firstChild, child=box.firstChild;
+            box.style.cssText='width:80px;height:80px;padding:1px 4px 8px 16px;overflow:auto;writing-mode:vertical-rl;display:flex';
+            const snapshot=()=>[box.scrollWidth,box.scrollHeight,child.offsetHeight].join();
+            const results=[snapshot()];
+            box.style.direction="rtl";
+            results.push(snapshot());
+            child.style.flexShrink='0';
+            results.push(snapshot());
+            box.style.display="grid";
+            results.push(snapshot());
+            box.style.writingMode="vertical-lr";
+            box.style.direction="ltr";
+            results.push(snapshot());
+            return results.join('|');
+        })()"#,
+        );
+        assert_eq!(
+            result,
+            "204,181,280|204,188,280|204,208,300|204,208,300|216,201,300"
+        );
+    }
+
+    #[test]
+    fn scroll_area_keeps_reversed_padding_and_ignores_collapsed_margins() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            document.body.innerHTML='<div><div></div><div></div></div>';
+            const sc=document.body.firstChild;
+            sc.style.cssText='display:flex;flex-direction:column-reverse;height:6px;padding:100px 0;overflow:auto';
+            for(const item of sc.children)item.style.cssText='flex:none;height:38px';
+            const out=[sc.clientHeight,sc.scrollHeight];
+            sc.scrollTop=-900;
+            out.push(sc.scrollTop);
+            sc.style.cssText='display:block';
+            for(const item of sc.children)item.style.cssText='margin:20px 10px;height:20px';
+            out.push(sc.clientHeight,sc.scrollHeight);
+            sc.style.cssText='display:flex;flex-direction:column;padding:10px 20px;overflow:hidden';
+            for(const item of sc.children)item.style.cssText='height:20px;margin:-5px -7px';
+            out.push(sc.clientHeight,sc.scrollHeight,sc.scrollWidth-sc.clientWidth);
+            return out.join("|");
+        })()"#,
+        );
+        assert_eq!(result, "206|276|-70|60|60|40|40|0");
+    }
+
+    #[test]
+    fn scroll_area_of_zero_sized_scrollport_survives_its_paint_clip() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            document.body.innerHTML='<main style="width:60px;height:50px;overflow:auto"><div style="width:0;height:0;contain:layout"><div style="width:160px;height:240px"></div></div></main>';
+            const outer=document.body.firstChild, sc=outer.firstChild;
+            const out=[];
+            for(const mode of ['hidden','clip','auto','scroll','visible']){
+                sc.style.overflow=mode;
+                out.push([sc.scrollWidth,sc.scrollHeight,outer.scrollWidth,outer.scrollHeight].join());
+            }
+            sc.style.contain='none';
+            out.push([outer.scrollWidth,outer.scrollHeight].join());
+            return out.join('|');
+        })()"#,
+        );
+        assert_eq!(result, format!("{}160,240", "160,240,60,50|".repeat(5)));
+    }
+
+    #[test]
+    fn scroll_area_excludes_escaping_positioned_boxes_from_reversed_axes() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            document.body.innerHTML='<div style="width:100px;height:90px;margin:100px;direction:rtl;overflow:hidden"><span style="position:absolute;left:1000px;top:3000px;width:50px;height:50px"></span></div>';
+            const box=document.body.firstChild,child=box.firstChild;
+            const extent=()=>box.scrollWidth+'x'+box.scrollHeight;
+            const out=[extent()];
+            box.style.writingMode='vertical-rl';
+            out.push(extent());
+            child.style.position='fixed';
+            out.push(extent());
+            child.remove();
+            out.push(extent());
+            return out.join('|');
+        })()"#,
+        );
+        assert_eq!(result, "100x90|100x90|100x90|100x90");
+    }
+
+    #[test]
     fn scroll_placement_retains_layout_and_follows_containing_blocks() {
         // CSSOM View scrolling-area / CSS Overflow 3 scrolling / Position 3
         // def-cb: these are coordinate-space transitions, never reflows.

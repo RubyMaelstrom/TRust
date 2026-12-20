@@ -192,16 +192,8 @@ pub(crate) fn scroll_reverse(dom: &Dom, node: NodeId) -> [bool; 2] {
 }
 
 fn scroll_reverse_uncached(dom: &Dom, node: NodeId) -> [bool; 2] {
-    let rtl = dom.computed_value_resolved(node, "direction").as_deref() == Some("rtl");
-    let writing = dom
-        .computed_value_resolved(node, "writing-mode")
-        .unwrap_or_default();
-    let vertical = writing.starts_with("vertical-") || writing.starts_with("sideways-");
-    let mut reverse = if vertical {
-        [writing.ends_with("-rl"), rtl ^ (writing == "sideways-lr")]
-    } else {
-        [rtl, false]
-    };
+    let axes = super::flex::WritingAxes::new(|prop| dom.computed_value_resolved(node, prop));
+    let mut reverse = axes.reverse;
     if matches!(
         dom.effective_display(node).as_deref(),
         Some("flex" | "inline-flex")
@@ -209,7 +201,7 @@ fn scroll_reverse_uncached(dom: &Dom, node: NodeId) -> [bool; 2] {
         let direction = dom
             .computed_value_resolved(node, "flex-direction")
             .unwrap_or_default();
-        let main = usize::from(vertical ^ direction.starts_with("column"));
+        let main = usize::from(axes.vertical ^ direction.starts_with("column"));
         if direction.ends_with("-reverse") {
             reverse[main] = !reverse[main];
         }
@@ -246,9 +238,15 @@ pub(super) struct ScrollAreas {
 struct Edge(f32, f32, f32, f32);
 
 impl Edge {
-    fn point(x: f32, y: f32) -> Self {
-        Self(x, y, x, y)
-    }
+    // Union identity. Returning the point (0, 0) for an excluded
+    // descendant would extend a reversed scroller to the page origin.
+    const EMPTY: Self = Self(
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::INFINITY,
+    );
+
     fn rect(x: f32, y: f32, right: f32, bottom: f32) -> Self {
         Self(right, bottom, x, y)
     }
@@ -300,7 +298,7 @@ impl ScrollAreas {
             true,
             &mut escaping,
         );
-        result.document = (edge.0, edge.1);
+        result.document = (edge.0.max(0.), edge.1.max(0.));
         result
     }
 
@@ -317,7 +315,7 @@ impl ScrollAreas {
         escaping: &mut Vec<(bool, Edge)>,
     ) -> Edge {
         if matches!(f.kind, FragKind::Fixed(_) | FragKind::Oof(..)) {
-            return Edge::point(0., 0.);
+            return Edge::EMPTY;
         }
         if f.flow.hidden || f.flow.float_clip_end.is_some() {
             // CSS Overflow 4 #line-clamp-containers: these boxes retain
@@ -327,7 +325,7 @@ impl ScrollAreas {
             for child in &f.children {
                 self.walk(dom, child, viewport_source, false, escaping);
             }
-            return Edge::point(0., 0.);
+            return Edge::EMPTY;
         }
         let frame = f.node != NO_NODE && dom.is_child_viewport(f.node);
         let content = f.content_box();
@@ -349,7 +347,18 @@ impl ScrollAreas {
             }
         }
         let mut area = end;
-        let mut flow_end = Edge::point(content.x, content.y);
+        let reverse = if f.node == NO_NODE {
+            [false; 2]
+        } else {
+            scroll_reverse(dom, f.node)
+        };
+        let mut flow_end = Edge::rect(
+            content.x,
+            content.y,
+            content.x + content.width,
+            content.y + content.height,
+        );
+        let scrollable = root || frame || f.paint.overflow.iter().any(|a| a.scrollable());
         let mut pending = Vec::new();
         // The rendered legend is a sibling of the scrolling box. Its
         // overflow contributes to the parent even with overflow:hidden.
@@ -362,22 +371,47 @@ impl ScrollAreas {
         for child in f.scroll_children() {
             let edge = self.walk(dom, child, viewport_source, false, &mut pending);
             area.union(edge);
-            if !child.paint.position.out_of_flow() && (edge.0 != 0. || edge.1 != 0.) {
-                // CSSOM View #scrolling-area includes the bottom margin
-                // edge. CSS Overflow 3 #scrollable-overflow-calculation
-                // permits its inclusion for in-flow blocks as well.
-                flow_end.union(Edge::point(
-                    child.x + child.w,
-                    child.y + child.h + child.flow.margin_bottom.max(0.),
+            if !child.paint.position.out_of_flow()
+                && !child.flow.hidden
+                && child.flow.float_clip_end.is_none()
+                && !matches!(child.kind, FragKind::Fixed(_) | FragKind::Oof(..))
+            {
+                // CSS Overflow 3 #scrollable-overflow-calculation. The
+                // alignment subject ends at the margin edge, which can lie
+                // *inside* the border box. The independent border and visible
+                // descendant overflow contributions above receive no padding.
+                // Include optional positive block margins at a scrollport,
+                // but don't propagate adjoining margins through a non-scroller.
+                let mut margin = child.flow.margin;
+                if !scrollable && !child.flow.item_margins {
+                    margin = margin.map(|v| v.min(0.));
+                }
+                let [top, right, bottom, left] = margin;
+                flow_end.union(Edge::rect(
+                    child.x - left,
+                    child.y - top,
+                    child.x + child.w + right,
+                    child.y + child.h + bottom,
                 ));
             }
         }
-        // Preserve end padding after in-flow content at the final scroll
-        // position, without adding it to an escaping positioned descendant.
-        area.union(Edge::point(
-            flow_end.0 + (end.0 - content.x - content.width).max(0.),
-            flow_end.1 + (end.1 - content.y - content.height).max(0.),
-        ));
+        // #scrolling: padding belongs at the reachable end on either
+        // axis. Adding padding at the other end would leak unreachable
+        // overflow from a reversed box to its ancestors.
+        if reverse[0] {
+            area.2 = area.2.min(flow_end.2 - (content.x - x).max(0.));
+        } else {
+            area.0 = area
+                .0
+                .max(flow_end.0 + (end.0 - content.x - content.width).max(0.));
+        }
+        if reverse[1] {
+            area.3 = area.3.min(flow_end.3 - (content.y - y).max(0.));
+        } else {
+            area.1 = area
+                .1
+                .max(flow_end.1 + (end.1 - content.y - content.height).max(0.));
+        }
         // CSSOM View #scrolling-area: positioned descendants whose containing
         // block is outside this box bypass it, including its overflow clip.
         // They join the area only at the appropriate containing block.
@@ -396,7 +430,6 @@ impl ScrollAreas {
             }
         }
         if f.node != NO_NODE {
-            let reverse = scroll_reverse(dom, f.node);
             let (left, right) = if reverse[0] {
                 (area.2.min(x), end.0)
             } else {
@@ -419,12 +452,16 @@ impl ScrollAreas {
         }
         if !root && Some(f.node) != viewport_source {
             let axes = overflow_axes(dom, f.node);
-            let paint_containment = f.node != NO_NODE && dom.paint_contained(f.node);
-            if frame || paint_containment || axes[0] != Overflow::Visible {
+            // CSS Containment 2 #containment-layout, item 3. Visible
+            // overflow becomes ink outside the containment box. Retain
+            // the local scrolling area above for CSSOM View, just as for
+            // boxes whose overflow is clipped.
+            let contained = f.paint.contains_overflow;
+            if frame || contained || axes[0] != Overflow::Visible {
                 area.0 = end.0;
                 area.2 = end.2;
             }
-            if frame || paint_containment || axes[1] != Overflow::Visible {
+            if frame || contained || axes[1] != Overflow::Visible {
                 area.1 = end.1;
                 area.3 = end.3;
             }
@@ -455,11 +492,11 @@ impl ScrollAreas {
                 super::style::Pos::Absolute if f.flow.inline_cb => {}
                 super::style::Pos::Absolute => {
                     escaping.push((false, area));
-                    return Edge::point(0., 0.);
+                    return Edge::EMPTY;
                 }
                 super::style::Pos::Fixed => {
                     escaping.push((true, area));
-                    return Edge::point(0., 0.);
+                    return Edge::EMPTY;
                 }
                 _ => {}
             }

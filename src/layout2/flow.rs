@@ -269,6 +269,9 @@ pub(crate) struct PaintFlags {
     /// `z.unwrap_or(0)`.
     pub sc: bool,
     pub has_clip_path: bool,
+    /// Layout and paint containment stop descendant overflow at the
+    /// principal box, independently of whether its ink is clipped.
+    pub contains_overflow: bool,
     /// The inline generating the anonymous wrapper for an in-flow
     /// block split (CSS 2 §9.2.1.1). Only hit testing uses its identity.
     pub split_inline: NodeId,
@@ -321,6 +324,7 @@ impl Default for PaintFlags {
             positioned: false,
             sc: false,
             has_clip_path: false,
+            contains_overflow: false,
             split_inline: NO_NODE,
             z: None,
             opacity: 1.0,
@@ -360,6 +364,7 @@ pub(super) fn paint_flags(s: &BoxStyle, item: bool) -> PaintFlags {
         positioned: s.position.positioned(),
         sc: s.stacking_context(item),
         has_clip_path: s.has_clip_path,
+        contains_overflow: s.contain_layout || s.contain_paint,
         split_inline: s.inline_context.unwrap_or(NO_NODE),
         z: s.z_index,
         opacity: s.opacity,
@@ -2012,7 +2017,7 @@ impl Flow<'_> {
                             .unwrap_or(f32::INFINITY),
                     ]
                 }),
-                margin_bottom: b.style.margin[BOTTOM].resolve(Some(cb.0)).unwrap_or(0.0),
+                margin: self.margins_of(&b.style, cb.0).0,
                 ..Default::default()
             },
             node: b.node,
@@ -3753,6 +3758,8 @@ impl Flow<'_> {
         }
         for it in &mut fi {
             let mut frag = it.frag.take().expect("laid above");
+            frag.flow.margin = it.m;
+            frag.flow.item_margins = true;
             // A collapsed flex item is removed from rendering entirely
             // (#visibility-collapse): no paint, hit testing or overflow.
             frag.flow.hidden |= it.collapsed;
@@ -3938,9 +3945,16 @@ impl Flow<'_> {
                         // cyclic percentage heights then behave as auto, as
                         // required for intrinsic block sizing.
                         let mut v = if def_h.is_some() && shrink > 0.0 {
-                            let (content_frag, _) =
-                                self.item_frag_for_content_size(it, w, content_w, inl);
-                            (content_frag.h - bp_main).max(0.0)
+                            // CSS Sizing 3 #min-content: in vertical
+                            // writing the physical Y axis is the inline axis.
+                            // A regular block layout would re-apply the
+                            // preferred height while wrapping the lines.
+                            self.vertical_inline_value(&Len::MinContent, it, def_ch, bp_main)
+                                .unwrap_or_else(|| {
+                                    let (content_frag, _) =
+                                        self.item_frag_for_content_size(it, w, content_w, inl);
+                                    (content_frag.h - bp_main).max(0.0)
+                                })
                         } else {
                             natural_main
                         };
@@ -4210,6 +4224,8 @@ impl Flow<'_> {
         let mut frags: Vec<Frag> = Vec::with_capacity(fi.len());
         for it in &mut fi {
             let mut frag = it.frag.take().expect("laid above");
+            frag.flow.margin = it.m;
+            frag.flow.item_margins = true;
             // A collapsed flex item is removed from rendering entirely
             // (#visibility-collapse): no paint, hit testing or overflow.
             if it.collapsed {
@@ -5403,8 +5419,12 @@ impl Flow<'_> {
                 }),
             )
         };
-        if !f.flow.elided && own_clip.is_some_and(|c| c.x0 == c.x1 && c.y0 == c.y1) {
-            f.flow.hidden = true;
+        // A zero-area clip suppresses paint, while its contents still
+        // contribute to the scroller's local CSSOM geometry. Only real
+        // layout suppression (line clamp and collapsed flex items) should
+        // remove that contribution in ScrollAreas::walk.
+        if !f.flow.hidden && own_clip.is_some_and(|c| c.x0 == c.x1 && c.y0 == c.y1) {
+            f.flow.elided = true;
         }
         f.clip = own_clip;
         let content_clip = Clip::intersect(own_clip, self.clip_box(f, axes));

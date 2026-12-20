@@ -3102,6 +3102,8 @@ impl Flow<'_> {
             let dx = content_x + g.border_x + rx;
             let dy = content_top + area_y + shift + g.m[TOP] + ry;
             let mut frag = std::mem::replace(&mut g.frag, Frag::empty());
+            frag.flow.margin = g.m;
+            frag.flow.item_margins = true;
             Flow::offset_frag(&mut frag, dx, dy);
             for &(n, y) in &g.anchors {
                 anchors.push((n, y + dy));

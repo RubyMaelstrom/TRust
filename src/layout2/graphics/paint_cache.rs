@@ -1207,7 +1207,8 @@ fn flow_eq(a: &super::super::clamp::FlowInfo, b: &super::super::clamp::FlowInfo)
         clamp_container,
         float_clip_end,
         auto_height,
-        margin_bottom,
+        margin,
+        item_margins,
         offset_y,
         inline_cb,
         used,
@@ -1220,7 +1221,8 @@ fn flow_eq(a: &super::super::clamp::FlowInfo, b: &super::super::clamp::FlowInfo)
         && *clamp_container == b.clamp_container
         && float_clip_end.map(f32::to_bits) == b.float_clip_end.map(f32::to_bits)
         && opt_bits_eq(auto_height, &b.auto_height)
-        && margin_bottom.to_bits() == b.margin_bottom.to_bits()
+        && bits_eq(margin, &b.margin)
+        && *item_margins == b.item_margins
         && offset_y.to_bits() == b.offset_y.to_bits()
         && *inline_cb == b.inline_cb
         && bits_eq(&used.cb, &b.used.cb)
@@ -1290,6 +1292,7 @@ fn paint_flags_eq(a: &super::super::flow::PaintFlags, b: &super::super::flow::Pa
         positioned,
         sc,
         has_clip_path,
+        contains_overflow,
         split_inline,
         z,
         opacity,
@@ -1315,6 +1318,7 @@ fn paint_flags_eq(a: &super::super::flow::PaintFlags, b: &super::super::flow::Pa
         && *positioned == b.positioned
         && *sc == b.sc
         && *has_clip_path == b.has_clip_path
+        && *contains_overflow == b.contains_overflow
         && *split_inline == b.split_inline
         && *z == b.z
         && opacity.to_bits() == b.opacity.to_bits()
@@ -2002,6 +2006,7 @@ mod tests {
         vary!(paint.positioned = true);
         vary!(paint.sc = true);
         vary!(paint.has_clip_path = true);
+        vary!(paint.contains_overflow = true);
         vary!(paint.split_inline = 42);
         vary!(paint.z = Some(1));
         vary!(paint.opacity = 0.5);
@@ -2027,7 +2032,8 @@ mod tests {
         vary!(flow.clamp_container = true);
         vary!(flow.float_clip_end = Some(1.0));
         vary!(flow.auto_height = Some([1.0, 2.0]));
-        vary!(flow.margin_bottom = 1.0);
+        vary!(flow.margin = [1., 2., 3., 4.]);
+        vary!(flow.item_margins = true);
         vary!(flow.offset_y = 1.0);
         vary!(flow.inline_cb = true);
         vary!(flow.used.cb = [1.0, 1.0]);
