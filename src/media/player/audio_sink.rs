@@ -28,6 +28,12 @@ pub(crate) const LOW_WATER: Micros = 500_000;
 const MIN_AUDIBLE_RATE: f64 = 0.25;
 const MAX_AUDIBLE_RATE: f64 = 4.0;
 
+/// HTML #concept-media-muted. The useful range of the sink's time
+/// stretcher also determines the element's effective mute state.
+pub(crate) fn rate_is_audible(rate: f64) -> bool {
+    (MIN_AUDIBLE_RATE..=MAX_AUDIBLE_RATE).contains(&rate)
+}
+
 /// Where output frame `frame` maps onto the media timeline: media time
 /// `pts`, advancing `speed` media seconds per output second (0 while the
 /// queue ran dry).
@@ -36,6 +42,14 @@ struct Checkpoint {
     frame: u64,
     pts: Micros,
     speed: f64,
+}
+
+impl Checkpoint {
+    fn at(self, frame: u64, sample_rate: u32) -> Micros {
+        let frames = frame.saturating_sub(self.frame) as f64;
+        let elapsed = frames * self.speed * MICROS_PER_SECOND as f64 / f64::from(sample_rate);
+        self.pts.saturating_add(elapsed as Micros)
+    }
 }
 
 struct Queue {
@@ -51,6 +65,8 @@ struct Queue {
     /// The device ran dry (and the clock froze) since the last data.
     starved: bool,
     stretch: Stretch,
+    /// Fraction of a source frame already traversed at an inaudible rate.
+    silent_fraction: f64,
 }
 
 pub(crate) struct AudioSink {
@@ -80,6 +96,7 @@ impl AudioSink {
                 end_of_stream: false,
                 starved: false,
                 stretch: Stretch::new(format),
+                silent_fraction: 0.,
             }),
             checkpoints: Mutex::new(VecDeque::new()),
             rendered: AtomicU64::new(0),
@@ -184,6 +201,7 @@ impl AudioSink {
         queue.end_of_stream = false;
         queue.starved = false;
         queue.stretch.reset();
+        queue.silent_fraction = 0.;
         drop(queue);
         let frame = self.rendered.load(Ordering::Acquire);
         let mut checkpoints = self.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
@@ -207,10 +225,8 @@ impl AudioSink {
             && last.speed == speed
         {
             // Continuous with the previous segment: no new checkpoint.
-            let expected = last.pts
-                + ((frame - last.frame) as f64 * speed * MICROS_PER_SECOND as f64
-                    / f64::from(self.format.rate)) as i64;
-            if (expected - pts).abs() < 2_000 {
+            let expected = last.at(frame, self.format.rate);
+            if expected.abs_diff(pts) < 2_000 {
                 return;
             }
         }
@@ -238,36 +254,33 @@ impl AudioSink {
             .rev()
             .find(|c| c.frame <= heard)
             .or(checkpoints.front())?;
-        let frames = heard.saturating_sub(checkpoint.frame) as f64;
-        Some(
-            checkpoint.pts
-                + (frames * checkpoint.speed * MICROS_PER_SECOND as f64
-                    / f64::from(self.format.rate)) as i64,
-        )
+        Some(checkpoint.at(heard, self.format.rate))
     }
 
-    /// Take up to `frames` source frames from the queue into `out`
-    /// (interleaved), returning how many were taken and the media time of
-    /// the first.
+    /// Consume at most the queued input. Pass interleaved slices straight
+    /// to the destination in order, without a per-callback scratch buffer.
     fn take(
         queue: &mut Queue,
         channels: usize,
         frames: usize,
-        out: &mut Vec<f32>,
-    ) -> (usize, Option<Micros>, u32) {
+        mut write: impl FnMut(&mut Stretch, usize, &[f32]),
+    ) -> (usize, Option<Micros>) {
         let start_pts = queue.next_pts;
         let mut taken = 0;
-        let mut rate = 0;
         while taken < frames {
             let Some(block) = queue.blocks.front() else {
                 break;
             };
-            rate = block.rate;
+            let rate = block.rate;
             let block_frames = block.frames();
             let available = block_frames - queue.consumed;
             let count = available.min(frames - taken);
             let start = queue.consumed * channels;
-            out.extend_from_slice(&block.samples[start..start + count * channels]);
+            write(
+                &mut queue.stretch,
+                taken * channels,
+                &block.samples[start..start + count * channels],
+            );
             queue.consumed += count;
             taken += count;
             if queue.consumed == block_frames {
@@ -275,14 +288,41 @@ impl AudioSink {
                 queue.consumed = 0;
                 let advanced = queue
                     .next_pts
-                    .map(|pts| pts + frames_to_micros(count, rate));
+                    .map(|pts| pts.saturating_add(frames_to_micros(count, rate)));
                 queue.next_pts = queue.blocks.front().map(|b| b.pts).or(advanced);
             } else if let Some(pts) = queue.next_pts.as_mut() {
-                *pts += frames_to_micros(count, rate);
+                *pts = pts.saturating_add(frames_to_micros(count, rate));
             }
         }
         queue.queued_frames -= taken;
-        (taken, start_pts, rate)
+        (taken, start_pts)
+    }
+
+    /// HTML #playing-the-media-resource. Outside the useful audio range
+    /// keep consuming source time, with silence. Do not allocate, index
+    /// or loop proportional to an arbitrary Web IDL double. The fraction
+    /// is needed at very slow rates, even across small callbacks.
+    fn advance_silently(
+        queue: &mut Queue,
+        channels: usize,
+        frames: usize,
+        rate: f64,
+    ) -> (usize, Option<Micros>) {
+        let available = queue.queued_frames;
+        if available == 0 {
+            return (0, None);
+        }
+        let wanted = queue.silent_fraction + frames as f64 * rate;
+        let (produced, take) = if wanted >= available as f64 {
+            let remaining = available as f64 - queue.silent_fraction;
+            queue.silent_fraction = 0.;
+            (frames.min((remaining / rate).ceil() as usize), available)
+        } else {
+            queue.silent_fraction = wanted.fract();
+            (frames, wanted as usize)
+        };
+        let (_, pts) = Self::take(queue, channels, take, |_, _, _| {});
+        (produced, pts)
     }
 }
 
@@ -299,36 +339,50 @@ impl Render for AudioSink {
         let volume = f32::from_bits(self.volume.load(Ordering::Relaxed));
         let muted = self.muted.load(Ordering::Relaxed);
         let preserve = self.preserves_pitch.load(Ordering::Relaxed);
-        let audible = (MIN_AUDIBLE_RATE..=MAX_AUDIBLE_RATE).contains(&rate);
+        let audible = rate_is_audible(rate);
         let gain = if muted || !audible { 0.0 } else { volume };
         let mut queue = self.lock();
         let mut produced = 0usize;
         let mut first_pts = None;
+        if audible {
+            queue.silent_fraction = 0.;
+        }
         if (rate - 1.0).abs() < 1e-9 {
             queue.stretch.reset();
-            let mut scratch = Vec::with_capacity(frames * channels);
-            let (taken, pts, _) = Self::take(&mut queue, channels, frames, &mut scratch);
-            first_pts = pts;
-            for (dst, src) in out.iter_mut().zip(scratch.iter()) {
-                *dst = src * gain;
+            (produced, first_pts) = Self::take(&mut queue, channels, frames, |_, at, samples| {
+                let dest = &mut out[at..at + samples.len()];
+                if gain == 1. {
+                    dest.copy_from_slice(samples);
+                } else if gain == 0. {
+                    dest.fill(0.);
+                } else {
+                    for (dst, src) in dest.iter_mut().zip(samples) {
+                        *dst = *src * gain;
+                    }
+                }
+            });
+        } else if !audible {
+            if rate > 0. && rate.is_finite() {
+                queue.stretch.reset();
+                (produced, first_pts) = Self::advance_silently(&mut queue, channels, frames, rate);
             }
-            produced = taken;
-        } else if rate > 0.0 {
+            out[..produced * channels].fill(0.);
+        } else {
             // Stretch (pitch preserved) or resample (pitch follows) by
             // `rate`, consuming about `frames * rate` source frames.
-            let mode = if preserve && audible {
+            let mode = if preserve {
                 StretchMode::Wsola
             } else {
                 StretchMode::Resample
             };
             let pts = queue.next_pts;
             let needed = queue.stretch.input_needed(frames, rate, mode);
-            let mut input = Vec::with_capacity(needed * channels);
-            let (taken, _, _) = Self::take(&mut queue, channels, needed, &mut input);
-            queue.stretch.feed(&input[..taken * channels]);
+            Self::take(&mut queue, channels, needed, |stretch, _, samples| {
+                stretch.feed(samples)
+            });
             produced = queue.stretch.produce(out, frames, rate, mode);
             if produced > 0 {
-                first_pts = pts.map(|pts| pts - queue.stretch.lag_micros(rate));
+                first_pts = pts.map(|pts| pts.saturating_sub(queue.stretch.lag_micros(rate)));
             }
             for sample in out[..produced * channels].iter_mut() {
                 *sample *= gain;
@@ -353,13 +407,9 @@ impl Render for AudioSink {
             // The clock holds where the audio stopped.
             let pts = next_pts.or_else(|| {
                 let checkpoints = self.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
-                checkpoints.back().map(|c| {
-                    c.pts
-                        + ((start + produced as u64).saturating_sub(c.frame) as f64
-                            * c.speed
-                            * MICROS_PER_SECOND as f64
-                            / f64::from(self.format.rate)) as i64
-                })
+                checkpoints
+                    .back()
+                    .map(|c| c.at(start + produced as u64, self.format.rate))
             });
             if let Some(pts) = pts {
                 self.checkpoint(start + produced as u64, pts, 0.0);
@@ -716,6 +766,61 @@ mod tests {
         let checkpoints = sink.checkpoints.lock().unwrap();
         let last = checkpoints.back().unwrap();
         assert_eq!((last.frame, last.pts, last.speed), (100, 100_000, 0.0));
+    }
+
+    #[test]
+    fn extreme_rates_advance_silently_without_unbounded_stretch_input() {
+        for rate in [16., 1e12, f64::MAX] {
+            let sink = sink(48000, 2);
+            sink.push(adapt(tone(100, 48000, 480), sink.format));
+            sink.set_rate(rate, true);
+            sink.set_end_of_stream();
+            let mut out = [1.; 256];
+            assert_eq!(sink.render(&mut out), 128);
+            assert!(out.iter().all(|&n| n == 0.));
+            assert!(sink.drained());
+            assert_eq!(sink.lock().stretch.input.capacity(), 0);
+            let checkpoints = sink.checkpoints.lock().unwrap();
+            let last = checkpoints.back().unwrap();
+            assert_eq!((last.pts, last.speed), (10100, 0.));
+            assert_eq!(last.at(u64::MAX, 48000), 10100);
+        }
+        let sink = sink(1000, 1);
+        sink.push(tone(0, 1000, 100));
+        sink.set_rate(0.125, false);
+        for _ in 0..16 {
+            let mut out = [1.];
+            sink.render(&mut out);
+            assert_eq!(out, [0.]);
+        }
+        assert_eq!(sink.queued(), 98000);
+        assert!(!sink.starved());
+        sink.set_rate(1., true);
+        let mut out = [0.; 8];
+        sink.render(&mut out);
+        assert!(out.iter().any(|&x| x != 0.));
+        assert_eq!(sink.queued(), 90000);
+    }
+
+    #[test]
+    fn direct_audio_handles_partial_blocks_stereo_gain_and_underrun() {
+        let sink = sink(1000, 2);
+        for (pts, sample) in [(0, 0.5), (3000, 0.75)] {
+            sink.push(AudioBlock {
+                pts,
+                rate: 1000,
+                channels: 2,
+                samples: Arc::from([sample; 6]),
+            });
+        }
+        let mut out = [1.; 8];
+        sink.set_volume(0.5, false);
+        sink.render(&mut out);
+        assert_eq!(out, [0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.375, 0.375]);
+        sink.set_volume(1., false);
+        sink.render(&mut out);
+        assert_eq!(out, [0.75, 0.75, 0.75, 0.75, 0., 0., 0., 0.]);
+        assert!(sink.starved());
     }
 
     #[test]

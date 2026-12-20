@@ -77,7 +77,7 @@ impl Clock {
                     *media
                 } else {
                     let elapsed = now.saturating_duration_since(*instant).as_secs_f64();
-                    media + (elapsed * state.rate * 1_000_000.0) as Micros
+                    media.saturating_add((elapsed * state.rate * 1_000_000.0) as Micros)
                 }
             }
         }
@@ -160,6 +160,24 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_clock_extreme_rate_saturates_and_can_seek_back() {
+        let clock = Clock::new();
+        clock.reset(50);
+        clock.set_rate(f64::MAX);
+        clock.set_running(true);
+        let state = clock.lock();
+        assert_eq!(
+            Clock::raw(&state, Instant::now() + std::time::Duration::from_secs(1)),
+            Micros::MAX
+        );
+        drop(state);
+        clock.set_running(false);
+        clock.set_rate(1.);
+        clock.reset(100);
+        assert_eq!(clock.now(), 100);
+    }
 
     #[test]
     fn system_clock_runs_scales_and_resets() {
