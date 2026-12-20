@@ -10015,9 +10015,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         internalsFor(select).selectPicker = null;
         destroyCloseWatcher(picker.watcher);
         __dom_input(elementIdentity(select), "picker-open", false);
-        if (restore && focusedArea && shadowInclusiveContains(select, focusedArea) &&
-            elementCanFocus(select))
-            focusingSteps(select, {preventScroll:true});
+        if (restore && focusedArea && shadowInclusiveContains(select, focusedArea)) {
+            const previous = picker.previousFocus;
+            if (previous && previous.ownerDocument === picker.document && elementCanFocus(previous))
+                focusingSteps(previous, {preventScroll:true});
+            else if (elementCanFocus(select)) focusingSteps(select, {preventScroll:true});
+        }
     }
     function currentSelectPicker(document) {
         const picker = document && internalsOf(document).topLayerState?.selectPicker;
@@ -10039,7 +10042,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // A beforetoggle listener can replace or disable the control.
         if (state.selectPicker || select.ownerDocument !== document || !elementCanFocus(select) ||
             __dom_input(id, "select-ui", null) !== "popup") return;
-        const picker = {select, document, outside:false, watcher:null};
+        const picker = {select, document, outside:false, watcher:null, previousFocus:focusedArea};
         state.selectPicker = picker;
         internalsFor(select).selectPicker = picker;
         picker.watcher = establishCloseWatcher(windowStateForNode(select), document,
@@ -20971,14 +20974,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             __dom_input(elementIdentity(this), "select-value", value);
             updateSelectedContent(this);
         }
-        // HTML #dom-select-showpicker: a select's picker needs transient
-        // activation and a rendered, mutable, same-origin select; TRust's
-        // native select control is the picker.
+        // HTML #dom-select-showpicker. The chosen picker implementation
+        // handles focus, including initial focus on a selected option.
         showPicker() {
             requireHTMLInterface(this, ["select"]);
             showPickerSteps(this);
-            const id = elementIdentity(this);
-            trust.focusPage(id);
         }
     }
     for (const name of ["type", "options", "length", "item", "namedItem", "add", "remove", "selectedOptions",

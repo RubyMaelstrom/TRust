@@ -90590,6 +90590,30 @@ mod tests {
     }
 
     #[test]
+    fn custom_select_show_picker_keeps_initial_focus_and_consumes_activation() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            document.body.innerHTML='<style>select,::picker(select){appearance:base-select}</style>' +
+                '<button>Open</button><select><option>One<option selected>Two</select>';
+            const button=document.querySelector('button'), control=document.querySelector('select'), log=[];
+            const show=()=>{try{control.showPicker()}catch(e){log.push(e.name)}};
+            show();
+            button.onclick=()=>{show();show();};
+            __trust.click(button.__id);
+            log.push(control.matches(":open"),document.activeElement===control.options[1]);
+            __trust.closeRequest();
+            log.push(!control.matches(":open"),document.activeElement===button);
+            log.join(' ');
+        "#
+            ),
+            "NotAllowedError NotAllowedError true true true true"
+        );
+    }
+
+    #[test]
     fn custom_select_semantic_activation_rechecks_the_option_after_click() {
         let mut engine = platform_engine_with_body();
         assert_eq!(
