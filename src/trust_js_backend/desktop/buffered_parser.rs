@@ -557,7 +557,12 @@ impl BufferedParser {
                     | Effect::CustomInserted(node) => {
                         nodes.insert(*node);
                     }
-                    Effect::PatchRemove(ids) => nodes.extend(ids.iter().copied()),
+                    Effect::PatchRemove(ids, documents) => {
+                        nodes.extend(ids.iter().copied());
+                        if let Some((scope, parser)) = documents {
+                            nodes.extend([*scope, *parser]);
+                        }
+                    }
                     Effect::SelectParsed(select, pairs) => {
                         nodes.insert(*select);
                         nodes.extend(pairs.iter().copied());
@@ -604,7 +609,7 @@ impl BufferedParser {
                         | Effect::SelectParsed(..)
                         | Effect::Details(_)
                         | Effect::FormId(_)
-                        | Effect::PatchRemove(_)
+                        | Effect::PatchRemove(..)
                 )
             {
                 continue;
@@ -614,9 +619,12 @@ impl BufferedParser {
                     let _ = host_call_trust(ctx, "parserSlotChange", &[]);
                 }
                 Effect::Mutation(mutation) => deliver_mutation(ctx, mutation),
-                Effect::PatchRemove(ids) => {
+                Effect::PatchRemove(ids, documents) => {
                     let removed = host_ids_array(ctx, ids);
-                    let _ = host_call_trust(ctx, "parserPatchRemove", &[removed]);
+                    let id = |doc: usize| Value::Num(doc as f64);
+                    let (scope, parser) =
+                        documents.map_or((Value::Null, Value::Null), |(s, p)| (id(s), id(p)));
+                    let _ = host_call_trust(ctx, "parserPatchRemove", &[removed, scope, parser]);
                 }
                 Effect::FragmentTemplate(node) => {
                     let _ =

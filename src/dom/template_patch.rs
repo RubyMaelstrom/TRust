@@ -79,16 +79,23 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
         ))
     }
 
-    fn remove_for_patch(&self, dom: &mut Dom, nodes: Vec<NodeId>) {
+    fn remove_for_patch(&self, dom: &mut Dom, nodes: Vec<NodeId>, scope: Option<NodeId>) {
         if nodes.is_empty() {
             return;
         }
         if let Some(effects) = &self.live_effects {
             self.flush_pending_text_record();
+            // HTML #prepare-content-patching steps 19–25. Take the
+            // snapshot before a removal can move the scope. A fragment
+            // parser owns its own private inert document.
+            let documents = scope.and_then(|node| {
+                let parser = self.fragment().map_or(effects.document, |f| f.temp);
+                Some((dom.owner_document(node)?, parser))
+            });
             effects
                 .items
                 .borrow_mut()
-                .push(html_parser::Effect::PatchRemove(nodes));
+                .push(html_parser::Effect::PatchRemove(nodes, documents));
         } else {
             for id in nodes {
                 dom.parser_detach(id);
@@ -145,7 +152,7 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
                 retired.push(id);
                 current = dom.nodes[id].next_sibling;
             }
-            self.remove_for_patch(dom, retired);
+            self.remove_for_patch(dom, retired, Some(scope));
         }
         self.queue_template_upgrade(dom, template, scope);
         true
@@ -166,7 +173,7 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
         {
             nodes.push(end);
         }
-        self.remove_for_patch(&mut self.arena().borrow_mut(), nodes);
+        self.remove_for_patch(&mut self.arena().borrow_mut(), nodes, None);
     }
 }
 

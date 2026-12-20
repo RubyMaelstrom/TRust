@@ -24052,21 +24052,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // HTML #document-write-steps, #dom-document-open and #dom-document-close:
     // an XML document's parser cannot be written to, opened or closed.
-    const parserMarkupCounters = new Map();
+    // HTML #throw-on-dynamic-markup-insertion-counter belongs to the
+    // Document, even for a borrowed method or a cross-realm adoption.
     function rejectXMLDocumentWrite(doc) {
         if (isXmlMime(documentContentTypes.get(doc) || __dom_document_content_type(nodeIds.get(doc))))
             throw new DOMException("The operation is not supported for XML documents.", "InvalidStateError");
-        if (messageApply(mapGet, parserMarkupCounters, [nodeIds.get(doc)]))
-            throw new DOMException("A parser custom element is being constructed.", "InvalidStateError");
+        if (internalsOf(doc).parserMarkupDepth)
+            throw new DOMException("The parser has disabled dynamic markup insertion.", "InvalidStateError");
     }
-    trust.parserEnterMarkupConstruction = function (id) {
-        const count = (messageApply(mapGet, parserMarkupCounters, [id]) || 0) + 1;
-        messageApply(mapSet, parserMarkupCounters, [id, count]);
-    };
+    function enterMarkupGuard(id) {
+        const state = internalsFor(wrap(id));
+        state.parserMarkupDepth = (state.parserMarkupDepth || 0) + 1;
+        return state;
+    }
+    trust.parserEnterMarkupConstruction = function (id) { enterMarkupGuard(id); };
     trust.parserLeaveMarkupConstruction = function (id) {
-        const count = (messageApply(mapGet, parserMarkupCounters, [id]) || 1) - 1;
-        if (count > 0) messageApply(mapSet, parserMarkupCounters, [id, count]);
-        else messageApply(mapDelete, parserMarkupCounters, [id]);
+        --internalsFor(wrap(id)).parserMarkupDepth;
     };
     function legacyFrameParserScript() {
         const id = trust.currentScript;
@@ -25932,11 +25933,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // HTML #prepare-content-patching. A removal can run author code
     // (e.g. pagehide). Re-read each node's current parent at its turn.
-    trust.parserPatchRemove = function (ids) {
-        for (let i = 0; i < ids.length; ++i) {
-            const node = wrap(ids[i]);
-            const parent = node && nodeTreeParent(node);
-            if (parent) removeChildSteps(parent,node);
+    trust.parserPatchRemove = function (ids, scopeId, parserId) {
+        const scope = scopeId === null ? null : enterMarkupGuard(scopeId);
+        let parser;
+        try {
+            if (parserId !== scopeId) parser = enterMarkupGuard(parserId);
+            for (let i = 0; i < ids.length; ++i) {
+                const node = wrap(ids[i]);
+                const parent = node && nodeTreeParent(node);
+                if (parent) removeChildSteps(parent,node);
+            }
+        } finally {
+            if (parser) --parser.parserMarkupDepth;
+            if (scope) --scope.parserMarkupDepth;
         }
     };
     trust.parserTemplateUpgrade = function(id) {

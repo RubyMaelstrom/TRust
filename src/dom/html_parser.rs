@@ -37,7 +37,9 @@ pub(crate) enum Effect {
     FormId(NodeId),
     FragmentReaction(NodeId, bool),
     FragmentTemplate(NodeId),
-    PatchRemove(Vec<NodeId>),
+    /// #prepare-content-patching also guards the scope and parser
+    /// Documents. The later removal of the markers needs no guard.
+    PatchRemove(Vec<NodeId>, Option<(NodeId, NodeId)>),
 }
 
 pub(crate) struct Mutation {

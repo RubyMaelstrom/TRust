@@ -51472,6 +51472,39 @@ mod tests {
     }
 
     #[test]
+    fn streamed_html_patch_gates_markup_in_removal_steps_and_restores_the_document() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r#"
+            const root=document.body.appendChild(document.createElement('div'));
+            const peer=document.body.appendChild(document.createElement('iframe'));
+            const log=[];
+            customElements.define("x-removed",class extends HTMLElement {
+                disconnectedCallback(){
+                    for(const op of ["close","open","write","writeln"]){
+                        try{peer.contentWindow.Document.prototype[op].call(document);log.push("allowed");}
+                        catch(e){log.push(e.name);}
+                    }
+                    try {peer.contentDocument.close();log.push("peer");}catch(e){log.push(e.name);}
+                    const after=root.querySelector("span");
+                    after.before("inserted");
+                    after.remove();
+                }
+            });
+            root.innerHTML='<?start name="r"><x-removed></x-removed><span>old</span><?end>';
+            const writer=root.streamAppendHTMLUnsafe().getWriter();
+            writer.write('<template for="r">new</template>').then(()=>writer.close()).then(()=>{
+                document.close();
+                log.push(root.textContent);
+            },e=>log.push(e.name));
+        "#,"patch markup guard").unwrap();
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(&mut engine, "log.join('|')"),
+            "InvalidStateError|InvalidStateError|InvalidStateError|InvalidStateError|peer|insertednew"
+        );
+    }
+
+    #[test]
     fn streamed_html_patches_keep_markers_until_end_tag_and_follow_a_moved_end() {
         let mut engine = platform_engine_with_body();
         eval(
