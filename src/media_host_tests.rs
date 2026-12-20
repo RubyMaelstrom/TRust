@@ -465,6 +465,128 @@ fn media_selectors_and_muted_getter_follow_the_sink_rate_range() {
 }
 
 #[test]
+fn temporal_media_clip_respects_script_start_pauses_once_and_preserves_duration() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page.html"));
+    eval(
+        &mut engine,
+        r#"globalThis.v=document.createElement('video');
+        document.body.append(v); v.muted=true;"#,
+        "setup",
+    )
+    .unwrap();
+    watch(&mut engine, "v");
+    eval(
+        &mut engine,
+        &format!("v.src='{base}/av1_mp3.mp4#t=0.01&%74=npt%3A00%3A00.15%2C0.55';"),
+        "load",
+    )
+    .unwrap();
+    run_until(
+        &runtime,
+        &mut engine,
+        &mut tasks,
+        "log.includes('seeked')&&v.readyState>=3",
+    );
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[v.currentTime,v.duration,v.paused,v.played.length,v.currentSrc.endsWith('0.55')].join()"
+        ),
+        "0.15,1,true,0,true"
+    );
+    eval(&mut engine, "v.play().catch(()=>{})", "play").unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.includes('pause')");
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "globalThis.before=v.played;[v.currentTime,v.duration,v.paused,v.ended,before.length,before.start(0),before.end(0)].join()"
+        ),
+        "0.55,1,true,false,1,0.15,0.55"
+    );
+    eval(&mut engine, "v.play().catch(()=>{})", "resume").unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.includes('ended')");
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[v.played.length,v.played.start(0),v.played.end(0),before.end(0)].join()"
+        ),
+        "1,0.15,1,0.55"
+    );
+    eval(
+        &mut engine,
+        &format!("log.length=0;v.src='{base}/av1_mp3.mp4#t=0.1';v.currentTime=0.32;"),
+        "replace",
+    )
+    .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.includes('seeked')");
+    assert_eq!(
+        string_value(&mut engine, "[v.currentTime,v.played.length].join()"),
+        "0.32,0"
+    );
+}
+
+#[test]
+fn played_ranges_merge_on_loop_and_live_reads_do_not_mutate_prior_snapshots() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page.html"));
+    eval(
+        &mut engine,
+        r#"
+        globalThis.v=document.createElement('video'); document.body.append(v);
+        v.muted=true; v.loop=true;
+        v.onseeked=()=>{globalThis.loopSnapshot=v.played};
+    "#,
+        "setup",
+    )
+    .unwrap();
+    watch(&mut engine, "v");
+    eval(
+        &mut engine,
+        &format!("v.src='{base}/av1_mp3.mp4'; v.play().catch(()=>{{}});"),
+        "play",
+    )
+    .unwrap();
+    run_until(
+        &runtime,
+        &mut engine,
+        &mut tasks,
+        "!!globalThis.loopSnapshot",
+    );
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[loopSnapshot.length,loopSnapshot.start(0),loopSnapshot.end(0),v.duration,v.ended,v.paused].join()"
+        ),
+        "1,0,1,1,false,false"
+    );
+    run_until(&runtime, &mut engine, &mut tasks, "v.currentTime>=0.05");
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[v.played.length,v.played.end(0),v.played!==v.played].join()"
+        ),
+        "1,1,true"
+    );
+    eval(
+        &mut engine,
+        "v.pause(); log.length=0; v.onseeked=null;v.currentTime=0.2;",
+        "seek back",
+    )
+    .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.includes('seeked')");
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[v.played.length,v.played.end(0),loopSnapshot.end(0)].join()"
+        ),
+        "1,1,1"
+    );
+}
+
+#[test]
 fn a_video_loads_plays_and_ends() {
     let runtime = runtime();
     let base = serve(&runtime);

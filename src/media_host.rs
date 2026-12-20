@@ -1003,6 +1003,16 @@ pub(super) fn control<'s>(
     let b = args.get(4).cloned().unwrap_or(Value::Undefined);
     let number = |value: &Value| value.as_num_opt().unwrap_or(0.0);
     let flag = |value: &Value| matches!(value.kind(), ValueKind::Bool(true));
+    if op == "temporal" {
+        let source = host_arg_string(ctx, args, 3);
+        let Some(fragment) = crate::media::fragment::temporal(&source) else {
+            return Ok(Value::Null);
+        };
+        return Ok(ctx.make_array(vec![
+            Value::Num(fragment.start),
+            Value::Num(fragment.end.unwrap_or(f64::INFINITY)),
+        ]));
+    }
     if op == "rateMuted" {
         return Ok(Value::Bool(!crate::media::player::rate_is_audible(number(
             &a,

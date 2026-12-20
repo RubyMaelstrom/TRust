@@ -30,6 +30,7 @@ pub mod container;
 pub mod decode;
 pub mod demux;
 pub mod eme;
+pub(crate) mod fragment;
 pub mod frame;
 pub mod isobmff;
 pub mod mse;

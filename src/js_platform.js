@@ -13431,6 +13431,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // model of #timed-text-tracks and WebVTT's VTTCue/VTTRegion (local
     // w3c/webvtt@0648025) behave as specified around that state either way.
     const inlineMedia = cfg.inlineMedia === true;
+    const mediaStringIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
     // Playback preference only. The user activation API and other
     // activation-gated features retain their ordinary behavior.
     const allowAutoplay = cfg.allowAutoplay === true;
@@ -13477,6 +13478,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             state = {generation: 0, network: NETWORK_EMPTY, error: null, currentSrc: "", provider: null,
                 volume: 1, mutedState: "default", playbackRate: 1, defaultPlaybackRate: 1,
                 selectorFlags: 0, stalled: false, rateMuted: false,
+                fragmentEnd: Infinity, fragmentPaused: false,
                 preservesPitch: true, defaultStart: 0, showPoster: true, canAutoplay: true,
                 textTrackChangePending: false, textTracks: null, audioTracks: null, videoTracks: null,
                 tracks: [], inBand: null, element, blockedOnParser: false, didPerformTrackSelection: false,
@@ -13657,7 +13659,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (state.player < 0 || state.paused || state.seeking || state.readyState === HAVE_NOTHING) return state.position;
         if (state.timeCache === null) {
             const time = mediaControl(element, state, "time");
-            if (typeof time === "number" && Number.isFinite(time)) state.position = time;
+            if (typeof time === "number" && Number.isFinite(time)) {
+                state.position = Math.min(time, state.fragmentEnd);
+                if (Number.isFinite(state.duration)) state.position = Math.min(state.duration, state.position);
+            }
             state.timeCache = state.position;
             imageMicrotask(function () { state.timeCache = null; });
         }
@@ -13668,15 +13673,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function notePlayed(state, from, to) {
         if (!(to > from)) return;
         const ranges = state.played;
-        ranges.push([from, to]);
-        ranges.sort((a, b) => a[0] - b[0]);
-        const merged = [];
-        for (const range of ranges) {
-            const last = merged[merged.length - 1];
-            if (last && range[0] <= last[1]) last[1] = Math.max(last[1], range[1]);
-            else merged.push([range[0], range[1]]);
+        // HTML #normalized-timeranges-object. Only the new range can
+        // join its neighbours. Do not re-sort the history or modify a
+        // pair shared with an earlier snapshot.
+        let start = 0, high = ranges.length;
+        while (start < high) {
+            const mid = start + Math.floor((high - start) / 2);
+            if (ranges[mid][1] < from) start = mid + 1;
+            else high = mid;
         }
-        state.played = merged;
+        let end = start;
+        while (end < ranges.length && ranges[end][0] <= to) {
+            from = Math.min(from, ranges[end][0]);
+            to = Math.max(to, ranges[end][1]);
+            ++end;
+        }
+        ranges.splice(start, end - start, [from, to]);
     }
     function timeRanges(list) {
         const ranges = Object.create(TimeRanges.prototype);
@@ -14049,6 +14061,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const generation = ++state.generation;
         state.pendingMediaTasks = 0;
         state.stalled = false;
+        state.fragmentEnd = Infinity;
+        state.fragmentPaused = false;
+        state.timeCache = null;
         if (state.lazyFetch) {
             state.lazyFetch = null;
             if (!state.lazyPoster) lazyRemove(lazyTargets, element);
@@ -14133,6 +14148,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // #internal-play-steps
     function internalPlaySteps(element, state) {
+        state.fragmentPaused = false;
         if (state.network === NETWORK_EMPTY) selectMediaResource(element, state);
         if (state.ended && state.playbackRate >= 0) seekMedia(element, state, 0, false);
         if (state.paused) {
@@ -14155,15 +14171,49 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         armCueClock(element, state, state.nextCue);
         syncPlaying(element, state);
     }
+    // HTML #concept-media-load-resource, after HAVE_METADATA. A
+    // positive default start set by script takes precedence over the URL.
+    function initialMediaPosition(element, state) {
+        const temporal = mediaStringIndexOf(state.currentSrc, "#") >= 0
+            ? __media_control(nodeIds.get(element), -1, "temporal", state.currentSrc) : null;
+        const start = state.defaultStart > 0 ? state.defaultStart : temporal ? temporal[0] : 0;
+        state.defaultStart = 0;
+        if (start > 0) seekMedia(element, state, start, false);
+        if (temporal && temporal[1] > start && temporal[1] < state.duration) {
+            state.fragmentEnd = temporal[1];
+            armCueClock(element, state, state.nextCue);
+        }
+    }
+    // Media Fragments URI 1.0 §§6.1.1, 7.2. The fragment is a one-shot
+    // selection in the full resource. Resume continues past this boundary.
+    function reachedFragmentEnd(element, state, position) {
+        const end = state.fragmentEnd;
+        if (state.paused || state.seeking || !Number.isFinite(end) || position < end) return false;
+        state.fragmentEnd = Infinity;
+        state.fragmentPaused = true;
+        state.position = end;
+        timeMarchesOn(element, state, true);
+        internalPauseSteps(element, state, true);
+        armCueClock(element, state, state.nextCue);
+        return true;
+    }
     // #dom-media-seek
     function seekMedia(element, state, time, approximate) {
         setShowPoster(element, state, false);
         if (state.readyState === HAVE_NOTHING) return;
+        // Snapshot the live clock before seeking suppresses reads of
+        // it. No time traversed by the seek belongs to the played ranges.
+        if (!state.paused && state.playedFrom !== null) {
+            notePlayed(state, state.playedFrom, currentPosition(element, state));
+            state.playedFrom = null;
+        }
         state.seeking = true;
         publishMediaSelectors(state);
-        if (!state.paused) {
-            notePlayed(state, state.playedFrom === null ? state.position : state.playedFrom, currentPosition(element, state));
-            state.playedFrom = null;
+        state.timeCache = null;
+        state.fragmentPaused = false;
+        if (state.fragmentEnd !== Infinity) {
+            state.fragmentEnd = Infinity;
+            armCueClock(element, state, state.nextCue);
         }
         if (Number.isFinite(state.duration) && time > state.duration) time = state.duration;
         if (time < 0) time = 0;
@@ -14175,13 +14225,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // #reaches-the-end
     function mediaReachedEnd(element, state) {
+        if (state.seeking || state.fragmentPaused || reachedFragmentEnd(element, state, state.duration)) return;
+        if (Number.isFinite(state.duration)) state.position = state.duration;
         if (element.hasAttribute("loop")) {
+            if (!state.paused && state.playedFrom !== null)
+                notePlayed(state, state.playedFrom, state.position);
+            state.playedFrom = null;
             seekMedia(element, state, 0, false);
             return;
         }
         state.ended = true;
         noteMediaAudible(element, state);
-        if (Number.isFinite(state.duration)) state.position = state.duration;
         timeMarchesOn(element, state, true);
         if (!state.paused) notePlayed(state, state.playedFrom === null ? state.position : state.playedFrom, state.position);
         state.playedFrom = null;
@@ -14348,11 +14402,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             setReadyState(element, state, HAVE_METADATA);
             updateControls(element, state);
-            if (state.defaultStart > 0) {
-                const start = state.defaultStart;
-                state.defaultStart = 0;
-                seekMedia(element, state, start, false);
-            }
+            initialMediaPosition(element, state);
             return;
         }
         case "ready":
@@ -14378,6 +14428,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         case "time":
             if (kind === "cue") state.armedCue = Infinity;
             if (state.seeking || state.paused || state.ended || state.showPoster) return;
+            if (reachedFragmentEnd(element, state, a)) return;
             state.position = Math.max(state.position, a);
             timeMarchesOn(element, state, true);
             if (kind === "cue") {
@@ -14560,11 +14611,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         get played() {
             const state = mediaRecord(this);
-            const ranges = state.played.slice();
-            if (!state.paused && state.playedFrom !== null) ranges.push([state.playedFrom, currentPosition(this, state)]);
-            const scratch = {played: ranges};
-            notePlayed(scratch, 0, 0);
-            return timeRanges(scratch.played.filter(range => range[1] > range[0]));
+            if (state.paused || state.playedFrom === null) return timeRanges(state.played);
+            const snapshot = {played: state.played.slice()};
+            notePlayed(snapshot, state.playedFrom, currentPosition(this, state));
+            return timeRanges(snapshot.played);
         }
         // #dom-media-seekable: the whole timeline of a seekable resource.
         get seekable() {
@@ -15214,6 +15264,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function armCueClock(element, state, next) {
         state.nextCue = next;
+        // Share the player's single wake-up with temporal media clips.
+        next = Math.min(next, state.fragmentEnd);
         if (state.player >= 0 && state.armedCue !== next) {
             state.armedCue = next;
             mediaControl(element, state, "cue", next);
@@ -16593,11 +16645,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 state.seekable = true;
                 setReadyState(element, state, HAVE_METADATA);
                 updateControls(element, state);
-                if (state.defaultStart > 0) {
-                    const start = state.defaultStart;
-                    state.defaultStart = 0;
-                    seekMedia(element, state, start, false);
-                }
+                initialMediaPosition(element, state);
             }
         }
     }
