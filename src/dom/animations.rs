@@ -1234,7 +1234,7 @@ impl Dom {
         if let Some(rules) = index.scopes.get(&self.tree_scope(id)) {
             for &rule in self.matched_rules(id).iter() {
                 let rule = &rules[rule as usize];
-                if rule_pseudo(rule) != pseudo {
+                if rule.starting || rule_pseudo(rule) != pseudo {
                     continue;
                 }
                 for (name, (important, _)) in &rule.decls {

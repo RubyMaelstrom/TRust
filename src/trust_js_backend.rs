@@ -47470,6 +47470,70 @@ mod tests {
     }
 
     #[test]
+    fn web_animation_starting_style_sheet_round_trips_nested_declarations_and_edits() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const sheet=new CSSStyleSheet();
+                sheet.replaceSync("@starting-style{} @starting-style ignored{} @starting-style;"+
+                    ".tile {padding:0; @starting-style { opacity:0; } "+
+                    "@media all { opacity:1; .inner { color:red; } } border:0; }");
+                const rules=sheet.cssRules, first=rules[0], parent=rules[1];
+                const [style,media,tail]=parent.cssRules;
+                const declaration=style.cssRules[0];
+                const out=[rules.length,first instanceof CSSStartingStyleRule,
+                    first instanceof CSSGroupingRule, first.cssText==="@starting-style {\n}",
+                    style instanceof CSSStartingStyleRule, declaration instanceof CSSNestedDeclarations,
+                    declaration.parentRule===style, declaration.parentStyleSheet===sheet,
+                    tail instanceof CSSNestedDeclarations, parent.style.opacity, declaration.style.opacity,
+                    media.cssRules[1].selectorText];
+                for (const C of [CSSNestedDeclarations,CSSStartingStyleRule]) {
+                    try {new C();out.push("made")} catch(e){out.push(e.name)}
+                }
+                try {media.insertRule("@font-face {}")} catch(e) {out.push(e.name)}
+                declaration.style.opacity=".25";
+                out.push(declaration.cssText, media.cssRules[0].style.opacity);
+                first.insertRule("div {margin-left: 3px}");
+                out.push(first.cssRules[0].style.marginLeft);
+                first.deleteRule(0);
+                out.push(first.cssRules.length);
+                return out.join("|");
+            })()"#
+            ),
+            "2|true|true|true|true|true|true|true|true||0|& .inner|TypeError|TypeError|HierarchyRequestError|opacity: 0.25;|1|3px|0"
+        );
+    }
+
+    #[test]
+    fn web_animation_starting_style_reapplies_on_insertion_and_observes_cssom_updates() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const s=document.head.appendChild(document.createElement("style"));
+                s.textContent="main {opacity:1; transition:opacity 10s linear; @starting-style {opacity:.25}}";
+                const element=document.body.appendChild(document.createElement("main"));
+                const style=getComputedStyle(element);
+                const out=[style.opacity];
+                const a=element.getAnimations()[0];
+                a.currentTime=5000;
+                out.push(style.opacity,a.transitionProperty);
+                element.remove();
+                s.sheet.cssRules[0].cssRules[0].cssRules[0].style.opacity="0";
+                document.body.appendChild(element);
+                const b=element.getAnimations()[0];
+                b.currentTime=5000;
+                return out.concat(a!==b,style.opacity).join();
+            })()"#
+            ),
+            "0.25,0.625,opacity,true,0.5"
+        );
+    }
+
+    #[test]
     fn web_animation_inline_transition_uses_the_previous_style_on_the_first_change() {
         let mut engine = platform_engine_with_body();
         assert_eq!(

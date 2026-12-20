@@ -11190,7 +11190,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             return hit;
         }
         let _t = casc_diag_on().then(std::time::Instant::now);
-        let maps = std::rc::Rc::new(self.build_cascaded_maps(id));
+        let maps = std::rc::Rc::new(self.build_cascaded_maps(id, CascadePurpose::Normal));
         if let Some(key) = shared_input {
             self.shared_cascade_put(key, &maps);
         }
@@ -11265,7 +11265,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     /// side): getComputedStyle of an inline-only property reads through
     /// here, matching real-browser behavior for the properties we don't
     /// track.
-    fn build_cascaded_maps(&self, id: NodeId) -> CascadedMaps {
+    fn build_cascaded_maps(&self, id: NodeId, purpose: CascadePurpose) -> CascadedMaps {
         let _timer = StyleTimer::start();
         type Winners = FxHashMap<String, CascadeWinner>;
         let index = self.style_index();
@@ -11278,6 +11278,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             id,
             CascadeSources {
                 depth,
+                purpose,
                 rules: index.scopes.get(&scope).map_or(&[], Vec::as_slice),
                 matched: &matched,
                 slotted: &slotted,
@@ -26469,6 +26470,9 @@ impl std::ops::Deref for StyleRule {
 }
 
 struct StyleRuleData {
+    /// CSS Transitions 2 #defining-before-change-style. Still indexed
+    /// in source order, but excluded from the ordinary cascade.
+    starting: bool,
     selector: Complex,
     specificity: (u32, u32, u32),
     /// The rule's cascade-layer position (css-cascade-5 §6.4), pre-encoded
@@ -26490,6 +26494,7 @@ impl StyleRule {
     /// conservatively rebuild even if their selectors are unchanged.
     fn same_index_inputs(&self, current: &Self) -> bool {
         self.selector == current.selector
+            && self.starting == current.starting
             && !self.selector.contains_host_selector()
             && self.specificity == current.specificity
             && self.layer_normal == current.layer_normal
@@ -26543,8 +26548,19 @@ struct CascadeWinners<'r> {
     declarations: usize,
 }
 
+/// CSS Transitions 2 #defining-before-change-style. Only the target
+/// getting a new before-change style includes its starting rules. Other
+/// boxes (including its parent and generating element) keep their
+/// ordinary after-change cascade.
+#[derive(Clone, Copy, PartialEq)]
+enum CascadePurpose {
+    Normal,
+    Starting(Option<PseudoEl>),
+}
+
 /// The author sources of one element's cascade, gathered by the caller.
 struct CascadeSources<'r> {
+    purpose: CascadePurpose,
     /// The tree depth of the element's tree (`StyleView::tree_depth`).
     depth: u16,
     /// The element's tree-scope rules, and the indices of those it matches.
@@ -26906,6 +26922,9 @@ impl StyleView<'_> {
         }
         for &ri in sources.matched {
             let r = &sources.rules[ri as usize];
+            if r.starting && sources.purpose != CascadePurpose::Starting(rule_pseudo(r)) {
+                continue;
+            }
             if rule_pseudo(r).is_some() && !r.containers.is_empty() {
                 conditional_pseudos.push(r);
                 continue;
@@ -26948,6 +26967,9 @@ impl StyleView<'_> {
         // CSS Shadow 1 #slotted-pseudo: carry the inner encapsulation
         // context to the assigned element or its tree-abiding pseudo tail.
         for &(r, depth) in sources.slotted {
+            if r.starting && sources.purpose != CascadePurpose::Starting(rule_pseudo(r)) {
+                continue;
+            }
             let target = match rule_pseudo(r) {
                 None => &mut elem,
                 Some(PseudoEl::Before) => &mut before,
@@ -26979,6 +27001,9 @@ impl StyleView<'_> {
         // map of the box they target (the part element or its
         // pseudo-element).
         for part in sources.parts {
+            if part.rule.starting && sources.purpose != CascadePurpose::Starting(part.pseudo) {
+                continue;
+            }
             let target = match part.pseudo {
                 None => &mut elem,
                 Some(PseudoEl::Before) => &mut before,
@@ -27020,6 +27045,9 @@ impl StyleView<'_> {
         // dropped, so this is the JS-pipeline adoptedStyleSheets path.)
         if let Some(rules) = sources.host_rules {
             for r in rules {
+                if r.starting && sources.purpose != CascadePurpose::Starting(None) {
+                    continue;
+                }
                 if rule_pseudo(r).is_some() || !self.host_rule_matches(id, r, ClassMemo::None) {
                     continue;
                 }
@@ -27680,6 +27708,7 @@ impl StyleIndex {
                 }
                 bytes += std::mem::size_of::<StyleRuleData>();
                 let StyleRuleData {
+                    starting: _,
                     selector,
                     specificity,
                     layer_normal,
@@ -29775,6 +29804,10 @@ fn parse_sheet(
                 container = Some(std::sync::Arc::new(container_queries::Query::parse(
                     prelude, base,
                 )));
+            } else if name.eq_ignore_ascii_case("starting-style") {
+                if !prelude.is_empty() {
+                    continue;
+                }
             } else if name.eq_ignore_ascii_case("scope") {
                 if !valid_scope_prelude(prelude) {
                     continue;
@@ -29814,6 +29847,11 @@ fn parse_sheet(
                 qualified_layer.as_deref().unwrap_or(layer),
                 Some(namespaces),
             );
+            if name.eq_ignore_ascii_case("starting-style") {
+                // Name-defining rules, including layers and keyframes,
+                // are already registered in the ordinary sheet context.
+                mark_starting_style(&mut out[start..]);
+            }
             if let Some(query) = container {
                 for rule in &mut out[start..] {
                     std::sync::Arc::get_mut(&mut rule.data)
@@ -29836,7 +29874,8 @@ fn parse_sheet(
             order,
             out,
             media,
-            &lpath,
+            (&lpath, layer),
+            layers,
             base,
             namespaces,
         );
@@ -30040,12 +30079,13 @@ fn parse_style_rule(
     order: &mut usize,
     out: &mut Vec<StyleRule>,
     media: MediaEnvironment,
-    layer: &[u32],
+    layer: (&[u32], &str),
+    layers: &mut LayerRegistry,
     base: Option<&url::Url>,
     namespaces: &SelectorNamespaces,
 ) {
     let (decl_text, nested) = split_block(block);
-    let decls = collect_decls(&decl_text, media.quirks);
+    let decls = collect_decls(decl_text, media.quirks);
     if !decls.is_empty()
         && let Some(SelectorList(complexes, _)) =
             SelectorList::parse_in(resolved.trim(), namespaces)
@@ -30054,10 +30094,11 @@ fn parse_style_rule(
             out.push(StyleRule {
                 order: *order,
                 data: std::sync::Arc::new(StyleRuleData {
+                    starting: false,
                     specificity: selector.specificity(),
                     selector,
-                    layer_normal: encode_layer(layer, false),
-                    layer_important: encode_layer(layer, true),
+                    layer_normal: encode_layer(layer.0, false),
+                    layer_important: encode_layer(layer.0, true),
                     decls: decls.clone(),
                     containers: Vec::new(),
                 }),
@@ -30065,7 +30106,26 @@ fn parse_style_rule(
             *order += 1;
         }
     }
-    for (nsel, nblock) in nested {
+    for child in nested {
+        let (nsel, nblock) = match child {
+            NestedItem::Rule(selector, body) => (selector, body),
+            NestedItem::Declarations(declarations) => {
+                // CSS Nesting 1 #nested-declarations: preserve the exact
+                // parent selector (including its pseudo-element target).
+                parse_style_rule(
+                    resolved,
+                    declarations,
+                    order,
+                    out,
+                    media,
+                    layer,
+                    layers,
+                    base,
+                    namespaces,
+                );
+                continue;
+            }
+        };
         // A nested grouping at-rule (CSS Nesting allows `@media`/`@supports`
         // inside a style rule). Evaluate `@media`/`@supports`; on a match apply
         // its body to the SAME parent selector. Other nested at-rules are
@@ -30074,15 +30134,53 @@ fn parse_style_rule(
             let mut parser = cssparser::Parser::new(nsel);
             let name = at_keyword(&mut parser);
             let prelude = &nsel[parser.position().byte_index()..];
+            if name.eq_ignore_ascii_case("layer") {
+                // CSS Cascade 5 #at-layer and CSS Nesting 1 #conditionals.
+                // Only a block creates a nested group. Its layer is
+                // qualified against the enclosing layer of this style.
+                let prelude = prelude.trim();
+                let prefix = if prelude.is_empty() {
+                    layers.anon_name(layer.1)
+                } else if valid_layer_name(prelude) {
+                    qualify_layer(layer.1, prelude)
+                } else {
+                    continue;
+                };
+                let path = layers.declare(&prefix);
+                parse_style_rule(
+                    resolved,
+                    nblock,
+                    order,
+                    out,
+                    media,
+                    (&path, &prefix),
+                    layers,
+                    base,
+                    namespaces,
+                );
+                continue;
+            }
+            if name.eq_ignore_ascii_case("starting-style") && prelude.trim().is_empty() {
+                let start = out.len();
+                parse_style_rule(
+                    resolved, nblock, order, out, media, layer, layers, base, namespaces,
+                );
+                mark_starting_style(&mut out[start..]);
+                continue;
+            }
             if (name.eq_ignore_ascii_case("media") && media.matches(prelude))
                 || (name.eq_ignore_ascii_case("supports") && supports_condition(prelude))
             {
-                parse_style_rule(resolved, nblock, order, out, media, layer, base, namespaces);
+                parse_style_rule(
+                    resolved, nblock, order, out, media, layer, layers, base, namespaces,
+                );
             }
             if name.eq_ignore_ascii_case("container") && container_queries::valid_prelude(prelude) {
                 let query = std::sync::Arc::new(container_queries::Query::parse(prelude, base));
                 let start = out.len();
-                parse_style_rule(resolved, nblock, order, out, media, layer, base, namespaces);
+                parse_style_rule(
+                    resolved, nblock, order, out, media, layer, layers, base, namespaces,
+                );
                 for rule in &mut out[start..] {
                     std::sync::Arc::get_mut(&mut rule.data)
                         .expect("freshly parsed rule")
@@ -30093,7 +30191,9 @@ fn parse_style_rule(
             continue;
         }
         let child = expand_nesting(nsel, resolved);
-        parse_style_rule(&child, nblock, order, out, media, layer, base, namespaces);
+        parse_style_rule(
+            &child, nblock, order, out, media, layer, layers, base, namespaces,
+        );
     }
 }
 
@@ -30121,19 +30221,31 @@ fn collect_decls(decl_text: &str, quirks: bool) -> Vec<(String, (bool, String))>
     decls
 }
 
-/// Split a rule body into its declaration text and its nested rules
-/// `(prelude, body)` (CSS Nesting). A top-level `{` begins a nested rule whose
-/// prelude is the text back to the previous `;`/`}`; the remaining segments are
-/// declarations. String/paren/bracket aware so a `;` or `{` inside `url(...)`,
-/// `[attr=…]`, or a quoted value (`content:"{"`) doesn't split. The common
-/// nesting-free block borrows its text unchanged.
-fn split_block(block: &str) -> (Cow<'_, str>, Vec<(&str, &str)>) {
+fn mark_starting_style(rules: &mut [StyleRule]) {
+    for rule in rules {
+        std::sync::Arc::get_mut(&mut rule.data)
+            .expect("freshly parsed rule")
+            .starting = true;
+    }
+}
+
+/// CSS Syntax 3 #consume-a-block and CSS Nesting 1 #mixing. Keep the
+/// first declarations on the style rule. Later runs are independent
+/// nested declaration rules in source order. Both the cascade and the
+/// CSSOM use this split. The common rule without nesting just borrows.
+enum NestedItem<'a> {
+    Declarations(&'a str),
+    Rule(&'a str, &'a str),
+}
+
+fn split_block(block: &str) -> (&str, Vec<NestedItem<'_>>) {
     if !block.contains('{') {
-        return (Cow::Borrowed(block), Vec::new());
+        return (block, Vec::new());
     }
     let bytes = block.as_bytes();
-    let mut decls = String::new();
-    let mut nested: Vec<(&str, &str)> = Vec::new();
+    let mut leading = None;
+    let mut nested = Vec::new();
+    let mut run = 0;
     let mut seg_start = 0usize;
     let mut in_str: Option<u8> = None;
     let (mut paren, mut bracket) = (0i32, 0i32);
@@ -30162,20 +30274,26 @@ fn split_block(block: &str) -> (Cow<'_, str>, Vec<(&str, &str)>) {
             b'[' => bracket += 1,
             b']' => bracket = (bracket - 1).max(0),
             b';' if paren == 0 && bracket == 0 => {
-                let seg = &block[seg_start..i];
-                if !seg.trim().is_empty() {
-                    decls.push_str(seg);
-                    decls.push(';');
-                }
                 seg_start = i + 1;
             }
             b'{' if paren == 0 && bracket == 0 => {
                 let prelude = block[seg_start..i].trim();
                 let (inner, tail) = take_block(&block[i..]);
-                if !prelude.is_empty() {
-                    nested.push((prelude, inner));
-                }
                 i += block[i..].len() - tail.len();
+                if prelude.starts_with("--") && prelude.contains(':') {
+                    // A custom property's value can contain curly blocks.
+                    continue;
+                }
+                let declarations = &block[run..seg_start];
+                if leading.is_none() {
+                    leading = Some(declarations);
+                } else if !declarations.trim().is_empty() {
+                    nested.push(NestedItem::Declarations(declarations));
+                }
+                if !prelude.is_empty() {
+                    nested.push(NestedItem::Rule(prelude, inner));
+                }
+                run = i;
                 seg_start = i;
                 continue;
             }
@@ -30183,12 +30301,14 @@ fn split_block(block: &str) -> (Cow<'_, str>, Vec<(&str, &str)>) {
         }
         i += 1;
     }
-    let seg = &block[seg_start..];
-    if !seg.trim().is_empty() {
-        decls.push_str(seg);
-        decls.push(';');
+    let Some(leading) = leading else {
+        return (block, nested);
+    };
+    let trailing = &block[run..];
+    if !trailing.trim().is_empty() {
+        nested.push(NestedItem::Declarations(trailing));
     }
-    (Cow::Owned(decls), nested)
+    (leading, nested)
 }
 
 /// CSS Nesting 1 #nest-selector: `&` has the maximum specificity of the
@@ -31004,23 +31124,18 @@ impl<'a> CssomRule<'a> {
 
     fn json(self, quirks: bool) -> Option<String> {
         let (selector, block) = match self {
-            Self::At(rule) => return at_rule_json(rule, quirks),
+            Self::At(rule) => return at_rule_json(rule, quirks, false),
             Self::Style { selector, block } => (selector, block),
         };
         if selector.is_empty() {
             return None;
         }
         let (decls, nested) = split_block(block);
-        let nested = nested
-            .into_iter()
-            .map(|(selector, body)| format!("{selector} {{{body}}}"))
-            .collect::<Vec<_>>()
-            .join("\n");
         Some(format!(
             "{{\"t\":\"style\",\"sel\":{},\"d\":{},\"r\":{}}}",
             json_string(selector),
-            decls_json(&decls, quirks),
-            cssom_rules_json(&nested, quirks)
+            decls_json(decls, quirks),
+            nested_rules_json("", nested, quirks)
         ))
     }
 }
@@ -31070,8 +31185,63 @@ fn cssom_rule_list(css: &str, quirks: bool, defer: bool) -> String {
     out
 }
 
+/// A nested group represents even its initial declaration list as a
+/// CSSNestedDeclarations rule. Rule blocks use the same ordering as the
+/// style engine and remain individually editable through the CSSOM.
+fn nested_rules_json(leading: &str, children: Vec<NestedItem<'_>>, quirks: bool) -> String {
+    let mut out = String::from("[");
+    let mut first = true;
+    for child in std::iter::once(NestedItem::Declarations(leading)).chain(children) {
+        let json = match child {
+            NestedItem::Declarations(text) if text.trim().is_empty() => None,
+            NestedItem::Declarations(text) => {
+                let declarations = decls_json(text, quirks);
+                (declarations != "[]")
+                    .then(|| format!(r#"{{"t":"declarations","d":{declarations}}}"#))
+            }
+            NestedItem::Rule(header, body) if header.starts_with('@') => {
+                let mut parser = cssparser::Parser::new(header);
+                let name = at_keyword(&mut parser);
+                if ![
+                    "media",
+                    "supports",
+                    "container",
+                    "starting-style",
+                    "scope",
+                    "layer",
+                ]
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known))
+                {
+                    continue;
+                }
+                let prelude = &header[parser.position().byte_index()..];
+                at_rule_json(
+                    CssAtRule {
+                        name,
+                        prelude,
+                        block: Some(body),
+                        tail: "",
+                    },
+                    quirks,
+                    true,
+                )
+            }
+            NestedItem::Rule(selector, block) if cssom::valid_style_selector(selector) => {
+                CssomRule::Style { selector, block }.json(quirks)
+            }
+            _ => None,
+        };
+        if let Some(json) = json {
+            push_item(&mut out, &mut first, &json);
+        }
+    }
+    out.push(']');
+    out
+}
+
 /// Unknown at-rules are omitted from the CSSOM rule list.
-fn at_rule_json(rule: CssAtRule<'_>, quirks: bool) -> Option<String> {
+fn at_rule_json(rule: CssAtRule<'_>, quirks: bool, nested: bool) -> Option<String> {
     if rule.name.eq_ignore_ascii_case("property") {
         return properties::PropertyRule::parse(rule.prelude, rule.block?)
             .map(|r| r.json().to_string());
@@ -31084,21 +31254,33 @@ fn at_rule_json(rule: CssAtRule<'_>, quirks: bool) -> Option<String> {
         .trim_start_matches("-ms-");
     let prelude = rule.prelude.trim_matches([' ', '\t', '\n', '\r', '\x0c']);
     match rule.block {
-        Some(block) => block_at_rule_json(name, prelude, block, quirks),
+        Some(block) => block_at_rule_json(name, prelude, block, quirks, nested),
         None => statement_at_rule_json(name, prelude),
     }
 }
 
-fn block_at_rule_json(name: &str, prelude: &str, body: &str, quirks: bool) -> Option<String> {
+fn block_at_rule_json(
+    name: &str,
+    prelude: &str,
+    body: &str,
+    quirks: bool,
+    nested: bool,
+) -> Option<String> {
     let grouping = |t: &str, prelude: &str| {
         Some(format!(
             "{{\"t\":\"{}\",\"q\":{},\"r\":{}}}",
             t,
             json_string(prelude),
-            cssom_rules_json(body, quirks)
+            if nested {
+                let (leading, children) = split_block(body);
+                nested_rules_json(leading, children, quirks)
+            } else {
+                cssom_rules_json(body, quirks)
+            }
         ))
     };
     match name {
+        "starting-style" if prelude.is_empty() => grouping(name, prelude),
         "media" | "supports" | "layer" | "document" => grouping(name, prelude),
         "scope" if valid_scope_prelude(prelude) => grouping(name, prelude),
         "container" if !container_queries::valid_prelude(prelude) => None,
@@ -35873,6 +36055,32 @@ mod tests {
             Some("7px")
         );
         assert!(!replace_nesting_tokens(r#"[data-x="a&b"] .escaped\&"#, ":scope").1);
+    }
+
+    #[test]
+    fn css_nesting_keeps_layer_order_and_nested_qualifications() {
+        let dom = Dom::parse_document(
+            r#"<!doctype html><style>
+        @layer base, theme;
+        @layer theme {
+            @layer early, late;
+            main {
+                @layer late {
+                    color:green;
+                    & > i {background-color:blue}
+                }
+            }
+            @layer early { main {color:purple} main > i {background-color:red} }
+        }
+        @layer base {main {color:red} main > i {background-color:yellow} }
+        </style><main id=a><i id=b>Test</i></main>"#,
+        );
+        let color = |id, p| {
+            dom.cssom_resolved_value(dom.get_by_id(id).unwrap(), p)
+                .unwrap()
+        };
+        assert_eq!(color("a", "color"), "rgb(0, 128, 0)");
+        assert_eq!(color("b", "background-color"), "rgb(0, 0, 255)");
     }
 
     #[test]

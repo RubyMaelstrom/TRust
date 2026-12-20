@@ -2386,6 +2386,24 @@ pub(crate) fn operation(op: &str, text: &str, extra: &str) -> Value {
             replace_nesting_tokens(text, ":scope").0
         })),
         "condition" => json!(supports_condition(text) || supports_condition(&format!("({text})"))),
+        "serialize-selector" if extra == "nested" => {
+            // CSS Nesting 1 #cssom: absolutize every relative selector.
+            // An explicit ampersand inside an attribute string is literal.
+            let selector = split_top_level(text, ',')
+                .into_iter()
+                .map(|part| {
+                    let part = part.trim();
+                    let (_, found) = replace_nesting_tokens(part, "&");
+                    if !found || part.starts_with(['>', '+', '~']) {
+                        format!("& {part}")
+                    } else {
+                        part.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            json!(serialize_selector_text(&selector))
+        }
         "serialize-selector" => json!(serialize_selector_text(text)),
         "public-value" => json!(public_value(text, extra.to_string())),
         "keyframes-name" => json!(keyframes_name(text)),

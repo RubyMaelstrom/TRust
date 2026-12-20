@@ -43,6 +43,7 @@ impl Dom {
         let winners = view.cascade_winners(
             id,
             CascadeSources {
+                purpose: super::CascadePurpose::Normal,
                 depth: view.tree_depth(scope),
                 rules,
                 matched: &matched,

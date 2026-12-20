@@ -875,6 +875,7 @@ pub(super) struct State {
     snapshots: FxHashMap<StyleTarget, Snapshot>,
     interned: FxHashSet<Snapshot>,
     watch: u64,
+    has_starting_style: bool,
     /// The style revision `watch` was collected for.
     watch_epoch: Option<u64>,
     running: FxHashMap<Key, Running>,
@@ -1462,11 +1463,16 @@ fn named_extended(list: &str) -> u64 {
 }
 
 /// The `EXTENDED` properties the document's style sheets transition.
-fn sheet_watch(dom: &Dom) -> u64 {
+fn sheet_watch(dom: &Dom) -> (u64, bool) {
     let index = dom.style_index();
     let mut mask = 0;
+    let mut starting = false;
     for rules in index.scopes.values() {
         for rule in rules {
+            if rule.starting {
+                starting = true;
+                continue;
+            }
             for (name, (_, value)) in &rule.decls {
                 if name == "transition-property" {
                     mask |= named_extended(value);
@@ -1474,7 +1480,7 @@ fn sheet_watch(dom: &Dom) -> u64 {
             }
         }
     }
-    mask
+    (mask, starting)
 }
 
 /// `target`'s computed values of the watched `EXTENDED` properties.
@@ -1692,6 +1698,53 @@ impl Dom {
         }
     }
 
+    /// CSS Transitions 2 #defining-before-change-style. Use the usual
+    /// winner selection, inheritance, variable substitution and value
+    /// computation for a provisional cascade confined to this target.
+    /// The ordinary maps are restored before any other target is visited.
+    fn starting_endpoints(
+        &self,
+        (id, pseudo): StyleTarget,
+        extended: bool,
+        vp: Vp,
+    ) -> Option<(Values, Option<ExtendedValues>)> {
+        let view = ComputeView(self);
+        let normal = self.cascaded_maps(id);
+        let starting = view.build_cascaded_maps(id, CascadePurpose::Starting(pseudo));
+        view.discard_provisional_cascade_values(id);
+        self.cascaded_cache.borrow_mut().put(
+            id,
+            self.style_value_epoch,
+            std::rc::Rc::new(starting),
+        );
+        // Do not publish provisional computed values to a row shared by
+        // siblings. The parent's row still supplies after-change values.
+        self.computed_cache.borrow_mut().1.ensure_row(id);
+        let display = match pseudo {
+            None => self.computed_display(id),
+            Some(which) => self.pseudo_layout_value(id, which, "display"),
+        };
+        let result = (display.as_deref() != Some("none")).then(|| {
+            let values = match pseudo {
+                None => endpoints(self, id, vp),
+                Some(which) => endpoints_with(
+                    &|name| self.pseudo_layout_value(id, which, name),
+                    crate::layout2::pseudo_units(self, id, which),
+                    vp,
+                ),
+            };
+            (
+                values,
+                extended.then(|| extended_endpoints(self, (id, pseudo), vp)),
+            )
+        });
+        view.discard_provisional_cascade_values(id);
+        self.cascaded_cache
+            .borrow_mut()
+            .put(id, self.style_value_epoch, normal);
+        result
+    }
+
     /// CSS Transitions 1 #starting for one target: compare its
     /// before-change and after-change styles, and start, reverse, cancel or
     /// complete its transitions. Returns whether the target participates.
@@ -1759,6 +1812,16 @@ impl Dom {
             .as_ref()
             .is_some_and(extended_interest)
             .then(|| extended_endpoints(self, target, vp));
+        if state.has_starting_style
+            && declares
+            && !state.before.contains_key(&target)
+            && let Some((base, extra)) = self.starting_endpoints(target, extended.is_some(), vp)
+        {
+            state.before.insert(target, base);
+            if let Some(extra) = extra {
+                state.before_extended.insert(target, extra);
+            }
+        }
         // #starting: the before-change values of a target that did not
         // transition `EXTENDED` properties come from its snapshot of the
         // previous style change event.
@@ -2140,7 +2203,7 @@ impl Dom {
             eprintln!("STYLEVERIFY transitions checked={checked} mismatches={mismatches}");
         }
         if state.watch_epoch != Some(self.style_epoch) {
-            state.watch = sheet_watch(self);
+            (state.watch, state.has_starting_style) = sheet_watch(self);
             state.watch_epoch = Some(self.style_epoch);
         }
         if full || !invalid.is_empty() || state.epoch != Some(self.epoch) {
@@ -2488,6 +2551,99 @@ mod tests {
     /// property's value as of the previous style change event, so a
     /// transition that only the after-change style declares starts from it;
     /// one that only the before-change style declares does not run.
+    #[test]
+    fn starting_style_cascades_once_uses_parent_destination_and_resets_after_hiding() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            .motion {transition:color 2s linear}
+            @starting-style { #before {color:red} }
+            #before {color:green}
+            #root {color:green}
+            #child {color:lime}
+            #other {color:lime}
+            @starting-style {
+                #root {color:black}
+                #child {color:inherit}
+                #silent {display:none; color:blue}
+                #other {color:lime}
+            }
+        </style>
+        <div id=before class=motion></div>
+        <div id=root hidden class=motion><span><i class=motion id=child></i></span></div>
+        <div id=other class=motion></div><div id=silent class=motion></div>"#,
+        );
+        let [root, child, other] = ["root", "child", "other"].map(|id| dom.get_by_id(id).unwrap());
+        dom.update_css_transitions(0.);
+        assert!(!dom.css_transitions_active());
+        dom.remove_attr(root, "hidden");
+        dom.update_css_transitions(1.);
+        dom.update_css_transitions(2.);
+        let color = |dom: &Dom, node| dom.cssom_resolved_value(node, "color").unwrap();
+        assert_eq!(color(&dom, root), "rgb(0, 64, 0)");
+        assert_eq!(color(&dom, child), "rgb(0, 192, 0)");
+        assert_eq!(color(&dom, other), "rgb(0, 255, 0)");
+        dom.update_css_transitions(3.);
+        assert_eq!(color(&dom, root), "rgb(0, 128, 0)");
+        dom.set_attr(root, "title", "new style flush");
+        dom.update_css_transitions(4.);
+        assert!(!dom.css_transitions_active());
+        dom.set_attr(root, "hidden", "");
+        dom.update_css_transitions(5.);
+        dom.remove_attr(root, "hidden");
+        dom.update_css_transitions(6.);
+        dom.update_css_transitions(7.);
+        assert_eq!(color(&dom, child), "rgb(0, 192, 0)");
+    }
+
+    #[test]
+    fn starting_style_respects_layer_rollback_pseudo_ownership_and_substitution() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            @layer defaults, final;
+            @layer defaults { @starting-style { p { color:blue } } }
+            @layer final {
+                p {color: green;transition:color 2s linear}
+                @starting-style { p { color:revert-layer } }
+            }
+            p::before {content:"icon"; --distance:30px; margin-left:var(--distance);
+                transition:margin-left 2s linear;
+                @starting-style {--distance:10px}
+            }
+            p::after {content:"tag"; transition:margin-left 2s linear;
+                @starting-style { margin-left:10px }
+                margin-left:30px;
+            }
+            #late { transition: opacity 2s linear; @starting-style {opacity:0} opacity:1 }
+            @starting-style invalid {#late{opacity:.5}}
+        </style><p id=t></p><div id=late></div>"#,
+        );
+        let t = dom.get_by_id("t").unwrap();
+        dom.update_css_transitions(0.);
+        dom.update_css_transitions(1.);
+        assert_eq!(
+            dom.cssom_resolved_value(t, "color").as_deref(),
+            Some("rgb(0, 64, 128)")
+        );
+        for (pseudo, expected) in [(PseudoEl::Before, "20px"), (PseudoEl::After, "30px")] {
+            assert_eq!(
+                dom.cssom_pseudo_resolved_value(t, pseudo, "margin-left")
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(dom.transitions.running.len(), 2);
+        dom.update_css_transitions(2.);
+        assert_eq!(
+            dom.cssom_pseudo_resolved_value(t, PseudoEl::Before, "margin-left")
+                .as_deref(),
+            Some("30px")
+        );
+        assert_eq!(
+            dom.cssom_resolved_value(t, "color").as_deref(),
+            Some("rgb(0, 128, 0)")
+        );
+    }
+
     #[test]
     fn inline_transition_captures_unwatched_endpoints_without_expanding_other_targets() {
         let (mut dom, id) = setup("scale:2; translate:10px; background-color:blue");
