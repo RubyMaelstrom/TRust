@@ -21,7 +21,7 @@ pub struct SelectedImage {
     pub source: String,
     /// The normalized pixel density. Decoded natural dimensions are divided by
     /// this value before they participate in CSS replaced-element sizing.
-    pub density: f32,
+    pub density: f64,
     /// HTML's "dimension attribute source": a selected `<source>` can supply
     /// the presentational `width`/`height` hints for its following `<img>`.
     pub dimension_source: NodeId,
@@ -31,7 +31,7 @@ pub struct SelectedImage {
 struct Candidate {
     url: String,
     width: Option<u32>,
-    density: Option<f32>,
+    density: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +155,7 @@ fn select_candidate(
     }
     let (candidates, dimension_source) = update_source_set(dom, img, viewport, device_pixel_ratio);
     let target = if device_pixel_ratio.is_finite() && device_pixel_ratio > 0.0 {
-        device_pixel_ratio
+        f64::from(device_pixel_ratio)
     } else {
         1.0
     };
@@ -188,7 +188,7 @@ pub fn loadable_source(selected: &SelectedImage) -> bool {
 }
 
 /// Density-correct decoded resource dimensions for CSS natural sizing.
-pub fn density_corrected_size(raw: Option<&(u32, u32)>, density: f32) -> Option<(f32, f32)> {
+pub fn density_corrected_size(raw: Option<&(u32, u32)>, density: f64) -> Option<(f32, f32)> {
     let &(width, height) = raw.filter(|&&(width, height)| width > 0 && height > 0)?;
     if (width, height) == (u32::MAX, u32::MAX) {
         return Some((300.0, 150.0));
@@ -202,7 +202,10 @@ pub fn density_corrected_size(raw: Option<&(u32, u32)>, density: f32) -> Option<
         return Some((width as f32, height as f32));
     }
     let density = if density.is_nan() { 1.0 } else { density };
-    Some((width as f32 / density, height as f32 / density))
+    Some((
+        (f64::from(width) / density) as f32,
+        (f64::from(height) / density) as f32,
+    ))
 }
 
 /// HTML §4.8.4.3.9, "update the source set".
@@ -411,7 +414,7 @@ fn parse_srcset(input: &str) -> Vec<Candidate> {
                 if width.is_some() || density.is_some() || future_h.is_some() {
                     error = true;
                 }
-                match value.parse::<f32>() {
+                match value.parse::<f64>() {
                     Ok(value) if value >= 0.0 && value.is_finite() => density = Some(value),
                     _ => error = true,
                 }
@@ -606,8 +609,11 @@ fn normalize_densities(candidates: &mut [Candidate], source_size: f32) {
             continue;
         }
         candidate.density = Some(match candidate.width {
-            Some(_) if source_size == 0.0 => f32::INFINITY,
-            Some(width) => width as f32 / source_size,
+            Some(_) if source_size == 0.0 => f64::INFINITY,
+            // Keep the ratio in double precision through intrinsic
+            // sizing: rounding 200w / 350px to float first would turn a
+            // 100px source into 174.99998px and expose naturalWidth 174.
+            Some(width) => f64::from(width) / f64::from(source_size),
             None => 1.0,
         });
     }
@@ -980,6 +986,18 @@ mod tests {
         );
         assert_eq!(selected.source, "https://example.test/path/b.png");
         assert!((selected.density - (800.0 / 560.0)).abs() < 0.001);
+    }
+
+    #[test]
+    fn density_correction_preserves_integral_widths_and_zero_source_sizes() {
+        for (width, expected) in [(350, 175.), (180, 90.), (0, 0.)] {
+            let html = format!(r#"<img srcset="a.png 200w" sizes="{width}px">"#);
+            let selected = select_at(&html, 600., 1.);
+            assert_eq!(
+                density_corrected_size(Some(&(100, 50)), selected.density),
+                Some((expected, expected / 2.))
+            );
+        }
     }
 
     #[test]

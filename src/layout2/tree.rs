@@ -48,7 +48,7 @@ pub(crate) enum AtomKind {
     /// alt text fallback for the not-yet-decoded state.
     Img {
         url: Option<String>,
-        density: f32,
+        density: f64,
         dimension_source: NodeId,
         alt: String,
         /// The form control an `input` in the Image Button state submits,

@@ -1433,6 +1433,14 @@ impl Default for Dom {
     }
 }
 
+/// HTML #images-processing-model. Keep the already available source
+/// visible to layout and canvas until the replacement actually wins.
+#[derive(Clone, Debug)]
+struct ImageRequests {
+    current: crate::responsive_image::SelectedImage,
+    pending: Option<Box<crate::responsive_image::SelectedImage>>,
+}
+
 impl Dom {
     /// Requested payload retained below the arena's inline `Dom` value.
     ///
@@ -15830,10 +15838,49 @@ impl Dom {
         id: NodeId,
         selected: Option<crate::responsive_image::SelectedImage>,
     ) {
-        if let Some(image) = selected {
-            self.element_states.entry(id).or_default().image = Some(Box::new(image));
+        let replaced = self
+            .requested_image(id)
+            .is_some_and(|old| Some(old) != selected.as_ref());
+        if let Some(current) = selected {
+            self.element_states.entry(id).or_default().image = Some(Box::new(ImageRequests {
+                current,
+                pending: None,
+            }));
         } else if let Some(state) = self.element_states.get_mut(&id) {
             state.image = None;
+        }
+        if replaced && self.is_connected(id) {
+            // Source and pixel density belong to the replaced box. A
+            // different selection can reuse already decoded resources.
+            self.invalidate_activation_layout(&[id]);
+            self.image_changed(id);
+        }
+    }
+
+    pub(crate) fn start_image_replacement(
+        &mut self,
+        id: NodeId,
+        selected: crate::responsive_image::SelectedImage,
+    ) {
+        if let Some(requests) = self
+            .element_states
+            .get_mut(&id)
+            .and_then(|s| s.image.as_mut())
+        {
+            requests.pending = Some(Box::new(selected));
+        } else {
+            self.set_requested_image(id, Some(selected));
+        }
+    }
+
+    pub(crate) fn finish_image_replacement(&mut self, id: NodeId, upgrade: bool) {
+        let pending = self
+            .element_states
+            .get_mut(&id)
+            .and_then(|s| s.image.as_mut())
+            .and_then(|requests| requests.pending.take());
+        if upgrade && let Some(pending) = pending {
+            self.set_requested_image(id, Some(*pending));
         }
     }
 
@@ -15841,7 +15888,33 @@ impl Dom {
         &self,
         id: NodeId,
     ) -> Option<&crate::responsive_image::SelectedImage> {
-        self.element_states.get(&id)?.image.as_deref()
+        Some(&self.element_states.get(&id)?.image.as_ref()?.current)
+    }
+
+    pub(crate) fn image_to_fetch(
+        &self,
+        id: NodeId,
+    ) -> Option<&crate::responsive_image::SelectedImage> {
+        let image = self.element_states.get(&id)?.image.as_ref()?;
+        Some(image.pending.as_deref().unwrap_or(&image.current))
+    }
+
+    /// HTML #img-environment-changes is Document-scoped and also applies
+    /// to pictures outside the document tree. Walk only nodes with state.
+    pub(crate) fn responsive_images_in(&self, document: NodeId) -> Vec<NodeId> {
+        let mut ids: Vec<_> = self
+            .element_states
+            .iter()
+            .filter_map(|(&id, state)| {
+                (state.image.is_some()
+                    && self.owner_document(id) == Some(document)
+                    && self.tag_name(id) == Some("img")
+                    && crate::responsive_image::uses_srcset_or_picture(self, id))
+                .then_some(id)
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Queue an `img`'s relevant mutation for the page actor's next "update

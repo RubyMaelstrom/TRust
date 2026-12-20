@@ -3539,7 +3539,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         node: NodeId,
         dimension_source: NodeId,
         url: Option<&str>,
-        density: f32,
+        density: f64,
         alt: &str,
         control: Option<(usize, usize)>,
         ctx: &InlineStyle,

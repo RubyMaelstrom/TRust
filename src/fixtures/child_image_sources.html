@@ -1,0 +1,40 @@
+<!doctype html>
+<title>Child responsive image changes</title>
+<button>hold</button><output>Waiting</output>
+<script>
+(async()=>{
+    const f=document.createElement('iframe');
+    const loaded=target=>new Promise((resolve,reject)=>{
+        target.addEventListener('load',resolve,{once:true});
+        target.addEventListener('error',()=>reject(Error('load failed')),{once:true});
+    });
+    const ready=loaded(f);
+    f.width=130;
+    f.height=120;
+    document.body.append(f);
+    await ready;
+    const src=color=>'data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="30"><rect width="100%" height="100%" fill="'+color+'"/></svg>');
+    const small=src('red'),big=src('green'), fixed=src('blue');
+    const doc=f.contentDocument;
+    const a=doc.createElement('img'),b=doc.createElement('img');
+    const environment=()=>{
+        const choice=a.currentSrc===small?'small':a.currentSrc===big?'big':'other';
+        return [choice,a.naturalWidth,b.naturalWidth].join(',');
+    };
+    const first=Promise.all([loaded(a),loaded(b)]);
+    a.srcset=small+' 200w, '+big+' 400w';
+    b.srcset=fixed+' 200w';
+    a.sizes=b.sizes='100vw';
+    doc.body.append(a);
+    // The second image participates while outside the tree.
+    await first;
+    const steps=[environment()];
+    for(const size of [350,180]) {
+        const changed=Promise.all([loaded(a),loaded(b)]);
+        f.width=size;
+        await changed;
+        steps.push(environment());
+    }
+    document.querySelector('output').textContent='done'+' '+steps.join('|');
+})().catch(e=>document.querySelector('output').textContent='done'+' '+e);
+</script>

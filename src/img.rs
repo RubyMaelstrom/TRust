@@ -1738,15 +1738,14 @@ impl SvgIntrinsic {
     /// HTML #density-corrected-natural-width-and-height. Divide just
     /// the lengths the resource supplies *before* CSS Images 3
     /// #default-sizing, whose 300px by 150px default is in CSS pixels.
-    pub(crate) fn corrected(self, density: f32) -> (f32, f32) {
-        let density = if density > 0. && density.is_finite() {
-            density
-        } else {
-            1.
-        };
+    pub(crate) fn corrected(self, density: f64) -> (f32, f32) {
+        if density == f64::INFINITY {
+            return (0., 0.);
+        }
+        let density = if density > 0. { density } else { 1. };
         default_object_size(
-            self.width.map(|w| w / density),
-            self.height.map(|h| h / density),
+            self.width.map(|w| (f64::from(w) / density) as f32),
+            self.height.map(|h| (f64::from(h) / density) as f32),
             self.ratio,
         )
     }

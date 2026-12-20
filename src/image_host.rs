@@ -112,7 +112,7 @@ fn cors_mode(value: Option<&str>) -> Option<CredentialsMode> {
 pub(super) struct LoadedImage {
     node_id: usize,
     source: String,
-    density: f32,
+    density: f64,
     width: u32,
     height: u32,
     svg: Option<crate::img::SvgIntrinsic>,
@@ -188,7 +188,7 @@ pub(super) fn result_value<'s>(ctx: &mut Ctx<'s>, result: Option<LoadedImage>) -
         (0, Value::Num(loaded.width as f64)),
         (1, Value::Num(loaded.height as f64)),
         (3, Value::Bool(loaded.clean)),
-        (4, Value::Num(loaded.density as f64)),
+        (4, Value::Num(loaded.density)),
         (6, Value::Num(token as f64)),
     ] {
         if ctx.member_set(&record, &index.to_string(), value).is_err() {
@@ -380,33 +380,41 @@ pub(super) fn document_request<'s>(
 /// HTML #updating-the-image-data, synchronous steps. A simple src
 /// can finish before returning to script. Selection of a source set or
 /// picture still has to wait until the microtask checkpoint.
-fn available<'s>(ctx: &mut Ctx<'s>, id: usize) -> Option<Value<'s>> {
+fn available<'s>(ctx: &mut Ctx<'s>, id: usize, synchronous: bool) -> Option<Value<'s>> {
     let state = ctx.host_mut::<HostState>()?;
     if state.available_images.0.is_empty() {
         return None;
     }
     let dom = state.dom.clone();
     let dom_ref = dom.borrow();
-    if !dom_ref.is_valid(id)
-        || dom_ref.image_source_attribute(id).is_none_or(str::is_empty)
-        || (dom_ref.tag_name(id) == Some("img")
-            && crate::responsive_image::uses_srcset_or_picture(&dom_ref, id))
-    {
+    if !dom_ref.is_valid(id) {
         return None;
     }
     let context = super::node_window_context(state, &dom_ref, id)?;
     let document = dom_ref.owner_document(id)?;
-    let base = state
-        .window_request_urls
-        .get(&context)
-        .unwrap_or(&state.base);
-    let selected = crate::responsive_image::select(
-        &dom_ref,
-        id,
-        base,
-        state.viewport.get(),
-        state.device_pixel_ratio.get(),
-    )?;
+    let selected = if synchronous {
+        if dom_ref.image_source_attribute(id).is_none_or(str::is_empty)
+            || (dom_ref.tag_name(id) == Some("img")
+                && crate::responsive_image::uses_srcset_or_picture(&dom_ref, id))
+        {
+            return None;
+        }
+        let base = state
+            .window_request_urls
+            .get(&context)
+            .unwrap_or(&state.base);
+        crate::responsive_image::select(
+            &dom_ref,
+            id,
+            base,
+            state.viewport.get(),
+            state.device_pixel_ratio.get(),
+        )?
+    } else {
+        // HTML #img-environment-changes: reuse the entry for the
+        // newly selected source without a redundant resource request.
+        dom_ref.image_to_fetch(id)?.clone()
+    };
     let cors = cors_mode(dom_ref.attr(id, "crossorigin"));
     let key = AvailableKey::new(state, context, document, &selected.source, cors);
     let entry = state.available_images.0.get(&key)?;
@@ -443,24 +451,36 @@ fn available<'s>(ctx: &mut Ctx<'s>, id: usize) -> Option<Value<'s>> {
         guard.permits(&url, false);
         guard.permits_url_list(&image.url_list);
     }
-    let source = selected.source.clone();
-    dom.borrow_mut().set_requested_image(id, Some(selected));
-    let url = ctx.string(source.clone());
+    let density = if selected.density > 0. {
+        selected.density
+    } else {
+        1.
+    };
+    let source = if synchronous {
+        let url = selected.source.clone();
+        dom.borrow_mut().set_requested_image(id, Some(selected));
+        url
+    } else {
+        selected.source
+    };
+    let url = synchronous.then(|| ctx.string(source.clone()));
     let record = result_value(
         ctx,
         Some(LoadedImage {
             node_id: id,
             source,
-            density: 1.,
+            density,
             width,
             height,
             svg,
             clean,
             image,
-            publish: None,
+            publish: (!synchronous).then_some(key),
         }),
     );
-    ctx.member_set(&record, "11", url).ok()?;
+    if let Some(url) = url {
+        ctx.member_set(&record, "11", url).ok()?;
+    }
     Some(record)
 }
 
@@ -492,6 +512,21 @@ pub(super) fn call<'s>(
             return Ok(Value::Undefined);
         }
         "created" => return Ok(created(ctx, args)),
+        "responsive" => {
+            let dom = super::host_dom(ctx);
+            let dom = dom.borrow();
+            let ids = super::host_arg_node(&dom, args, 1)
+                .map_or_else(Vec::new, |doc| dom.responsive_images_in(doc));
+            return Ok(ctx.make_array(ids.into_iter().map(|id| Value::Num(id as f64)).collect()));
+        }
+        "discard" => {
+            let dom = super::host_dom(ctx);
+            let mut dom = dom.borrow_mut();
+            if let Some(id) = super::host_arg_node(&dom, args, 1) {
+                dom.finish_image_replacement(id, false);
+            }
+            return Ok(Value::Undefined);
+        }
         // HTML #updating-the-image-data runs synchronously when an img is
         // created, adopted or mutated; `created_images` defers some of those
         // to the next microtask checkpoint. "queued" asks whether one is
@@ -509,7 +544,11 @@ pub(super) fn call<'s>(
             if dom.borrow().has_created_images() {
                 dom.borrow_mut().retire_queued_image_update(id);
             }
-            return Ok(available(ctx, id).unwrap_or(Value::Null));
+            return Ok(available(ctx, id, true).unwrap_or(Value::Null));
+        }
+        "reuse" => {
+            let id = args.get(1).and_then(Value::as_num_opt).unwrap_or(-1.) as usize;
+            return Ok(available(ctx, id, false).unwrap_or(Value::Null));
         }
         "lazy" => {
             expect(ctx, args);
@@ -532,13 +571,15 @@ pub(super) fn call<'s>(
     let (selected, cors, referrer_policy, navigation, initiator) = {
         let mut dom = state.dom.borrow_mut();
         if dom.is_valid(id) {
-            let selected = crate::responsive_image::requested_or_select(
-                &dom,
-                id,
-                &client,
-                state.viewport.get(),
-                state.device_pixel_ratio.get(),
-            );
+            let selected = dom.image_to_fetch(id).cloned().or_else(|| {
+                crate::responsive_image::select(
+                    &dom,
+                    id,
+                    &client,
+                    state.viewport.get(),
+                    state.device_pixel_ratio.get(),
+                )
+            });
             let navigation = selected.as_ref().and_then(|selected| {
                 if let Some(bytes) = frame_bytes
                     && let Ok(url) = url::Url::parse(&selected.source)
@@ -583,7 +624,7 @@ pub(super) fn call<'s>(
         ctx.invoke(resolve, Value::Undefined, &[Value::Null])?;
         return Ok(promise);
     };
-    let density = if selected.density.is_finite() && selected.density > 0. {
+    let density = if selected.density > 0. {
         selected.density
     } else {
         1.
@@ -894,6 +935,7 @@ fn adopt<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) {
         return;
     };
     install_payload(state, node, token);
+    state.dom.borrow_mut().finish_image_replacement(node, true);
 }
 
 fn install_payload(state: &mut HostState, node: usize, token: Option<u64>) {

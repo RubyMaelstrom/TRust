@@ -43,7 +43,7 @@ pub(super) const DEFAULT_OBJECT_SIZE: (f32, f32) = (300.0, 150.0);
 /// with the active responsive candidate.
 #[derive(Clone, Copy)]
 pub(crate) struct ImageInput<'a> {
-    pub density: f32,
+    pub density: f64,
     pub dimension_source: NodeId,
     pub natural: Option<(f32, f32)>,
     pub url: Option<&'a str>,

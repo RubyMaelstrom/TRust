@@ -126,7 +126,7 @@ pub(super) struct ElementState {
     pub(super) pending_overlay_removal: bool,
     /// The URL, density and dimension source chosen when a live img's
     /// request was created. Changes to the base URL do not reselect it.
-    pub(super) image: Option<Box<crate::responsive_image::SelectedImage>>,
+    pub(super) image: Option<Box<super::ImageRequests>>,
     /// SVG 2 #ImageElement. The same response retained by the page
     /// actor's current image payload, already included in its byte count.
     pub(super) current_svg_image: Option<std::sync::Arc<crate::page_images::FetchedImage>>,
@@ -245,7 +245,11 @@ impl ElementState {
                 .as_deref()
                 .map_or(0, std::mem::size_of_val)
             + self.image.as_ref().map_or(0, |image| {
-                std::mem::size_of_val(image.as_ref()) + image.source.capacity()
+                std::mem::size_of_val(image.as_ref())
+                    + image.current.source.capacity()
+                    + image.pending.as_deref().map_or(0, |item| {
+                        std::mem::size_of_val(item) + item.source.capacity()
+                    })
             })
             + self.raw_value.as_ref().map_or(0, String::capacity)
             + self.is_value.as_ref().map_or(0, String::capacity)

@@ -21311,8 +21311,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let available = null;
         if (!environment) {
             available = imageNative("begin", nodeIds.get(image));
-            state.selecting = generation;
         }
+        state.selecting = generation;
         if (state.lazy) {
             lazyRemove(lazyTargets, image);
             state.lazy = null;
@@ -21341,12 +21341,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (previous) previous();
             return;
         }
-        state.pending = true;
+        // HTML #img-environment-changes awaits a stable state before
+        // selecting a replacement. Reading complete in a resize or
+        // MediaQueryList listener must still observe the current request.
+        if (!environment) state.pending = true;
         imageMicrotask(function () {
             if (state.generation !== generation) return;
             state.selecting = 0;
             const id = nodeIds.get(image);
-            const source = __image_current_src(id, environment);
+            const source = __image_current_src(id, environment, !!state.current);
             // No request is created for an inactive document. If it
             // gains a navigable, a newer update supersedes this one.
             if (source === null) {
@@ -21355,10 +21358,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return;
             }
             const invalid = typeof source !== "string";
-            if (environment && (!source || invalid || source === state.url)) {
+            if (environment && (!source || invalid)) {
                 state.pending = false;
                 return;
             }
+            state.pending = true;
             const previous = state.releaseDelay;
             state.releaseDelay = null;
             const hasSource = imageHasSource(image, id);
@@ -21402,6 +21406,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const complete = function (result) {
                 try {
                     const current = state.generation === generation;
+                    if (current && !result && environment) imageNative("discard", id);
                     imageNative("adopt", current && (result || !environment) ? id : null,
                         result ? result[6] : null, current && (!!result || !environment));
                     if (current) {
@@ -21437,6 +21442,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const fetchImage = function () {
                 if (state.generation !== generation) return;
                 if (!lazy) { delayed = true; state.releaseDelay = release; elementLoadDelays++; }
+                if (environment || omitUnchanged) {
+                    const entry = imageNative("reuse", id);
+                    // Even cached responsive replacements complete in an
+                    // element task. The existing generation check drops
+                    // a stale result and releases its retained payload.
+                    if (entry) { finish(entry); return; }
+                }
                 let request;
                 const navigation = internalsOf(image).mediaDocument;
                 if (navigation) internalsFor(image).mediaDocument = null;
@@ -21482,17 +21494,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     // HTML #img-environment-changes: a viewport or device-pixel-ratio change
     // reselects images that use srcset or picture.
-    trust.reactToImageEnvironment = function () {
-        let images = [];
-        try { images = g.document.images; } catch (e) {}
-        for (let i = 0; i < images.length; i++) {
-            const image = images[i];
-            const state = imageState(image);
-            if (!state || state.pending || !state.current) continue;
-            if (contentAttribute(nodeIds.get(image), "srcset") === null && !imageInPicture(image)) continue;
+    trust.reactToImageEnvironment = function (localOnly = false) {
+        const ids = imageNative("responsive", nodeIds.get(g.document));
+        for (let i = 0; i < ids.length; i++) {
+            const image = wrap(ids[i]), state = imageState(image);
+            if (!state || state.pending || state.selecting) continue;
             updateImageData(image, true);
         }
-        for (const child of renderingChildren()) child.reactToImageEnvironment();
+        if (!localOnly)
+            for (const child of renderingChildren()) child.reactToImageEnvironment();
     };
     // HTML #img-inc. A pending replacement cannot change the current
     // image's dimensions, and stale networking tasks have no effect.
@@ -39629,6 +39639,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #update-the-rendering runs "evaluate media queries and report
         // changes" after the resize and scroll steps.
         if (!duringFrame) reportMediaQueryChanges();
+        // The top-level actor handles native viewport changes. Nested
+        // viewports also change when only the embedding box resizes.
+        if (realmRootFrame) trust.reactToImageEnvironment(true);
         // HTML's next rendering opportunity recalculates layout before CSSOM
         // View §13.1 runs resize steps for every nested Document. The actor's
         // rendering update invokes updateFrameResizes after fresh geometry;

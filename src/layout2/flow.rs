@@ -4963,7 +4963,7 @@ impl Flow<'_> {
         node: NodeId,
         dimension_source: NodeId,
         url: Option<&str>,
-        density: f32,
+        density: f64,
         content_w: f32,
         def_h: Option<f32>,
         inl: &InlineStyle,

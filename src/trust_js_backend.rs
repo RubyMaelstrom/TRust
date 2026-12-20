@@ -582,7 +582,7 @@ enum TrustJsHostTask {
         generation: f64,
         width: u32,
         height: u32,
-        density: f32,
+        density: f64,
     },
     ImageDecoded {
         id: usize,
@@ -17916,6 +17916,17 @@ mod desktop {
             assert_eq!(
                 page_result(html, env).await,
                 "true|true|false|false|false|resize|a:false|b:false|frame"
+            );
+        }
+
+        #[tokio::test]
+        async fn responsive_image_candidates_and_density_follow_a_resized_child_document() {
+            let mut env = PageEnv::bare("https://example.test/child");
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = include_str!("fixtures/child_image_sources.html");
+            assert_eq!(
+                page_result(html, env).await,
+                "small,65,65|big,87,175|small,90,90"
             );
         }
 
@@ -35285,7 +35296,7 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                         Value::Num(generation),
                         Value::Num(f64::from(width)),
                         Value::Num(f64::from(height)),
-                        Value::Num(f64::from(density)),
+                        Value::Num(density),
                     ];
                     match host_call_trust_interruptible(cx, "imageDimensions", &args) {
                         Ok(_) => Ok(()),
@@ -41541,12 +41552,26 @@ fn host_image_current_src<'s>(
             return Ok(ctx.make_array(vec![ctx.string(input)]));
         }
     };
+    // HTML #img-environment-changes: a density-only change still
+    // affects natural dimensions. Ignore only the unchanged selection.
+    let mut dom = dom.borrow_mut();
+    if environment && selected.as_ref() == dom.requested_image(id) {
+        return Ok(Value::Null);
+    }
     let source = selected
         .as_ref()
         .map_or_else(String::new, |image| image.source.clone());
-    if selected.is_some() || !environment {
-        dom.borrow_mut().set_requested_image(id, selected);
+    let pending = matches!(args.get(2).map(|v| v.kind()), Some(ValueKind::Bool(true)));
+    if let Some(request) = selected {
+        if pending || environment {
+            dom.start_image_replacement(id, request);
+        } else {
+            dom.set_requested_image(id, Some(request));
+        }
+    } else if !environment {
+        dom.set_requested_image(id, None);
     }
+    drop(dom);
     Ok(ctx.string(source))
 }
 
