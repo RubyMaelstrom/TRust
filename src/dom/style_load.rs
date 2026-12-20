@@ -462,9 +462,18 @@ impl Dom {
             return ImportState::Obtained;
         }
         let requests = self.import_requests.borrow();
-        if in_flight(url) || requests.0.iter().any(|(_, queued)| queued == url) {
+        if in_flight(url)
+            || requests
+                .pending
+                .iter()
+                .any(|(doc, _, queued)| *doc == document && queued == url)
+        {
             ImportState::Pending
-        } else if requests.1.contains(url) {
+        } else if requests
+            .requested
+            .get(&document)
+            .is_some_and(|set| set.contains(url))
+        {
             ImportState::Failed
         } else {
             ImportState::Unrequested

@@ -8901,6 +8901,15 @@ async fn execute_js_with_presentation(
     let prefetched = prefetched_sheets.is_some();
     let mut sheets = prefetched_sheets.unwrap_or_default();
     let mut resource_timings = Vec::new();
+    // A non-streaming parser can finish fetching imports before its
+    // Window exists. Hold these entries with this document only.
+    let import_timings = std::sync::OnceLock::new();
+    let import_report = || {
+        let held = std::sync::Arc::clone(
+            import_timings.get_or_init(|| std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))),
+        );
+        std::sync::Arc::new(move |entry| held.lock().unwrap().push(entry)) as TimingForward
+    };
     for (job, resolved, details) in results {
         let kind = job.kind;
         let cors_mode = job.cors_credentials().is_some();
@@ -8956,11 +8965,14 @@ async fn execute_js_with_presentation(
                     );
                     let sheet_policy =
                         crate::referrer_policy::ReferrerPolicy::from_headers(&r.headers);
+                    let timing =
+                        (!opaque && crate::dom::cssom::contains_import(&css)).then(import_report);
                     let fetched = fetched_stylesheet(
                         css,
                         url.clone(),
                         r.url.clone(),
-                        StyleClient::new(response.url.clone(), job.quirks),
+                        StyleClient::new(response.url.clone(), job.quirks)
+                            .with_import_timing(timing, job.render_blocking),
                         cors_mode,
                         encoding,
                         SheetReferrer::document(&response.url, referrer_policy)
@@ -8990,9 +9002,13 @@ async fn execute_js_with_presentation(
             referrer_policy,
             service_worker.clone(),
             static_policy.clone(),
+            crate::dom::cssom::contains_import(&html).then(import_report),
         )
         .await;
         push_imported_sheets(&mut sheets, inline);
+    }
+    if let Some(held) = import_timings.into_inner() {
+        resource_timings.append(&mut held.lock().unwrap());
     }
     // CSS Fonts 4 #font-style-matching: the actor requests faces when text
     // uses them. Stylesheet enumeration must not start every font download.
@@ -9512,6 +9528,7 @@ async fn fetch_page_sheets_for_client_recording_failures(
         referrer_policy,
         service_worker,
         policy,
+        None,
     )
     .await;
     push_imported_sheets(&mut sheets, inline);
@@ -9541,6 +9558,7 @@ async fn fetch_inline_style_imports_for_client(
     referrer_policy: crate::referrer_policy::ReferrerPolicy,
     service_worker: Option<crate::trust_js_backend::service_worker_fetch::Context>,
     policy: Option<std::sync::Arc<ResourcePolicies>>,
+    report: Option<TimingForward>,
 ) -> Vec<PageSheet> {
     if !crate::dom::cssom::contains_import(html) {
         return Vec::new();
@@ -9557,7 +9575,8 @@ async fn fetch_inline_style_imports_for_client(
         fetch_sheet_imports(
             css,
             base.clone(),
-            StyleClient::for_static_document(page_url.clone(), quirks, policy.clone()),
+            StyleClient::for_static_document(page_url.clone(), quirks, policy.clone())
+                .with_import_timing(report.clone(), false),
             Vec::new(),
             encoding,
             SheetReferrer::document(page_url, referrer_policy)
@@ -9622,18 +9641,22 @@ pub(crate) async fn fetched_stylesheet(
     referrer_policy: Option<crate::referrer_policy::ReferrerPolicy>,
 ) -> FetchedStyleSheet {
     client.resolve_origin(&referrer);
+    let cors_same_origin = sheet_cors_same_origin(&client.url, &request, &sheet_url, cors_mode);
+    if !cors_same_origin {
+        client.import_timing = None;
+    }
     let text = absolutize_css_urls(&css, &sheet_url);
     let imports = fetch_sheet_imports(
         text.clone(),
         sheet_url.clone(),
-        client.clone(),
+        client,
         vec![request.to_string()],
         encoding,
         referrer,
     )
     .await;
     FetchedStyleSheet {
-        cors_same_origin: sheet_cors_same_origin(&client.url, &request, &sheet_url, cors_mode),
+        cors_same_origin,
         base: sheet_url.to_string(),
         text,
         referrer_policy,
@@ -9745,6 +9768,7 @@ struct SheetDiscovery {
 /// additionally needs that Document's non-storage partition key.
 #[derive(Clone)]
 pub(crate) struct StyleClient {
+    import_timing: Option<(TimingForward, bool)>,
     policy: Option<std::sync::Arc<ResourcePolicies>>,
     url: Url,
     quirks: bool,
@@ -9760,6 +9784,7 @@ impl StyleClient {
         Self {
             url,
             quirks,
+            import_timing: None,
             blobs: None,
             policy,
         }
@@ -9767,6 +9792,17 @@ impl StyleClient {
 
     pub(crate) fn new(url: Url, quirks: bool) -> Self {
         Self::for_static_document(url, quirks, None)
+    }
+
+    /// CSS Values 4 #fetch-a-style-resource and HTML #link-type-stylesheet.
+    /// A critical subresource inherits its link's render-blocking state.
+    pub(crate) fn with_import_timing(
+        mut self,
+        report: Option<TimingForward>,
+        render_blocking: bool,
+    ) -> Self {
+        self.import_timing = report.map(|send| (send, render_blocking));
+        self
     }
 
     pub(crate) fn with_style_policy(
@@ -9825,6 +9861,8 @@ pub(crate) struct SheetImports {
 }
 
 struct ImportRequest {
+    /// The origin-clean flag of the sheet that *names* this import.
+    origin_clean: bool,
     url: Url,
     encoding: &'static encoding_rs::Encoding,
     referrer: SheetReferrer,
@@ -9835,12 +9873,14 @@ fn import_requests(
     base: &Url,
     encoding: &'static encoding_rs::Encoding,
     referrer: &SheetReferrer,
+    origin_clean: bool,
 ) -> Vec<ImportRequest> {
     stylesheet_imports(css)
         .into_iter()
         .filter_map(|import| {
             let url = base.join(&import.url).ok()?;
             import.condition.supports_hold().then(|| ImportRequest {
+                origin_clean,
                 url,
                 encoding,
                 referrer: referrer.clone(),
@@ -9857,7 +9897,7 @@ async fn fetch_sheet_imports(
     encoding: &'static encoding_rs::Encoding,
     referrer: SheetReferrer,
 ) -> SheetImports {
-    let requests = import_requests(&css, &sheet_base, encoding, &referrer);
+    let requests = import_requests(&css, &sheet_base, encoding, &referrer, true);
     drop(css);
     if requests.is_empty() {
         return SheetImports::default();
@@ -9874,6 +9914,7 @@ pub(crate) async fn fetch_imported_sheet(
     load_imports(
         client,
         vec![ImportRequest {
+            origin_clean: true,
             url,
             encoding,
             referrer,
@@ -9942,6 +9983,7 @@ async fn load_import(
     client: &StyleClient,
 ) -> Result<(PageSheet, Vec<ImportRequest>), Url> {
     let ImportRequest {
+        origin_clean,
         url,
         encoding,
         referrer,
@@ -9969,7 +10011,35 @@ async fn load_import(
             let mut request = Request::subresource(url.clone(), &client.url, "style", None);
             request.web.request_policy = guard;
             referrer.apply(&mut request);
-            fetch(&request).await.ok()
+            if origin_clean
+                && let Some((report, blocking)) = &client.import_timing
+                && matches!(url.scheme(), "http" | "https")
+            {
+                // Fetch #fetch-finale. A failed response still has a
+                // timing entry. Its MIME type only affects application.
+                // Pre-network denials carry no transport timing.
+                let (response, timing) = match fetch_with_timing(&request, Default::default()).await
+                {
+                    Ok(details) => {
+                        let mut response = details.response;
+                        let timing = response.timing.take();
+                        (Some(response), timing)
+                    }
+                    Err(error) => (None, error.timing),
+                };
+                if let Some(mut timing) = timing {
+                    timing.render_blocking = *blocking;
+                    report(crate::performance::ResourceTiming {
+                        name: url.to_string(),
+                        initiator: "css",
+                        timing,
+                        cached: false,
+                    });
+                }
+                response
+            } else {
+                fetch(&request).await.ok()
+            }
         }
         _ => None,
     };
@@ -9984,17 +10054,21 @@ async fn load_import(
         Some(encoding),
     );
     let text = absolutize_css_urls(&child, &response.url);
+    // CSS Cascade 4 #fetch-an-import. An opaque ancestor prevents
+    // revealing descendant URLs even after a return to the page origin.
+    let cors_same_origin =
+        !opaque && sheet_cors_same_origin(&client.url, &url, &response.url, false);
     let children = import_requests(
         &text,
         &response.url,
         child_encoding,
         &referrer.sheet(&url, &response.headers),
+        origin_clean && cors_same_origin,
     );
     Ok((
         PageSheet {
             link_href: None,
-            cors_same_origin: !opaque
-                && sheet_cors_same_origin(&client.url, &url, &response.url, false),
+            cors_same_origin,
             url: url.into(),
             base: response.url.into(),
             text,

@@ -214,6 +214,146 @@ async fn resource_timing_child_location_never_exposes_its_url_to_the_parent() {
 }
 
 #[tokio::test]
+async fn resource_timing_imports_follow_the_declaring_sheet_and_its_document() {
+    // A cross-origin sheet may name a same-origin sheet, whose own imports
+    // must stay private too. TAO on any of the descendants cannot opt the
+    // parent into publishing them. The styles must apply in either case.
+    let address = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let base = address.clone();
+    let other = referer_server::Server::start(move |path| {
+        let body = match path {
+            "/opaque.css" => format!("@import '{}/back.css';", base.get().unwrap()),
+            "/readable.css" => "@import '/revealed.css';".into(),
+            _ => "p {width:5px}".into(),
+        };
+        (
+            "text/css".into(),
+            "Access-Control-Allow-Origin: *\r\nTiming-Allow-Origin: *\r\n".into(),
+            body.into_bytes(),
+        )
+    })
+    .await;
+    let remote = other.base.clone();
+    let page=referer_server::Server::start(move |path|{
+        let body=match path {
+            "/"=>return ("text/html".into(),String::new(),r#"<!doctype html>
+                <link rel=stylesheet href=/main.css>
+                <style>@import '/inline.css';</style>
+                <p>content</p>
+                <script>
+                onload=async()=>{
+                  const check=(v,m)=>{if(!v)throw Error(m)};
+                  const rows=url=>performance.getEntriesByName(new URL(url,location.href).href,"resource");
+                  const one=(url,status)=>{
+                    const r=rows(url);
+                    check(r.length===1,url+" entries "+r.length);
+                    const e=r[0];
+                    check(e.initiatorType==="css"&&e.responseStatus===status,url+" fields "+e.initiatorType+" "+e.responseStatus);
+                    return e;
+                  };
+                  try {
+                    one("/inline.css",200);
+                    const main=one("/main.css",200);
+                    const child=one("/child.css",200);
+                    check(main.renderBlockingStatus===child.renderBlockingStatus,"render blocking");
+                    one("REMOTE/opaque.css",0);
+                    check(!rows("/back.css").length&&!rows("/private.css").length,"opaque ancestry");
+                    check(getComputedStyle(document.querySelector("p")).height==="23px","opaque sheet still applies");
+                    const link=document.createElement("link");
+                    link.rel="stylesheet";link.crossOrigin="anonymous";link.href="REMOTE/readable.css";
+                    await new Promise((resolve,reject)=>{link.onload=resolve;link.onerror=()=>reject(Error("link error"));document.head.append(link)});
+                    check(one("REMOTE/revealed.css",0).renderBlockingStatus==="non-blocking","late sheet");
+                    const style=document.createElement("style");
+                    style.textContent="@import '/fresh.css';";
+                    await new Promise((resolve,reject)=>{style.onload=resolve;style.onerror=()=>reject(Error("style error"));document.head.append(style)});
+                    one("/fresh.css",200);
+                    document.body.dataset.importTiming="ok";
+                  } catch(e){document.body.dataset.importTiming=e.message}
+                };
+                </script>"#.replace("REMOTE",&remote).into_bytes()),
+            "/main.css"=>format!("@import '/child.css';@import '{remote}/opaque.css';@import '/child.css';"),
+            "/back.css"=>"@import '/private.css';".into(),
+            "/private.css"=>"p { height:23px }".into(),
+            _=>"p { color: black }".into(),
+        };
+        ("text/css".into(),"Timing-Allow-Origin: *\r\n".into(),body.into_bytes())
+    }).await;
+    address.set(page.base.clone()).unwrap();
+    let url = Url::parse(&page.base).unwrap();
+    let response = fetch(&Request::get(url)).await.unwrap();
+    let response = execute_js(response, (80, 24), (8, 16), Default::default()).await;
+    let rendered =
+        super::tests::navigation_timing_snapshot_after(response, "data-import-timing=").await;
+    let seen = page.log.lock().unwrap();
+    for path in ["/inline.css", "/child.css", "/back.css", "/private.css"] {
+        assert_eq!(
+            seen.iter().filter(|(url, _)| url == path).count(),
+            1,
+            "{path}: {seen:?}"
+        );
+    }
+    assert!(
+        rendered.contains("data-import-timing=\"ok\""),
+        "{rendered} {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn resource_timing_imports_of_sibling_documents_have_separate_responses() {
+    let visits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = visits.clone();
+    let site=referer_server::Server::start(move |path|{
+        if path=="/edition.css" {
+            let height=count.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+21;
+            return ("text/css".into(),String::new(),format!("p {{height:{height}px}}").into_bytes());
+        }
+        ("text/html".into(),String::new(),br#"<!doctype html><body>
+            <script>
+            onload=async()=>{
+              const url=location.origin+'/edition.css';
+              const check=(ok,m)=>{if(!ok)throw Error(m)};
+              const size=w=>w.getComputedStyle(w.document.querySelector("p")).height;
+              const load=async()=>{
+                const frame=document.createElement('iframe');
+                frame.srcdoc='<!doctype html><head></head><body><p>Article</p>';
+                await new Promise(resolve=>{frame.onload=resolve;document.body.append(frame)});
+                const w=frame.contentWindow,d=w.document;
+                const sheet=d.createElement('style');
+                sheet.textContent='@import url("'+url+'");';
+                await new Promise((resolve,reject)=>{
+                    sheet.onload=resolve;sheet.onerror=()=>reject(Error('import error'));d.head.appendChild(sheet);
+                });
+                return w;
+              };
+              try {
+                const first=await load();
+                check(size(first)==="21px","first height "+size(first));
+                const second=await load();
+                check(size(second)==="22px","second height "+size(second));
+                check(size(first)==="21px","first sheet replaced");
+                for(const w of [first,second]) {
+                  const entries=w.performance.getEntriesByName(url,"resource");
+                  check(entries.length===1&&entries[0].initiatorType==="css","child entries "+entries.length);
+                }
+                check(!performance.getEntriesByName(url).length,"parent received entry");
+                document.body.dataset.editions="ok";
+              }catch(e){document.body.dataset.editions=e.message}
+            };
+            </script>"#.to_vec())
+    }).await;
+    let url = Url::parse(&site.base).unwrap();
+    let response = fetch(&Request::get(url)).await.unwrap();
+    let response = execute_js(response, (80, 24), (8, 16), Default::default()).await;
+    let rendered = super::tests::navigation_timing_snapshot_after(response, "data-editions=").await;
+    assert!(
+        rendered.contains("data-editions=\"ok\""),
+        "{rendered} {:?}",
+        site.log.lock().unwrap()
+    );
+    assert_eq!(visits.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn resource_timing_non_ok_objects_report_before_error_without_disclosing_cross_origin_status()
 {
     let (remote, remote_server) = serve(String::new(), "").await;

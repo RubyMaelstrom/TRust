@@ -759,9 +759,13 @@ pub fn last_mutation_ms() -> u128 {
 const ADOPTED_ORDER_BASE: usize = 1 << 60;
 const ADOPTED_ORDER_STRIDE: usize = 1 << 24;
 
-/// `@import` sheets awaiting a fetch, as (importing sheet's owner node,
-/// absolute URL) pairs, and every URL ever requested.
-type ImportRequests = (Vec<(NodeId, String)>, FxHashSet<String>);
+/// CSS Cascade 4 #fetch-an-import. Keep both the owner and its original
+/// Document. The same URL can have different responses in sibling frames.
+#[derive(Default)]
+struct ImportRequests {
+    pending: Vec<(NodeId, NodeId, String)>,
+    requested: FxHashMap<NodeId, FxHashSet<String>>,
+}
 
 /// A scrollport containing the HTML main landmark takes precedence over
 /// a landmarkless app shell when placing the browser's page scrollbar.
@@ -963,10 +967,6 @@ pub struct Dom {
     adopted_styles: FxHashMap<NodeId, String>,
     /// Fetched `<link rel=stylesheet>` sheets, keyed by the link element.
     external_sheets: FxHashMap<NodeId, cssom::LinkedSheet>,
-    /// Sheets fetched by `@import` rules, by absolute request URL; the style
-    /// index splices them in place of each `@import`, and the CSSOM exposes
-    /// each as a CSSImportRule's style sheet.
-    imported_sheets: FxHashMap<String, cssom::ImportedSheet>,
     // CSSOM #concept-css-style-sheet-owner-node / CSS Cascade 5 #at-import:
     // identical URLs in different documents can have different responses.
     document_imported_sheets: FxHashMap<NodeId, FxHashMap<String, cssom::ImportedSheet>>,
@@ -1572,7 +1572,6 @@ impl Dom {
             style_epoch,
             adopted_styles,
             external_sheets,
-            imported_sheets,
             document_imported_sheets,
             cssom_sheets,
             cssom_sheet_versions,
@@ -1761,11 +1760,16 @@ impl Dom {
         }
         bytes += font_demands.retained_bytes();
         {
-            let (pending, requested) = &*import_requests.borrow();
-            fixed_map!(pending, (NodeId, String));
-            fixed_map!(requested, String);
-            for url in requested {
-                bytes = bytes.saturating_add(url.capacity());
+            let ImportRequests { pending, requested } = &*import_requests.borrow();
+            fixed_map!(pending, (NodeId, NodeId, String));
+            bytes += pending
+                .iter()
+                .map(|(_, _, url)| url.capacity())
+                .sum::<usize>();
+            fixed_map!(requested, (NodeId, FxHashSet<String>));
+            for urls in requested.values() {
+                fixed_map!(urls, String);
+                bytes += urls.iter().map(String::capacity).sum::<usize>();
             }
         }
         {
@@ -1886,11 +1890,6 @@ impl Dom {
                         std::mem::size_of_val(&**pi) + pi.title.capacity() + pi.media.capacity()
                     }),
             );
-        }
-        fixed_map!(imported_sheets, (String, cssom::ImportedSheet));
-        for (url, sheet) in imported_sheets {
-            bytes = bytes
-                .saturating_add(url.capacity() + sheet.text.capacity() + sheet.base.capacity());
         }
         fixed_map!(
             document_imported_sheets,
@@ -2318,7 +2317,6 @@ impl Dom {
             style_epoch: 0,
             adopted_styles: FxHashMap::default(),
             external_sheets: FxHashMap::default(),
-            imported_sheets: FxHashMap::default(),
             document_imported_sheets: FxHashMap::default(),
             cssom_sheets: FxHashMap::default(),
             cssom_sheet_versions: FxHashMap::default(),
@@ -13396,7 +13394,6 @@ impl Dom {
                     .get(&document)
                     .into_iter()
                     .flat_map(|sheets| sheets.iter())
-                    .chain(self.imported_sheets.iter())
                     .find_map(|(location, sheet)| {
                         (sheet.base == base.as_str())
                             .then_some((location.as_str(), sheet.referrer_policy))
@@ -14169,7 +14166,7 @@ impl Dom {
     /// candidate links (this used to walk the whole document once per
     /// sheet — O(sheets × nodes) on a 48-sheet page).
     pub fn attach_external_sheets(&mut self, sheets: &[crate::http::PageSheet]) {
-        self.attach_external_sheets_in_document(sheets, None);
+        self.attach_document_sheets(self.document(), sheets);
     }
 
     /// Every nested Document owns its linked sheets, even if a worker gives
@@ -14179,25 +14176,13 @@ impl Dom {
         document: NodeId,
         sheets: &[crate::http::PageSheet],
     ) {
-        self.attach_external_sheets_in_document(sheets, Some(document));
-    }
-
-    fn attach_external_sheets_in_document(
-        &mut self,
-        sheets: &[crate::http::PageSheet],
-        document: Option<NodeId>,
-    ) {
         if sheets.is_empty() {
             return;
         }
         // Imported sheets first: a link's cascade text splices them.
         let mut imported = false;
         for sheet in sheets.iter().filter(|sheet| sheet.link_href.is_none()) {
-            let imports = if let Some(document) = document {
-                self.document_imported_sheets.entry(document).or_default()
-            } else {
-                &mut self.imported_sheets
-            };
+            let imports = self.document_imported_sheets.entry(document).or_default();
             imports.insert(
                 sheet.url.clone(),
                 cssom::ImportedSheet {
@@ -14210,10 +14195,10 @@ impl Dom {
             imported = true;
         }
         let links: Vec<(NodeId, String)> = self
-            .shadow_including_subtree(self.document())
+            .shadow_including_subtree(document)
             .into_iter()
             .filter(|&id| self.is_stylesheet_link(id))
-            .filter(|&id| document.is_none_or(|document| self.owner_document(id) == Some(document)))
+            .filter(|&id| self.owner_document(id) == Some(document))
             .filter_map(|id| self.attr(id, "href").map(|h| (id, h.to_string())))
             .collect();
         for sheet in sheets {
@@ -14237,12 +14222,10 @@ impl Dom {
         }
         if imported {
             let styles: Vec<NodeId> = self
-                .shadow_including_subtree(self.document())
+                .shadow_including_subtree(document)
                 .into_iter()
                 .filter(|&id| self.tag_name(id) == Some("style"))
-                .filter(|&id| {
-                    document.is_none_or(|document| self.owner_document(id) == Some(document))
-                })
+                .filter(|&id| self.owner_document(id) == Some(document))
                 .collect();
             for id in styles {
                 self.touch_style_at(id);
@@ -14302,16 +14285,22 @@ impl Dom {
         sheet: crate::http::PageSheet,
         imports: Vec<crate::http::PageSheet>,
     ) {
+        let Some(document) = self.owner_document(id) else {
+            return;
+        };
         for import in imports {
-            self.imported_sheets.insert(
-                import.url,
-                cssom::ImportedSheet {
-                    text: author_sheet_text(import.text),
-                    base: import.base,
-                    cors_same_origin: import.cors_same_origin,
-                    referrer_policy: import.referrer_policy,
-                },
-            );
+            self.document_imported_sheets
+                .entry(document)
+                .or_default()
+                .insert(
+                    import.url,
+                    cssom::ImportedSheet {
+                        text: author_sheet_text(import.text),
+                        base: import.base,
+                        cors_same_origin: import.cors_same_origin,
+                        referrer_policy: import.referrer_policy,
+                    },
+                );
         }
         self.reset_cssom_sheet(id);
         let mut linked = self.linked_sheet(&sheet, Some(id));
@@ -36312,6 +36301,66 @@ mod tests {
         };
         assert_eq!(color("x").as_deref(), Some("blue"));
         assert_eq!(color("y").as_deref(), Some("green"));
+    }
+
+    #[test]
+    fn stylesheet_imports_scope_pending_success_and_failure_to_the_owner_document() {
+        let mut dom = Dom::parse_document("<!doctype html><body><style id=top></style>");
+        let root = dom.document();
+        let top = dom.get_by_id("top").unwrap();
+        let other = dom.create_document("text/html");
+        let child = dom.create_element("style");
+        dom.append(other, child);
+        let url = "https://css.example/file.css";
+        let idle = |_: &str| false;
+        dom.request_import(top, url);
+        assert_eq!(
+            dom.document_import_state(root, url, &idle),
+            ImportState::Pending
+        );
+        assert_eq!(
+            dom.document_import_state(other, url, &idle),
+            ImportState::Unrequested
+        );
+        dom.request_import(child, url);
+        assert_eq!(
+            dom.take_import_requests(),
+            vec![(top, url.to_owned()), (child, url.to_owned())]
+        );
+        dom.attach_document_imports(
+            other,
+            vec![crate::http::PageSheet {
+                url: url.into(),
+                base: url.into(),
+                link_href: None,
+                text: "p{color:red}".into(),
+                cors_same_origin: true,
+                referrer_policy: None,
+            }],
+        );
+        assert_eq!(
+            dom.document_import_state(root, url, &idle),
+            ImportState::Failed
+        );
+        assert_eq!(
+            dom.document_import_state(other, url, &idle),
+            ImportState::Obtained
+        );
+        assert!(dom.imported_sheet_source(url, root).is_none());
+        assert!(dom.imported_sheet_source(url, other).is_some());
+        let moved = "https://css.example/moved.css";
+        dom.request_import(child, moved);
+        dom.adopt_node(root, child).unwrap();
+        assert!(dom.take_import_requests().is_empty());
+        assert_eq!(
+            dom.document_import_state(other, moved, &idle),
+            ImportState::Unrequested
+        );
+        dom.request_import(child, moved);
+        assert_eq!(dom.take_import_requests(), vec![(child, moved.to_owned())]);
+        dom.sweep_gc_nodes(&|id| id != other);
+        assert!(!dom.document_imported_sheets.contains_key(&other));
+        assert!(!dom.import_requests.borrow().requested.contains_key(&other));
     }
 
     #[test]

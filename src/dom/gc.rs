@@ -212,6 +212,7 @@ impl Dom {
                 geometry_dirty_nodes,
                 adopted_styles,
                 external_sheets,
+                document_imported_sheets,
                 cssom_sheets,
                 cssom_sheet_versions,
                 cssom_inline,
@@ -307,10 +308,11 @@ impl Dom {
         self.created_images.retain(|(id, _)| !dead.contains(id));
         self.autofocus.retain(|id| !dead.contains(&id));
         self.style_load.retain(|id| !dead.contains(&id));
-        self.import_requests
-            .get_mut()
-            .0
-            .retain(|(id, _)| !dead.contains(id));
+        let imports = self.import_requests.get_mut();
+        imports
+            .pending
+            .retain(|(doc, id, _)| !dead.contains(doc) && !dead.contains(id));
+        imports.requested.retain(|doc, _| !dead.contains(doc));
         if self
             .resource_base_element_cache
             .get()
@@ -346,6 +348,7 @@ impl Dom {
             geometry_dirty_nodes,
             adopted_styles,
             external_sheets,
+            document_imported_sheets,
             cssom_sheets,
             cssom_sheet_versions,
             cssom_inline,
@@ -453,6 +456,7 @@ impl Dom {
             geometry_dirty_nodes,
             adopted_styles,
             external_sheets,
+            document_imported_sheets,
             cssom_sheets,
             cssom_sheet_versions,
             cssom_inline,
@@ -484,10 +488,11 @@ impl Dom {
         self.scroll_changes
             .retain(|(key, _, _)| valid(crate::render::scroll_owner(*key)));
         self.created_images.retain(|(id, _)| valid(*id));
-        self.import_requests
-            .get_mut()
-            .0
-            .retain(|(id, _)| valid(*id));
+        let imports = self.import_requests.get_mut();
+        imports
+            .pending
+            .retain(|(doc, id, _)| valid(*doc) && valid(*id));
+        imports.requested.retain(|doc, _| valid(*doc));
         macro_rules! shrink_vec {
             ($($field:ident),+ $(,)?) => {$(
                 if self.$field.capacity() > self.$field.len().saturating_mul(4).max(64) {

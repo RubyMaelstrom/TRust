@@ -354,7 +354,7 @@ pub(super) fn load<'s>(
             Arc::new(move |timing| {
                 let _ = tasks.send(TrustJsHostTask::ResourceTiming {
                     traversable,
-                    context: Some(context),
+                    owner: Some((context, document)),
                     timing,
                 });
             }) as crate::http::TimingForward

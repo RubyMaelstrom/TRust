@@ -147,6 +147,9 @@ fn start_fetch(ctx: &mut Ctx<'_>, context: u64, client: &Url, job: SpeculativeFe
         return false;
     };
     let traversable = state.traversables.selected;
+    let Some(document) = window_document(state, &state.dom.borrow(), context) else {
+        return false;
+    };
     let name = url.to_string();
     cache.speculate_element(
         &handle,
@@ -165,7 +168,7 @@ fn start_fetch(ctx: &mut Ctx<'_>, context: u64, client: &Url, job: SpeculativeFe
                 };
                 let _ = events.send(TrustJsHostTask::ResourceTiming {
                     traversable,
-                    context: Some(context),
+                    owner: Some((context, document)),
                     timing,
                 });
             }
@@ -195,6 +198,9 @@ fn start_image(ctx: &mut Ctx<'_>, context: u64, job: SpeculativeFetch) -> bool {
         return false;
     };
     let traversable = state.traversables.selected;
+    let Some(document) = window_document(state, &state.dom.borrow(), context) else {
+        return false;
+    };
     network.cache.spawn(&handle, async move {
         let result = fetch.await;
         if let Some(timing) =
@@ -202,7 +208,7 @@ fn start_image(ctx: &mut Ctx<'_>, context: u64, job: SpeculativeFetch) -> bool {
         {
             let _ = events.send(TrustJsHostTask::ResourceTiming {
                 traversable,
-                context: Some(context),
+                owner: Some((context, document)),
                 timing,
             });
         }

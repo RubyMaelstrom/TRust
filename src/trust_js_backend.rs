@@ -575,14 +575,18 @@ enum TrustJsHostTask {
     /// completed; no sheets means it failed.
     StyleImportsDone {
         traversable: TraversableId,
+        context: u64,
+        document: usize,
         url: String,
         imports: crate::http::SheetImports,
     },
     /// A fetch completed independently of its resource consumer
-    /// (a font source or speculative parser fetch, see `http::prefetch_page_scripts`).
+    /// (a font source, CSS import or speculative parser fetch). Retain no
+    /// objects. A Window that replaces its initial empty Document must not
+    /// receive the previous Document's late entries.
     ResourceTiming {
         traversable: TraversableId,
-        context: Option<u64>,
+        owner: Option<(u64, usize)>,
         timing: TrustJsResourceTiming,
     },
     ImageDimensions {
@@ -1653,7 +1657,7 @@ struct HostState {
     user_files: crate::file_select::UserFiles,
     /// `@import` URLs whose fetch started and has not completed (HTML
     /// #critical-subresources; see `dom::style_load`).
-    in_flight_imports: std::collections::HashSet<String>,
+    in_flight_imports: HashMap<usize, std::collections::HashSet<String>>,
     audio_context_slots: Option<Handle>,
     history_slots: Option<Handle>,
     history_traversals: Vec<(u64, i32)>,
@@ -1777,7 +1781,7 @@ struct TraversableHost {
     clipboard_requests: Vec<(u64, crate::js::ClipboardContents)>,
     history_traversals: Vec<(u64, i32)>,
     navigation_blob: Option<(String, Arc<crate::blob_url_store::BlobUrlEntry>)>,
-    in_flight_imports: std::collections::HashSet<String>,
+    in_flight_imports: HashMap<usize, std::collections::HashSet<String>>,
     top_context: u64,
     pending_resources: usize,
     pending_preloads: usize,
@@ -3162,7 +3166,13 @@ impl RetainedMemory for HostState {
             visitor.allocation(RetainedManagedAllocation::new(
                 "trust.in-flight-imports",
                 in_flight_imports as *const _ as usize,
-                in_flight_imports.iter().map(String::capacity).sum(),
+                in_flight_imports
+                    .values()
+                    .map(|urls| {
+                        urls.capacity() * size_of::<String>()
+                            + urls.iter().map(String::capacity).sum::<usize>()
+                    })
+                    .sum(),
             ));
         }
         if !pending_stylesheets.is_empty() {
@@ -7552,7 +7562,7 @@ mod desktop {
             Arc::new(move |timing| {
                 let _ = host_tasks.send(TrustJsHostTask::ResourceTiming {
                     traversable,
-                    context: None,
+                    owner: None,
                     timing,
                 });
             });
@@ -8849,6 +8859,10 @@ mod desktop {
                     || state.parser.refresh.as_ref().is_some_and(|refresh| refresh.directive.is_some())
                     || buffered_parser::has_resident_writer(state)
                     || state.pending_preloads > 0
+                    // HTML #the-style-element. A style inserted after
+                    // load still awaits its critical subresources and
+                    // the networking task that fires load or error.
+                    || !state.in_flight_imports.is_empty()
                     || state.pending_fonts > 0
                     || state.pending_document_images > 0
                     || state
@@ -10022,21 +10036,41 @@ mod desktop {
             let Ok(url) = url::Url::parse(&key) else {
                 continue;
             };
-            let (owner, encoding) = {
+            let (document, context, encoding, clean, blocking) = {
                 let dom = page.dom.borrow();
-                let owner = if dom.is_valid(owner) {
-                    owner
-                } else {
-                    dom.document()
+                let Some(document) = dom.owner_document(owner) else {
+                    continue;
                 };
-                (owner, dom.node_document_encoding(owner))
+                let Some(context) = page
+                    .engine
+                    .host::<HostState>()
+                    .and_then(|state| node_window_context(state, &dom, owner))
+                else {
+                    continue;
+                };
+                (
+                    document,
+                    context,
+                    dom.node_document_encoding(owner),
+                    dom.owner_sheet_origin_clean(owner),
+                    dom.render_style_version(owner).is_some(),
+                )
             };
             let client = page
                 .engine
                 .scope(|cx| element_request_client_url(cx, owner));
-            let client = page.engine.scope(|cx| style_client(cx, owner, client));
+            let report =
+                clean.then(|| import_reporter(events.clone(), traversable, context, document));
+            let client = page
+                .engine
+                .scope(|cx| style_client(cx, owner, client))
+                .with_import_timing(report, blocking);
             if let Some(state) = page.engine.host_mut::<HostState>() {
-                state.in_flight_imports.insert(key.clone());
+                state
+                    .in_flight_imports
+                    .entry(document)
+                    .or_default()
+                    .insert(key.clone());
             }
             // This includes new imports in already fetched sheets.
             let referrer = sheet_owner_referrer(page, owner);
@@ -10046,6 +10080,8 @@ mod desktop {
                     crate::http::fetch_imported_sheet(url, client, encoding, referrer).await;
                 let _ = events.send(TrustJsHostTask::StyleImportsDone {
                     traversable,
+                    context,
+                    document,
                     url: key,
                     imports,
                 });
@@ -31768,6 +31804,23 @@ fn spawn_preload_fetch<'s>(
     true
 }
 
+/// Keep import names in the initiating Window, even when several
+/// Documents are fetching sheets in the same traversable.
+fn import_reporter(
+    tasks: TrustJsTaskSender,
+    traversable: TraversableId,
+    context: u64,
+    document: usize,
+) -> crate::http::TimingForward {
+    Arc::new(move |timing| {
+        let _ = tasks.send(TrustJsHostTask::ResourceTiming {
+            traversable,
+            owner: Some((context, document)),
+            timing,
+        });
+    })
+}
+
 fn style_client(ctx: &mut Ctx<'_>, node: usize, client: url::Url) -> crate::http::StyleClient {
     let dom = host_dom(ctx);
     let dom = dom.borrow();
@@ -31823,7 +31876,9 @@ fn spawn_resource_fetch<'s>(
     let started = crate::performance::now_ms();
     let name = request.url.to_string();
     let client = element_request_client_url(ctx, node_id);
-    // Preloads use `spawn_preload_fetch`; navigation obtained parsed sheets.
+    // HTML #default-fetch-and-process-the-linked-resource assigns
+    // "css" to a link with rel=stylesheet. Other preloads follow their
+    // own algorithms. Keep the label even though some tests expect "link".
     let (destination, initiator) = match kind {
         TrustJsResourceKind::Stylesheet(_)
         | TrustJsResourceKind::ParsedStylesheet { .. }
@@ -31864,7 +31919,7 @@ fn spawn_resource_fetch<'s>(
     };
     let style = kind
         .is_stylesheet()
-        .then(|| style_client(ctx, node_id, client.clone()));
+        .then(|| (style_client(ctx, node_id, client.clone()), events.clone()));
     let local = (style.is_some() && matches!(request.url.scheme(), "data" | "blob"))
         .then(|| local_module_response(ctx, node_id, &request.url));
     let shared = if local.is_some() {
@@ -32045,7 +32100,7 @@ fn spawn_resource_fetch<'s>(
         }
         let (text, sheet) = match &result {
             Some((status, content_type, body, headers))
-                if let Some(style) = style
+                if let Some((style, tasks)) = style
                     && crate::http::stylesheet_response_allowed(
                         *status,
                         content_type,
@@ -32060,6 +32115,12 @@ fn spawn_resource_fetch<'s>(
                     body,
                     Some(environment),
                 );
+                // Check the original filtered response before making its
+                // bytes available for rendering. A redirect can come back
+                // to a same-origin URL without clearing opaque taint.
+                let report = (!opaque && crate::dom::cssom::contains_import(&css))
+                    .then(|| import_reporter(tasks, traversable, context, prepared.document));
+                let style = style.with_import_timing(report, render_blocking);
                 let mut sheet = crate::http::fetched_stylesheet(
                     css,
                     request.url.clone(),
@@ -36217,7 +36278,10 @@ fn run_resource_task(
                 });
                 let imports = sheet.imports.into_iter().map(to_engine).collect();
                 let success = sheet.failed_imports.is_empty();
-                dom.borrow().note_failed_imports(sheet.failed_imports);
+                if let Some(document) = dom.borrow().owner_document(node_id) {
+                    dom.borrow()
+                        .note_attempted_imports(document, sheet.failed_imports);
+                }
                 dom.borrow_mut()
                     .attach_sheet_to_link(node_id, link, imports);
                 fire_link_event(engine, success);
@@ -36603,17 +36667,31 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
             dom.borrow_mut()
                 .install_document_font(document, &url, bytes);
         }
-        TrustJsHostTask::StyleImportsDone { url, imports, .. } => {
+        TrustJsHostTask::StyleImportsDone {
+            context,
+            document,
+            url,
+            imports,
+            ..
+        } => {
             let dom = {
                 let state = engine
                     .host_mut::<HostState>()
                     .expect("HostState installed before host tasks");
-                state.in_flight_imports.remove(&url);
+                if let Some(urls) = state.in_flight_imports.get_mut(&document) {
+                    urls.remove(&url);
+                    if urls.is_empty() {
+                        state.in_flight_imports.remove(&document);
+                    }
+                }
+                if window_document(state, &state.dom.borrow(), context) != Some(document) {
+                    return Ok(());
+                }
                 state.dom.clone()
             };
             // Decoded CSS is Rust text; CSSOM strings are DOM engine text.
             let crate::http::SheetImports { sheets, failed } = imports;
-            dom.borrow().note_failed_imports(failed);
+            dom.borrow().note_attempted_imports(document, failed);
             let sheets = sheets
                 .into_iter()
                 .map(|sheet| crate::http::PageSheet {
@@ -36621,18 +36699,21 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                     ..sheet
                 })
                 .collect();
-            dom.borrow_mut().attach_imported_sheets(sheets);
+            dom.borrow_mut().attach_document_imports(document, sheets);
             // CSSImportRule.styleSheet: the rules waiting for these sheets
             // associate them and hand the cascade their rules.
-            engine.scope(|cx| {
+            run_in_context_realm(engine, context, "stylesheet imports", |cx| {
                 let _ = host_call_trust(cx, "styleImportsArrived", &[]);
-            });
+                Ok(())
+            })?;
         }
-        TrustJsHostTask::ResourceTiming {
-            timing, context, ..
-        } => {
-            if let Some(context) = context {
-                record_resource_timing_in(engine, context, Some(timing))?;
+        TrustJsHostTask::ResourceTiming { timing, owner, .. } => {
+            if let Some((context, document)) = owner {
+                if engine.host::<HostState>().is_some_and(|state| {
+                    window_document(state, &state.dom.borrow(), context) == Some(document)
+                }) {
+                    record_resource_timing_in(engine, context, Some(timing))?;
+                }
             } else {
                 engine.scope(|cx| record_resource_timing_ref(cx, &timing));
             }
@@ -41432,13 +41513,14 @@ fn host_css_style<'s>(
     // HTML #critical-subresources (see `dom::style_load`): how far
     // obtaining the sheet of import URL `text` got.
     if op == "import-state" {
-        let in_flight = ctx
-            .host_mut::<HostState>()
-            .map(|state| state.in_flight_imports.clone())
-            .unwrap_or_default();
-        let state = host_dom(ctx)
+        let host = ctx.host_mut::<HostState>().expect("Window settings");
+        let in_flight = host.in_flight_imports.get(&document);
+        let state = host
+            .dom
             .borrow()
-            .document_import_state(document, &text, &|url| in_flight.contains(url));
+            .document_import_state(document, &text, &|url| {
+                in_flight.is_some_and(|set| set.contains(url))
+            });
         let keyword = match state {
             crate::dom::ImportState::Obtained => "obtained",
             crate::dom::ImportState::Pending => "pending",
@@ -41451,19 +41533,22 @@ fn host_css_style<'s>(
     // `extra` (a style or link element) has from its source are complete:
     // "pending", "failed" or "done".
     if op == "critical-imports" {
-        let in_flight = ctx
-            .host_mut::<HostState>()
-            .map(|state| state.in_flight_imports.clone())
-            .unwrap_or_default();
-        let dom = host_dom(ctx);
-        let dom = dom.borrow();
-        let state = extra
-            .parse::<usize>()
-            .ok()
-            .filter(|&id| dom.is_valid(id))
-            .map_or(crate::dom::CriticalSubresources::Complete, |owner| {
-                dom.critical_subresources(owner, &|url| in_flight.contains(url))
-            });
+        let state = {
+            let host = ctx.host_mut::<HostState>().expect("Window settings");
+            let dom = host.dom.borrow();
+            extra
+                .parse::<usize>()
+                .ok()
+                .filter(|&owner| dom.is_valid(owner))
+                .map_or(crate::dom::CriticalSubresources::Complete, |owner| {
+                    let in_flight = dom
+                        .owner_document(owner)
+                        .and_then(|doc| host.in_flight_imports.get(&doc));
+                    dom.critical_subresources(owner, &|url| {
+                        in_flight.is_some_and(|set| set.contains(url))
+                    })
+                })
+        };
         return Ok(ctx.string(format!("\"{}\"", state.keyword())));
     }
     // HTML #update-a-style-block: `text` "on" starts recording style block

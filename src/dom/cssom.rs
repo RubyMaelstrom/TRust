@@ -324,7 +324,6 @@ impl Dom {
         self.document_imported_sheets
             .get(&document)
             .and_then(|sheets| sheets.get(url))
-            .or_else(|| self.imported_sheets.get(url))
     }
 
     /// CSS Cascade 5 #at-import for the cascade: `css` with each valid
@@ -361,6 +360,14 @@ impl Dom {
         })
     }
 
+    /// An inline sheet starts origin-clean. A linked sheet records the
+    /// CORS decision from the response, independently of its current href.
+    pub(crate) fn owner_sheet_origin_clean(&self, owner: NodeId) -> bool {
+        self.external_sheets
+            .get(&owner)
+            .is_none_or(|sheet| sheet.origin_clean)
+    }
+
     /// CSSOM #concept-css-style-sheet-location and Referrer Policy
     /// #integration-with-css. A sheet keeps its first request URL even
     /// after redirects or later changes to the document's base URL.
@@ -378,30 +385,51 @@ impl Dom {
     /// Request the sheet an applicable `@import` of `owner`'s sheet names,
     /// unless it was requested (or obtained) before.
     pub(crate) fn request_import(&self, owner: NodeId, url: &str) {
-        if self
-            .imported_sheet_for_document(self.owner_document(owner).unwrap_or(self.document()), url)
-            .is_some()
-        {
+        let Some(document) = self.owner_document(owner) else {
+            return;
+        };
+        if self.imported_sheet_for_document(document, url).is_some() {
             return;
         }
         let mut requests = self.import_requests.borrow_mut();
-        if requests.1.insert(url.to_string()) {
-            requests.0.push((owner, url.to_string()));
+        let requested = requests.requested.entry(document).or_default();
+        if !requested.contains(url) {
+            requested.insert(url.to_owned());
+            requests.pending.push((document, owner, url.to_owned()));
         }
     }
 
     /// The loader already attempted these, including indirect imports.
     /// Record failures before splicing to avoid retrying an error during
     /// style computation or when a script inspects the CSSImportRule.
-    pub(crate) fn note_failed_imports(&self, urls: Vec<String>) {
+    pub(crate) fn note_attempted_imports(&self, document: NodeId, urls: Vec<String>) {
         if !urls.is_empty() {
-            self.import_requests.borrow_mut().1.extend(urls);
+            self.import_requests
+                .borrow_mut()
+                .requested
+                .entry(document)
+                .or_default()
+                .extend(urls);
         }
     }
 
-    /// The pending `@import` requests, each returned once.
+    /// DOM #concept-node-adopt. Adoption while waiting does not grant the
+    /// new owner permission to make the previous Document's request.
     pub(crate) fn take_import_requests(&self) -> Vec<(NodeId, String)> {
-        std::mem::take(&mut self.import_requests.borrow_mut().0)
+        let mut requests = self.import_requests.borrow_mut();
+        std::mem::take(&mut requests.pending)
+            .into_iter()
+            .filter_map(|(document, owner, url)| {
+                if self.owner_document(owner) == Some(document) {
+                    Some((owner, url))
+                } else {
+                    if let Some(set) = requests.requested.get_mut(&document) {
+                        set.remove(&url);
+                    }
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Record the import URLs the document's own sheets already name as
@@ -409,57 +437,81 @@ impl Dom {
     /// lists only the sheets that arrived), so only imports added later
     /// need a fetch.
     pub(crate) fn note_fetched_imports(&self) {
-        let mut sources: Vec<(String, Option<url::Url>)> = Vec::new();
+        // Scan each sheet in place. Only parse its base when the sheet
+        // actually contains an import, and avoid copying all linked CSS.
+        let note = |document: NodeId, text: &str, base: Option<url::Url>| {
+            let urls = crate::http::stylesheet_import_urls(text, base.as_ref());
+            self.note_attempted_imports(document, urls);
+        };
         for id in self.shadow_including_subtree(self.document()) {
             if self.tag_name(id) == Some("style") {
-                let base = self
-                    .doc_url
-                    .as_ref()
-                    .map(|page| self.resource_base_url(id, page));
-                sources.push((self.text_content(id), base));
+                let text = self.text_content(id);
+                if contains_import(&text)
+                    && let Some(document) = self.owner_document(id)
+                {
+                    let base = self
+                        .doc_url
+                        .as_ref()
+                        .map(|page| self.resource_base_url(id, page));
+                    note(document, &text, base);
+                }
             }
         }
-        for sheet in self.external_sheets.values() {
-            sources.push((sheet.text.clone(), url::Url::parse(&sheet.base).ok()));
-        }
-        for sheet in self.imported_sheets.values().chain(
-            self.document_imported_sheets
-                .values()
-                .flat_map(|sheets| sheets.values()),
-        ) {
-            sources.push((sheet.text.clone(), url::Url::parse(&sheet.base).ok()));
-        }
-        let mut requests = self.import_requests.borrow_mut();
-        for (text, base) in sources {
-            if !contains_import(&text) {
-                continue;
-            }
-            for url in crate::http::stylesheet_import_urls(&text, base.as_ref()) {
-                requests.1.insert(url);
+        for (&owner, sheet) in &self.external_sheets {
+            if contains_import(&sheet.text)
+                && let Some(document) = self.owner_document(owner)
+            {
+                note(document, &sheet.text, url::Url::parse(&sheet.base).ok());
             }
         }
+        for (&document, sheets) in &self.document_imported_sheets {
+            for sheet in sheets.values() {
+                if contains_import(&sheet.text) {
+                    note(document, &sheet.text, url::Url::parse(&sheet.base).ok());
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_imported_sheets(&mut self, sheets: Vec<crate::http::PageSheet>) {
+        self.attach_document_imports(self.document(), sheets);
     }
 
     /// Attach style sheets fetched for `@import` rules after the document
     /// was (`take_import_requests`); every sheet that may import them is
     /// restyled.
-    pub(crate) fn attach_imported_sheets(&mut self, sheets: Vec<crate::http::PageSheet>) {
+    pub(crate) fn attach_document_imports(
+        &mut self,
+        document: NodeId,
+        sheets: Vec<crate::http::PageSheet>,
+    ) {
         if sheets.is_empty() {
             return;
         }
         for sheet in sheets {
-            self.imported_sheets.insert(
-                sheet.url,
-                ImportedSheet {
-                    text: author_sheet_text(sheet.text),
-                    base: sheet.base,
-                    cors_same_origin: sheet.cors_same_origin,
-                    referrer_policy: sheet.referrer_policy,
-                },
-            );
+            self.document_imported_sheets
+                .entry(document)
+                .or_default()
+                .insert(
+                    sheet.url,
+                    ImportedSheet {
+                        text: author_sheet_text(sheet.text),
+                        base: sheet.base,
+                        cors_same_origin: sheet.cors_same_origin,
+                        referrer_policy: sheet.referrer_policy,
+                    },
+                );
         }
         // A link's cascade text spliced the imports present when it arrived.
-        let links: Vec<NodeId> = self.external_sheets.keys().copied().collect();
+        let links: Vec<NodeId> = self
+            .external_sheets
+            .iter()
+            .filter_map(|(&id, sheet)| {
+                (self.owner_document(id) == Some(document) && contains_import(&sheet.text))
+                    .then_some(id)
+            })
+            .collect();
         for id in links {
             let Some(linked) = self.external_sheets.get(&id) else {
                 continue;

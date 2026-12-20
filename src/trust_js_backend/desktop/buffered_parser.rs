@@ -784,7 +784,12 @@ impl BufferedParser {
             BlockingSheet::Style(node) => {
                 can_block_script(&dom, self.document, node)
                     && dom
-                        .critical_subresources(node, &|url| state.in_flight_imports.contains(url))
+                        .critical_subresources(node, &|url| {
+                            state
+                                .in_flight_imports
+                                .get(&self.document)
+                                .is_some_and(|requests| requests.contains(url))
+                        })
                         .keyword()
                         == "pending"
             }
