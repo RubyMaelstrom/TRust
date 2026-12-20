@@ -1,18 +1,21 @@
-//! A deliberately small user stylesheet for empty advertising slots.
+//! A user stylesheet for advertising slots and sponsored links.
 //! CSS Cascade 5 §6.2, CSS Display 3 §2.5. The only declaration introduced
 //! is a user-important display:none. Author rules and DOM membership stay
 //! intact. Consume plain hiding selectors only, never provided code, CSS
 //! declarations, procedural selectors or queries over the rest of the page.
 //!
 //! The subscription index answers generic class/id queries directly. A
-//! Document only retains its own exceptions and a small set of additional
-//! selectors. Changes to an element's attributes already invalidate its
-//! retained display, so no mutation observer or whole-tree rescan is needed.
+//! Document only retains the exceptions and indexed selectors applicable
+//! to this URL. Attribute changes already invalidate the element and its
+//! descendants. No mutation observer or whole-tree rescan is needed.
 
 use super::*;
 use crate::http::content_filter;
 use std::collections::HashSet;
 use std::sync::OnceLock;
+
+mod slots;
+use slots::Slots;
 
 #[derive(Default)]
 pub(super) struct Hiding {
@@ -88,16 +91,12 @@ struct Rules {
     exceptions: HashSet<String>,
     classes: FxHashSet<String>,
     ids: FxHashSet<String>,
-    slots: FxHashMap<String, Vec<Slot>>,
-}
-
-struct Slot {
-    tag: Option<String>,
-    prefix: Option<String>,
+    slots: Slots,
+    image_parents: Slots,
 }
 
 fn identifier(text: &str) -> bool {
-    !text.is_empty()
+    starts_selector_identifier(&text.chars().peekable())
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
@@ -116,68 +115,45 @@ impl Rules {
                 rules.classes.insert(name.to_owned());
             } else if let Some(name) = selector.strip_prefix('#').filter(|s| identifier(s)) {
                 rules.ids.insert(name.to_owned());
-            } else if selector.contains("[id^=")
-                || selector.contains("[class^=")
-                || selector.contains("[data-")
+            } else if let Some((parent, child)) = selector.rsplit_once('>')
+                && child.trim() == "img"
             {
-                rules.add_slot(&selector);
+                // Selectors 4 #child-combinators. A rule for a linked
+                // image must leave all other content of the link alone.
+                rules.image_parents.add(parent.trim_end());
+            } else {
+                rules.slots.add(&selector);
             }
         }
+        rules.slots.finish();
+        rules.image_parents.finish();
         rules
     }
 
-    // Plain presence of a data attribute, or a literal case-sensitive id
-    // or class prefix. Leave descendant, stateful and compound conditions
-    // alone. A partial match cannot hide an otherwise unrelated subtree.
-    fn add_slot(&mut self, selector: &str) {
-        let Some((tag, tail)) = selector.split_once('[') else {
-            return;
-        };
-        if !tag.is_empty() && !identifier(tag) {
-            return;
-        }
-        let Some(inner) = tail.strip_suffix(']') else {
-            return;
-        };
-        let (name, prefix) = if inner.starts_with("data-") && identifier(inner) {
-            (inner, None)
-        } else if let Some((name, text)) = inner.split_once("^=\"")
-            && matches!(name, "class" | "id")
-            && let Some(prefix) = text.strip_suffix('"').filter(|s| identifier(s))
-        {
-            (name, Some(prefix.to_owned()))
-        } else {
-            return;
-        };
-        self.slots.entry(name.to_owned()).or_default().push(Slot {
-            tag: (!tag.is_empty()).then(|| tag.to_ascii_lowercase()),
-            prefix,
-        });
-    }
-
-    fn slot_matches(&self, tag: &str, attr: &str, value: &str) -> bool {
-        self.slots.get(attr).is_some_and(|rules| {
-            rules.iter().any(|slot| {
-                slot.tag.as_deref().is_none_or(|name| name == tag)
-                    && slot
-                        .prefix
-                        .as_deref()
-                        .is_none_or(|prefix| value.starts_with(prefix))
-            })
-        })
-    }
-
     fn hides(&self, view: StyleView<'_>, id: NodeId, tag: &str) -> bool {
+        if tag == "img"
+            && let Some(parent) = view.selector_parent(id)
+            && view.namespace_uri(parent) == Some(HTML_NAMESPACE)
+            && let Some(parent_tag) = view.tag_name(parent)
+            && view
+                .nodes
+                .attrs_in_no_namespace(parent)
+                .any(|(attr, value)| {
+                    self.image_parents
+                        .matches(view, parent, parent_tag, attr, value)
+                })
+        {
+            return true;
+        }
         let mut ident = None;
         let mut class = None;
         for (attr, value) in view.nodes.attrs_in_no_namespace(id) {
             match attr {
                 "class" => class = Some(value),
                 "id" => ident = Some(value),
-                name if name.starts_with("data-") => {}
-                _ => continue,
+                _ => {}
             }
-            if self.slot_matches(tag, attr, value) {
+            if self.slots.matches(view, id, tag, attr, value) {
                 return true;
             }
         }
@@ -190,13 +166,12 @@ impl Rules {
         {
             return true;
         }
-        // Generic lookups can also return a *complex* selector keyed
-        // by one name. Accept only exact, single-token class/id selectors.
+        // A name may be the index key for a longer selector.
         self.generic
             && content_filter::engine()
                 .hidden_class_id_selectors(classes, ident, &self.exceptions)
                 .iter()
-                .any(|selector| selector.strip_prefix(['.', '#']).is_some_and(identifier))
+                .any(|selector| slots::generic_matches(selector, view, id))
     }
 
     fn retained_bytes(&self) -> usize {
@@ -209,22 +184,8 @@ impl Rules {
                 .chain(self.exceptions.iter())
                 .map(String::capacity)
                 .sum::<usize>()
-            + self.slots.capacity() * std::mem::size_of::<(String, Vec<Slot>)>()
-            + self
-                .slots
-                .iter()
-                .map(|(name, slots)| {
-                    name.capacity()
-                        + slots.capacity() * std::mem::size_of::<Slot>()
-                        + slots
-                            .iter()
-                            .map(|slot| {
-                                slot.tag.as_ref().map_or(0, String::capacity)
-                                    + slot.prefix.as_ref().map_or(0, String::capacity)
-                            })
-                            .sum::<usize>()
-                })
-                .sum::<usize>()
+            + self.slots.retained_bytes()
+            + self.image_parents.retained_bytes()
     }
 }
 
@@ -240,7 +201,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         {
             return false;
         }
-        if view.nodes.attrs_in_no_namespace(id).next().is_none() {
+        if tag != "img" && view.nodes.attrs_in_no_namespace(id).next().is_none() {
             return false;
         }
         let doc = view.nodes.owner_document(id);
@@ -347,20 +308,119 @@ mod tests {
     }
 
     #[test]
+    fn content_filter_conditionals_follow_live_attributes_and_real_children() {
+        let mut dom = site(
+            "publisher.example",
+            r#"<!doctype html>
+            <a id=link href="https://track.fiverr.com/visit/click" style="display:flex!important">
+                offer<img><span><img id=nested></span><img id=direct>
+            </a>
+            <div id=slot data-block-type="news"></div>
+            <p data-freestar-ad></p>"#,
+        );
+        let link = dom.get_by_id("link").unwrap();
+        let image = dom.get_by_id("direct").unwrap();
+        let plain = dom.query(dom.document(), &SelectorList::parse("img").unwrap(), true)[0];
+        let nested = dom.get_by_id("nested").unwrap();
+        let hidden = |dom: &Dom, id| dom.computed_display(id).as_deref() == Some("none");
+        assert!(!hidden(&dom, link));
+        assert!(hidden(&dom, plain));
+        assert!(hidden(&dom, image));
+        assert!(!hidden(&dom, nested));
+        assert!(dom.text_content(link).contains("offer"));
+        dom.set_attr(link, "href", "https://publisher.example/article");
+        assert!(!hidden(&dom, image));
+        assert!(!hidden(&dom, plain));
+        dom.set_attr(link, "href", "https://prf.hn/click/one");
+        assert!(!hidden(&dom, image));
+        dom.set_attr(link, "href", "https://prf.hn/click/one/adref:two");
+        assert!(hidden(&dom, image));
+        assert!(!hidden(&dom, link));
+        dom.set_attr(link, "href", "https://aads.com/campaigns/third");
+        assert!(hidden(&dom, link));
+        assert_eq!(dom.attr(link, "style"), Some("display:flex!important"));
+        dom.set_attr(link, "href", "/campaigns/third");
+        assert_eq!(dom.computed_display(link).as_deref(), Some("flex"));
+        dom.set_attr(link, "href", "https://aads.com/Campaigns/third");
+        assert!(!hidden(&dom, link));
+        let slot = dom.get_by_id("slot").unwrap();
+        assert!(!hidden(&dom, slot));
+        dom.set_attr(slot, "data-block-type", "ad");
+        assert!(hidden(&dom, slot));
+        dom.set_attr(slot, "data-block-type", "article");
+        assert!(!hidden(&dom, slot));
+        let p = dom.query(dom.document(), &SelectorList::parse("p").unwrap(), true)[0];
+        assert!(!hidden(&dom, p));
+        dom.set_attr(p, "id", "feature");
+        assert!(hidden(&dom, p));
+        dom.remove_attr(p, "id");
+        assert!(!hidden(&dom, p));
+    }
+
+    #[test]
     fn content_filter_never_truncates_a_selector_to_its_first_condition() {
         let mut rules = Rules::default();
-        for invalid in [
+        for unsupported in [
             "[data-sponsor] span",
             "[data-sponsor]:hover",
-            "div[id^=\"ad\"][style]",
-            "p.ad[id^=\"ad\"]",
-            "[id^=\"ad\" i]",
+            "p.ad:has(> img)",
+            r#"[id^="ad"] + div"#,
+            "[id],[title]",
+            "[data-sponsor]::after",
+            "[data-sponsor][*|style]",
+            "[data-sponsor][href*=\"x\" u]",
         ] {
-            rules.add_slot(invalid);
+            rules.slots.add(unsupported);
         }
-        assert!(rules.slots.is_empty());
-        rules.add_slot("div[id^=\"ad\"]");
-        assert!(!rules.slot_matches("span", "id", "ad-item"));
-        assert!(rules.slot_matches("div", "id", "ad-item"));
+        rules.slots.finish();
+        assert_eq!(rules.slots.retained_bytes(), 0);
+        let mut dom = site(
+            "publisher.example",
+            r#"<!doctype html>
+            <p id=ad-item data-sponsor class=ad>offer</p><div id=ad-new></div>"#,
+        );
+        let p = dom.get_by_id("ad-item").unwrap();
+        let div = dom.get_by_id("ad-new").unwrap();
+        let check = |dom: &Dom, rules: &Rules, node| {
+            rules.hides(dom.style_view(), node, dom.tag_name(node).unwrap())
+        };
+        rules.slots.add(r#"div[id^="ad"][style]"#);
+        rules.slots.add(r#"p.ad[id^="ad"][title$="\5d X" i]"#);
+        rules.slots.finish();
+        assert!(!check(&dom, &rules, p));
+        assert!(!check(&dom, &rules, div));
+        dom.set_attr(p, "title", "[box]x");
+        assert!(check(&dom, &rules, p));
+        dom.set_attr(p, "class", "adventure");
+        assert!(!check(&dom, &rules, p));
+        dom.set_attr(div, "style", "");
+        assert!(check(&dom, &rules, div));
+    }
+
+    #[test]
+    fn content_filter_prefix_index_keeps_overlapping_and_scoped_rules_separate() {
+        let mut rules = Rules::default();
+        let prefixes = [
+            "abz", "aab", "abc", "abcd", "ab", "ab", "abb", "abcx", "b", "ñ", "🎒",
+        ];
+        for p in prefixes {
+            rules.slots.add(&format!(r#"a[href^="{p}"]"#));
+        }
+        rules.slots.add(r#"a[href^=""]"#);
+        rules.slots.add(r#"div[href^="a"]"#);
+        rules.slots.finish();
+        let mut dom = site("publisher.example", r#"<!doctype html><a id=link></a>"#);
+        let link = dom.get_by_id("link").unwrap();
+        for v in [
+            "", "a", "aa", "aaa", "aad", "aabbb", "ab", "aba", "abzz", "ac", "b", "ba", "cb", "Ñ",
+            "ñé", "🎒123", "🎓", "x",
+        ] {
+            dom.set_attr(link, "href", v);
+            assert_eq!(
+                rules.hides(dom.style_view(), link, "a"),
+                prefixes.iter().any(|p| v.starts_with(p)),
+                "{v}"
+            );
+        }
     }
 }

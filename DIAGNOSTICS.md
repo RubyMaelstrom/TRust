@@ -1176,8 +1176,12 @@ Explicit popup rules apply when a page asks for a new window. Blocking the
 window preserves the gesture for another action. Direct navigation and
 named windows that already exist are unaffected. A small user stylesheet hides
 matching ad containers on HTTP and HTTPS pages without changing the document.
-It supports simple class and ID selectors, selected attribute matches and
-site exceptions. The browser does not run scriptlets from these lists.
+It matches classes, IDs, attribute conditions and their combinations on
+one element. It also handles rules for a direct child image of a matching
+element. An attribute condition uses the literal HTML value, so a relative
+link and its absolute destination can match different filters. Site
+exceptions apply. The browser skips unsupported selectors in full and does
+not run scriptlets from these lists.
 
 The build compiles the subscriptions in `assets/privacy`. The browser
 does not contact a list provider. See [the subscription notice](assets/privacy/NOTICE.txt)
