@@ -460,6 +460,13 @@ def harness_url(test, origin):
     return origin + test["url"]
 
 
+def parse_viewport(value):
+    match = re.fullmatch(r"([1-9][0-9]*)[xX]([1-9][0-9]*)", value)
+    if not match:
+        raise argparse.ArgumentTypeError("expected positive CSS pixel dimensions like 800x600")
+    return tuple(map(int, match.groups()))
+
+
 def run_test(test, args, origin, results_dir, logs_dir):
     url = harness_url(test, origin)
     harness_timeout = (60 if test["timeout"] == "long" else 10) * args.timeout_multiplier
@@ -469,6 +476,9 @@ def run_test(test, args, origin, results_dir, logs_dir):
         report_path.unlink()
     command = [str(args.binary), "--timeout", str(int(limit) + 1), "--settle", "0",
                "--js-diagnostics", "--max-chars", "200", url]
+    if args.viewport:
+        width, height = args.viewport
+        command[1:1] = ["--width", str(width), "--height", str(height)]
     if args.focused:
         command.insert(1, "--focused")
     if args.allow_autoplay:
@@ -696,6 +706,8 @@ def main():
                         help="use web-platform.localhost so subdomains share a registrable domain")
     parser.add_argument("--focused", action="store_true",
                         help="model a foreground window with keyboard focus in trust-headless")
+    parser.add_argument("--viewport", type=parse_viewport, metavar="WIDTHxHEIGHT",
+                        help="CSS viewport size, e.g. 800x600 (default: trust-headless default)")
     parser.add_argument("--allow-autoplay", action="store_true",
                         help="allow silent playback without changing user activation in media tests")
     popups = parser.add_mutually_exclusive_group()
@@ -816,7 +828,7 @@ def main():
         stop_server(server)
     meta_info = {"wpt": str(root), "meta": str(meta) if meta else None, "binary": str(args.binary),
                  "paths": args.paths, "globals": sorted(globals_), "jobs": args.jobs,
-                 "timeout_multiplier": args.timeout_multiplier,
+                 "timeout_multiplier": args.timeout_multiplier, "viewport": args.viewport,
                  "elapsed_seconds": round(time.monotonic() - started, 1)}
     (output / "run.json").write_text(json.dumps(meta_info, indent=2) + "\n")
     depth = [path.split("?", 1)[0].strip("/") for path in args.paths] if args.depth == 0 else args.depth

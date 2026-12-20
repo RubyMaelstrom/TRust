@@ -1,11 +1,23 @@
 """Regression tests for trust-headless outcome classification."""
 
+import argparse
 import io
 import json
 import signal
 import unittest
 
 import wpt_run
+
+
+class ViewportTests(unittest.TestCase):
+    def test_parse_css_viewport(self):
+        self.assertEqual(wpt_run.parse_viewport("800x600"), (800, 600))
+        self.assertEqual(wpt_run.parse_viewport("1100X720"), (1100, 720))
+
+    def test_reject_malformed_or_zero_dimensions(self):
+        for value in ("", "0x600", "800x0", "800x-1", "1.5x20", "800x600px", "800x", "1x2x3"):
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                wpt_run.parse_viewport(value)
 
 
 class HarnessUrlTests(unittest.TestCase):

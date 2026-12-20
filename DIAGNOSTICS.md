@@ -1133,6 +1133,7 @@ the output directory; nothing is written to the WPT tree. Test-only; it uses no
 | `--wpt DIR` / `TRUST_WPT_ROOT` | WPT checkout | — |
 | `--meta DIR` | Firefox wptrunner expectations, evaluated for Linux desktop opt; adds "fail where Firefox passes" counts | `WPT/../meta` when present |
 | `--binary PATH` | Browser under test | `$CARGO_TARGET_DIR/release/trust-headless` |
+| `--viewport WIDTHxHEIGHT` | CSS pixel dimensions for each page. Some WPT geometry checks assume `800x600`. The runner records the override in `run.json`. | Browser default |
 | `--output DIR` | Results directory | `$CARGO_TARGET_DIR/wpt-results` |
 | `--jobs N` / `--cpus LIST` | Concurrent browsers; optional `taskset` CPU list | `4` / none |
 | `--globals LIST` | Test globals: `window,worker,sharedworker,serviceworker,shadowrealm` | `window,worker,sharedworker` |
