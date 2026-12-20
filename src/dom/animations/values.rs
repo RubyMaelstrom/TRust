@@ -109,6 +109,9 @@ impl Kind {
             | "row-gap"
             | "-webkit-text-stroke-width"
             | "stroke-width"
+            // SVG 2 geometry.html. Interpolate by computed value.
+            // Radius overshoot is clamped after effect composition.
+            | "r" | "rx" | "ry"
             | "path-length" => Self::Length { negative: false },
             "margin-top"
             | "margin-right"
@@ -122,6 +125,7 @@ impl Kind {
             | "vertical-align"
             | "text-underline-offset"
             | "stroke-dashoffset"
+            | "x" | "y" | "cx" | "cy"
             | "top" => Self::Length { negative: true },
             "letter-spacing" | "word-spacing" => Self::Spacing,
             "background-position-x" => Self::Position { vertical: false },

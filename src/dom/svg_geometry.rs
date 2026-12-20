@@ -957,10 +957,11 @@ impl Dom {
     // positioning rectangle, before preserveAspectRatio, is the bounding
     // box. Resolve 'auto' against the accepted response only. Geometry
     // queries must never load the href or borrow another request's bytes.
-    fn svg_positioning_rectangle(&self, id: NodeId, outer: (f64, f64)) -> [f64; 4] {
-        let reference = self
-            .svg_nearest_viewport(id)
-            .map_or(outer, |vp| self.svg_user_space_size(vp, outer));
+    fn svg_positioning_dimensions(
+        &self,
+        id: NodeId,
+        reference: (f64, f64),
+    ) -> (Option<f64>, Option<f64>) {
         let length = |name: &str, axis| self.svg_used_length(id, name, axis, reference);
         let mut w = length("width", Axis::X);
         let mut h = length("height", Axis::Y);
@@ -999,6 +1000,44 @@ impl Dom {
                 _ => {}
             }
         }
+        (w, h)
+    }
+
+    // CSSOM #resolved-values, SVG 2 #Sizing. An SVG graphics element
+    // can have used dimensions without an HTML layout box. Resolve one
+    // axis independently even if the other disables rendering.
+    pub(crate) fn svg_resolved_size(
+        &self,
+        id: NodeId,
+        width: bool,
+        outer: (f64, f64),
+    ) -> Option<f64> {
+        if matches!(
+            self.effective_display(id).as_deref(),
+            Some("none" | "contents")
+        ) {
+            return None;
+        }
+        let reference = self
+            .svg_nearest_viewport(id)
+            .map_or(outer, |vp| self.svg_user_space_size(vp, outer));
+        let size = if self.tag_name(id) == Some("image") {
+            let (w, h) = self.svg_positioning_dimensions(id, reference);
+            (if width { w } else { h }).unwrap_or(0.)
+        } else if width {
+            self.svg_length_attr(id, "width", 0., Axis::X, reference)
+        } else {
+            self.svg_length_attr(id, "height", 0., Axis::Y, reference)
+        };
+        Some(size)
+    }
+
+    fn svg_positioning_rectangle(&self, id: NodeId, outer: (f64, f64)) -> [f64; 4] {
+        let reference = self
+            .svg_nearest_viewport(id)
+            .map_or(outer, |vp| self.svg_user_space_size(vp, outer));
+        let (w, h) = self.svg_positioning_dimensions(id, reference);
+        let length = |name, axis| self.svg_used_length(id, name, axis, reference);
         // SVG 2 types.html#__svg__SVGGraphicsElement__getBBox requires
         // the zero rectangle for absent or invalid geometry that prevents
         // rendering. Test this after intrinsic sizing and the cascade.

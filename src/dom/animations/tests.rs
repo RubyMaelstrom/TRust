@@ -46,6 +46,65 @@ fn animation_composition_combines_in_list_order_before_interpolation() {
 }
 
 #[test]
+fn svg_geometry_effects_compose_lengths_percentages_and_negative_offsets() {
+    use crate::dom::svg_geometry::BoundingBoxOptions;
+    let mut dom = setup(
+        "#a { animation:slide 2s linear both; animation-composition:add }
+         #b { animation:grow 2s linear both; animation-composition:accumulate }
+         #c { animation:round 2s linear both }
+         @keyframes slide{ from{x:-10px;y:10%} to{x:10%;y:-40px} }
+         @keyframes grow{from{cx:0px;cy:0px;r:10px} to{cx:100px;cy:-20px;r:30px}}
+         @keyframes round{from{rx:10px;ry:10%} to{rx:20px;ry:20%}}",
+        r#"<svg width="200" height="100">
+            <rect id="a" x="2" y="3" width="20" height="40"/>
+            <circle id="b" cx="20" cy="50" r="5"/>
+            <ellipse id="c" cx="50" cy="50"/>
+        </svg>"#,
+    );
+    let bbox = |dom: &Dom, name| {
+        dom.svg_bbox(
+            dom.get_by_id(name).unwrap(),
+            BoundingBoxOptions::OBJECT,
+            (200., 100.),
+        )
+    };
+    dom.update_css_animations(0.);
+    let _ = dom.take_css_animation_updates();
+    dom.update_css_animations(1.);
+    assert!(
+        dom.take_css_animation_updates().1,
+        "the baked SVG needs new layout"
+    );
+    for (name, expected) in [
+        ("a", [7., -12., 20., 40.]),
+        ("b", [45., 15., 50., 50.]),
+        ("c", [35., 35., 30., 30.]),
+    ] {
+        let got = bbox(&dom, name);
+        for (x, y) in got.into_iter().zip(expected) {
+            assert!((x - y).abs() < 0.001, "{name} {got:?}");
+        }
+    }
+    assert_eq!(dom.attr(dom.get_by_id("b").unwrap(), "r"), Some("5"));
+}
+
+#[test]
+fn svg_geometry_composition_clamps_only_the_final_radius() {
+    let mut dom = setup(
+        "#a,#b { animation:shrink 2s cubic-bezier(0,2,1,2) both }
+         #a { animation-composition:add }
+         @keyframes shrink {from{r:10px;cx:10px} to{r:0px;cx:0px}}",
+        "<svg><circle id=a r=20 cx=20 /><circle id=b /></svg>",
+    );
+    dom.update_css_animations(0.);
+    dom.update_css_animations(1.);
+    // The easing function yields 1.625 at the midpoint.
+    assert_eq!(value(&dom, "a", "r").as_deref(), Some("13.75px"));
+    assert_eq!(value(&dom, "b", "r").as_deref(), Some("0px"));
+    assert_eq!(value(&dom, "b", "cx").as_deref(), Some("-6.25px"));
+}
+
+#[test]
 fn animation_composition_keyframe_overrides_and_implicit_endpoints() {
     let mut dom=setup("#mixed{width:10px;animation:m 2s linear}
         #implicit{width:10px;animation:lower 2s linear,upper 2s linear;animation-composition:replace,add}

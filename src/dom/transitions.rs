@@ -96,7 +96,7 @@ pub(super) const PROPERTIES: [&str; 20] = [
 ];
 /// Additional transition endpoints, including discrete pairs when an
 /// author opts in (CSS Transitions 2 #transition-behavior-property).
-pub(super) const EXTENDED: [&str; 54] = [
+pub(super) const EXTENDED: [&str; 61] = [
     "color",
     "background-color",
     "border-top-color",
@@ -147,6 +147,13 @@ pub(super) const EXTENDED: [&str; 54] = [
     "visibility",
     "d",
     "path-length",
+    "x",
+    "y",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
     "overlay",
     "translate",
     "scale",
@@ -154,6 +161,9 @@ pub(super) const EXTENDED: [&str; 54] = [
     "display",
     "content-visibility",
 ];
+// Each extension uses one bit of the snapshot mask. The all-properties
+// sentinel below needs one further bit before subtracting one.
+const _: () = assert!(EXTENDED.len() < u64::BITS as usize);
 /// Every transitioned property: `PROPERTIES`, then `EXTENDED`.
 const COUNT: usize = PROPERTIES.len() + EXTENDED.len();
 
@@ -3229,6 +3239,36 @@ mod tests {
         dom.update_css_transitions(2.);
         assert!(!dom.css_transitions_active());
     }
+    #[test]
+    fn svg_geometry_transitions_sample_positions_sizes_and_auto() {
+        use crate::dom::svg_geometry::BoundingBoxOptions;
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html>
+            <style>
+              ellipse { transition: cx 2s linear, cy 2s linear, rx 2s linear, ry 2s linear }
+              .moved  { cx:50%;cy:-20px;rx:20px;ry:30px }
+            </style>
+            <svg width="200" height="100"><ellipse id="a" cx="0" cy="10" rx="10"/></svg>"#,
+        );
+        dom.set_viewport_px(640., 480.);
+        let id = dom.get_by_id("a").unwrap();
+        dom.update_css_transitions(0.);
+        dom.set_attr(id, "class", "moved");
+        dom.update_css_transitions(1.);
+        dom.update_css_transitions(2.);
+        // ry changed from auto and cannot interpolate normally.
+        assert_eq!(
+            dom.svg_bbox(id, BoundingBoxOptions::OBJECT, (200., 100.)),
+            [35., -35., 30., 60.]
+        );
+        dom.update_css_transitions(3.);
+        assert_eq!(
+            dom.svg_bbox(id, BoundingBoxOptions::OBJECT, (200., 100.)),
+            [80., -50., 40., 60.]
+        );
+        assert!(!dom.css_transitions_active());
+    }
+
     #[test]
     fn transition_box_lengths_change_layout_and_finish_without_dom_mutation() {
         let (mut dom, id) =

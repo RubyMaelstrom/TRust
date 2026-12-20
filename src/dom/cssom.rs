@@ -884,10 +884,12 @@ fn expanded_in(property: &str, value: &str, quirks: bool) -> Vec<(String, String
         .into_iter()
         .map(|(name, value)| {
             // CSSOM #serialize-a-css-component-value. A unitless zero in
-            // the scroll-padding/margin length arm is a zero-pixel length.
+            // a scroll inset or SVG geometry property is a zero-pixel length.
             let value = if name == "d" {
                 super::svg_path::Data::from_css(&value, false).map_or(value, |path| path.css())
-            } else if (name.starts_with("scroll-padding-") || name.starts_with("scroll-margin-"))
+            } else if (name.starts_with("scroll-padding-")
+                || name.starts_with("scroll-margin-")
+                || matches!(name.as_str(), "x" | "y" | "cx" | "cy" | "r" | "rx" | "ry"))
                 && value.parse::<f64>() == Ok(0.)
             {
                 "0px".into()

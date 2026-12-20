@@ -185,6 +185,10 @@ pub(super) fn call<'s>(
             .svg_base_path_segments(id, normalize, distance);
         return Ok(ctx.string_from_engine_text(serde_json::to_string(&segments).unwrap()));
     }
+    // SVG 2 #BoundingBoxes and Web Animations #model-liveness.
+    // A definite SVG viewport needs no layout flush, but even there
+    // geometry must see a seek or style change in the current task.
+    super::sync_css_transitions(ctx);
     if matches!(operation, CTM | SCREEN_CTM)
         && let Some(matrix) = viewport_matrix(ctx, id, operation == SCREEN_CTM, args)
     {

@@ -43176,8 +43176,7 @@ fn host_resolved_grid_tracks<'s>(
 }
 
 fn host_resolved_box_size<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>], name: &str) -> Option<String> {
-    let cache = ensure_host_geom_cache(ctx, "computed-box-size");
-    let (id, width) = {
+    let (id, width, svg) = {
         let dom = host_dom(ctx);
         let dom = dom.borrow();
         let id = host_arg_node(&dom, args, 0)?;
@@ -43188,8 +43187,18 @@ fn host_resolved_box_size<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>], name: &str)
             "block-size" => dom.inline_axis(id).0,
             _ => name == "width",
         };
-        (id, width)
+        let svg = matches!(dom.tag_name(id), Some("rect" | "image" | "foreignObject"))
+            && dom.namespace_uri(id) == Some("http://www.w3.org/2000/svg");
+        (id, width, svg)
     };
+    // CSSOM #resolved-values. Avoid constructing the whole page layout
+    // for a shape whose viewport is definite or has a viewBox.
+    if svg {
+        let outer = svg_geometry_host::outer_viewport(ctx, id, false);
+        let size = host_dom(ctx).borrow().svg_resolved_size(id, width, outer)?;
+        return Some(format!("{}px", crate::dom::cssom::css_number(size)));
+    }
+    let cache = ensure_host_geom_cache(ctx, "computed-box-size");
     let cached = cache.borrow();
     let rect = cached.boxes.get(&id)?;
     let value = if width {
@@ -79197,6 +79206,42 @@ mod tests {
         engine.set_tier(tier);
         engine.set_tier_threshold(0);
         engine
+    }
+
+    #[test]
+    fn svg_geometry_resolved_sizes_and_animation_share_the_view_box() {
+        let mut engine = svg_fixture_engine(Tier::Bytecode);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r##"(()=>{
+          document.body.innerHTML='<svg width="500" height="200" viewBox="0 0 250 100">'+
+              '<rect x="7" width="30%" style="font-size:10px"/>'+
+              '<circle cx="30" cy="40" r="5"/></svg>';
+          const rect=document.querySelector('rect'), cs=getComputedStyle(rect);
+          const results=[cs.width,cs.height,cs.inlineSize];
+          rect.style.width='calc(50% + 1em)';
+          rect.style.height='20%';
+          results.push(cs.width,cs.height,rect.getBBox().width);
+          rect.style.display='none';
+          results.push(cs.width,cs.height);
+          rect.style.display='contents';
+          results.push(cs.width);
+          for(const name of ['x','y','cx','cy','r','rx','ry']){
+             rect.style.setProperty(name,'0');
+             if(rect.style.getPropertyValue(name)!=='0px')return 'zero '+name;
+          }
+          const c=document.querySelector('circle');
+          const effect=c.animate([{cx:'10px',r:'2px'},{cx:'70px',r:'8px'}],
+            {duration:1000,composite:'add',fill:'both'});
+          effect.pause(); effect.currentTime=500;
+          const bounds=c.getBBox();
+          results.push(getComputedStyle(c).cx,bounds.x,bounds.width,c.cx.baseVal.value);
+          return results.join('|');
+        })()"##
+            ),
+            "75px|0px|75px|135px|20px|135|calc(50% + 10px)|20%|calc(50% + 10px)|70px|60|20|30"
+        );
     }
 
     #[test]
