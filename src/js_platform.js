@@ -31217,6 +31217,66 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     });
     for (const name of ["Rect", "Circle", "Ellipse", "Line", "Path", "Polyline", "Polygon"])
         svgInterface("SVG" + name + "Element", SVGGeometryElement);
+    // SVG Paths #InterfaceSVGPathData, #InterfaceSVGPathElement. These
+    // commands describe the underlying attribute, even during animation.
+    const svgPathElements = new Set(["path"]);
+    const svgSegmentJSON = JSON.parse;
+    const svgPathFloats = idlSequence(value => Math.fround(+value));
+    const svgPathSequence = idlSequence(value => {
+        if (value === null || typeof value !== "object" && typeof value !== "function")
+            throw new TypeError("Expected an SVGPathSegment dictionary");
+        const rawType = value.type;
+        if (rawType === undefined) throw new TypeError("Missing path segment type");
+        const type = idlDOMString(rawType);
+        const values = value.values;
+        if (values === undefined) throw new TypeError("Missing path segment values");
+        return {type, values:svgPathFloats(values)};
+    });
+    const svgPathArity = {__proto__:null, M:2,L:2,H:1,V:1,C:6,S:4,Q:4,T:2,A:7,Z:0};
+    function svgSegments(id, normalize, distance) {
+        const raw = __svg_geometry(id, 12, !!normalize, distance);
+        const segments = raw === null ? [] : svgSegmentJSON(raw);
+        for (let i=0;i<segments.length;i++) {
+            const values = segments[i].values;
+            for (let j=0;j<values.length;j++) values[j] = Math.fround(values[j]);
+        }
+        return segments;
+    }
+    svgMembers(g.SVGPathElement, {
+        getPathData(settings = undefined) {
+            const id = svgElementId(this, svgPathElements);
+            if (settings != null && typeof settings !== "object" && typeof settings !== "function")
+                throw new TypeError("Expected SVGPathDataSettings");
+            return svgSegments(id, settings != null && !!settings.normalize);
+        },
+        setPathData(pathData) {
+            svgElementId(this, svgPathElements);
+            svgArguments(1, arguments.length, "setPathData");
+            // Convert the entire sequence before validating the path.
+            // Invalid path data truncates at the first invalid segment.
+            const commands = svgPathSequence(pathData);
+            let text = "";
+            segments: for (let i=0;i<commands.length;i++) {
+                const {type,values} = commands[i];
+                const code = type.toUpperCase();
+                if (type.length !== 1 || svgPathArity[code] !== values.length || i===0 && code!=="M") break;
+                let command = code === "Z" ? "Z" : type;
+                for (let j=0;j<values.length;j++) {
+                    const n = values[j];
+                    if (!Number.isFinite(n) || code === "A" && (j===3 || j===4) && n!==0 && n!==1) break segments;
+                    command += " " + svgNumberString(n);
+                }
+                text += (text ? " " : "") + command;
+            }
+            messageApply(svgSetAttribute, this, ["d",text]);
+        },
+        getPathSegmentAtLength(distance) {
+            const id = svgElementId(this, svgPathElements);
+            svgArguments(1, arguments.length, "getPathSegmentAtLength");
+            const segments = svgSegments(id, false, svgFloat(distance));
+            return segments.length ? segments[0] : null;
+        },
+    });
     const SVGTextContentElement = svgInterface("SVGTextContentElement", SVGGraphicsElement);
     svgConstants(SVGTextContentElement, {LENGTHADJUST_UNKNOWN: 0, LENGTHADJUST_SPACING: 1,
         LENGTHADJUST_SPACINGANDGLYPHS: 2});

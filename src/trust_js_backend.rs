@@ -75992,6 +75992,32 @@ mod tests {
     }
 
     #[test]
+    fn svg_path_data_exposes_copies_of_base_commands_and_converts_before_mutating(){
+        for tier in [Tier::Interp,Tier::Bytecode,Tier::Jit] {
+            let mut engine=svg_fixture_engine(tier);
+            assert_eq!(string_value(&mut engine,r##"(() => {
+                const path=document.createElementNS('http://www.w3.org/2000/svg','path');
+                const log=[];
+                path.setPathData([{type:'M',values:[0,0]},{type:'h',values:[40]},
+                    {type:'V',values:[50]},{type:'z',values:[]}]);
+                log.push(path.getAttribute('d'));
+                const list=path.getPathData();list[0].values[0]=6;
+                log.push(path.getPathData()[0].values[0],path.getPathData({normalize:true}).map(s=>s.type).join(''));
+                for(const d of [-1,40,41,400])log.push(path.getPathSegmentAtLength(d).type);
+                try {path.getPathSegmentAtLength(NaN);}catch(e){log.push(e.name);}
+                try {path.setPathData([{type:'Z',values:[]},{type:'L'}]);}catch(e){log.push(e.name);}
+                log.push(path.getAttribute('d'));
+                path.setAttribute('d','M0 0 Q 30 30 30 60 t 30 0');
+                log.push(path.getPathData({normalize:true})[2].values.join());
+                path.setAttribute('d','M0 0 H 25 V nope');
+                path.style.d='path("M 0 0 V 10")';
+                log.push(path.getPathData().length,path.getPathSegmentAtLength(8).type);
+                return log.join('|');
+            })()"##),"M 0 0 h 40 V 50 Z|0|MLLZ|M|h|V|Z|TypeError|TypeError|M 0 0 h 40 V 50 Z|30,80,40,80,60,60|2|H","{tier:?}");
+        }
+    }
+
+    #[test]
     fn svg_geometry_methods_measure_the_painted_geometry() {
         // getBBox/getCTM/getScreenCTM, path lengths and hit tests and text
         // metrics come from the inline-SVG usvg pipeline, in every tier.

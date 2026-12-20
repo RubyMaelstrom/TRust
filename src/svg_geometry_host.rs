@@ -30,6 +30,8 @@ const SUBSTRING_LENGTH: u8 = 9;
 const LENGTH_CONTEXT: u8 = 10;
 /// SVG 2 text.html#__svg__SVGTextContentElement__getExtentOfChar.
 const CHAR_EXTENT: u8 = 11;
+/// SVG Paths #InterfaceSVGPathData. Reads the attribute without layout.
+const BASE_PATH_SEGMENTS: u8 = 12;
 
 fn number<'s>(args: &[Value<'s>], index: usize) -> f64 {
     args.get(index)
@@ -109,6 +111,19 @@ pub(super) fn call<'s>(
     }) else {
         return Ok(Value::Null);
     };
+    if operation == BASE_PATH_SEGMENTS {
+        let normalize = args
+            .get(2)
+            .is_some_and(|arg| matches!(arg.kind(), super::ValueKind::Bool(true)));
+        let distance = args
+            .get(3)
+            .and_then(Value::as_num_opt)
+            .filter(|n| n.is_finite());
+        let segments = host_dom(ctx)
+            .borrow()
+            .svg_base_path_segments(id, normalize, distance);
+        return Ok(ctx.string_from_engine_text(serde_json::to_string(&segments).unwrap()));
+    }
     let outer = outer_viewport(
         ctx,
         id,

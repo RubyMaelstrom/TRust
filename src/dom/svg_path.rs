@@ -224,6 +224,204 @@ impl super::Dom {
     }
 }
 
+/// SVG Paths #InterfaceSVGPathData and #InterfaceSVGPathElement. Keep the
+/// authored command and its length association even when normalization
+/// converts the command into several cubic segments.
+#[derive(serde::Serialize, Debug)]
+pub(crate) struct Segment {
+    #[serde(rename = "type")]
+    kind: char,
+    values: Vec<f64>,
+}
+
+impl Data {
+    fn steps(&self) -> impl Iterator<Item = (u8, &[f64])> {
+        let mut at = 0;
+        self.commands.iter().map(move |&command| {
+            let size = width(command);
+            let args = &self.values[at..at + size];
+            at += size;
+            (command, args)
+        })
+    }
+
+    /// Receives absolute data. A smooth control reflects only a preceding
+    /// control from the same family. ClosePath restores the subpath origin.
+    pub(super) fn normalized(&self, mut emit: impl FnMut(usize, vello_cpu::kurbo::PathEl)) {
+        use vello_cpu::kurbo::{Arc, PathEl::*, Point, SvgArc};
+        let mut from = Point::ZERO;
+        let mut origin = from;
+        let mut cubic = None;
+        let mut quadratic = None;
+        for (index, (c, args)) in self.steps().enumerate() {
+            let pair = |i: usize| Point::new(args[i], args[i + 1]);
+            let end = match c {
+                b'Z' => origin,
+                b'H' => Point::new(args[0], from.y),
+                b'V' => Point::new(from.x, args[0]),
+                _ => pair(args.len() - 2),
+            };
+            let prev_cubic = cubic.take();
+            let prev_quad = quadratic.take();
+            let reflect = |prev: Option<Point>| from + (from - prev.unwrap_or(from));
+            match c {
+                b'M' => {
+                    origin = end;
+                    emit(index, MoveTo(end));
+                }
+                b'Z' => emit(index, ClosePath),
+                b'C' | b'S' => {
+                    let c1 = if c == b'C' {
+                        pair(0)
+                    } else {
+                        reflect(prev_cubic)
+                    };
+                    let c2 = pair(args.len() - 4);
+                    cubic = Some(c2);
+                    emit(index, CurveTo(c1, c2, end));
+                }
+                b'Q' | b'T' => {
+                    let q = if c == b'Q' {
+                        pair(0)
+                    } else {
+                        reflect(prev_quad)
+                    };
+                    quadratic = Some(q);
+                    emit(
+                        index,
+                        CurveTo(from.lerp(q, 2. / 3.), end.lerp(q, 2. / 3.), end),
+                    );
+                }
+                b'A' if from != end => {
+                    let arc = SvgArc {
+                        from,
+                        to: end,
+                        radii: (args[0].abs(), args[1].abs()).into(),
+                        x_rotation: args[2].to_radians(),
+                        large_arc: args[3] != 0.,
+                        sweep: args[4] != 0.,
+                    };
+                    if let Some(arc) = Arc::from_svg_arc(&arc) {
+                        // Relative tolerance limits subdivision to at most
+                        // four quarter arcs for any finite ellipse size.
+                        let tolerance = arc.radii.x.max(arc.radii.y) / 1024.;
+                        for el in arc.append_iter(tolerance.max(f64::MIN_POSITIVE)).take(4) {
+                            emit(index, el);
+                        }
+                    } else {
+                        emit(index, LineTo(end));
+                    }
+                }
+                b'A' => {}
+                _ => emit(index, LineTo(end)),
+            }
+            from = end;
+        }
+    }
+
+    fn segments(&self) -> Vec<Segment> {
+        self.steps()
+            .map(|(command, args)| Segment {
+                kind: command as char,
+                values: args.to_vec(),
+            })
+            .collect()
+    }
+
+    fn normalized_segments(&self) -> Vec<Segment> {
+        use vello_cpu::kurbo::PathEl::*;
+        let mut segments = Vec::new();
+        self.normalized(|_, element| {
+            let (kind, values) = match element {
+                MoveTo(p) => ('M', vec![p.x, p.y]),
+                LineTo(p) => ('L', vec![p.x, p.y]),
+                CurveTo(a, b, p) => ('C', vec![a.x, a.y, b.x, b.y, p.x, p.y]),
+                ClosePath => ('Z', vec![]),
+                QuadTo(..) => unreachable!(),
+            };
+            segments.push(Segment { kind, values });
+        });
+        segments
+    }
+
+    fn segment_index(&self, distance: f64) -> Option<usize> {
+        use vello_cpu::kurbo::{CubicBez, ParamCurveArclen, PathEl::*, Point};
+        if self.commands.is_empty() {
+            return None;
+        }
+        let mut current = Point::ZERO;
+        let mut origin = current;
+        let mut remaining = distance.max(0.);
+        let mut found = None;
+        let mut last = 0;
+        self.normalized(|index, element| {
+            if found.is_some() {
+                return;
+            }
+            let (end, length) = match element {
+                MoveTo(p) => {
+                    origin = p;
+                    (p, 0.)
+                }
+                LineTo(p) => (p, current.distance(p)),
+                CurveTo(a, b, p) => {
+                    let curve = CubicBez::new(current, a, b, p);
+                    let accuracy = (current.distance(a) + a.distance(b) + b.distance(p)) * 1e-9;
+                    (p, curve.arclen(accuracy.max(1e-6)))
+                }
+                ClosePath => (origin, current.distance(origin)),
+                QuadTo(..) => unreachable!(),
+            };
+            if remaining <= length {
+                found = Some(index);
+            }
+            if length > 0. {
+                last = index;
+            }
+            remaining -= length;
+            current = end;
+        });
+        Some(found.unwrap_or(last))
+    }
+}
+
+impl super::Dom {
+    pub(crate) fn svg_base_path_segments(
+        &self,
+        node: super::NodeId,
+        normalize: bool,
+        distance: Option<f64>,
+    ) -> Vec<Segment> {
+        let d = self.get_attribute_ns(node, None, "d").unwrap_or("");
+        let Some(path) = Data::parse(d, normalize || distance.is_some(), true) else {
+            return Vec::new();
+        };
+        if let Some(distance) = distance {
+            let Some(index) = path.segment_index(distance) else {
+                return Vec::new();
+            };
+            let Some(raw) = Data::parse(d, false, true) else {
+                return Vec::new();
+            };
+            return raw
+                .steps()
+                .nth(index)
+                .map(|(c, args)| {
+                    vec![Segment {
+                        kind: c as char,
+                        values: args.to_vec(),
+                    }]
+                })
+                .unwrap_or_default();
+        }
+        if normalize {
+            path.normalized_segments()
+        } else {
+            path.segments()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +503,21 @@ mod tests {
         assert_eq!(read("b"), r#"path("M 0 0 H 13")"#);
         assert_eq!(read("c"), r#"path("M 0 0 H 8")"#);
         assert_eq!(read("d"), r#"path("M 0 0 V 20")"#);
+    }
+}
+
+#[cfg(test)]
+mod normalized_tests {
+    use super::*;
+    #[test]
+    fn arcs_keep_one_command_for_distance_boundaries() {
+        let path = Data::from_attribute("M0 0H5A50 50 0 1 1 105 0H110").unwrap();
+        assert_eq!(path.segment_index(5.), Some(1));
+        assert_eq!(path.segment_index(8.), Some(2));
+        assert_eq!(path.segment_index(144.), Some(2));
+        assert_eq!(path.segment_index(200.), Some(3));
+        let list = path.normalized_segments();
+        assert_eq!(list.iter().map(|s| s.kind).collect::<String>(), "MLCCL");
+        assert!((list[3].values[4] - 105.).abs() < 1e-6);
     }
 }
