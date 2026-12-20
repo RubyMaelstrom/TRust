@@ -56,8 +56,8 @@ struct Allowlist {
 }
 
 impl Allowlist {
-    fn matches(&self, origin: &Origin, own: &Origin, src: Option<&Origin>) -> bool {
-        if self.all || self.own && origin == own || self.src && Some(origin) == src {
+    fn matches(&self, origin: &Origin, own: Option<&Origin>, src: Option<&Origin>) -> bool {
+        if self.all || self.own && Some(origin) == own || self.src && Some(origin) == src {
             return true;
         }
         if self.expressions.is_empty() || !origin.is_tuple() {
@@ -228,7 +228,12 @@ impl Declarations {
 /// §9.3–4. An iframe's first occurrence of a feature wins. Store the
 /// keywords separately to preserve opaque origin identity until resolution.
 #[derive(Debug, Default)]
-pub(crate) struct Container(Declarations);
+pub(crate) struct Container {
+    directives: Declarations,
+    /// HTML #initialise-the-document-object. A freshly navigated document
+    /// cannot already have set document.domain like its parent.
+    pub(crate) parent_relaxed: bool,
+}
 impl Container {
     pub(crate) fn parse(allow: &str, fullscreen: bool) -> Self {
         let mut result = Declarations::default();
@@ -260,6 +265,9 @@ impl Container {
                     && url.scheme() != "blob"
                     && url.username().is_empty()
                     && url.password().is_none()
+                    // §5.1 accepts a complete "*" token. Do not turn a
+                    // literal '*' in a URL host into a header wildcard.
+                    && !url.host_str().is_some_and(|s|s.contains('*'))
                     && let origin = url.origin()
                     && origin.is_tuple()
                 {
@@ -288,7 +296,10 @@ impl Container {
                 endpoint: None,
             });
         }
-        Self(result)
+        Self {
+            directives: result,
+            parent_relaxed: false,
+        }
     }
 }
 
@@ -344,33 +355,82 @@ impl Policy {
         src: &Origin,
         target: &Origin,
     ) {
-        self.disabled = parent.disabled;
-        if container.0.is_empty() && parent.enforce.is_empty() && parent_origin == target {
-            return;
+        self.disabled = parent.inherited(&parent.enforce, container, parent_origin, src, target);
+    }
+
+    fn inherited(
+        &self,
+        declarations: &Declarations,
+        container: &Container,
+        parent_origin: &Origin,
+        src: &Origin,
+        target: &Origin,
+    ) -> u16 {
+        if container.directives.is_empty() && declarations.is_empty() {
+            return if parent_origin == target {
+                self.disabled
+            } else {
+                u16::MAX >> (u16::BITS - FEATURES.len() as u32)
+            };
         }
+        let mut disabled = self.disabled;
+        let own = (!container.parent_relaxed).then_some(parent_origin);
         for feature in Feature::all() {
             let bit = feature.bit();
-            if parent.disabled & bit != 0 {
+            if self.disabled & bit != 0 {
                 continue;
             }
-            if let Some(rule) = parent.enforce.get(feature)
-                && (!rule.allow.matches(parent_origin, parent_origin, None)
-                    || !rule.allow.matches(target, parent_origin, None))
+            if let Some(rule) = declarations.get(feature)
+                && (!rule.allow.matches(parent_origin, Some(parent_origin), None)
+                    || !rule.allow.matches(target, own, None))
             {
-                self.disabled |= bit;
+                disabled |= bit;
                 continue;
             }
             let delegated = container
-                .0
+                .directives
                 .get(feature)
                 .map_or(parent_origin == target, |rule| {
-                    rule.allow.matches(target, parent_origin, Some(src))
+                    rule.allow.matches(target, own, Some(src))
                 });
             if !delegated {
-                self.disabled |= bit;
+                disabled |= bit;
             }
         }
+        disabled
     }
+
+    /// Permissions Policy #algo-check-potential-violation-in-container.
+    /// Enforced violations take precedence. Inspect the container and
+    /// declared origin without exposing a loaded child's actual policy.
+    pub(crate) fn potential<'a>(
+        &'a self,
+        container: &Container,
+        own: &Origin,
+        src: &Origin,
+    ) -> impl Iterator<Item = (Feature, &'static str, Option<&'a str>)> {
+        let mask = self.inherited(&self.enforce, container, own, src, src);
+        let report = if self.report.is_empty() {
+            0
+        } else {
+            self.inherited(&self.report, container, own, src, src)
+        };
+        Feature::all().filter_map(move |feature| {
+            let (disposition, rules) = if mask & feature.bit() != 0 {
+                ("enforce", &self.enforce)
+            } else if report & feature.bit() != 0 {
+                ("report", &self.report)
+            } else {
+                return None;
+            };
+            Some((
+                feature,
+                disposition,
+                rules.get(feature).and_then(|r| r.endpoint.as_deref()),
+            ))
+        })
+    }
+
     /// §9.9. An absent declaration falls back to the default allowlist.
     pub(crate) fn allows(&self, feature: Feature, own: &Origin, target: &Origin) -> bool {
         if self.disabled & feature.bit() != 0 {
@@ -378,7 +438,7 @@ impl Policy {
         }
         self.enforce
             .get(feature)
-            .map_or(own == target, |r| r.allow.matches(target, own, None))
+            .map_or(own == target, |r| r.allow.matches(target, Some(own), None))
     }
     pub(crate) fn allowlist(&self, feature: Feature, own: &Origin) -> Vec<String> {
         if !self.allows(feature, own, own) {
@@ -403,7 +463,7 @@ impl Policy {
             ));
         }
         if let Some(rule) = self.report.get(feature)
-            && !rule.allow.matches(own, own, None)
+            && !rule.allow.matches(own, Some(own), None)
         {
             return Some(("report", rule.endpoint.as_deref()));
         }
@@ -506,6 +566,35 @@ mod tests {
             &b,
         );
         assert!(child.allows(f, &b, &b));
+    }
+
+    #[test]
+    fn container_sources_distinguish_origins_domain_relaxation_and_reporting() {
+        let own = origin("https://example.test");
+        let grandchild = origin("https://a.example.test");
+        let parent = Policy::headers(&[
+            (
+                "permissions-policy".into(),
+                "fullscreen=self,camera=()".into(),
+            ),
+            (
+                "permissions-policy-report-only".into(),
+                "autoplay=(),camera=()".into(),
+            ),
+        ]);
+        let mut rules = Container::parse("fullscreen 'self'; camera *", false);
+        let potential: Vec<_> = parent
+            .potential(&rules, &own, &own)
+            .map(|(f, d, _)| (f.name(), d))
+            .collect();
+        assert_eq!(potential, [("autoplay", "report"), ("camera", "enforce")]);
+        let mut child = Policy::default();
+        rules.parent_relaxed = true;
+        child.inherit(&parent, &rules, &own, &own, &own);
+        assert!(!child.allows(fullscreen(), &own, &own));
+        let literal = Container::parse("fullscreen https://*.example.test", false);
+        child.inherit(&Policy::default(), &literal, &own, &grandchild, &grandchild);
+        assert!(!child.allows(fullscreen(), &grandchild, &grandchild));
     }
 
     #[test]

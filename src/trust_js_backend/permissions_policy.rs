@@ -34,10 +34,31 @@ fn declared(dom: &Dom, node: usize, page: &Url, parent: &Origin) -> Origin {
     parent.clone()
 }
 
+// Opaque origins use identity, never the serialized value "null".
+// Bind the iframe's src keyword to its declared resource (including
+// history restoration), without authorizing subsequent child navigations.
+fn is_declared_resource(dom: &Dom, frame: usize, page: &Url, url: Option<&Url>) -> bool {
+    if dom.get_attribute_ns(frame, None, "srcdoc").is_some() {
+        return url.is_some_and(|u| u.scheme() == "about" && u.path() == "srcdoc");
+    }
+    let Some(src) = dom
+        .get_attribute_ns(frame, None, "src")
+        .filter(|s| !s.is_empty())
+    else {
+        return url.is_none_or(|u| u.scheme() == "about" && u.path() == "blank");
+    };
+    let Some(actual) = url else { return false };
+    let Ok(expected) = dom.resource_base_url(frame, page).join(src) else {
+        return false;
+    };
+    expected[..url::Position::AfterQuery] == actual[..url::Position::AfterQuery]
+}
+
 pub(super) fn for_navigation(
     ctx: &mut Ctx<'_>,
     dom: &Dom,
     frame: usize,
+    flags: Sandbox,
     args: &[Value<'_>],
 ) -> Policy {
     let mut policy: Policy = args
@@ -57,29 +78,29 @@ pub(super) fn for_navigation(
         .and_then(Value::as_text)
         .and_then(|u| Url::parse(&u).ok());
     let actual = args.get(10).and_then(Value::as_text);
-    let target = if dom.frame_sandbox(frame).contains(Sandbox::ORIGIN)
-        || actual.as_deref() == Some("null")
-    {
-        if src.is_tuple() {
-            Origin::new_opaque()
-        } else {
-            src.clone()
-        }
+    let opaque = flags.contains(Sandbox::ORIGIN) || actual.as_deref() == Some("null");
+    let target = if opaque {
+        Origin::new_opaque()
     } else if let Some(origin) = actual.and_then(|s| Url::parse(&s).ok()) {
         origin.origin()
-    } else if let Some(url) = url.filter(|u| u.scheme() != "about") {
-        let origin = url.origin();
-        if origin.is_tuple() || src.is_tuple() {
-            origin
-        } else {
-            src.clone()
-        }
+    } else if let Some(url) = url.as_ref().filter(|u| u.scheme() != "about") {
+        url.origin()
     } else {
         parent.clone()
     };
+    let target = if !src.is_tuple()
+        && !target.is_tuple()
+        && is_declared_resource(dom, frame, &state.base, url.as_ref())
+    {
+        src.clone()
+    } else {
+        target
+    };
+    let mut container = container(dom, frame);
+    container.parent_relaxed = state.domains.relaxed(context);
     policy.inherit(
         dom.document_permissions(owner),
-        &container(dom, frame),
+        &container,
         &parent,
         &src,
         &target,
@@ -116,8 +137,38 @@ pub(super) fn host_permissions_policy<'s>(
     let prospective;
     let (policy, origin) = if dom.tag_name(node) == Some("iframe") && dom.is_html_element(node) {
         let src = declared(&dom, node, &state.base, &parent);
+        let mut rules = container(&dom, node);
+        rules.parent_relaxed = state.domains.relaxed(context);
+        if op == "potential" {
+            let mut violations = parent_policy.potential(&rules, &parent, &src).peekable();
+            if violations.peek().is_none() {
+                return Ok(Value::Null);
+            }
+            let reporter = service_worker_host::client_for_context(state, context)
+                .and_then(|client| client.reporting().1);
+            let attrs = (
+                dom.get_attribute_ns(node, None, "allow"),
+                dom.get_attribute_ns(node, None, "src"),
+            );
+            let page = request_context_url(ctx, context);
+            let location = ctx.script_location();
+            let reports = violations
+                .map(|(feature, disposition, endpoint)| {
+                    ctx.string(crate::http::reporting::permissions_violation(
+                        reporter.as_ref(),
+                        &page,
+                        feature.name(),
+                        disposition,
+                        endpoint,
+                        location.clone(),
+                        Some(attrs),
+                    ))
+                })
+                .collect();
+            return Ok(ctx.make_array(reports));
+        }
         let mut frame_policy = Policy::default();
-        frame_policy.inherit(parent_policy, &container(&dom, node), &parent, &src, &src);
+        frame_policy.inherit(parent_policy, &rules, &parent, &src, &src);
         prospective = frame_policy;
         (&prospective, src)
     } else if matches!(dom.node(node).data, NodeData::Document) {
@@ -164,6 +215,7 @@ pub(super) fn host_permissions_policy<'s>(
                 disposition,
                 endpoint,
                 ctx.script_location(),
+                None,
             );
             return Ok(ctx.make_array(vec![
                 Value::Bool(disposition == "report"),
@@ -182,4 +234,25 @@ pub(super) fn host_permissions_policy<'s>(
         None => origin.clone(),
     };
     Ok(Value::Bool(policy.allows(feature, &origin, &target)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandboxed_src_authorizes_the_declared_resource_and_not_a_subsequent_navigation() {
+        let dom = Dom::parse_document(
+            "<iframe sandbox=allow-scripts src='/named?x=1#id' allow=fullscreen></iframe>",
+        );
+        let frame = dom.elements_by_tag_name(dom.document(), "iframe", None)[0];
+        let base = Url::parse("https://example.test/").unwrap();
+        let matches = |relative: &str| {
+            is_declared_resource(&dom, frame, &base, Some(&base.join(relative).unwrap()))
+        };
+        assert!(matches("/named?x=1#other"));
+        assert!(!matches("/named?x=2"));
+        assert!(!matches("https://other.test/named?x=1"));
+        assert!(!matches("/next"));
+    }
 }

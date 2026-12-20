@@ -5959,6 +5959,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         flags.iframeLoadInProgress = true;
         try { dispatch(frame, createTrustedEvent(Event, "load"), false); }
         finally { flags.iframeLoadInProgress = false; }
+        // Permissions Policy #changes-to-html. Check the container's
+        // current declarations after its load handlers have run.
+        if (htmlElementName(frame) === "iframe") {
+            const reports = __dom_permissions_policy(nodeIds.get(frame), "potential", "", null);
+            if (!reports) return;
+            const owner = elementActions(frame);
+            if (owner && owner.reportingNotification) for (let i=0;i<reports.length;i++)
+                owner.reportingNotification("potential-permissions-policy-violation", reports[i]);
+        }
     }
     function queueFrameElementLoad(frame, generation, document, streamGeneration) {
         __queue_dom_task(function () {

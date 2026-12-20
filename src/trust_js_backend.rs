@@ -43419,13 +43419,7 @@ fn host_load_frame<'s>(
         } else {
             None
         };
-        let permissions = if previous.is_some() {
-            dom.frame_document(frame)
-                .map(|doc| dom.document_permissions(doc).clone())
-                .unwrap_or_default()
-        } else {
-            permissions_policy::for_navigation(ctx, &dom, frame, args)
-        };
+        let restoring = previous.is_some();
         let policies = match args.get(5).map(|v| v.kind()) {
             _ if previous.is_some() => previous.unwrap_or_default(),
             Some(ValueKind::Num(id)) => ctx
@@ -43446,6 +43440,13 @@ fn host_load_frame<'s>(
             .map(|bits| Sandbox::from_bits(bits as u16).union(dom.document_sandbox(frame)))
             .unwrap_or_else(|| dom.frame_sandbox(frame));
         let flags = creation.union(Sandbox::policies(&policies));
+        let permissions = if restoring {
+            dom.frame_document(frame)
+                .map(|doc| dom.document_permissions(doc).clone())
+                .unwrap_or_default()
+        } else {
+            permissions_policy::for_navigation(ctx, &dom, frame, flags, args)
+        };
         if stream {
             dom.install_frame_parser_document(
                 frame,
@@ -56824,6 +56825,53 @@ mod tests {
             string_value(&mut engine, "results.join()"),
             "TypeError,NotAllowedError,NotFoundError,NotAllowedError"
         );
+    }
+
+    #[test]
+    fn permissions_policy_reports_container_conflicts_to_the_parent_after_load() {
+        for (header, disposition) in [
+            ("permissions-policy", "enforce"),
+            ("permissions-policy-report-only", "report"),
+        ] {
+            let dom = Rc::new(RefCell::new(Dom::new()));
+            let document = dom.borrow().document();
+            dom.borrow_mut().set_document_permissions(
+                document,
+                crate::http::permissions_policy::Policy::headers(&[(
+                    header.into(),
+                    "camera=()".into(),
+                )]),
+            );
+            let mut engine = configured_engine_before_prelude(
+                HostState::new(dom, Rc::new(RealmClock::new())),
+                DEFAULT_URL,
+            );
+            eval_platform_prelude(&mut engine).unwrap();
+            eval(&mut engine,r#"
+                document.append(document.createElement('html'));
+                globalThis.violations=[];
+                const observer=new ReportingObserver(reports=>violations.push(...reports),{types:['potential-permissions-policy-violation']});
+                observer.observe();
+                const iframe=document.createElement('iframe');
+                iframe.allow='camera';iframe.src='/video';iframe.srcdoc='<p>ready</p>';
+                iframe.onload=()=>iframe.allow='camera; microphone';
+                document.documentElement.appendChild(iframe);
+            "#,"check container report").unwrap();
+            settle_platform_tasks(&mut engine);
+            let value = string_value(
+                &mut engine,
+                r#"(()=>{
+                const r=violations.find(r=>r.body.allowAttribute==='camera; microphone');
+                return [r?.type,r?.body.featureId,r?.body.disposition,r?.body.srcAttribute,r?.url].join();
+            })()"#,
+            );
+            assert_eq!(
+                value,
+                format!(
+                    "potential-permissions-policy-violation,camera,{disposition},/video,https://example.com/"
+                )
+            );
+        }
     }
 
     #[test]

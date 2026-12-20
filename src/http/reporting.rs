@@ -147,6 +147,7 @@ pub(crate) fn permissions_violation(
     disposition: &str,
     endpoint: Option<&str>,
     location: Option<(String, u32, u32)>,
+    container: Option<(Option<&str>, Option<&str>)>,
 ) -> String {
     let source = location
         .as_ref()
@@ -160,8 +161,13 @@ pub(crate) fn permissions_violation(
                 strip_url(&script)
             }
         });
-    let report = serde_json::json!({
-        "type":"permissions-policy-violation",
+    let kind = if container.is_some() {
+        "potential-permissions-policy-violation"
+    } else {
+        "permissions-policy-violation"
+    };
+    let mut report = serde_json::json!({
+        "type":kind,
         "url":strip_url(url),
         "body":{
             "featureId":feature,
@@ -171,6 +177,10 @@ pub(crate) fn permissions_violation(
             "disposition":disposition,
         },
     });
+    if let Some((allow, src)) = container {
+        report["body"]["allowAttribute"] = allow.into();
+        report["body"]["srcAttribute"] = src.into();
+    }
     let serialized = report.to_string();
     if let Some(endpoint) = endpoint
         && let Some(reporter) = reporter
@@ -214,6 +224,7 @@ mod tests {
             "report",
             None,
             Some(("https://other.test/path?key=1#secret".into(), 33, 4)),
+            None,
         );
         let json: serde_json::Value = serde_json::from_str(&data).unwrap();
         assert_eq!(json["url"], "https://site.test/doc");
@@ -223,7 +234,7 @@ mod tests {
         assert_eq!(json["body"]["disposition"], "report");
         assert!(!data.contains("secret"));
         let local = Url::parse("data:text/html,secret").unwrap();
-        let data = permissions_violation(None, &local, "fullscreen", "enforce", None, None);
+        let data = permissions_violation(None, &local, "fullscreen", "enforce", None, None, None);
         assert!(!data.contains("secret"));
         let json: serde_json::Value = serde_json::from_str(&data).unwrap();
         assert_eq!(json["url"], "data");
