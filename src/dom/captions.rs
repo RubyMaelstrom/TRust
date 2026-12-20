@@ -631,7 +631,8 @@ mod tests {
         "styles":["::cue {color:lime} video::cue {color:pink!important}"],
         "cues":[{"key":1,"id":"test","vertical":"","snap":true,
         "lineAlign":"start","positionAlign":"auto","size":100,"align":"center",
-        "nodes":[[0,"v","","Lin",0],[1,"b","green","",1],[2,"text","","<hostile>",0]]}]}"#,
+        "nodes":[[0,"v","","Lin",0],[1,"b","green","",1],[2,"text","","<hostile>",0],
+            [1,"lang","","de-Latn-DE",0],[2,"i","","",0],[3,"text","","Hallo",0]]}]}"#,
         )
         .unwrap();
         let page_rules = Rules::for_video(&page, video);
@@ -666,6 +667,9 @@ mod tests {
             Some("italic")
         );
         assert_eq!(frame.font_px(b), 9.);
+        let i = frame.query(frame.document(), &SelectorList::parse("i").unwrap(), true)[0];
+        assert!(frame.matches(i, &SelectorList::parse(":lang(de-DE)").unwrap()));
+        assert!(!frame.matches(i, &SelectorList::parse(":lang(fr)").unwrap()));
         assert!(
             !frame
                 .descendants(root)

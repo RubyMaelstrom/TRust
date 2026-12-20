@@ -79,6 +79,7 @@ pub(crate) mod individual;
 mod input;
 mod input_appearance;
 mod invalidation;
+mod language;
 pub(crate) mod mathml;
 pub(crate) mod media;
 pub(crate) mod media_tracks;
@@ -796,6 +797,9 @@ pub struct Dom {
     /// DOM #concept-document-encoding; omission means the UTF-8 default. Only
     /// a document created from bytes in another encoding needs an entry.
     document_encodings: FxHashMap<NodeId, &'static encoding_rs::Encoding>,
+    /// HTML #language. Only documents that received an HTTP language
+    /// or processed a content-language pragma have an entry.
+    document_languages: FxHashMap<NodeId, language::DefaultLanguage>,
     /// CSS Fonts 4 #font-fetching-requirements: `@font-face` network sources
     /// the host fetched for this arena, by absolute URL (`None` = failed).
     downloaded_fonts: FxHashMap<(NodeId, String), Option<std::sync::Arc<[u8]>>>,
@@ -1499,6 +1503,7 @@ impl Dom {
             inactive_handler_attributes,
             document_modes,
             document_encodings,
+            document_languages,
             downloaded_fonts,
             presentation_fonts,
             script_fonts,
@@ -1716,6 +1721,10 @@ impl Dom {
         }
         fixed_map!(document_modes, (NodeId, QuirksMode));
         fixed_map!(document_encodings, (NodeId, &'static encoding_rs::Encoding));
+        fixed_map!(document_languages, (NodeId, language::DefaultLanguage));
+        for language in document_languages.values() {
+            bytes = bytes.saturating_add(language.tag.len());
+        }
         fixed_map!(
             downloaded_fonts,
             ((NodeId, String), Option<std::sync::Arc<[u8]>>)
@@ -2228,6 +2237,7 @@ impl Dom {
             inactive_handler_attributes: FxHashMap::default(),
             document_modes: FxHashMap::default(),
             document_encodings: FxHashMap::default(),
+            document_languages: FxHashMap::default(),
             downloaded_fonts: FxHashMap::default(),
             presentation_fonts: None,
             script_fonts: FxHashMap::default(),
@@ -5820,7 +5830,10 @@ impl Dom {
         self.child_collection_changed(parent, child, true);
         self.note_property_url(child, None);
         match self.tag_name(child) {
-            Some("meta") => self.note_content_policy_meta(child),
+            Some("meta") => {
+                self.note_language_meta(child);
+                self.note_content_policy_meta(child);
+            }
             Some("style") => self.register_sheet_title(child),
             _ => {}
         }
@@ -16616,6 +16629,7 @@ impl Dom {
             self.note_property_url(node, None);
             if self.tag_name(node) == Some("meta") {
                 self.note_referrer_meta(node);
+                self.note_language_meta(node);
                 self.note_content_policy_meta(node);
             } else if !self.properties.frozen_bases.is_empty()
                 && self.tag_name(node) == Some("base")
@@ -19777,20 +19791,8 @@ impl<'a> StyleView<'a> {
                 }
                 _ => false,
             },
-            StatePseudo::Lang(ranges) => {
-                let Some(lang) = self.inherited_lang(id) else {
-                    return false;
-                };
-                let lang = lang.to_ascii_lowercase();
-                ranges.iter().any(|r| {
-                    r == "*" && !lang.is_empty()
-                        || lang == *r
-                        || lang
-                            .strip_prefix(r.as_str())
-                            .is_some_and(|s| s.starts_with('-'))
-                })
-            }
-            StatePseudo::Dir(want_rtl) => self.direction_rtl(id) == *want_rtl,
+            StatePseudo::Lang(ranges) => language::matches(self.inherited_lang(id), ranges),
+            StatePseudo::Dir(want_rtl) => want_rtl.is_some_and(|rtl| self.direction_rtl(id) == rtl),
             StatePseudo::Modal => self.matches_modal(id),
             StatePseudo::Fullscreen => self.matches_fullscreen(id),
             StatePseudo::Defined => self.is_defined(id),
@@ -19976,17 +19978,45 @@ impl<'a> StyleView<'a> {
         self.in_design_mode_document(id)
     }
 
-    /// The element's language: the nearest ancestor-or-self `lang` (or
-    /// `xml:lang`) attribute.
+    /// HTML #language. An explicitly empty attribute stops inheritance.
     pub(super) fn inherited_lang(&self, id: NodeId) -> Option<&'a str> {
         let mut cur = Some(id);
-        while let Some(n) = cur {
-            if let Some(l) = self.attr(n, "xml:lang").or_else(|| self.attr(n, "lang")) {
-                return Some(l);
+        while let Some(node) = cur {
+            // WebVTT #the-cue-pseudo-element: the private cue tree has no element
+            // namespace. Its language spans override the track language.
+            let tag = if self.state.cue_phases.is_some() {
+                self.nodes.null_attr(node, "lang")
+            } else {
+                self.nodes.language_attribute(node)
+            };
+            if tag.is_some() {
+                return tag;
             }
-            cur = self.style_parent(n);
+            cur = self.semantic_parent(node);
         }
-        None
+        if self.state.document_languages.is_empty() {
+            return None;
+        }
+        let document = self.nodes.owner_document_of(id)?;
+        self.state
+            .document_languages
+            .get(&document)
+            .map(|entry| entry.tag.as_ref())
+    }
+
+    /// HTML #language and #parent-directionality use the DOM parent
+    /// element or the host of a parent shadow root. A slottable never
+    /// inherits either semantic value from its assigned slot.
+    fn semantic_parent(&self, id: NodeId) -> Option<NodeId> {
+        let parent = self.nodes.parent_of(id)?;
+        if self.nodes.is_document(id) {
+            return None;
+        }
+        if self.nodes.is_element(parent) {
+            Some(parent)
+        } else {
+            self.state.shadow_hosts.get(&parent).copied()
+        }
     }
 
     /// HTML #the-directionality: whether `id`'s directionality is 'rtl'.
@@ -20013,12 +20043,9 @@ impl<'a> StyleView<'a> {
                 }
             }
             // #parent-directionality: the parent node, a shadow root's host.
-            let Some(parent) = self.parent_composed(cur) else {
+            let Some(parent) = self.semantic_parent(cur) else {
                 return false;
             };
-            if !self.nodes.is_element(parent) {
-                return false;
-            }
             cur = parent;
         }
     }
@@ -20026,7 +20053,7 @@ impl<'a> StyleView<'a> {
     /// HTML #attr-dir: the state of `id`'s `dir` attribute; `None` is the
     /// Undefined state (absent or an invalid value).
     fn dir_state(&self, id: NodeId) -> Option<DirState> {
-        let value = self.attr(id, "dir")?;
+        let value = self.nodes.null_attr(id, "dir")?;
         if value.eq_ignore_ascii_case("ltr") {
             Some(DirState::Ltr)
         } else if value.eq_ignore_ascii_case("rtl") {
@@ -20076,18 +20103,24 @@ impl<'a> StyleView<'a> {
                 _ => (!value.is_empty()).then_some(false),
             };
         }
-        if tag == "slot" && self.in_shadow_tree(id) {
-            let assigned = self.slot_assigned(id);
-            if !assigned.is_empty() {
-                return assigned.into_iter().find_map(|child| {
-                    if self.nodes.is_element(child) {
-                        self.contained_text_directionality(child, true)
-                    } else {
-                        self.nodes.text(child).and_then(text_node_directionality)
-                    }
-                });
+        if tag == "slot" {
+            // #auto-directionality considers assigned nodes in assignment
+            // order. Only an empty assignment uses the slot's fallback
+            // children. A nonempty but entirely neutral assignment is null.
+            let mut seen = false;
+            let mut result = None;
+            self.visit_slottables(id, |child| {
+                seen = true;
+                result = if self.nodes.is_element(child) {
+                    self.contained_text_directionality(child, true)
+                } else {
+                    self.nodes.text(child).and_then(text_node_directionality)
+                };
+                result.is_none()
+            });
+            if seen {
+                return result;
             }
-            return None;
         }
         self.contained_text_directionality(id, false)
     }
@@ -20098,7 +20131,7 @@ impl<'a> StyleView<'a> {
     /// `can_exclude_root`, a root that is one of those).
     fn contained_text_directionality(&self, root: NodeId, can_exclude_root: bool) -> Option<bool> {
         let excluded = |id: NodeId| {
-            self.nodes.is_element(id)
+            self.is_html_element(id)
                 && (matches!(
                     self.tag_name(id),
                     Some("bdi" | "script" | "style" | "textarea")
@@ -20107,88 +20140,27 @@ impl<'a> StyleView<'a> {
         if can_exclude_root && excluded(root) {
             return None;
         }
-        let mut stack: Vec<NodeId> = self.nodes.child_iter(root).collect();
-        stack.reverse();
-        while let Some(node) = stack.pop() {
-            if excluded(node) {
+        // Follow tree links in order and prune whole subtrees. Frame
+        // Documents have a presentation-only parent edge in the arena.
+        let mut nodes = self.nodes.descendants(root);
+        let mut skip = false;
+        while let Some(node) = nodes.next_skipping_children(|id| {
+            skip = self.nodes.is_document(id) || excluded(id);
+            skip
+        }) {
+            if skip {
                 continue;
             }
-            if self.tag_name(node) == Some("slot") && self.in_shadow_tree(node) {
-                // That shadow root's host's directionality.
-                let mut top = node;
-                while let Some(parent) = self.nodes.parent_of(top) {
-                    top = parent;
-                }
-                return self
-                    .state
-                    .shadow_hosts
-                    .get(&top)
-                    .map(|&host| self.direction_rtl(host));
-            }
-            if let Some(text) = self
-                .nodes
-                .text(node)
-                .filter(|_| !self.nodes.is_element(node))
+            if self.is_slot(node)
+                && let Some(&host) = self.state.shadow_hosts.get(&self.tree_scope(node))
             {
-                if let Some(result) = text_node_directionality(text) {
-                    return Some(result);
-                }
-                continue;
+                return Some(self.direction_rtl(host));
             }
-            let mut children: Vec<NodeId> = self.nodes.child_iter(node).collect();
-            children.reverse();
-            stack.extend(children);
+            if let Some(result) = self.nodes.text(node).and_then(text_node_directionality) {
+                return Some(result);
+            }
         }
         None
-    }
-
-    /// Whether `id`'s root is a shadow root.
-    fn in_shadow_tree(&self, id: NodeId) -> bool {
-        let mut top = id;
-        while let Some(parent) = self.nodes.parent_of(top) {
-            top = parent;
-        }
-        self.state.shadow_hosts.contains_key(&top)
-    }
-
-    /// DOM #find-slotables for a slot in a shadow tree: the host's children
-    /// whose slot name matches, when this is that name's first slot.
-    fn slot_assigned(&self, slot: NodeId) -> Vec<NodeId> {
-        let mut top = slot;
-        while let Some(parent) = self.nodes.parent_of(top) {
-            top = parent;
-        }
-        let Some(&host) = self.state.shadow_hosts.get(&top) else {
-            return Vec::new();
-        };
-        if self
-            .state
-            .shadow_data
-            .get(&top)
-            .is_some_and(|data| data.manual_slot_assignment)
-        {
-            return Vec::new();
-        }
-        let name = self.attr(slot, "name").unwrap_or("");
-        let first = self.nodes.descendants(top).find(|&node| {
-            self.tag_name(node) == Some("slot") && self.attr(node, "name").unwrap_or("") == name
-        });
-        if first != Some(slot) {
-            return Vec::new();
-        }
-        self.nodes
-            .child_iter(host)
-            .filter(|&child| {
-                let slot_name = if self.nodes.is_element(child) {
-                    self.attr(child, "slot").unwrap_or("")
-                } else if self.nodes.text(child).is_some() {
-                    ""
-                } else {
-                    return false;
-                };
-                slot_name == name
-            })
-            .collect()
     }
 
     /// The nearest following sibling that is an element (skips text/comments).
@@ -21214,11 +21186,12 @@ enum StatePseudo {
     /// empty.
     PlaceholderShown,
     /// `:lang(<ranges>)` — language ranges matched against the inherited
-    /// `lang` attribute (RFC 4647 prefix filtering, `*` wildcard).
+    /// `lang` attribute (RFC 4647 extended filtering, `*` wildcard).
     Lang(Vec<String>),
     /// `:dir(rtl)` / `:dir(ltr)` — HTML #the-directionality of the element
-    /// (`StyleView::direction_rtl`). `true` = rtl.
-    Dir(bool),
+    /// (StyleView::direction_rtl). An unrecognized identifier is valid
+    /// syntax and never matches (Selectors 4 #the-dir-pseudo).
+    Dir(Option<bool>),
     /// `:modal` — HTML #selector-modal: a `dialog` shown with `showModal()`
     /// (`Dom::is_modal`) or an element whose fullscreen flag is set.
     Modal,
@@ -21337,22 +21310,19 @@ fn parse_state_pseudo(name: &str, arg: Option<&str>) -> Option<StatePseudo> {
             }
             StatePseudo::Custom(name)
         }
-        "lang" => {
-            let ranges: Vec<String> = split_top_level(arg?, ',')
-                .into_iter()
-                .map(|r| r.trim().trim_matches(['"', '\'']).to_ascii_lowercase())
-                .filter(|r| !r.is_empty())
-                .collect();
-            if ranges.is_empty() {
-                return None;
-            }
-            StatePseudo::Lang(ranges)
+        "lang" => StatePseudo::Lang(language::parse_ranges(arg?)?),
+        "dir" => {
+            let mut parser = cssparser::Parser::new(arg?);
+            let value = parser.expect_ident_cloned().ok()?;
+            parser.expect_exhausted().ok()?;
+            StatePseudo::Dir(if value.eq_ignore_ascii_case("ltr") {
+                Some(false)
+            } else if value.eq_ignore_ascii_case("rtl") {
+                Some(true)
+            } else {
+                None
+            })
         }
-        "dir" => match arg?.trim().to_ascii_lowercase().as_str() {
-            "ltr" => StatePseudo::Dir(false),
-            "rtl" => StatePseudo::Dir(true),
-            _ => return None,
-        },
         _ => return None,
     })
 }
@@ -33551,7 +33521,8 @@ mod tests {
             "::before(x)",
             "::hover",
             ":slotted(.image)",
-            ":dir(invalid)",
+            ":dir(rtl ltr)",
+            ":dir('rtl')",
             ":lang()",
         ] {
             assert!(SelectorList::parse(selector).is_none(), "{selector}");
@@ -37993,6 +37964,34 @@ mod tests {
             ("button", "bidi-override"),
         ] {
             assert_eq!(value(&dom, id), expected, "visual Hebrew {id}");
+        }
+    }
+
+    #[test]
+    fn directionality_uses_dom_parents_and_html_only_boundaries() {
+        let mut dom = Dom::parse_document(
+            "<body><div id=host dir=rtl><span id=light>Latin</span></div><div dir=auto id=probe><svg><style dir=ltr>אב</style></svg>A</div></body>",
+        );
+        let host = dom.get_by_id("host").unwrap();
+        let light = dom.get_by_id("light").unwrap();
+        let shadow = dom.attach_shadow(host);
+        let slot = dom.create_element("slot");
+        dom.append(shadow, slot);
+        assert!(dom.html_directionality_rtl(slot));
+        dom.set_attr(slot, "dir", "ltr");
+        assert!(!dom.html_directionality_rtl(slot));
+        assert!(dom.html_directionality_rtl(light));
+        assert!(dom.html_directionality_rtl(dom.get_by_id("probe").unwrap()));
+        for (query, expected) in [
+            (r":dir(\72 tl)", true),
+            (":dir(auto)", false),
+            (":not(:dir(other))", true),
+        ] {
+            assert_eq!(
+                dom.matches(light, &SelectorList::parse(query).unwrap()),
+                expected,
+                "{query}"
+            );
         }
     }
 

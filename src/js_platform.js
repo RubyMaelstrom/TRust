@@ -6307,7 +6307,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const parsed = encodingParseForNode(src, frame);
                 if (parsed) internalsFor(frame).loadedSrc = parsed[0];
             }
-            frameResponseOrigins.set(frame, {url:restored[0], origin:restored[6], requestsOriginCluster:restored[10], permissions:restored[11]});
+            frameResponseOrigins.set(frame, {url:restored[0], origin:restored[6], requestsOriginCluster:restored[10], permissions:restored[11], language:restored[12]});
             frameResponsePolicies.set(frame, restored[5]);
             internalsFor(frame).historyNavigation = {__proto__:null, sandbox:restored[8]};
             if (restored[9]) frameBasePolicies.set(frame, restored[9]);
@@ -6439,7 +6439,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             isXmlMime(contentType) ? contentType : isTextDocumentType(contentType), encoding,
             navigation?.aboutSource?.id ?? (frameBasePolicies.get(frame) || /^(?:about|blob|data):/.test(frameUrl)),
             !resuming && (contentType === "text/html" || isXmlMime(contentType)) && (source.length !== 0 || streamId !== null), sandbox,
-            frameResponseOrigins.get(frame)?.permissions, frameUrl, frameResponseOrigins.get(frame)?.origin);
+            frameResponseOrigins.get(frame)?.permissions, frameUrl, frameResponseOrigins.get(frame)?.origin,
+            frameResponseOrigins.get(frame)?.language);
         const navigationInput = stream ? {source, decoding, streamId} : null;
         frameBasePolicies.delete(frame);
         for (let i = 0; i < replacedRoots.length; i++)
@@ -6478,7 +6479,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // document without trying to run a parser in a nonexistent Realm.
         if (stream) {
             __dom_load_frame(nodeIds.get(frame), source, base, isXmlMime(contentType) ? contentType : false,
-                encoding, "previous", false, sandbox);
+                encoding, "previous", false, sandbox, undefined, frameUrl, undefined, frameResponseOrigins.get(frame)?.language);
             internalsFor(frame).contentDoc = null;
         }
         finishParsedFrameLoad(frame, generation, mediaDocument);
@@ -6891,7 +6892,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const request=internalsOf(frame).historyNavigation;
         if (request && r[12]) request.crossOriginRedirect=true;
         if (request && r[14]) request.sandbox |= r[14];
-        if(typeof r[10]==="string")frameResponseOrigins.set(frame,{url:finalURL,origin:r[10],requestsOriginCluster:r[15],permissions:r[17]});
+        if(typeof r[10]==="string")frameResponseOrigins.set(frame,{url:finalURL,origin:r[10],requestsOriginCluster:r[15],permissions:r[17],language:r[18]});
         else frameResponseOrigins.delete(frame);
         // The response bytes (r[3]) are decoded per the document's rules; a
         // record without them carries text already decoded as UTF-8 (r[2]).
@@ -7045,7 +7046,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // element task runs. A superseding attribute change can arrive
             // during a child script or while its stylesheet is outstanding.
             (internalsFor(element).trustPendingNavigationReservations ||= []).push(reservation);
-            if (typeof response[10] === "string") frameResponseOrigins.set(element,{url:target,origin:response[10],requestsOriginCluster:response[15],permissions:response[17]});
+            if (typeof response[10] === "string") frameResponseOrigins.set(element,{url:target,origin:response[10],requestsOriginCluster:response[15],permissions:response[17],language:response[18]});
             else frameResponseOrigins.delete(element);
             frameResponsePolicies.set(element,typeof response[9] === "string" ? response[9] : "");
             if (response[13] !== null && response[13] !== undefined)

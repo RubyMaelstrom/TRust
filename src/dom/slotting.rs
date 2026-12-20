@@ -194,7 +194,7 @@ impl StyleView<'_> {
     }
 
     /// Return false when the visitor ended the walk early.
-    fn visit_slottables(&self, slot: NodeId, visit: impl FnMut(NodeId) -> bool) -> bool {
+    pub(super) fn visit_slottables(&self, slot: NodeId, visit: impl FnMut(NodeId) -> bool) -> bool {
         // Steps 2–4: the slot's root must be a shadow root.
         let root = self.tree_scope(slot);
         let Some(&host) = self.state.shadow_hosts.get(&root) else {
@@ -783,6 +783,32 @@ mod tests {
             )
             .unwrap();
         (host, root)
+    }
+
+    #[test]
+    fn automatic_direction_uses_manual_assignment_order_then_fallback_text() {
+        let mut dom = Dom::parse_document("<body id=body></body>");
+        let (host, root) = manual_host(&mut dom);
+        let slot = dom.create_element("slot");
+        dom.set_attr(slot, "dir", "auto");
+        dom.append(root, slot);
+        let fallback = dom.create_text("אב");
+        dom.append(slot, fallback);
+        let latin = dom.create_text("A");
+        let arabic = dom.create_text("ب");
+        let neutral = dom.create_text("!");
+        for node in [latin, arabic, neutral] {
+            dom.append(host, node);
+        }
+        assert!(dom.html_directionality_rtl(slot));
+        dom.assign_slot_manually(slot, &[latin, arabic]);
+        assert!(!dom.html_directionality_rtl(slot));
+        dom.assign_slot_manually(slot, &[arabic, latin]);
+        assert!(dom.html_directionality_rtl(slot));
+        dom.assign_slot_manually(slot, &[neutral]);
+        assert!(!dom.html_directionality_rtl(slot));
+        dom.detach(neutral);
+        assert!(dom.html_directionality_rtl(slot));
     }
 
     #[test]

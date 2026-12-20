@@ -2878,19 +2878,22 @@ impl Dom {
     fn auto_direction_root_on_path(&self, parent: NodeId, flat: bool) -> Option<NodeId> {
         let mut current = Some(parent);
         while let Some(node) = current {
-            match self.attr(node, "dir") {
-                Some(value) if value.eq_ignore_ascii_case("auto") => return Some(node),
-                Some(value)
-                    if value.eq_ignore_ascii_case("ltr") || value.eq_ignore_ascii_case("rtl") =>
-                {
-                    return None;
+            if self.is_html_element(node) {
+                match self.attr(node, "dir") {
+                    Some(value) if value.eq_ignore_ascii_case("auto") => return Some(node),
+                    Some(value)
+                        if value.eq_ignore_ascii_case("ltr")
+                            || value.eq_ignore_ascii_case("rtl") =>
+                    {
+                        return None;
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-            match self.tag_name(node) {
-                Some("bdi") => return Some(node),
-                Some("script" | "style" | "textarea") => return None,
-                _ => {}
+                match self.tag_name(node) {
+                    Some("bdi") => return Some(node),
+                    Some("script" | "style" | "textarea") => return None,
+                    _ => {}
+                }
             }
             current = if flat {
                 self.style_parent(node)

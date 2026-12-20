@@ -464,6 +464,7 @@ pub(crate) fn start_page(
         navigation_timing: response.timing.clone(),
         navigation_history: history,
         document_encoding: input.encoding,
+        document_language: content_language(&response.headers).map(str::to_owned),
         net: Some(tokio::runtime::Handle::current()),
         service_client: response.service_client.clone(),
         storage: Some(storage),

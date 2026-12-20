@@ -241,6 +241,7 @@ pub struct PageEnv {
     /// HTML #documentEncoding: the encoding the document's bytes were
     /// decoded with (`document.characterSet`).
     pub(crate) document_encoding: &'static encoding_rs::Encoding,
+    pub(crate) document_language: Option<String>,
     pub(crate) encoding_change: Option<Box<crate::document_encoding::EncodingChange>>,
     /// The response's MIME type essence: an XML MIME type makes the page an
     /// XML document built by the XML parser (HTML #read-xml).
@@ -398,6 +399,7 @@ impl PageEnv {
             frames_need_live_dom: false,
             last_modified: None,
             document_encoding: encoding_rs::UTF_8,
+            document_language: None,
             encoding_change: None,
             content_type: String::from("text/html"),
             navigation_image: None,

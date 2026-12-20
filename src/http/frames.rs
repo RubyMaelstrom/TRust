@@ -86,6 +86,7 @@ struct FrameDocument {
     base: Url,
     markup: String,
     encoding: &'static encoding_rs::Encoding,
+    language: Option<String>,
     policy: crate::referrer_policy::ReferrerPolicy,
     initial: Option<DocumentClient>,
     navigation_client: Option<DocumentClient>,
@@ -262,6 +263,7 @@ impl FrameDocuments {
                             base,
                             markup,
                             encoding,
+                            language: None,
                             policy,
                             initial: None,
                             navigation_client: None,
@@ -594,6 +596,7 @@ async fn fetch_frame(source: Source, parent: &Pending) -> (usize, FrameDocument)
         base: parent.base.clone(),
         markup: "<!doctype html><html><head></head><body></body></html>".into(),
         encoding: encoding_rs::UTF_8,
+        language: None,
         policy: parent.policy,
         initial,
         navigation_client: None,
@@ -703,6 +706,7 @@ async fn fetch_frame(source: Source, parent: &Pending) -> (usize, FrameDocument)
                     record.navigation_start = Some(navigation_start);
                     record.restrictions = final_flags;
                     record.initial_blank = false;
+                    record.language = content_language(&response.headers).map(str::to_owned);
                     record.created = crate::performance::now_ms();
                     let response_origin = response
                         .service_client
@@ -924,6 +928,10 @@ pub(super) fn install_page_frames_with_clients(
                 continue;
             };
             dom.set_document_sandbox(child_document, flags);
+            dom.set_document_language(
+                child_document,
+                record.and_then(|entry| entry.language.as_deref()),
+            );
             dom.set_document_encoding(
                 child_document,
                 record.map_or(encoding_rs::UTF_8, |record| record.encoding),
@@ -1029,6 +1037,7 @@ pub(crate) struct ResumedDocument {
     pub base: Url,
     pub markup: String,
     pub encoding: &'static encoding_rs::Encoding,
+    pub language: Option<String>,
     pub policy: crate::referrer_policy::ReferrerPolicy,
     pub referrer: String,
     pub timing: Option<Box<FetchTiming>>,
@@ -1077,6 +1086,7 @@ impl ActorFrames {
                     base: record.fallback_base.clone(),
                     markup: record.markup.clone(),
                     encoding: record.encoding,
+                    language: record.language.clone(),
                     policy: record.policy,
                     referrer: response
                         .as_ref()

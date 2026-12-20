@@ -4140,6 +4140,7 @@ mod desktop {
             frames_need_live_dom: env.frames_need_live_dom,
             last_modified: env.last_modified,
             document_encoding: env.document_encoding,
+            document_language: env.document_language.clone(),
             encoding_change: env.encoding_change.clone(),
             content_type: env.content_type.clone(),
             navigation_image: env.navigation_image.clone(),
@@ -7461,6 +7462,7 @@ mod desktop {
                 dom.update_document_url(document, fallback);
             }
             dom.set_document_encoding(document, env.document_encoding);
+            dom.set_document_language(document, env.document_language.as_deref());
             dom.add_content_policies(document, env.content_policies.clone());
             dom.set_document_sandbox(document, env.sandbox());
             dom.set_document_permissions(document, env.permissions_policy.clone());
@@ -23043,6 +23045,27 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn iframe_content_language_applies_before_the_first_parser_script() {
+            use tokio::io::AsyncWriteExt;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}/", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut socket = next_frame_request(&listener, "/language").await;
+                let html = r#"<!doctype html><script>
+                    const before=document.documentElement.matches(':lang(de-DE)');
+                </script><meta http-equiv=content-language content=ja>
+                <script>parent.postMessage([before,document.documentElement.matches(':lang(ja)'),
+                    parent.document.documentElement.matches(':lang(fr)')].join(),'*');</script>"#;
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Language: de-Latn-DE\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",html.len()).as_bytes()).await.unwrap();
+            });
+            let html = r#"<!doctype html><meta http-equiv=content-language content=fr><body><output></output>
+                <script>onmessage=e=>document.querySelector("output").textContent="message:"+e.data;</script>
+                <iframe src="/language"></iframe>"#;
+            check_frame_message_at(html, "true,true,true", &origin).await;
+            server.await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn iframe_stream_runs_scripts_before_the_tail_and_preserves_split_characters() {
             use tokio::io::AsyncWriteExt;
             // HTML #read-html, #encoding-sniffing-algorithm and Fetch
@@ -28108,6 +28131,7 @@ fn navigation_result_value<'s>(
         crate::http::embedding::ContentPolicy::headers(&details.response.headers);
     let response_flags = Sandbox::policies(&content_policies);
     let permissions = crate::http::permissions_policy::Policy::headers(&details.response.headers);
+    let language = crate::http::content_language(&details.response.headers).map(str::to_owned);
     let requests_origin_cluster = crate::agent_cluster::requested(&details.response.headers);
     let crossed_origin = details.url_list.len() > 1
         && details
@@ -28165,6 +28189,7 @@ fn navigation_result_value<'s>(
         Value::Bool(requests_origin_cluster),
         Value::Null,
         permissions,
+        language.map_or(Value::Null, |value| ctx.string(value)),
     ]))
 }
 
@@ -43936,6 +43961,9 @@ fn host_resume_frame<'s>(
                 serde_json::to_string(&resumed.permissions_policy).expect("permissions serialize"),
             )
         },
+        resumed
+            .language
+            .map_or(Value::Null, |value| ctx.string(value)),
     ]))
 }
 
@@ -44057,6 +44085,7 @@ fn host_load_frame<'s>(
         }
         if let Some(document) = dom.frame_document(frame) {
             dom.set_document_encoding(document, encoding);
+            dom.set_document_language(document, args.get(11).and_then(Value::as_text).as_deref());
             dom.set_document_sandbox(document, flags);
             dom.set_document_permissions(document, permissions);
             dom.add_content_policies(document, policies);

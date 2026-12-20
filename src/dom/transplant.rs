@@ -126,6 +126,8 @@ impl Dom {
         self.document_modes.extend(old.document_modes.drain());
         self.document_encodings
             .extend(old.document_encodings.drain());
+        self.document_languages
+            .extend(old.document_languages.drain());
         self.properties
             .document_bases
             .extend(old.properties.document_bases.drain());

@@ -210,6 +210,30 @@ impl<'a> NodesRef<'a> {
             .find_map(|(name, value)| (name == local).then_some(value))
     }
 
+    /// HTML #language. Resolve both attributes in one traversal. Only
+    /// the namespace (never a literal "xml:" prefix) identifies xml:lang.
+    pub(super) fn language_attribute(self, id: NodeId) -> Option<&'a str> {
+        let NodeData::Element { name, attrs, .. } = &self.0.get(id)?.data else {
+            return None;
+        };
+        let mut local = None;
+        for attr in attrs {
+            if &*attr.name.local != "lang" {
+                continue;
+            }
+            if attr.name.ns == ns!(xml) {
+                return Some(&attr.value);
+            }
+            if attr.name.ns.is_empty()
+                && (name.ns == ns!(html) || name.ns == ns!(svg))
+                && local.is_none()
+            {
+                local = Some(&*attr.value);
+            }
+        }
+        local
+    }
+
     /// CSSOM #update-style-attribute-for uses the exact null-namespace name.
     #[inline]
     pub(super) fn inline_style_attr(self, id: NodeId) -> Option<&'a str> {
@@ -319,6 +343,7 @@ pub(super) struct ViewState<'a> {
     pub(super) document_modes: &'a FxHashMap<NodeId, QuirksMode>,
     pub(super) document_content_types: &'a FxHashMap<NodeId, String>,
     pub(super) document_encodings: &'a FxHashMap<NodeId, &'static encoding_rs::Encoding>,
+    pub(super) document_languages: &'a FxHashMap<NodeId, super::language::DefaultLanguage>,
     pub(super) cssom_inline: &'a FxHashMap<NodeId, cssom::Declarations>,
     pub(super) manual_slots: &'a slotting::ManualSlots,
     pub(super) slot_directory: &'a std::sync::OnceLock<slotting::SlotDirectory>,
@@ -381,6 +406,7 @@ impl Dom {
                 document_modes: &self.document_modes,
                 document_content_types: &self.document_content_types,
                 document_encodings: &self.document_encodings,
+                document_languages: &self.document_languages,
                 cssom_inline: &self.cssom_inline,
                 manual_slots: &self.manual_slots,
                 slot_directory: &self.slot_directory,

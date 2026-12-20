@@ -1359,6 +1359,7 @@ pub fn render_html_for_environment(
     let html = decode_document_body(&response.url, &response.content_type, &response.body).text;
     let base = base_with_doc_base(&html, &response.url);
     let mut dom = crate::dom::Dom::parse_document(&html);
+    dom.set_document_language(dom.document(), content_language(&response.headers));
     if let Some(page) = &response.rendered {
         dom.use_svg_resources(page.svg_resources.clone());
         dom.restore_svg_images(&page.svg_images);
@@ -5325,6 +5326,7 @@ mod cookie_policy_tests {
                 terminal_presentation: true,
             },
             encoding_rs::UTF_8,
+            None,
             &StaticFontData::new(),
             std::sync::Arc::default(),
             None,
@@ -5409,6 +5411,20 @@ fn cookie_now_ms() -> i64 {
         Ok(duration) => i64::try_from(duration.as_millis()).unwrap_or(i64::MAX),
         Err(error) => -i64::try_from(error.duration().as_millis()).unwrap_or(i64::MAX),
     }
+}
+
+/// RFC 9110 §§5.2, 5.6.1 and 8.5, HTML #language. Combine repeated
+/// field lines as a list. Empty list members do not count. A document
+/// with multiple audience languages has no single default language.
+pub(crate) fn content_language(headers: &[(String, String)]) -> Option<&str> {
+    let mut tags = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("Content-Language"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(|value| value.trim_matches([' ', '\t']))
+        .filter(|value| !value.is_empty());
+    let tag = tags.next()?;
+    tags.next().is_none().then_some(tag)
 }
 
 /// HTML #dom-document-lastmodified: a document's last modification time, in
@@ -8963,6 +8979,7 @@ async fn execute_js_with_presentation(
         last_modified: document_last_modified(&response.url, &response.headers),
         document_encoding,
         encoding_change: decoded.change,
+        document_language: content_language(&response.headers).map(str::to_owned),
         content_type: media.clone(),
         navigation_image: navigation_image.clone(),
         fullscreen_supported,
@@ -10742,6 +10759,7 @@ async fn css_only_with_sheets(
             (&base, &response.url),
             presentation,
             document_encoding,
+            content_language(&response.headers),
             fonts,
             font_demands.clone(),
             response.service_client.as_ref(),
@@ -10851,6 +10869,7 @@ async fn css_only_with_sheets(
         env.blobs = response.blobs.clone().unwrap_or_default();
         env.prefetched_frames = frames;
         env.document_encoding = document_encoding;
+        env.document_language = content_language(&response.headers).map(str::to_owned);
         env.content_type = response.content_type.clone();
         if let Some(document) = standalone {
             env.content_type.clone_from(&document.mime);
@@ -10899,6 +10918,7 @@ fn css_only_render(
         terminal_presentation,
     }: CssOnlyPresentation,
     document_encoding: &'static encoding_rs::Encoding,
+    document_language: Option<&str>,
     fonts: &StaticFontData,
     font_demands: std::sync::Arc<crate::font_system::FontDemands>,
     service_client: Option<&crate::js::DocumentClient>,
@@ -10921,6 +10941,7 @@ fn css_only_render(
     dom.use_font_demands(font_demands);
     let document = dom.document();
     dom.set_document_encoding(document, document_encoding);
+    dom.set_document_language(document, document_language);
     if let Some(policy) = policy {
         policy.initialize(&mut dom, page_url);
     }
@@ -19048,6 +19069,23 @@ mod tests {
             });
         assert_eq!(color, Some(crate::render::PaintColor::Rgba(1, 2, 3, 255)));
         server.abort();
+    }
+
+    #[test]
+    fn content_language_combines_fields_and_ignores_empty_list_entries() {
+        let language = |value: &str| ("Content-Language".to_string(), value.to_string());
+        assert_eq!(content_language(&[]), None);
+        assert_eq!(
+            content_language(&[language(", \tde-AT  , ")]),
+            Some("de-AT")
+        );
+        assert_eq!(
+            content_language(&[language(", "), language("es")]),
+            Some("es")
+        );
+        assert_eq!(content_language(&[language("fr,en")]), None);
+        assert_eq!(content_language(&[language("ko"), language("ja")]), None);
+        assert_eq!(content_language(&[("LANG".into(), "ja".into())]), None);
     }
 
     #[test]
