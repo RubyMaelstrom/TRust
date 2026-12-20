@@ -675,6 +675,15 @@ fn inline_box_fragments(f: &Frag, line: &LineFrag) -> Vec<(NodeId, Rect)> {
 
 /// CSS 2 #inline-non-replaced. CSSOM View reads the decorated fragment,
 /// HTML dimension getters read its content in the same coordinate system.
+pub(super) fn inline_hit_rect(
+    f: &Frag,
+    line: &LineFrag,
+    run: &super::inline::BoxFragment,
+) -> CssRect {
+    let r = inline_fragment_rect(f, line, run, true);
+    CssRect::new(r.x0, r.y0, (r.x1 - r.x0).max(0.), (r.y1 - r.y0).max(0.))
+}
+
 fn inline_fragment_rect(
     f: &Frag,
     line: &LineFrag,

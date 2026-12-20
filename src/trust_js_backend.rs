@@ -82735,6 +82735,28 @@ mod tests {
     }
 
     #[test]
+    fn shadow_point_queries_keep_inline_ancestors_and_target_slot_fallback_text() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            document.body.innerHTML='<main><span><em>hello</em></span></main>';
+            const span=document.querySelector('span'),em=span.firstChild;
+            const at=element=>{const r=element.getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]};
+            const stack=document.elementsFromPoint(...at(em));
+            const host=document.createElement("span");
+            document.querySelector('main').append(host);
+            const shadow=host.attachShadow({mode:'closed'});
+            shadow.innerHTML='<slot>fallback</slot>';
+            const slot=shadow.firstChild, point=at(host);
+            return [stack[0]===em,stack[1]===span,document.elementFromPoint(...point)===host,
+              shadow.elementFromPoint(...point)===slot,shadow.elementsFromPoint(...point).includes(host)].join("/");
+        })()"#,
+        );
+        assert_eq!(result, "true/true/true/true/true");
+    }
+
+    #[test]
     fn shadow_point_queries_retarget_closed_roots_and_preserve_hit_order() {
         let mut engine = platform_engine_with_body();
         let result = string_value(

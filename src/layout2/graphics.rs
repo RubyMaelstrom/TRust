@@ -6215,6 +6215,8 @@ fn paint_inline_box_decorations<'p>(
 ) {
     struct Run {
         node: super::inline::InlineBoxKey,
+        decorated: bool,
+        hit: CssRect,
         left: f32,
         right: f32,
         top: f32,
@@ -6222,16 +6224,13 @@ fn paint_inline_box_decorations<'p>(
         left_edge: bool,
         right_edge: bool,
     }
-    if line.sideways {
-        return;
-    }
     // A relatively positioned box paints at its offset (CSS 2 §9.4.3), which
     // its fragments and content area include.
     // CSS 2 §10.8 / Appendix E #each-box: empty inline boxes retain their
     // font-based content area and paint their background and borders too.
     let runs =
         super::inline::line_box_fragments_in_groups(pieces.clone(), empty_boxes, |entry, group| {
-            entry.decorated && group == generated_inline
+            (entry.decorated || entry.key.1.is_none()) && group == generated_inline
         })
         .into_iter()
         .map(|run| {
@@ -6240,6 +6239,8 @@ fn paint_inline_box_decorations<'p>(
                 .content_area(fragment.y, line.height, line.baseline);
             Run {
                 node: run.entry.key,
+                decorated: run.entry.decorated,
+                hit: super::measure::inline_hit_rect(fragment, line, &run),
                 left: fragment.x + run.x0,
                 right: fragment.x + run.x1,
                 top,
@@ -6267,6 +6268,32 @@ fn paint_inline_box_decorations<'p>(
                 .is_some_and(|value| matches!(value.trim(), "hidden" | "collapse")),
         };
         if hidden {
+            continue;
+        }
+        // CSSOM View §5 and CSS 2 Appendix E. Inline ancestors have
+        // their own boxes even without decoration or direct text.
+        // Paint their hit regions under the descendants in this line.
+        if !run.decorated || line.sideways {
+            if pseudo.is_none()
+                && run.hit.width > 0.
+                && run.hit.height > 0.
+                && builder.dom.point_hit_testable(node)
+            {
+                let depth = if anonymous_line {
+                    builder.push_scroll_content_chain(node)
+                } else {
+                    0
+                };
+                let clipped = anonymous_line
+                    .then(|| builder.ancestor_clip(node, fragment.clip))
+                    .flatten()
+                    .is_some_and(|clip| builder.push_hard_clip(clip));
+                inline_hit(builder, node, run.hit, PaintShape::Rect(run.hit));
+                if clipped {
+                    builder.pop_hard_clip();
+                }
+                builder.pop_scroll_ancestors(depth);
+            }
             continue;
         }
         let (top, bottom) = (run.top, run.bottom);
@@ -6346,11 +6373,42 @@ fn paint_inline_box_decorations<'p>(
         }
         paint_sliced_box_shadows(builder, style, rect, radii, border, slice, true);
         paint_borders(&decoration, radii, builder);
+        if pseudo.is_none() && builder.dom.point_hit_testable(node) {
+            inline_hit(builder, node, rect, rounded_shape(rect, radii));
+        }
         if clipped {
             builder.pop_hard_clip();
         }
         builder.pop_scroll_ancestors(scroll_depth);
     }
+}
+
+fn inline_hit(builder: &mut Builder<'_>, node: NodeId, rect: CssRect, shape: PaintShape) {
+    let link = if builder.dom.tag_name(node) == Some("a") {
+        builder.dom.attr(node, "href").map(|href| {
+            if builder.dom.render_clickable(node) {
+                crate::doc::Link::JsClick {
+                    node,
+                    href: href.to_owned(),
+                }
+            } else {
+                crate::http::resolve(builder.base, href)
+            }
+        })
+    } else {
+        None
+    };
+    builder.push_box_hit(
+        HitRegion {
+            node,
+            rect,
+            link,
+            scroll_target: builder.hit_scroll_target(node),
+            actor: interaction_actor(builder.dom, node),
+            cursor: cursor_value(builder.dom, node),
+        },
+        shape,
+    );
 }
 
 /// CSS Backgrounds 4 #valdef-background-clip-text: a text-clipped background
@@ -7245,7 +7303,21 @@ fn push_label_hit_region(
     origin: CssPoint,
     shaped: &crate::text::ShapedText,
 ) {
-    let node = piece.item.node;
+    // CSS Display 4 #box-generation and CSS Shadow 1 #slots:
+    // display:contents removes the principal box, but the text it
+    // contributes still targets its DOM parent. The flattened box
+    // owner can instead be the enclosing host or block.
+    let node = piece
+        .sources
+        .first()
+        .and_then(|source| {
+            if source.node == NO_NODE || !builder.dom.is_valid(source.node) {
+                return None;
+            }
+            let parent = builder.dom.node(source.node).parent?;
+            builder.dom.tag_name(parent).is_some().then_some(parent)
+        })
+        .unwrap_or(piece.item.node);
     let style_node = piece.item.style_node;
     let mut rect = CssRect::new(origin.x, origin.y, shaped.advance, shaped.line_height);
     // CSS Overflow 3 #overflow-control: a control's text is clipped to its
