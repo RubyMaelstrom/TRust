@@ -152,6 +152,11 @@ impl Kind {
         let finite = |v: &[f64]| v.iter().all(|n| n.is_finite());
         Some(match self {
             Self::Transform(t) => Value::List(t.vector(s)?),
+            Self::Path if s.eq_ignore_ascii_case("inherit") => {
+                let parent = dom.style_parent(target)?;
+                let value = dom.computed_value_resolved(parent, "d")?;
+                Value::Path(PathData::from_css(&value, true)?)
+            }
             Self::Path => Value::Path(PathData::from_attribute(s)?),
             Self::Number | Self::Integer | Self::Opacity => {
                 let n = if let Some(percent) = s
@@ -396,6 +401,9 @@ impl Value {
             Self::Inherited => Some(String::from("inherit")),
             Self::Text(s) => Some(s.clone()),
             Self::List(v) => {
+                if kind == Kind::ViewBox && (v[2] < 0. || v[3] < 0.) {
+                    return None;
+                }
                 let mut out = String::new();
                 for &x in v {
                     if !out.is_empty() {
@@ -634,7 +642,17 @@ impl AttributeEffect {
                 vec![right]
             }
         } else {
-            let by = parse(attr("by")?)?;
+            // A viewBox delta may shrink either axis. Validate the
+            // resulting rectangle, not the sign of the offset itself.
+            let by = if kind == Kind::ViewBox {
+                let data = numbers(attr("by")?)?;
+                if data.len() != 4 {
+                    return None;
+                }
+                Value::List(data)
+            } else {
+                parse(attr("by")?)?
+            };
             if kind == Kind::Color {
                 // SMIL Animation §3.2.1: "by" is a delta. Add the
                 // scaled components rather than premultiplying and

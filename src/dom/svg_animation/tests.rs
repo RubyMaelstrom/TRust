@@ -655,3 +655,71 @@ fn animated_display_reaches_fast_style_reads_and_the_raster_resource() {
     seek(&mut dom, doc, 2.);
     assert_eq!(dom.effective_display(r).as_deref(), Some("none"));
 }
+
+#[test]
+fn preload_seek_and_rewind_do_not_replay_past_repetitions() {
+    let mut dom = Dom::parse_document(
+        r#"<svg id="svg">
+        <animate id="later" begin="5s" dur="1s" repeatCount="3"/>
+        <animate id="start" begin="0s" dur="2s" repeatCount="6"/>
+    </svg>"#,
+    );
+    let doc = dom.document();
+    let svg = dom.get_by_id("svg").unwrap();
+    let early = dom.get_by_id("start").unwrap();
+    seek(&mut dom, doc, 6.5);
+    let events = dom.svg_advance(doc, 0., Action::Load("en")).unwrap();
+    let batch: serde_json::Value = serde_json::from_str(&events).unwrap();
+    let repeats: Vec<_> = batch[1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "repeatEvent")
+        .collect();
+    assert_eq!(repeats.len(), 1);
+    assert_eq!(repeats[0]["node"], early);
+    assert_eq!(repeats[0]["detail"], 3);
+    seek(&mut dom, doc, 5.5);
+    assert!(tick(&mut dom, doc, 0.).is_empty());
+    dom.svg_advance(doc, 0., Action::Control(svg, "unpause", 0.));
+    assert_eq!(
+        tick(&mut dom, doc, 0.6),
+        [("repeatEvent".into(), 1), ("repeatEvent".into(), 3)]
+    );
+}
+
+#[test]
+fn scripted_end_lifetime_tracks_the_active_interval() {
+    let (mut dom, doc) = load(
+        r#"<svg id="svg"><rect id="r">
+        <set id="s" attributeName="fill" begin="indefinite" to="green"/>
+    </rect></svg>"#,
+    );
+    let s = dom.get_by_id("s").unwrap();
+    let r = dom.get_by_id("r").unwrap();
+    dom.svg_advance(doc, 0., Action::Control(s, "end", 0.));
+    dom.svg_advance(doc, 0., Action::Control(s, "begin", 0.));
+    assert_eq!(dom.svg_animated_value(r, "fill"), Some("rgb(0, 128, 0)"));
+    dom.svg_advance(doc, 1., Action::Control(s, "end", 1.));
+    tick(&mut dom, doc, 3.);
+    assert_eq!(dom.svg_animated_value(r, "fill"), None);
+    let root = dom.get_by_id("svg").unwrap();
+    dom.svg_advance(doc, 3., Action::Control(root, "seek", 1.5));
+    tick(&mut dom, doc, 4.);
+    assert_eq!(dom.svg_animated_value(r, "fill"), Some("rgb(0, 128, 0)"));
+}
+
+#[test]
+fn path_inheritance_and_signed_view_box_offsets_apply_to_composed_values() {
+    let (mut dom, doc) = load(
+        r#"<svg id="svg" width="100" height="100" viewBox="0 0 300 300">
+        <animate attributeName="viewBox" by="0 0 -100 -100" dur="2s"/>
+        <g style="d:path('M0 0h100')"><path id="p"><animate attributeName="d" values="M0 0h50;inherit" dur="2s"/></path></g>
+    </svg>"#,
+    );
+    seek(&mut dom, doc, 1.);
+    let root = dom.get_by_id("svg").unwrap();
+    let p = dom.get_by_id("p").unwrap();
+    assert_eq!(dom.svg_animated_value(root, "viewBox"), Some("0 0 250 250"));
+    assert_eq!(dom.svg_animated_value(p, "d"), Some("M 0 0 H 75"));
+}

@@ -307,9 +307,16 @@ impl Graph {
             .map(|interval| interval.begin)
     }
 
-    pub(super) fn add_time(&mut self, node: NodeId, end: bool, at: f64) {
+    pub(super) fn add_time(&mut self, node: NodeId, end: bool, now: f64, offset: f64) {
         if let Some(&index) = self.by_node.get(&node) {
-            self.rebuild |= self.items[index].history.dynamic.add(end, at);
+            let history = &mut self.items[index].history;
+            // SMIL Animation §§3.6 and 6.2. An end in the past or at
+            // this instant cannot terminate a later, not-yet-requested
+            // activation. The two calls can share one rendering timestamp.
+            if end && offset <= 0. && history.active.is_none() {
+                return;
+            }
+            self.rebuild |= history.dynamic.add(end, now + offset);
         }
     }
 
@@ -436,6 +443,19 @@ impl Graph {
     }
 
     pub(super) fn sample(&mut self, frame: &mut Frame<'_>) {
+        // SMIL Timing #HyperlinkingAndTiming: on a backwards seek
+        // retain resolved begins, but reset runtime ends past the new
+        // position. Static and syncbase ends are always recomputed.
+        if let Some(root) = frame.seeking
+            && let Some(to) = frame.clocks.get(&root).and_then(|c| c.time(frame.now))
+        {
+            for item in &mut self.items {
+                if item.root == root && item.history.at.is_some_and(|before| before > to) {
+                    let ends = &mut item.history.dynamic.end;
+                    ends.truncate(ends.partition_point(|&at| at <= to));
+                }
+            }
+        }
         if self.rebuild || self.rebuild_at <= frame.now || frame.seeking.is_some() {
             self.resolve(frame);
         }
@@ -515,7 +535,12 @@ impl Animation {
             // activate the timeline inside a repeated interval. Notify
             // the current iteration once, never play back its history.
             if self.history.at.is_none()
+                && frame
+                    .clocks
+                    .get(&self.root)
+                    .is_some_and(|clock| clock.pending_seek)
                 && let Some(begin) = active
+                && begin <= 0.
                 && now > begin
                 && self.timing.simple.is_finite()
             {

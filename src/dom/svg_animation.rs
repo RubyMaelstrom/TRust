@@ -25,6 +25,8 @@ struct Timeline {
     origin: Option<f64>,
     position: f64,
     paused: bool,
+    /// A time set before the document starts is applied once at load.
+    pending_seek: bool,
 }
 impl Timeline {
     fn time(&self, now: f64) -> Option<f64> {
@@ -53,6 +55,8 @@ impl Timeline {
         self.position = seconds.max(0.);
         if self.origin.is_some() {
             self.origin = Some(now);
+        } else {
+            self.pending_seek = self.position > 0.;
         }
     }
 
@@ -243,6 +247,11 @@ impl Scene {
         };
         self.graph.sample(&mut frame);
         let mut next = frame.next;
+        for clock in self.clocks.values_mut() {
+            if clock.origin.is_some() {
+                clock.pending_seek = false;
+            }
+        }
         // SMIL §3.5. Stable sorting puts later document-order effects on
         // top for simultaneous starts. Frozen effects keep their priority.
         // SVG Animations #Inheritance, CSS Color 4 #currentcolor-color.
@@ -570,7 +579,8 @@ impl Dom {
                         "begin" | "end" if animation(self, node) => scene.graph.add_time(
                             node,
                             op == "end",
-                            clock.time(now).unwrap_or(0.) + value,
+                            clock.time(now).unwrap_or(0.),
+                            value,
                         ),
                         _ => {}
                     }
