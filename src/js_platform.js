@@ -39582,8 +39582,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // latter may participate in calculations for a cross-origin target.
     function ioDocument(state, doc, win, view) {
         const result = {view, disclose:true, rm:state.rm, sm:state.dilate ? state.sm : null,
-            root:null, local:null};
+            root:null, local:null, screen:view};
         if (!view) return result;
+        if (state.trackVisibility && state.rootType !== 0) result.screen = topMessageWindowState().intersectionViewport();
         if (state.rootType === 1) return result;
         let viewport = view, offsets = null;
         if (state.rootType === 0) {
@@ -39595,6 +39596,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 listAppend(offsets, viewport[1]);
                 top = parent;
             }
+            result.screen = viewport;
             if (!sameOriginDomain(win, top)) {
                 result.disclose = false;
                 result.rm = result.sm = null;
@@ -39611,7 +39613,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return result;
     }
-    function ioPublish(state, rec, now, context, dr, clip, skip, visible) {
+    function ioPublish(state, rec, now, context, dr, clip, skip, rootId) {
         const bounds = context.local, root = context.root;
         const x = dr ? dr[0] : 0, y = dr ? dr[1] : 0;
         const w = dr ? dr[2] : 0, h = dr ? dr[3] : 0;
@@ -39625,6 +39627,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             ratio = w * h > 0 ? ioMin(1, width * height / (w * h)) : isIx ? 1 : 0;
         }
+        const visible = state.trackVisibility && isIx && width > 0 && height > 0 &&
+            __dom_observer_visible(rec.id, rootId, context.screen[0], context.screen[1], now / 1000);
         const idx = ioThresholdIndex(state.thresholds, ratio);
         const changed = idx !== rec.lastIndex || isIx !== rec.lastIx || visible !== rec.lastVisible;
         const due = rec.lastTime + state.delay;
@@ -39683,7 +39687,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (element) context.root = context.local = geometry ?
                     ioRootBounds(geometry[2], context.rm, geometry[4] ? sm : null) : null;
                 count += ioPublish(state, rec, now, context, geometry && geometry[0],
-                    geometry && geometry[1], !geometry || geometry[3], false);
+                    geometry && geometry[1], !geometry || geometry[3], rootId);
             }
             if (count) {
                 queued += count;

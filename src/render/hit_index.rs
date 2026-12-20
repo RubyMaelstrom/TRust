@@ -14,6 +14,8 @@
 
 use super::*;
 
+mod visibility;
+
 #[derive(Clone, Copy, Debug)]
 struct SpaceRef {
     dynamic: usize,
@@ -109,18 +111,28 @@ struct Group {
     branches: Vec<Branch>,
 }
 
+trait Bounded {
+    fn bounds(&self) -> Bounds;
+}
+
+impl Bounded for Entry {
+    fn bounds(&self) -> Bounds {
+        self.bounds
+    }
+}
+
 impl Group {
-    fn build(&mut self, entries: &[Entry]) {
+    fn build(&mut self, entries: &[impl Bounded]) {
         if self.entries.is_empty() {
             return;
         }
         self.partition(entries, 0, self.entries.len());
     }
     // Median partition bounds depth logarithmically, including identical boxes.
-    fn partition(&mut self, entries: &[Entry], start: usize, end: usize) -> usize {
+    fn partition(&mut self, entries: &[impl Bounded], start: usize, end: usize) -> usize {
         let bounds = self.entries[start..end]
             .iter()
-            .map(|&i| entries[i].bounds)
+            .map(|&i| entries[i].bounds())
             .reduce(Bounds::union)
             .unwrap();
         let index = self.branches.len();
@@ -141,7 +153,7 @@ impl Group {
                         bounds.top * 0.5 + bounds.bottom * 0.5
                     }
                 };
-                center(entries[a].bounds).total_cmp(&center(entries[b].bounds))
+                center(entries[a].bounds()).total_cmp(&center(entries[b].bounds()))
             });
             let left = self.partition(entries, start, middle);
             let right = self.partition(entries, middle, end);
@@ -154,6 +166,7 @@ impl Group {
 /// One immutable paint transaction plus reusable, query-local scratch. No
 /// point-result cache: every query observes the current scroll properties.
 pub(crate) struct PageHitIndex {
+    visibility: Option<Box<visibility::Visibility>>,
     spaces: Vec<Space>,
     clips: Vec<ClipNode>,
     entries: Vec<Entry>,
@@ -174,7 +187,17 @@ impl PageHitIndex {
         self.entries.as_ptr() as usize
     }
     pub(crate) fn new(page: &PagePaint) -> Self {
+        Self::build(page, false)
+    }
+    pub(crate) fn with_visibility(page: &PagePaint) -> Self {
+        Self::build(page, true)
+    }
+    pub(crate) fn tracks_visibility(&self) -> bool {
+        self.visibility.is_some()
+    }
+    fn build(page: &PagePaint, track_visibility: bool) -> Self {
         let mut index = Self {
+            visibility: track_visibility.then(Box::default),
             spaces: vec![
                 Space {
                     parent: SpaceRef::root(0),
@@ -218,6 +241,9 @@ impl PageHitIndex {
         for group in &mut index.groups {
             group.build(&index.entries);
         }
+        if let Some(visibility) = &mut index.visibility {
+            visibility.finish();
+        }
         index.world.resize(index.spaces.len(), Affine2d::IDENTITY);
         index
             .sticky_movements
@@ -238,6 +264,9 @@ impl PageHitIndex {
         let mut clip = None;
         let mut fixed_depth = 0usize;
         for command in commands {
+            if let Some(visibility) = &mut self.visibility {
+                visibility.record(command, space, clip);
+            }
             match command {
                 Primitive::PushTransform(matrix) => {
                     transforms.push(space);
@@ -337,6 +366,9 @@ impl PageHitIndex {
                         clip,
                         bounds: Bounds::of(rect),
                     });
+                    if let Some(visibility) = &mut self.visibility {
+                        visibility.mark(region.node, id);
+                    }
                     self.groups[space.dynamic].entries.push(id);
                 }
                 _ => {}
@@ -553,6 +585,9 @@ impl PageHitIndex {
             + self.sticky_movements.capacity() * std::mem::size_of::<CssPoint>()
             + self.clip_marks.capacity() * std::mem::size_of::<(u64, bool)>()
             + (self.stack.capacity() + self.candidates.capacity()) * std::mem::size_of::<usize>();
+        if let Some(visibility) = &self.visibility {
+            bytes += visibility.bytes();
+        }
         let mut opaque = false;
         for group in &self.groups {
             bytes += group.entries.capacity() * std::mem::size_of::<usize>()

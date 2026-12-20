@@ -23902,6 +23902,7 @@ host_functions! {
     ("__dom_text_rects", 5, guarded_text_rects, [0]),
     ("__dom_resize_box", 4, guarded_resize_box, [0]),
     ("__dom_observer_margin", 1, host_observer_margin, []),
+    ("__dom_observer_visible", 5, guarded_observer_visible, [0, 1]),
     ("__dom_observer_frame", 10, guarded_observer_frame, [0]),
     ("__dom_observer_boxes", 9, guarded_observer_boxes, [0, 1]),
     ("__dom_content_visibility_update", 10, guarded_content_visibility_update, [0]),
@@ -25241,6 +25242,7 @@ node_access_guards! {
     guarded_rect = host_rect, [0], Invalidate;
     guarded_text_rects = host_text_rects, [0], Invalidate;
     guarded_resize_box = host_resize_box, [0], Invalidate;
+    guarded_observer_visible = host_observer_visible, [0, 1], Invalidate;
     guarded_observer_frame = host_observer_frame, [0], Invalidate;
     guarded_observer_boxes = host_observer_boxes, [0, 1], Invalidate;
     guarded_content_visibility_update = content_visibility_host::update, [0, 6, 8], Invalidate;
@@ -41317,6 +41319,22 @@ fn project_scrolling_areas(cache: &Rc<RefCell<TrustJsGeomCache>>, dom: &Dom) {
 }
 
 fn ensure_host_hit_test_cache<'s>(ctx: &mut Ctx<'s>) -> Rc<RefCell<TrustJsGeomCache>> {
+    ensure_host_paint_index(ctx, false)
+}
+
+/// Retain one display list for CSSOM point queries and Intersection
+/// Observer visibility. Ordinary pages need no occlusion index.
+fn ensure_host_paint_index<'s>(
+    ctx: &mut Ctx<'s>,
+    visibility: bool,
+) -> Rc<RefCell<TrustJsGeomCache>> {
+    let make_index = |paint: &crate::render::PagePaint| {
+        if visibility {
+            crate::render::PageHitIndex::with_visibility(paint)
+        } else {
+            crate::render::PageHitIndex::new(paint)
+        }
+    };
     let cache = ensure_host_geom_cache(ctx, "elements-from-point");
     let top_key = top_hit_key(ctx);
     let (dom, base, viewport, images) = {
@@ -41336,6 +41354,14 @@ fn ensure_host_hit_test_cache<'s>(ctx: &mut Ctx<'s>) -> Rc<RefCell<TrustJsGeomCa
             && cached.paint_epoch == dom.layout_paint_epoch()
         {
             resample_hit_test_scroll(&mut cached, &dom);
+            if visibility
+                && !cached
+                    .hit_index
+                    .as_ref()
+                    .is_some_and(|index| index.tracks_visibility())
+            {
+                cached.hit_index = cached.paint.as_ref().map(make_index);
+            }
             drop(cached);
             return cache;
         }
@@ -41352,7 +41378,7 @@ fn ensure_host_hit_test_cache<'s>(ctx: &mut Ctx<'s>) -> Rc<RefCell<TrustJsGeomCa
         .3
     });
     cached.paint_epoch = dom.layout_paint_epoch();
-    cached.hit_index = cached.paint.as_ref().map(crate::render::PageHitIndex::new);
+    cached.hit_index = cached.paint.as_ref().map(make_index);
     cached.paint_scroll_epoch = dom.scroll_epoch();
     cached.paint_current = true;
     cached.paint_top_key = Some(top_key);
@@ -42459,6 +42485,54 @@ fn host_observer_margin<'s>(
     values.push(Value::Num(f64::from(mask)));
     values.push(ctx.string(css));
     Ok(ctx.make_array(values))
+}
+
+/// Intersection Observer #visibility. Paint, stacking and scroll
+/// properties are shared with the current hit-test transaction.
+fn host_observer_visible<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let dom_handle = host_dom(ctx);
+    let (target, root) = {
+        let dom = dom_handle.borrow();
+        let Some(target) = host_arg_node(&dom, args, 0) else {
+            return Ok(Value::Bool(false));
+        };
+        if !dom.is_connected(target) || dom.visibility_hidden(target) {
+            return Ok(Value::Bool(false));
+        }
+        (target, host_arg_node(&dom, args, 1))
+    };
+    let number = |i: usize| args.get(i).and_then(Value::as_num_opt).unwrap_or(0.) as f32;
+    let scroll = crate::core::CssPoint::new(number(2), number(3));
+    let viewport = ctx
+        .host_mut::<HostState>()
+        .expect("HostState installed")
+        .viewport
+        .get();
+    let cache = ensure_host_paint_index(ctx, true);
+    let mut cached = cache.borrow_mut();
+    let TrustJsGeomCache {
+        paint: Some(paint),
+        hit_index: Some(index),
+        ..
+    } = &mut *cached
+    else {
+        return Ok(Value::Bool(false));
+    };
+    let viewport = crate::core::CssSize::new(viewport.width, viewport.height);
+    let visible = index.observer_visible(
+        &dom_handle.borrow(),
+        paint,
+        viewport,
+        scroll,
+        number(4),
+        target,
+        root,
+    );
+    Ok(Value::Bool(visible))
 }
 
 /// Project a top-level rectangle once for this observer and child
@@ -60412,7 +60486,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 335, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 336, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -83716,6 +83790,66 @@ mod tests {
             actual,
             "true/0.5/30/10/true/true|true/0.5/30/10/true/true|true/1/30/20/false/false|true/1/30/20/true/false|false/0/0/0/true/true|true/1/0/20/true/true"
         );
+    }
+
+    #[test]
+    fn intersection_observer_visibility_uses_real_ink_order_and_filter_scopes() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+           document.body.innerHTML='<div id=p><div id=t style="width:100px;height:100px;background:green"></div></div>'+
+             '<div id=b style="width:100px;height:100px;background:blue;pointer-events:none"></div>';
+           const t=document.getElementById('t'), b=document.getElementById('b'), p=document.getElementById('p');
+           const log=[];
+           function sample(trackVisibility=true){
+             const observer=new IntersectionObserver(()=>{},{trackVisibility});
+             observer.observe(t);__trust.updateIntersections();
+             const e=observer.takeRecords()[0]; observer.disconnect();log.push(Number(e.isVisible));
+           }
+           sample(false);sample();
+           b.style.marginTop='-1px'; sample();
+           b.style.opacity='0'; sample();
+           b.style.opacity='0.01'; sample();
+           b.style.marginTop='3px'; b.style.opacity='1'; b.style.boxShadow='0 -8px black';sample();
+           b.style.boxShadow='none';sample();
+           b.style.filter='drop-shadow(0 -8px black)';sample();
+           b.style.display='none';sample();
+           p.style.opacity='0.99';sample();
+           p.style.opacity='1';p.style.filter='grayscale(50%)';sample();
+           p.style.filter='none';p.style.transform='translate(10px,10px)';sample();
+           p.style.transform='none';t.style.transformOrigin='0 0';
+           for(const transform of ['scale(1.2)','scale(0.9)','scale(1,2)','rotate(30deg)','translateY(2px)']) {
+             t.style.transform=transform;sample();
+           }
+           return log.join("");
+        })()"#,
+        );
+        assert_eq!(result, "01010010100110001");
+    }
+
+    #[test]
+    fn intersection_observer_visibility_tracks_scroll_clips_and_stacking_changes() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+           document.body.innerHTML='<style>html,body{margin:0}#port{width:140px;height:80px;overflow:auto;position:relative}'+
+             '#t,#b{position:absolute;width:40px;height:40px;background:blue}#t{top:15px;z-index:2}#b{top:40px;z-index:1}</style>'+
+             '<div id=port><div id=t></div><div id=b></div><div style="height:200px"></div></div>';
+           const t=document.getElementById('t'), b=document.getElementById('b'), port=document.getElementById('port');
+           const log=[];
+           function sample(){
+             const observer=new IntersectionObserver(()=>{},{trackVisibility:true});
+             observer.observe(t);__trust.updateIntersections();
+             const e=observer.takeRecords()[0];observer.disconnect();log.push(+e.isVisible);
+           }
+           sample(); b.style.zIndex='3';sample();b.style.left='40px';sample();
+           port.scrollTop=50;sample();port.scrollTop=90;sample();
+           return log.join('');
+        })()"#,
+        );
+        assert_eq!(result, "10110");
     }
 
     #[test]
