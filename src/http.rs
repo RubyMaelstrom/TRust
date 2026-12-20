@@ -4220,7 +4220,12 @@ async fn fetch_redirecting_inner(
             ));
         }
         if top_level {
-            opener_redirects.push(opener::Policy::for_response(&response));
+            let referrer = request
+                .headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("referer"))
+                .map_or("", |(_, v)| v.as_str());
+            opener_redirects.push(opener::Policy::response_with_referrer(&response, referrer));
         }
         update_navigation_metadata_for_redirect(&mut request, &target);
         if let Some(updated) =
@@ -8431,10 +8436,14 @@ async fn execute_js_with_presentation(
     } else if media != "text/html" && !xml && !text_document {
         return response;
     }
-    let group = if history
-        .as_ref()
-        .is_some_and(|history| history.select_group(&response))
-    {
+    let group = if history.as_ref().is_some_and(|history| {
+        history.select_in_group(
+            &response,
+            group
+                .as_ref()
+                .is_some_and(crate::js::TraversableLink::shared),
+        )
+    }) {
         None
     } else {
         group

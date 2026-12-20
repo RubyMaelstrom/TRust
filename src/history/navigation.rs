@@ -81,6 +81,7 @@ pub(crate) struct Snapshot {
     agent_group: crate::agent_cluster::Group,
     opener: opener::Policy,
     initial_blank: bool,
+    source: bool,
     selection: std::sync::OnceLock<opener::Selection>,
     mode: Mode,
     previous: Slot,
@@ -175,8 +176,9 @@ impl Cursor {
         back: &[T],
         forward: &[T],
         slot: impl Fn(&T) -> &Slot,
-        blank: Option<&Arc<crate::http::BlankDocument>>,
+        initiator: Option<&crate::http::NavigationInitiator>,
     ) -> Load {
+        let blank = initiator.and_then(|source| source.blank_document.as_ref());
         self.pending = None;
         let proposal = self.proposal.take();
         let url = url?;
@@ -248,6 +250,11 @@ impl Cursor {
             agent_group: self.agent_group.clone(),
             opener: self.opener.clone(),
             initial_blank: self.initial_blank,
+            // HTML #create-navigation-params-by-fetching. An opaque
+            // caller has no URL referrer even if its client URL matches.
+            source: self
+                .opener
+                .is_source(initiator.and_then(|source| source.referrer.as_ref())),
             selection: Default::default(),
             mode,
             previous,
@@ -290,6 +297,10 @@ impl Snapshot {
     /// decision. Canceled loads and no-content responses never publish
     /// a new policy or lose the active Document's group.
     pub(crate) fn select_group(&self, response: &crate::http::Response) -> bool {
+        self.select_in_group(response, false)
+    }
+
+    pub(crate) fn select_in_group(&self, response: &crate::http::Response, shared: bool) -> bool {
         if matches!(response.status, 204 | 205) {
             return false;
         }
@@ -305,6 +316,13 @@ impl Snapshot {
                     self.initial_blank,
                     redirects,
                     opener::Policy::for_response(response),
+                    shared.then(|| opener::Navigation {
+                        source: self.source,
+                        previous: self
+                            .previous
+                            .as_ref()
+                            .and_then(|slot| Url::parse(&slot.url).ok()),
+                    }),
                 )
             })
             .replacement
@@ -609,8 +627,10 @@ mod tests {
             source_agent: 5,
         });
         let mut cursor = Cursor::default();
+        let mut initiator = crate::http::NavigationInitiator::document(&here, Default::default());
+        initiator.blank_document = Some(source.clone());
         let snapshot = cursor
-            .prepare::<Slot>(Mode::Replace, Some(&url), &[], &[], |s| s, Some(&source))
+            .prepare::<Slot>(Mode::Replace, Some(&url), &[], &[], |s| s, Some(&initiator))
             .unwrap();
         assert!(snapshot.active(&url, true).is_none());
         assert!(snapshot.bootstrap(&url, &url.origin(), false).is_none());

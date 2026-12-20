@@ -4060,14 +4060,20 @@ impl App {
         &mut self,
         mode: crate::history::Mode,
         url: Option<&url::Url>,
-        blank: Option<&std::sync::Arc<http::BlankDocument>>,
+        initiator: Option<&http::NavigationInitiator>,
     ) -> crate::history::Load {
         let (back, forward) = self
             .browser
             .as_ref()
             .map_or((&[][..], &[][..]), |g| (&g.history[..], &g.forward[..]));
-        self.navigation
-            .prepare(mode, url, back, forward, |entry| &entry.navigation, blank)
+        self.navigation.prepare(
+            mode,
+            url,
+            back,
+            forward,
+            |entry| &entry.navigation,
+            initiator,
+        )
     }
 
     fn fetch_history_entry(
@@ -4205,11 +4211,8 @@ impl App {
         let f = self.picker.font_size();
         let viewport = self.last_inner;
         let cell_px = (f.width, f.height);
-        let history = self.prepare_navigation(
-            mode,
-            crate::history::http_url(&target),
-            initiator.as_ref().and_then(|s| s.blank_document.as_ref()),
-        );
+        let history =
+            self.prepare_navigation(mode, crate::history::http_url(&target), initiator.as_ref());
         let storage = self.web_storage.clone();
         let js_on = self.js_enabled;
         let task = tokio::spawn(async move {
@@ -4447,7 +4450,8 @@ impl App {
         let f = self.picker.font_size();
         let viewport = self.last_inner;
         let cell_px = (f.width, f.height);
-        let history = self.prepare_navigation(crate::history::Mode::Push, Some(&url), None);
+        let history =
+            self.prepare_navigation(crate::history::Mode::Push, Some(&url), initiator.as_ref());
         let storage = self.web_storage.clone();
         let js_on = self.js_enabled;
         let task = tokio::spawn(async move {

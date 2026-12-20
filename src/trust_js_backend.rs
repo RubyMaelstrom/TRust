@@ -1687,7 +1687,7 @@ struct HostState {
     /// Worker cluster, or a private fallback before Window bootstrap.
     agent_cluster: u64,
     agent_group: crate::agent_cluster::Group,
-    opener_policy: crate::http::opener::Value,
+    opener_policy: crate::http::opener::Policy,
     window_clusters: HashMap<u64, crate::agent_cluster::Cluster>,
     /// The host settings context of the selected traversable's top-level
     /// Window: 0 for the Agent's first, whose Window is the default Realm.
@@ -1743,7 +1743,7 @@ struct CreatedTraversable {
 /// to learn. Shared state (realms, network, workers, storage, platform
 /// slots) stays in HostState for every traversable.
 struct TraversableHost {
-    opener_policy: crate::http::opener::Value,
+    opener_policy: crate::http::opener::Policy,
     dom: Rc<RefCell<Dom>>,
     animation_sample: f64,
     base: url::Url,
@@ -5173,7 +5173,7 @@ mod desktop {
                 context,
             );
             if let Some(snapshot) = &env.navigation_history {
-                fresh.opener_policy = snapshot.opener().value;
+                fresh.opener_policy = snapshot.opener().clone();
             }
             fresh.screen_position.set(env.screen_position);
             // The previous Document's presentation state goes with it.
@@ -7059,7 +7059,7 @@ mod desktop {
                 });
         if let Some(history) = &env.navigation_history {
             state.agent_group = history.group().clone();
-            state.opener_policy = history.opener().value;
+            state.opener_policy = history.opener().clone();
         }
         let sandbox = env.sandbox();
         if sandbox.contains(Sandbox::ORIGIN) {
@@ -12532,7 +12532,7 @@ mod desktop {
                 opener_policy: page
                     .engine
                     .host::<HostState>()
-                    .map_or_else(Default::default, |state| state.opener_policy),
+                    .map_or_else(Default::default, |state| state.opener_policy.value),
                 embedder_policy: page
                     .engine
                     .host::<HostState>()
@@ -24592,7 +24592,7 @@ fn host_history_binding<'s>(
         let restrict = ctx.host_mut::<HostState>().is_some_and(|state| {
             let top = state.top_context;
             top != context
-                && matches!(state.opener_policy, SameOrigin | SameOriginPlusCoep)
+                && matches!(state.opener_policy.value, SameOrigin | SameOriginPlusCoep)
                 && realm_origin(state, context) != realm_origin(state, top)
         });
         return Ok(Value::Bool(restrict));
@@ -29774,13 +29774,11 @@ fn host_create_auxiliary_traversable<'s>(
     };
     let inherited_opaque = state.sandboxed_origins.contains(&creator_context);
     let origin = realm_origin(state, creator_context);
-    let opener_policy = if creator_context == state.top_context
-        || origin == realm_origin(state, state.top_context)
-    {
-        state.opener_policy
-    } else {
-        crate::http::opener::Value::UnsafeNone
-    };
+    let inherit =
+        creator_context == state.top_context || origin == realm_origin(state, state.top_context);
+    let opener_policy = state
+        .opener_policy
+        .popup(origin.clone(), inherit, &creator_url);
     let policy = environment_referrer_policy(state, creator_context);
     let creator = state.traversable_of_context(creator_context);
     let ids = state.dom.borrow_mut().share_identities();
@@ -29823,8 +29821,7 @@ fn host_create_auxiliary_traversable<'s>(
     // inserted by a new document.open() stream are driven by the event
     // loop, even before the opener has yielded to its new frontend.
     host.parser.resident_allowed = true;
-    host.opener_policy = opener_policy;
-    let opener_policy = opener_policy.bind(origin.clone());
+    host.opener_policy = opener_policy.clone();
     host.screen_position.set(state.screen_position.get());
     state.traversables.parked.push((id, host));
     state.traversables.contexts.insert(context, id);

@@ -2,11 +2,13 @@
 //! A navigation proposes a new group. Only a committed Document can
 //! change the traversable's policy or historical agent cluster keys.
 
+use super::reporting::{OpenerTarget, response_url};
 use super::{
     Response,
     cross_origin::{self, EmbedderPolicy},
 };
-use url::Origin;
+use std::sync::Arc;
+use url::{Origin, Url};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Value {
@@ -19,27 +21,52 @@ pub(crate) enum Value {
 }
 impl Value {
     pub(crate) fn obtain(headers: &[(String, String)], secure: bool) -> Self {
+        Self::read(headers, secure, false)
+    }
+
+    /// HTML #obtain-an-opener-policy. A report-only embedder policy
+    /// contributes only to the report-only combination.
+    fn read(headers: &[(String, String)], secure: bool, report: bool) -> Self {
         if !secure {
             return Self::UnsafeNone;
         }
-        let Some(item) = cross_origin::token(headers, "cross-origin-opener-policy") else {
+        let header = if report {
+            "cross-origin-opener-policy-report-only"
+        } else {
+            "cross-origin-opener-policy"
+        };
+        let Some(item) = cross_origin::token(headers, header) else {
             return Self::UnsafeNone;
         };
         match item.bare_item.as_token().map(|t| t.as_str()) {
-            Some("same-origin") if EmbedderPolicy::obtain(headers, true).compatible() => {
+            Some("same-origin")
+                if EmbedderPolicy::obtain(headers, true).compatible()
+                    || report && EmbedderPolicy::report_only(headers, true).compatible() =>
+            {
                 Self::SameOriginPlusCoep
             }
             Some("same-origin") => Self::SameOrigin,
             Some("same-origin-allow-popups") => Self::SameOriginAllowPopups,
-            Some("noopener-allow-popups") => Self::NoopenerAllowPopups,
+            Some("noopener-allow-popups") if !report => Self::NoopenerAllowPopups,
             _ => Self::UnsafeNone,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::UnsafeNone => "unsafe-none",
+            Self::SameOrigin => "same-origin",
+            Self::SameOriginAllowPopups => "same-origin-allow-popups",
+            Self::NoopenerAllowPopups => "noopener-allow-popups",
+            Self::SameOriginPlusCoep => "same-origin-plus-COEP",
         }
     }
 
     pub(crate) fn bind(self, origin: Origin) -> Policy {
         Policy {
             value: self,
-            origin: (self != Self::UnsafeNone).then_some(origin),
+            origin: Some(origin),
+            ..Policy::default()
         }
     }
 
@@ -60,48 +87,165 @@ impl Value {
     }
 }
 
-/// Matching two unsafe-none policies is independent of origin. A
-/// restrictive policy additionally requires identical tuple origins.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug)]
+struct Document {
+    url: Url,
+    referrer: String,
+    endpoints: [Option<OpenerTarget>; 2],
+}
+
+/// These inputs are browser-owned. They are never read back from a
+/// script-controlled Window, the document base URL or history.state.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Policy {
     pub(crate) value: Value,
     origin: Option<Origin>,
+    report_only: Value,
+    virtual_group: u64,
+    document: Option<Arc<Document>>,
+    initial_url: Option<Arc<Url>>,
+    creator_origin: Option<Arc<Origin>>,
 }
 
 impl Policy {
     pub(crate) fn for_response(response: &Response) -> Self {
+        Self::response_with_referrer(response, &response.referrer)
+    }
+
+    pub(super) fn response_with_referrer(response: &Response, referrer: &str) -> Self {
         let secure = response.service_client.as_ref().map_or_else(
             || super::potentially_trustworthy(&response.url),
             |doc| doc.client().secure_context(),
         );
-        let value = Value::obtain(&response.headers, secure);
-        if value == Value::UnsafeNone {
-            return Self::default();
-        }
         let origin = response
             .service_client
             .as_ref()
             .map_or_else(|| response.url.origin(), |doc| doc.client().origin());
-        value.bind(origin)
+        let mut result = Value::obtain(&response.headers, secure).bind(origin);
+        result.report_only = Value::read(&response.headers, secure, true);
+        result.document = Some(Arc::new(Document {
+            url: response.url.clone(),
+            referrer: clean_referrer(referrer),
+            endpoints: if secure {
+                OpenerTarget::for_response(&response.url, &response.headers)
+            } else {
+                [None, None]
+            },
+        }));
+        result
+    }
+
+    /// HTML #creating-a-new-browsing-context. An initial about:blank
+    /// inherits the virtual group even if a cross-origin subframe opened
+    /// it. Only a same-origin creator inherits its top document's policy.
+    pub(crate) fn popup(&self, origin: Origin, inherit: bool, creator: &Url) -> Self {
+        let mut value = if inherit {
+            self.value
+        } else {
+            Value::UnsafeNone
+        }
+        .bind(origin.clone());
+        if inherit {
+            value.report_only = self.report_only;
+        }
+        value.virtual_group = self.virtual_group;
+        value.creator_origin = Some(Arc::new(origin));
+        value.document = Some(Arc::new(Document {
+            url: Url::parse("about:blank").unwrap(),
+            referrer: response_url(creator),
+            endpoints: [None, None],
+        }));
+        value
+    }
+
+    pub(crate) fn is_source(&self, initiator: Option<&Url>) -> bool {
+        initiator.is_some_and(|url| self.origin.as_ref() == Some(&url.origin()))
     }
 
     /// HTML #check-if-coop-values-require-a-browsing-context-group-switch.
-    fn switches(&self, next: &Self, initial: bool) -> bool {
+    /// Neither the reporting disposition nor its destination can change
+    /// the enforcing decision.
+    fn mismatch(&self, next: &Self, initial: bool, a: Value, b: Value) -> bool {
         if initial {
-            if next.value == Value::NoopenerAllowPopups {
+            if b == Value::NoopenerAllowPopups {
                 return true;
             }
-            if next.value == Value::UnsafeNone
-                && matches!(
-                    self.value,
-                    Value::SameOriginAllowPopups | Value::NoopenerAllowPopups
-                )
+            if b == Value::UnsafeNone
+                && matches!(a, Value::SameOriginAllowPopups | Value::NoopenerAllowPopups)
             {
                 return false;
             }
         }
-        self != next
+        a != b || (a != Value::UnsafeNone && (self.origin.is_none() || self.origin != next.origin))
     }
+
+    fn switches(&self, next: &Self, initial: bool) -> bool {
+        self.mismatch(next, initial, self.value, next.value)
+    }
+
+    fn virtual_switch(&self, next: &Self, initial: bool) -> bool {
+        self.mismatch(next, initial, self.report_only, next.report_only)
+            && (self.mismatch(next, initial, self.report_only, next.value)
+                || self.mismatch(next, initial, self.value, next.report_only))
+    }
+
+    fn address(&self) -> Option<&Url> {
+        self.document.as_deref().map(|d| &d.url)
+    }
+
+    /// HTML #coop-violation-navigation-to and -from. Report each hop
+    /// against its own response. Only a same-origin navigation source
+    /// can disclose a cross-origin next URL.
+    fn navigation(&self, next: &Self, report_only: bool, source: bool, previous: Option<&Url>) {
+        let same = self.origin.is_some() && self.origin == next.origin;
+        let i = usize::from(report_only);
+        let disposition = if report_only { "reporting" } else { "enforce" };
+        let value = |p: &Self| {
+            if report_only {
+                p.report_only.label()
+            } else {
+                p.value.label()
+            }
+        };
+        if let Some(to) = next.document.as_ref()
+            && let Some(endpoint) = &to.endpoints[i]
+        {
+            let prior = previous
+                .or_else(|| self.address())
+                .filter(|_| same)
+                .map(response_url);
+            endpoint.enqueue(&to.url,serde_json::json!({
+                "type":"navigation-to-response","disposition":disposition,"effectivePolicy":value(next),
+                "previousResponseURL":prior,"referrer":to.referrer,
+            }));
+        }
+        if let Some(from) = self.document.as_ref()
+            && let Some(endpoint) = &from.endpoints[i]
+        {
+            let next_url = next.address().filter(|_| same || source).map(response_url);
+            endpoint.enqueue(previous.unwrap_or(&from.url),serde_json::json!({
+                "type":"navigation-from-response","disposition":disposition,"effectivePolicy":value(self),
+                "nextResponseURL":next_url,
+            }));
+        }
+    }
+}
+
+fn clean_referrer(text: &str) -> String {
+    Url::parse(text)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .as_ref()
+        .map(response_url)
+        .unwrap_or_default()
+}
+
+/// A group with more than one traversable can be observed by another
+/// Window. Its current URL can differ from the response URL after
+/// pushState or a fragment navigation.
+pub(crate) struct Navigation {
+    pub(crate) source: bool,
+    pub(crate) previous: Option<Url>,
 }
 
 #[derive(Clone, Debug)]
@@ -109,27 +253,57 @@ pub(crate) struct Selection {
     pub(crate) policy: Policy,
     pub(crate) replacement: Option<crate::agent_cluster::Group>,
 }
-
 impl Selection {
-    /// Process redirect hops in order. A later match can never undo
-    /// an earlier decision to switch. Only the final policy determines
-    /// the new group's cross-origin isolation mode.
+    /// HTML #enforce-a-response's-opener-policy. Process all redirects
+    /// even after the first switch, as each may have its own endpoint.
     pub(crate) fn new(
         active: &Policy,
         initial: bool,
         redirects: &[Policy],
-        policy: Policy,
+        mut policy: Policy,
+        shared: Option<Navigation>,
     ) -> Self {
         let mut previous = active;
         let mut change = false;
-        for next in redirects.iter().chain(std::iter::once(&policy)) {
-            if previous.switches(next, initial) {
-                change = true;
-                break;
+        let mut virtual_change = false;
+        for (index, next) in redirects.iter().chain(std::iter::once(&policy)).enumerate() {
+            let enforce = previous.switches(next, initial);
+            let report = previous.virtual_switch(next, initial);
+            if let Some(nav) = &shared {
+                let source = index > 0 || nav.source;
+                let prior = nav.previous.as_ref().filter(|_| index == 0);
+                if enforce {
+                    previous.navigation(next, false, source, prior);
+                }
+                if report {
+                    previous.navigation(next, true, source, prior);
+                }
             }
+            change |= enforce;
+            virtual_change |= report;
             previous = next;
         }
         let replacement = change.then(|| crate::agent_cluster::Group::new(policy.value.isolates()));
+        if !change {
+            policy.virtual_group = if virtual_change {
+                crate::agent_cluster::next_id()
+            } else {
+                active.virtual_group
+            };
+            policy.creator_origin = active.creator_origin.clone();
+            policy.initial_url = active.initial_url.clone().or_else(|| {
+                if initial {
+                    redirects
+                        .first()
+                        .unwrap_or(&policy)
+                        .address()
+                        .cloned()
+                        .map(Arc::new)
+                } else {
+                    None
+                }
+            });
+        }
         Self {
             policy,
             replacement,
@@ -140,6 +314,82 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coop_report_only_combination_does_not_grant_isolation_or_cut_off_popups() {
+        let page = Url::parse("https://a.example.test/top").unwrap();
+        let headers = [
+            (
+                "cross-origin-opener-policy-report-only".to_owned(),
+                r#"same-origin;report-to="log""#.to_owned(),
+            ),
+            (
+                "cross-origin-embedder-policy-report-only".to_owned(),
+                "require-corp".to_owned(),
+            ),
+        ];
+        let mut response = super::super::blank_response(&page);
+        response.headers.extend(headers);
+        let first = Policy::for_response(&response);
+        assert_eq!(first.value, Value::UnsafeNone);
+        assert_eq!(first.report_only, Value::SameOriginPlusCoep);
+        assert_eq!(
+            Value::read(&response.headers, false, true),
+            Value::UnsafeNone
+        );
+        let group = Selection::new(&Policy::default(), false, &[], first, None);
+        assert!(group.replacement.is_none());
+        let old = group.policy;
+        assert_ne!(old.virtual_group, 0);
+        let creator = old.popup(page.origin(), true, &page);
+        assert_eq!(creator.virtual_group, old.virtual_group);
+        assert_eq!(creator.report_only, old.report_only);
+        let aligned = Selection::new(&creator, true, &[], Policy::for_response(&response), None);
+        assert_eq!(aligned.policy.virtual_group, old.virtual_group);
+        assert!(aligned.replacement.is_none());
+        let plain = Policy::for_response(&super::super::blank_response(&page));
+        let unmatched = Selection::new(
+            &creator,
+            true,
+            &[plain],
+            Policy::for_response(&response),
+            None,
+        );
+        assert_ne!(unmatched.policy.virtual_group, old.virtual_group);
+        assert_eq!(unmatched.policy.initial_url.as_deref(), Some(&page));
+        assert!(unmatched.replacement.is_none());
+        let other = Url::parse("https://other.test/child").unwrap();
+        let foreign = old.popup(other.origin(), false, &other);
+        assert_eq!(foreign.virtual_group, old.virtual_group);
+        assert_eq!(foreign.report_only, Value::UnsafeNone);
+        response.headers.push((
+            "Cross-Origin-Opener-Policy-Report-Only".into(),
+            "same-origin".into(),
+        ));
+        assert_eq!(
+            Policy::for_response(&response).report_only,
+            Value::UnsafeNone
+        );
+    }
+
+    #[test]
+    fn coop_report_only_switch_considers_both_mixed_dispositions() {
+        let page = Url::parse("https://a.test").unwrap();
+        let mut active = Value::UnsafeNone.bind(page.origin());
+        active.report_only = Value::SameOrigin;
+        let mut next = Value::SameOrigin.bind(page.origin());
+        next.report_only = Value::UnsafeNone;
+        // Opposite policies agree in both mixed comparisons.
+        assert!(!active.virtual_switch(&next, false));
+        next.report_only = Value::SameOriginAllowPopups;
+        assert!(active.virtual_switch(&next, false));
+        assert!(active.switches(&next, false));
+        let mut opener = Value::UnsafeNone.bind(page.origin());
+        opener.report_only = Value::SameOriginAllowPopups;
+        let plain = Policy::default();
+        assert!(!opener.virtual_switch(&plain, true));
+        assert!(opener.virtual_switch(&plain, false));
+    }
 
     #[test]
     fn cross_origin_opener_policy_parses_the_entire_item_and_requires_secure_transport() {
@@ -204,12 +454,12 @@ mod tests {
         assert!(!strict.switches(&strict, true));
         let isolated = Value::SameOriginPlusCoep.bind(origin.clone());
         assert!(strict.switches(&isolated, false));
-        let selected = Selection::new(&isolated, false, &[plain], isolated.clone());
+        let selected = Selection::new(&isolated, false, &[plain], isolated.clone(), None);
         let group = selected.replacement.unwrap();
         assert!(group.obtain(other, false, false).origin_keyed);
         assert!(group.obtain(origin, false, false).origin_keyed);
         assert!(
-            Selection::new(&strict, false, &[], strict.clone())
+            Selection::new(&strict, false, &[], strict.clone(), None)
                 .replacement
                 .is_none()
         );

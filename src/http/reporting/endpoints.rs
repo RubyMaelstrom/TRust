@@ -290,6 +290,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn coop_navigation_reports_are_per_hop_and_hide_cross_origin_paths() {
+        use crate::http::opener::{Navigation, Policy, Selection};
+        use tokio::{
+            net::TcpListener,
+            time::{Duration, timeout},
+        };
+        timeout(Duration::from_secs(12), async {
+            let collector = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", collector.local_addr().unwrap());
+            let url = Url::parse(&format!("{base}/hop?test=1#private")).unwrap();
+            let foreign = Url::parse("https://somewhere.test/before#hidden").unwrap();
+            let mut response = http::blank_response(&url);
+            response.headers.extend([
+                (
+                    "reporting-endpoints".into(),
+                    r#"active="/real", check="/check""#.into(),
+                ),
+                (
+                    "cross-origin-opener-policy".into(),
+                    r#"same-origin;report-to="active""#.into(),
+                ),
+                (
+                    "cross-origin-opener-policy-report-only".into(),
+                    r#"same-origin;report-to="check""#.into(),
+                ),
+            ]);
+            response.referrer = "https://name:secret@example.test/start#fragment".into();
+            let hop = Policy::for_response(&response);
+            let active = Policy::for_response(&http::blank_response(&foreign));
+            let shared = Some(Navigation {
+                source: false,
+                previous: Some(foreign.clone()),
+            });
+            let selection = Selection::new(&active, false, &[hop], active.clone(), shared);
+            assert!(selection.replacement.is_some());
+            let mut seen = std::collections::HashSet::new();
+            // Both reports for each destination are enqueued before the
+            // bounded upload tasks get a turn in this single-thread test.
+            for _ in 0..2 {
+                let (headers, body) = receive(&collector, "204 No Content").await;
+                let disposition = if headers.starts_with("post /real ") {
+                    "enforce"
+                } else {
+                    assert!(headers.starts_with("post /check "));
+                    "reporting"
+                };
+                assert!(seen.insert(disposition));
+                let batch: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(batch.as_array().unwrap().len(), 2);
+                for report in batch.as_array().unwrap() {
+                    assert_eq!(report["type"], "coop");
+                    assert_eq!(report["url"], format!("{base}/hop?test=1"));
+                    assert_eq!(report["body"]["disposition"], disposition);
+                    assert_eq!(report["body"]["effectivePolicy"], "same-origin");
+                }
+                assert_eq!(batch[0]["body"]["type"], "navigation-to-response");
+                assert_eq!(batch[0]["body"]["referrer"], "https://example.test/start");
+                assert_eq!(
+                    batch[0]["body"]["previousResponseURL"],
+                    serde_json::Value::Null
+                );
+                assert_eq!(batch[1]["body"]["type"], "navigation-from-response");
+                assert_eq!(
+                    batch[1]["body"]["nextResponseURL"],
+                    "https://somewhere.test/before"
+                );
+            }
+            // A navigation requested by a different origin cannot disclose
+            // its new cross-origin destination to the old document.
+            response.headers.pop();
+            let prior = Policy::for_response(&response);
+            Selection::new(
+                &prior,
+                false,
+                &[],
+                active,
+                Some(Navigation {
+                    source: false,
+                    previous: Some(url),
+                }),
+            );
+            let (_, body) = receive(&collector, "204 No Content").await;
+            let batch: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(batch[0]["body"]["nextResponseURL"], serde_json::Value::Null);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn reporting_endpoints_uploads_preflight_only_across_origins_and_retire_on_410() {
         use tokio::net::TcpListener;
         use tokio::time::{Duration, timeout};

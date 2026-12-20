@@ -3484,9 +3484,7 @@ impl BrowserController {
             &self.back,
             &self.forward,
             |entry| &entry.navigation,
-            initiator
-                .as_ref()
-                .and_then(|source| source.blank_document.as_ref()),
+            initiator.as_ref(),
         );
         let stream_new_document = self.current.is_none()
             && self.navigation.current.is_none() && self.back.is_empty()
@@ -5911,7 +5909,7 @@ impl BrowserController {
             &self.back,
             &self.forward,
             |entry| &entry.navigation,
-            None,
+            source.as_ref(),
         );
         let replaces_client_id = self.current_service_client_id();
         self.task = Some(self.runtime.spawn(async move {
@@ -7750,6 +7748,32 @@ mod tests {
             }
             browser.close();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn coop_report_only_popup_keeps_its_opener_and_uploads_the_switch_report() {
+        let server=crate::http::referer_server::Server::start(|path|{
+            let(fields,html)=match path{
+                "/opener"=>("",r#"<!doctype html><script>open("/first","child")</script>"#),
+                "/first"=>("Cross-Origin-Opener-Policy-Report-Only: same-origin; report-to=\"test\"\r\nReporting-Endpoints: test=\"/sink\"\r\n",
+                    r#"<!doctype html><script>fetch("/observed/"+!!opener+"-"+crossOriginIsolated)</script>"#),
+                _=>("",""),
+            };
+            ("text/html;charset=utf-8".into(),fields.into(),html.as_bytes().to_vec())
+        }).await;
+        let (result, _) = observe_popup_result(&server, "COOP report-only").await;
+        assert_eq!(result, "/observed/true-false");
+        server.wait_for(&["/sink"]).await;
+        assert_eq!(
+            server
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(path, _)| path == "/sink")
+                .count(),
+            1
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

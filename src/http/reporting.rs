@@ -9,6 +9,34 @@ use endpoints::{Endpoint, Endpoints};
 use std::sync::{Arc, Weak};
 use url::Url;
 
+/// One response's COOP delivery targets. The enforcing and report-only
+/// headers can name different endpoints. Keep them separate even across
+/// redirects and replacement of a Window.
+#[derive(Clone, Debug)]
+pub(super) struct OpenerTarget(Arc<Endpoint>);
+
+impl OpenerTarget {
+    pub(super) fn for_response(url: &Url, headers: &[(String, String)]) -> [Option<Self>; 2] {
+        let names = [
+            "cross-origin-opener-policy",
+            "cross-origin-opener-policy-report-only",
+        ]
+        .map(|name| endpoints::report_to(headers, name));
+        if names.iter().all(Option::is_none) {
+            return [None, None];
+        }
+        let endpoints = Endpoints::parse(url, headers);
+        names.map(|name| endpoints.named(&name?).map(Self))
+    }
+
+    pub(super) fn enqueue(&self, url: &Url, body: serde_json::Value) -> String {
+        let report = serde_json::json!({"type":"coop","url":strip_url(url),"body":body});
+        let text = report.to_string();
+        self.0.enqueue(report, text.len());
+        text
+    }
+}
+
 /// The settings object owns this information, independently of a
 /// document's changing base URL, session history or service worker.
 #[derive(Debug)]
@@ -193,7 +221,7 @@ pub(crate) fn permissions_violation(
 
 /// Fetch #serialize-a-response-url-for-reporting uses URL list[0].
 /// The final URL can disclose a cross-origin redirect target.
-fn response_url(first: &Url) -> String {
+pub(super) fn response_url(first: &Url) -> String {
     let mut url = first.clone();
     url.set_fragment(None);
     let _ = url.set_username("");
