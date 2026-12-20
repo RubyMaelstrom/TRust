@@ -1732,6 +1732,7 @@ fn paint_animation_scope(fragment: &Frag, builder: &Builder<'_>) -> Option<CssAn
     if fragment.node == NO_NODE
         || fragment.paint.pseudo.is_some()
         || builder.dom.has_script_animation(fragment.node)
+        || builder.dom.observed_css_animation(fragment.node)
     {
         return None;
     }

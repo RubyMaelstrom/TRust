@@ -11,6 +11,8 @@ use super::animations::values::{self, Kind};
 use super::*;
 use crate::layout2::value::{Len, Node as Length, Vp};
 
+mod bindings;
+use super::animations::bindings::Controller;
 pub(super) mod transform;
 use transform::Transform;
 
@@ -705,6 +707,7 @@ fn parameters(dom: &Dom, target: StyleTarget) -> [Option<Parameters>; COUNT] {
 }
 
 struct Running {
+    controller: Option<Controller>,
     from: Animated,
     to: Animated,
     reversing_from: Animated,
@@ -767,6 +770,9 @@ impl CompositorTransition {
 }
 impl Running {
     fn progress(&self, now: f64) -> f32 {
+        if let Some(control) = &self.controller {
+            return control.progress.unwrap_or(1.) as f32;
+        }
         if now < self.start {
             0.
         } else if self.duration == 0. {
@@ -1009,6 +1015,9 @@ impl State {
         }
         let property = property_index(name)?;
         let transition = self.running.get(&((id, None), property))?;
+        if transition.controller.is_some() {
+            return None;
+        }
         if [&transition.from, &transition.to]
             .into_iter()
             .any(|value| matches!(value, Animated::Transform(transform) if !transform.affine()))
@@ -1096,7 +1105,9 @@ impl State {
     }
 
     fn cancel(&mut self, key: Key, now: f64) {
-        if let Some(old) = self.running.remove(&key) {
+        if let Some(old) = self.running.remove(&key)
+            && old.controller.is_none()
+        {
             self.events
                 .push(old.event(key, "transitioncancel", old.elapsed(now), now));
         }
@@ -1123,6 +1134,9 @@ impl State {
     fn advance(&mut self, now: f64) {
         let mut finished = vec![];
         for (&key, track) in &mut self.running {
+            if track.controller.is_some() {
+                continue;
+            }
             if !track.started && now >= track.start {
                 track.started = true;
                 self.events.push(track.event(
@@ -1554,9 +1568,14 @@ impl Dom {
                 if state.running.get(&key).is_some_and(|r| r.to == end) {
                     continue;
                 }
-                let old = state.running.remove(&key);
+                let old = state
+                    .running
+                    .remove(&key)
+                    .filter(|r| r.controller.as_ref().is_none_or(|c| c.progress.is_some()));
                 let start = old.as_ref().map(|r| r.value(now, &color)).or(before_value);
-                if let Some(old) = &old {
+                if let Some(old) = &old
+                    && old.controller.is_none()
+                {
                     state
                         .events
                         .push(old.event(key, "transitioncancel", old.elapsed(now), now));
@@ -1610,6 +1629,7 @@ impl Dom {
                 state.running.insert(
                     key,
                     Running {
+                        controller: None,
                         from: start,
                         to: end,
                         reversing_from,
@@ -1684,7 +1704,14 @@ impl Dom {
         !self.transitions.running.is_empty()
     }
     pub(crate) fn css_transition_work_pending(&self) -> bool {
-        self.css_transitions_active() || !self.transitions.events.is_empty()
+        // An exposed transition wakes through its document timeline.
+        // Held or finished effects alone must never request another turn.
+        !self.transitions.events.is_empty()
+            || self
+                .transitions
+                .running
+                .values()
+                .any(|r| r.controller.is_none())
     }
     pub(crate) fn take_css_transition_events(&mut self) -> Vec<TransitionEvent> {
         let mut events = std::mem::take(&mut self.transitions.events);
@@ -1814,6 +1841,7 @@ impl Dom {
         let values: FxHashMap<Key, String> = state
             .running
             .iter()
+            .filter(|(_, r)| r.controller.as_ref().is_none_or(|c| c.progress.is_some()))
             .map(|(&key, r)| {
                 let color = || {
                     target_value(self, key.0, "color")

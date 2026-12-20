@@ -32,6 +32,23 @@ pub(super) fn call<'s>(
         };
         let order = number(2).unwrap_or_default() as u64;
         return Ok(match action {
+            "declarations" => {
+                sync_css_transitions(ctx);
+                let result = dom
+                    .borrow_mut()
+                    .declared_animations(node, number(2).unwrap_or_default() as i32);
+                ctx.string_from_engine_text(serde_json::to_string(&result).unwrap())
+            }
+            "drive" => {
+                let name = host_arg_string(ctx, args, 3);
+                Value::Bool(dom.borrow_mut().drive_declared_animation(
+                    node,
+                    pseudo,
+                    order,
+                    (!name.is_empty()).then_some(name.as_str()),
+                    number(4),
+                ))
+            }
             "set" => {
                 let text = host_arg_string(ctx, args, 3);
                 dom.borrow_mut()

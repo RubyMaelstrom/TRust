@@ -485,7 +485,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML §8.10: animation-frame callbacks belong to a per-target callback
     // map, not the timer task source. `q` preserves insertion order; `deadline`
     // represents the next rendering opportunity selected by the host.
-    const animationFrames = { q: [], deadline: null, webDeadline: null, webLogical: false, invoking: false };
+    const animationFrames = { q: [], deadline: null, webDeadline: null, webLogical: false, webObserved: false, invoking: false };
     // The absolute epoch at prelude boot. Rust keeps the shared monotonic
     // clock; synchronization can only advance it for one-shot snapshots.
     // Stale timer samples must not shift it behind native fetch timestamps.
@@ -31436,7 +31436,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         svgDeliver(__svg_time(nodeIds.get(document), "load", 0, navigatorLanguages.join(",")));
     }
     trust.updateDocumentAnimations = function() {
-        if (animationFrames.webDeadline !== null || animationFrames.webLogical) trust.webAnimations.tick();
+        if (animationFrames.webDeadline !== null || animationFrames.webLogical || animationFrames.webObserved) trust.webAnimations.tick();
         return trust.updateSvgAnimations();
     };
     trust.updateSvgAnimations = function() {
@@ -51274,7 +51274,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         trust, internalsFor, internalsOf, nodeIds, nodeDocumentForRegistry,
         documentFullyActive, domString, trustOf, createTrustedEvent, dispatch,
         setEventHandlerAttribute, getEventHandlerAttribute, promiseJob,
-        shared:internalSlots, frames:animationFrames, now:currentTime, queueTask:__queue_dom_task,
+        wrap, shared:internalSlots, frames:animationFrames, now:currentTime, queueTask:__queue_dom_task,
         canStyle(element) {
             const ns = internalsOf(element).trustNS;
             return ns === HTML_NS || ns === SVG_NS || ns === MATHML_NS;

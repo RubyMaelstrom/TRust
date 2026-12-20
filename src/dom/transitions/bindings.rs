@@ -1,0 +1,139 @@
+//! CSS Transitions 2 #the-CSSTransition-interface and #event-dispatch.
+//! Unobserved effects stay native. Once exposed, the Window timing model
+//! supplies eased progress and playback events. Retain the actual endpoints,
+//! reversal history and transition origin here until disassociation.
+use super::*;
+use crate::dom::animations::bindings::Query;
+use serde_json::{Value as Json, json};
+
+impl Easing {
+    pub(in crate::dom) fn css(&self) -> String {
+        match self {
+            Self::Linear => "linear".into(),
+            Self::Piecewise(points) => {
+                let points = points
+                    .iter()
+                    .map(|p| {
+                        let mut text = cssom::css_number(p.output);
+                        if p.explicit {
+                            text.push(' ');
+                            text.push_str(&cssom::css_number(p.input));
+                            text.push('%');
+                        }
+                        text
+                    })
+                    .collect::<Vec<_>>();
+                format!("linear({})", points.join(", "))
+            }
+            Self::Bezier(x1, y1, x2, y2) => {
+                for keyword in ["ease", "ease-in", "ease-out", "ease-in-out"] {
+                    if Self::parse(keyword).as_ref() == Some(self) {
+                        return keyword.into();
+                    }
+                }
+                format!("cubic-bezier({x1}, {y1}, {x2}, {y2})")
+            }
+            Self::Steps(n, start, delta) => {
+                let suffix = match delta {
+                    1 => ", jump-both",
+                    -1 => ", jump-none",
+                    _ if *start => ", start",
+                    _ => "",
+                };
+                format!("steps({n}{suffix})")
+            }
+        }
+    }
+}
+
+impl Dom {
+    pub(in crate::dom) fn collect_css_transitions(&mut self, query: &Query, out: &mut Vec<Json>) {
+        if self.transitions.running.is_empty() {
+            return;
+        }
+        let now = self.transitions.now;
+        let mut take = Vec::new();
+        for (&key @ (target, _), r) in &self.transitions.running {
+            if query.selects(self, target, r.controller.is_some()) {
+                take.push(key);
+            }
+        }
+        if take.is_empty() {
+            return;
+        }
+        let state = &mut self.transitions;
+        let mut pending = FxHashSet::default();
+        let mut claimed = FxHashSet::default();
+        for &(target, index) in &take {
+            if let Some(r) = state.running.get(&(target, index)) {
+                claimed.insert((
+                    target.0,
+                    pseudo_selector(target),
+                    property_name(index),
+                    r.generation,
+                ));
+            }
+        }
+        state.events.retain(|event| {
+            let (id, name, kind, _, pseudo) = event.event;
+            let key = (id, pseudo, name, event.generation);
+            if kind == "transitioncancel" || !claimed.contains(&key) {
+                return true;
+            }
+            if kind == "transitionrun" {
+                pending.insert(key);
+            }
+            false
+        });
+        for key @ (target, index) in take {
+            let r = state
+                .running
+                .get_mut(&key)
+                .expect("selected running transition");
+            let pseudo = pseudo_selector(target);
+            let name = property_name(index);
+            let initial = pending.contains(&(target.0, pseudo, name, r.generation));
+            let local = now - r.start + r.delay;
+            let progress = f64::from(r.progress(now));
+            let control = r
+                .controller
+                .get_or_insert_with(|| Controller::new(Some(progress)));
+            let endpoint = |value: &Animated| match value {
+                Animated::Transform(value) => value.computed_css(),
+                _ => value.css(index),
+            };
+            out.push(json!({
+                "uid":control.id,"node":target.0,"pseudo":pseudo,"class":0,
+                "name":name,"position":r.generation,"tree":r.tree_order,
+                "local":local*1000.,"pending":initial,"running":true,
+                "phase":if initial {"idle"} else if r.started {"active"} else {"before"},
+                "timing":{"delay":r.delay*1000.,"duration":r.duration*1000.,"fill":"backwards","easing":r.easing.css()},
+                "frames":[[0,"linear","auto",[[name,endpoint(&r.from)]]],
+                          [1,"linear","auto",[[name,endpoint(&r.to)]]]]
+            }));
+        }
+    }
+
+    pub(in crate::dom) fn drive_css_transition(
+        &mut self,
+        target: StyleTarget,
+        uid: u64,
+        name: &str,
+        progress: Option<f64>,
+    ) -> bool {
+        let Some(index) = property_index(name) else {
+            return false;
+        };
+        let Some(r) = self.transitions.running.get_mut(&(target, index)) else {
+            return false;
+        };
+        let Some(control) = &mut r.controller else {
+            return false;
+        };
+        if control.id != uid {
+            return false;
+        }
+        control.progress = progress;
+        true
+    }
+}

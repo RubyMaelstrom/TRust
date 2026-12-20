@@ -282,7 +282,7 @@ fn repeat_accumulation<T: Clone>(
     }
 }
 
-fn target(id: NodeId, pseudo: &str) -> Option<StyleTarget> {
+pub(super) fn target(id: NodeId, pseudo: &str) -> Option<StyleTarget> {
     if pseudo.is_empty() {
         return Some((id, None));
     }

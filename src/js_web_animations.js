@@ -46,8 +46,16 @@ function installWebAnimations(g, api) {
         if (!record) throw new TypeError("Illegal invocation");
         return record;
     }
-    const effectOf = object => brand(object, "animationEffect");
-    const animationOf = object => brand(object, "animationState");
+    function effectOf(object) {
+        const e=brand(object,"animationEffect");
+        if (e.animation && e.animation.css) e.animation.css.refresh();
+        return e;
+    }
+    function animationOf(object) {
+        const a=brand(object,"animationState");
+        if (a.css) a.css.refresh();
+        return a;
+    }
     const timelineOf = object => brand(object, "animationTimeline");
     function expose(C) {
         const proto = C.prototype;
@@ -322,6 +330,10 @@ function installWebAnimations(g, api) {
             const effect = effectOf(this);
             const change = readTiming(dict(timing));
             validateTiming(change);
+            if (effect.animation && effect.animation.css) {
+                const css=effect.animation.css;
+                css.timingOverrides={__proto__:null,...css.timingOverrides,...change};
+            }
             effect.timing = {__proto__:null, ...effect.timing, ...change};
             effectChanged(effect);
         }
@@ -353,31 +365,31 @@ function installWebAnimations(g, api) {
         get target() { return effectOf(this).target; }
         set target(value) {
             const e = effectOf(this), next = element(value);
-            if (e.target !== next) { e.target = next; effectChanged(e); }
+            if (e.target !== next) { e.target = next; effectChanged(e,"target"); }
         }
         get pseudoElement() { return effectOf(this).pseudo; }
         set pseudoElement(value) {
             const e = effectOf(this), next = pseudoSelector(value);
-            if (e.pseudo !== next) { e.pseudo = next; effectChanged(e); }
+            if (e.pseudo !== next) { e.pseudo = next; effectChanged(e,"target"); }
         }
         get composite() { return effectOf(this).composite; }
         set composite(value) {
             const e = effectOf(this);
             e.composite = choice(value,composites);
-            effectChanged(e);
+            effectChanged(e,"composite");
         }
         get iterationComposite() { return effectOf(this).iterationComposite; }
         set iterationComposite(value) {
             const e = effectOf(this);
             e.iterationComposite = choice(value,iterations);
-            effectChanged(e);
+            effectChanged(e,"iteration");
         }
         getKeyframes() { return publicFrames(effectOf(this).frames); }
         setKeyframes(keyframes) {
             const e = effectOf(this);
             if (!arguments.length) invalid();
             e.frames = processFrames(keyframes);
-            effectChanged(e);
+            effectChanged(e,"keyframes");
         }
     }
     // #the-animationtimeline-interface. A document's default timeline
@@ -516,6 +528,7 @@ function installWebAnimations(g, api) {
     }
     function associate(a,effect) {
         if (a.effect === effect) return;
+        if (a.css) {a.css.effectOverride=true;a.css.custom=true;}
         if (effect && effect.animation) associate(effect.animation,null);
         if (a.effect) a.effect.animation = null;
         a.effect = effect;
@@ -524,8 +537,14 @@ function installWebAnimations(g, api) {
         a.dirty = true;
         changed(a);
     }
-    function effectChanged(e) {
+    function effectChanged(e,kind) {
         if (!e.animation) return;
+        const css=e.animation.css;
+        if (css && kind) {
+            if (kind==="keyframes") css.keyframesOverride=true;
+            if (kind==="composite") css.compositeOverride=true;
+            css.custom=true;
+        }
         e.animation.dirty = true;
         changed(e.animation);
     }
@@ -609,6 +628,7 @@ function installWebAnimations(g, api) {
         changed(a);
     }
     function cancel(a) {
+        styleCancel(a);
         if (playState(a) !== "idle") {
             if (a.pending) {
                 a.pending = null;
@@ -684,7 +704,11 @@ function installWebAnimations(g, api) {
             changed(a);
         }
         get startTime() { return animationOf(this).start; }
-        set startTime(value) { setStart(animationOf(this),optionalTime(value)); }
+        set startTime(value) {
+            const a=animationOf(this), time=optionalTime(value), old=playState(a);
+            setStart(a,time);
+            if (a.css && (old==="paused")!==(playState(a)==="paused")) a.css.playOverride=true;
+        }
         get currentTime() { return currentTime(animationOf(this)); }
         set currentTime(value) { seek(animationOf(this),optionalTime(value)); }
         get playbackRate() { return animationOf(this).rate; }
@@ -715,8 +739,16 @@ function installWebAnimations(g, api) {
         }
         cancel() { cancel(animationOf(this)); }
         finish() { finish(animationOf(this)); }
-        play() { play(animationOf(this),true); }
-        pause() { pause(animationOf(this)); }
+        play() {
+            const a=animationOf(this);
+            play(a,true);
+            if (a.css) a.css.playOverride=true;
+        }
+        pause() {
+            const a=animationOf(this);
+            pause(a);
+            if (a.css) a.css.playOverride=true;
+        }
         updatePlaybackRate(playbackRate) {
             const a = animationOf(this);
             if (!arguments.length) invalid();
@@ -725,10 +757,11 @@ function installWebAnimations(g, api) {
         reverse() {
             const a = animationOf(this);
             if (clock(a.timeline) === null) cannotPlay();
-            const old = a.pendingRate;
+            const old = a.pendingRate, state=playState(a);
             a.pendingRate = -effectiveRate(a) || 0;
             try { play(a,true); }
             catch (error) { a.pendingRate = old; throw error; }
+            if (a.css && (state==="paused")!==(playState(a)==="paused")) a.css.playOverride=true;
         }
         persist() {
             const a = animationOf(this);
@@ -788,10 +821,12 @@ function installWebAnimations(g, api) {
         return a.replace !== "removed" && (timing.progress !== null ||
             timing.phase === "before" && a.rate > 0 || timing.phase === "after" && a.rate < 0);
     }
-    function order(a,b) { return a.order-b.order; }
     function list(root,subtree,pseudo) {
         const found = [], rootId = nodeIds.get(root);
-        host("flush:",rootId);
+        const doc=nodeDocumentForRegistry(root);
+        const receiver=doc && trustOf(internalsOf(doc).documentRealm);
+        if (doc && documentFullyActive(doc))
+            (receiver && receiver.webAnimations || trust.webAnimations).refresh(root,subtree ? 1 : 0);
         function collect(target) {
             const bucket = internalsOf(target).targetAnimations;
             if (bucket) apply(each,bucket.entries,[a=>{
@@ -849,6 +884,242 @@ function installWebAnimations(g, api) {
     }}.getAnimations);
     define(Document.prototype,"timeline",{enumerable:true,configurable:true,
         get() { checkRoot(this,9); return defaultTimeline(this); }});
+    // CSS Animations 2 #the-CSSAnimation-interface and CSS Transitions 2
+    // #the-CSSTransition-interface. The style engine owns the declarations
+    // and their identity. Only materialize wrappers when script asks.
+    class CSSAnimation extends Animation {
+        constructor(...args) {
+            if (args[0] !== internal) invalid();
+            super(args[1],args[2]);
+            internalsFor(this).cssAnimationName = args[3];
+        }
+        get animationName() { return brand(this,"cssAnimationName"); }
+    }
+    class CSSTransition extends Animation {
+        constructor(...args) {
+            if (args[0] !== internal) invalid();
+            super(args[1],args[2]);
+            internalsFor(this).transitionProperty = args[3];
+        }
+        get transitionProperty() { return brand(this,"transitionProperty"); }
+    }
+    expose(CSSAnimation);
+    expose(CSSTransition);
+    const observed = new Map(), mapDelete=Map.prototype.delete;
+    let observing = false, observedEpoch = -1, observations = 0;
+    const upper=String.prototype.toUpperCase, slice=String.prototype.slice;
+    function attributeName(css) {
+        if (css === "float") return "cssFloat";
+        if (css === "offset") return "cssOffset";
+        if (css[0] === "-" && css[1] === "-") return css;
+        let idl = "";
+        for (let i=0; i<css.length; ++i) {
+            if (css[i]==="-" && i+1<css.length) idl+=apply(upper,css[++i],[]);
+            else idl+=css[i];
+        }
+        return idl;
+    }
+    function declaredFrames(input) {
+        const frames = [];
+        for (let i=0; i<input.length; ++i) {
+            const row = input[i], pairs = row[3], properties = {__proto__:null};
+            for (let j=0; j<pairs.length; ++j) {
+                const pair = pairs[j];
+                properties[attributeName(pair[0])] = pair;
+            }
+            apply(push,frames,[{__proto__:null,offset:row[0],computedOffset:row[0],
+                easing:row[1],composite:row[2],properties}]);
+        }
+        return frames;
+    }
+    function pseudoRank(p) {
+        return p === "" ? 0 : p === "::marker" ? 1 : p === "::before" ? 2 : p === "::after" ? 4 : 3;
+    }
+    // #animation-composite-order. Within one owner, transitions use the
+    // transition generation and property, animations the coordinated index.
+    function declaredOrder(x,y) {
+        if (x.kind !== y.kind) return x.kind-y.kind;
+        if (x.owner !== y.owner) {
+            const relation=__dom_position(nodeIds.get(x.owner),nodeIds.get(y.owner));
+            if (!(relation & 1)) return relation & 4 ? -1 : 1;
+            if (x.tree !== y.tree) return x.tree-y.tree;
+        }
+        if (x.pseudo !== y.pseudo)
+            return pseudoRank(x.pseudo)-pseudoRank(y.pseudo) || codepointOrder(x.pseudo,y.pseudo);
+        return x.position-y.position || codepointOrder(x.name,y.name);
+    }
+    function owned(a) { return a.css && a.css.owner ? a.css : null; }
+    function order(a,b) {
+        const x=owned(a),y=owned(b);
+        if (x && y) return declaredOrder(x,y) || a.order-b.order;
+        if (x || y) return x ? -1 : 1;
+        return a.order-b.order;
+    }
+    function applyDeclaration(a,record,initial) {
+        const css=a.css, e=a.effect;
+        css.seen=observations;
+        css.tree=record.tree;
+        css.position=record.position;
+        if (e && !css.effectOverride) {
+            const t=record.timing;
+            if (t.iterations === null) t.iterations = Infinity;
+            e.timing={__proto__:null,...defaultTiming,...t,...css.timingOverrides};
+            if (!css.compositeOverride) e.composite=record.composite || "replace";
+            if (!css.keyframesOverride) e.frames=declaredFrames(record.frames);
+        }
+        if (initial) {
+            const local=record.local;
+            if (record.pending) {
+                a.hold=local;
+                setPending(a,record.running ? "play" : "pause");
+            } else if (record.running) {
+                const now=clock(a.timeline);
+                if (now===null) a.hold=local;
+                else a.start=now-local;
+            } else a.hold=local;
+        }
+        if (!initial && css.running !== record.running && !css.playOverride) {
+            if (record.running) play(a,false);
+            else pause(a);
+        }
+        css.running=record.running;
+        if (initial || css.custom) a.dirty=true;
+        changed(a);
+    }
+    function bindDeclaration(record) {
+        const owner=api.wrap(record.node);
+        if (!owner) return;
+        const effect=new KeyframeEffect(owner,null);
+        const e=effectOf(effect);
+        e.pseudo=record.pseudo || null;
+        const C=record.class === 0 ? CSSTransition : CSSAnimation;
+        const animation=new C(internal,effect,defaultTimeline(nodeDocumentForRegistry(owner)),record.name);
+        const a=animationOf(animation);
+        a.css={__proto__:null,kind:record.class,owner,pseudo:record.pseudo,name:record.name,
+            uid:record.uid,phase:record.phase,iteration:0,timingOverrides:{__proto__:null},refresh:flushChanges};
+        apply(set,observed,[record.uid,a]);
+        applyDeclaration(a,record,true);
+        if (record.phase === "active") a.css.iteration=computed(e,currentTime(a)).currentIteration;
+    }
+    function flushChanges() {
+        if (observing || !api.frames.webObserved || observedEpoch === __dom_epoch()) return;
+        refresh(g.document,-1);
+    }
+    function refresh(root,mode) {
+        if (observing) return;
+        observing=true;
+        try {
+            const input=host("declarations:",nodeIds.get(root),mode);
+            if (input === null) return;
+            const records=parse(input);
+            observedEpoch=__dom_epoch();
+            ++observations;
+            for (let i=0; i<records.length; ++i) {
+                const record=records[i], a=apply(get,observed,[record.uid]);
+                if (a) applyDeclaration(a,record,false);
+                else bindDeclaration(record);
+            }
+            apply(mapEach,observed,[(a,uid)=>{
+                if (a.css.seen===observations) return;
+                apply(mapDelete,observed,[uid]);
+                cancel(a);
+                a.css.owner=null;
+                a.css=null;
+                a.dirty=true;
+                a.order=++agent.next;
+            }]);
+            api.frames.webObserved=apply(descriptorOfMapSize,observed,[])!==0;
+        } finally {observing=false;}
+    }
+    const descriptorOfMapSize=descriptor(Map.prototype,"size").get;
+
+    // Script timing drives the original native endpoints unless script
+    // replaced the effect, changed its target or supplied new keyframes.
+    function drive(a,timing) {
+        const css=a.css;
+        if (!css) return false;
+        const custom=css.custom || !a.effect;
+        const progress=custom || a.replace==="removed" ? null : timing.progress;
+        if (css.progress !== progress) {
+            host("drive:"+css.pseudo,nodeIds.get(css.owner),css.uid,css.kind===0 ? css.name : "",progress);
+            css.progress=progress;
+        }
+        apply(add,styleChanges,[a]);
+        schedule();
+        return !custom;
+    }
+
+    // CSS Animations 2 and Transitions 2 #event-dispatch. Detect phase
+    // changes once per rendering opportunity, after all script seeks.
+    const styleChanges=new Set();
+    const {AnimationEvent, TransitionEvent}=g;
+    function eventOwner(a) {
+        const css=owned(a);
+        if (!css) return a;
+        return {__proto__:null,order:a.order,css:{__proto__:null,owner:css.owner,
+            kind:css.kind,pseudo:css.pseudo,name:css.name,position:css.position,tree:css.tree}};
+    }
+    function styleEvent(a,kind,elapsed,at) {
+        const target=eventOwner(a), css=target.css, transition=css.kind===0;
+        const init={__proto__:null,bubbles:true,elapsedTime:elapsed/1000,pseudoElement:css.pseudo};
+        if (transition) init.propertyName=css.name;
+        else init.animationName=css.name;
+        const event=createTrustedEvent(transition ? TransitionEvent : AnimationEvent,
+            (transition ? "transition" : "animation")+kind,init);
+        const now=clock(a.timeline);
+        let when=now===null ? -Infinity : now+timelineOf(a.timeline).origin;
+        if (kind!=="cancel" && now!==null && a.start!==null && a.rate && finite(at))
+            when=a.start+at/a.rate+timelineOf(a.timeline).origin;
+        scheduler.send({__proto__:null,when,a:target,send:()=>dispatch(css.owner,event,false)});
+    }
+    function styleCancel(a) {
+        const css=owned(a);
+        if (!css) return;
+        if (css.phase!=="idle" && css.phase!=="after") {
+            const time=currentTime(a), t=a.effect && a.effect.timing || defaultTiming;
+            const elapsed=max(0,min((time===null ? 0 : time)-t.delay,activeDuration(t)));
+            styleEvent(a,"cancel",elapsed,null);
+        }
+        css.phase="idle";
+        apply(remove,styleChanges,[a]);
+    }
+    function styleFrame(a) {
+        apply(remove,styleChanges,[a]);
+        const css=owned(a);
+        if (!css) return;
+        const transition=css.kind===0;
+        if (!transition && a.pending) return;
+        const prior=css.phase, local=currentTime(a);
+        const t=a.effect ? a.effect.timing : defaultTiming;
+        const active=activeDuration(t), start=max(0,min(-t.delay,active));
+        const end=max(0,min(endTime(t)-t.delay,active));
+        const timing=a.effect ? computed(a.effect,local) : null;
+        let phase=timing ? timing.phase : local===null ? "idle" : local<0 ? "before" : "after";
+        if (transition && timing && a.pending && (prior==="idle" || prior==="pending")) phase="pending";
+        const index=timing && timing.currentIteration;
+        const before=prior==="idle" || prior==="before" || prior==="pending";
+        const send=(name,elapsed)=>styleEvent(a,name,elapsed,t.delay+elapsed);
+        if (phase==="idle") styleCancel(a);
+        else {
+            if (transition && prior==="idle") styleEvent(a,"run",start,0);
+            if (before && (phase==="active" || phase==="after")) {
+                send("start",start);
+                if (phase==="after") send("end",end);
+            } else if (prior==="active") {
+                if (phase==="before") send("end",start);
+                else if (phase==="after") send("end",end);
+                else if (!transition && phase==="active" && index!==css.iteration) {
+                    const boundary=css.iteration>index ? index+1 : index;
+                    send("iteration",(boundary-t.iterationStart)*duration(t));
+                }
+            } else if (prior==="after" && (phase==="active" || phase==="before")) {
+                send("start",end);
+                if (phase==="before") send("end",start);
+            }
+        }
+        css.phase=phase;
+        css.iteration=index;
+    }
     // Only send a normalized definition when an effect changes. Do not
     // call author Array.prototype.toJSON with any internal keyframe data.
     const setProto = Object.setPrototypeOf;
@@ -916,7 +1187,7 @@ function installWebAnimations(g, api) {
     let pendingFrames = 0, pendingRemoval = false;
     function schedule() {
         if (ticking) return;
-        if (pendingFrames || pendingRemoval || events.length) {
+        if (pendingFrames || pendingRemoval || events.length || apply(size,styleChanges,[])) {
             if (api.frames.webDeadline === null) api.frames.webDeadline = api.now()+16;
         } else api.frames.webDeadline = null;
     }
@@ -939,7 +1210,7 @@ function installWebAnimations(g, api) {
             if (target) addTarget(target,a);
             a.registered = target;
         }
-        sample(a,timing);
+        if (!drive(a,timing)) sample(a,timing);
         const active = a.timeline && clock(a.timeline) !== null ? timelineOf(a.timeline).scheduler : null;
         // #waiting-for-the-associated-effect. A target whose document
         // has no browsing context cannot present its first frame. Wake
@@ -961,7 +1232,7 @@ function installWebAnimations(g, api) {
             if (owner) owner.begin(a);
             a.scheduled = owner;
         }
-        if (active && target && state === "finished" && timing.progress !== null)
+        if (!a.css && active && target && state === "finished" && timing.progress !== null)
             active.replace(target);
     }
     function adopted() {
@@ -998,7 +1269,7 @@ function installWebAnimations(g, api) {
             when = a.start === null || !a.rate || effectEnd(a) === Infinity ? null :
                 a.start + effectEnd(a)/a.rate;
         timeline.scheduler.send({__proto__:null,when:when === null ? -Infinity : when+timeline.origin,
-            a,send});
+            a:eventOwner(a),send});
     }
     // #removing-replaced-animations. Walk the stack top down, collecting
     // the union of properties covered by higher replaceable effects.
@@ -1007,7 +1278,7 @@ function installWebAnimations(g, api) {
         if (!bucket || !__dom_contains(nodeIds.get(g.document),nodeIds.get(target))) return;
         const entries = [];
         apply(each,bucket.entries,[a=>{
-            if (a.timeline && playState(a) === "finished" && computed(a.effect,currentTime(a)).progress !== null)
+            if (!a.css && a.timeline && playState(a) === "finished" && computed(a.effect,currentTime(a)).progress !== null)
                 apply(push,entries,[a]);
         }]);
         apply(sort,entries,[order]);
@@ -1044,6 +1315,7 @@ function installWebAnimations(g, api) {
     }
     function tick() {
         if (ticking) return;
+        flushChanges();
         if (api.frames.webLogical) {
             const epoch = __dom_epoch();
             if (epoch !== remapEpoch) {
@@ -1063,6 +1335,7 @@ function installWebAnimations(g, api) {
             const work = [];
             apply(each,running,[a=>apply(push,work,[a])]);
             for (let i=0; i<work.length; ++i) advance(work[i]);
+            apply(each,styleChanges,[styleFrame]);
             if (pendingRemoval) {
                 pendingRemoval = false;
                 apply(each,replacements,[target=>{
@@ -1085,5 +1358,5 @@ function installWebAnimations(g, api) {
             schedule();
         }
     }
-    trust.webAnimations = {__proto__:null,animate:animateTarget,timeline:defaultTimeline,tick,adopted,agent};
+    trust.webAnimations = {__proto__:null,animate:animateTarget,timeline:defaultTimeline,tick,adopted,agent,refresh};
 }

@@ -28,6 +28,7 @@
 use super::*;
 use crate::layout2::value::Vp;
 
+pub(super) mod bindings;
 pub(crate) mod script;
 pub(super) mod values;
 use transitions::Easing;
@@ -423,6 +424,8 @@ fn interval<'a, T>(
 
 #[derive(Clone, Debug, PartialEq)]
 struct Animation {
+    controller: Option<bindings::Controller>,
+    composition: Composition,
     name: String,
     timing: Timing,
     /// Timeline time the current time is measured from while running.
@@ -599,7 +602,7 @@ impl Dom {
     }
 
     pub(crate) fn css_composition_can_composite(&self, id: NodeId) -> bool {
-        if self.has_script_animation(id) {
+        if self.has_script_animation(id) || self.observed_css_animation(id) {
             return false;
         }
         let Some(element) = self.animations.elements.get(&(id, None)) else {
@@ -1475,6 +1478,7 @@ impl Dom {
             || self.animations.elements.values().any(|element| {
                 element.animations.iter().any(|animation| {
                     !animation.tracks.is_empty()
+                        && animation.controller.is_none()
                         && animation.hold.is_none()
                         && animation.phase != Phase::After
                 })
@@ -1541,7 +1545,8 @@ impl Dom {
                     .animations
                     .iter()
                     .filter(|animation| {
-                        animation.hold.is_none()
+                        animation.controller.is_none()
+                            && animation.hold.is_none()
                             && animation.phase == Phase::Active
                             && animation.tracks.iter().any(|track| {
                                 !composited
@@ -1585,7 +1590,8 @@ impl Dom {
                 .get(&(node, None))
                 .is_some_and(|element| {
                     element.animations.iter().any(|animation| {
-                        animation.hold.is_none()
+                        animation.controller.is_none()
+                            && animation.hold.is_none()
                             && animation.phase == Phase::Active
                             && animation.tracks.iter().any(|track| {
                                 matches!(
@@ -1735,7 +1741,7 @@ impl Dom {
             .elements
             .values()
             .flat_map(|element| &element.animations)
-            .filter(|animation| animation.hold.is_none())
+            .filter(|animation| animation.controller.is_none() && animation.hold.is_none())
             .filter_map(|animation| {
                 let local = animation.current(now);
                 let timing = &animation.timing;
@@ -2010,7 +2016,7 @@ impl Dom {
                 &spec.name,
                 &important,
                 spec.composition,
-                sample_compositor,
+                sample_compositor || existing.as_ref().is_some_and(|a| a.controller.is_some()),
             );
             built[index] = Some(match existing {
                 Some(mut animation) => {
@@ -2026,12 +2032,15 @@ impl Dom {
                         _ => {}
                     }
                     animation.timing = spec.timing.clone();
+                    animation.composition = spec.composition;
                     animation.tracks = tracks;
                     animation
                 }
                 None => {
                     self.animations.generation += 1;
                     Animation {
+                        controller: None,
+                        composition: spec.composition,
                         name: spec.name.clone(),
                         timing: spec.timing.clone(),
                         start: now,
@@ -2070,6 +2079,9 @@ impl Dom {
         for (&target, element) in elements.iter_mut() {
             let (id, _) = target;
             for (index, animation) in element.animations.iter_mut().enumerate() {
+                if animation.controller.is_some() {
+                    continue;
+                }
                 let local = animation.current(now);
                 let timing = &animation.timing;
                 let phase = timing.phase(local);
@@ -2228,7 +2240,7 @@ impl Dom {
             let mut sampled: Option<(Kind, Value)> = None;
             let declared = css.iter().filter_map(|animation| {
                 let track = animation.track(property)?;
-                let (progress, _) = animation.timing.progress(animation.current(now))?;
+                let progress = animation.sample_progress(now)?;
                 Some((track, progress, &animation.timing.easing, 0))
             });
             let scripted = effects.iter().chain(committing).filter_map(|effect| {
@@ -2496,7 +2508,7 @@ fn cancel(
     tree_order: usize,
     index: usize,
 ) {
-    if matches!(animation.phase, Phase::Idle | Phase::After) {
+    if animation.controller.is_some() || matches!(animation.phase, Phase::Idle | Phase::After) {
         return;
     }
     let local = animation.current(now);

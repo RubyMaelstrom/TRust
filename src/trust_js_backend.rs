@@ -47230,6 +47230,123 @@ mod tests {
     }
 
     #[test]
+    fn web_animation_css_transitions_keep_their_identity_events_and_native_endpoints() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const box=document.createElement('div'), seen=[];
+            document.body.append(box);
+            box.style.cssText='margin-left:0px;transition:margin-left 2s linear';
+            const style=getComputedStyle(box);
+            seen.push(style.marginLeft);
+            for (const name of ['transitionrun','transitionstart','transitionend','transitioncancel']) {
+                box.addEventListener(name,e=>seen.push(e.type+':'+e.propertyName+':'+e.elapsedTime));
+            }
+            box.style.marginLeft='100px';
+            const a=box.getAnimations()[0];
+            seen.push(a instanceof CSSTransition, a instanceof Animation, a.transitionProperty,
+                      a===document.getAnimations()[0],a.pending,a.effect.getTiming().duration);
+            a.currentTime=500;
+            seen.push(style.marginLeft);
+            a.ready.then(()=>seen.push('ready'));
+            __trust.runRenderingFrame(100);
+            a.pause(); a.currentTime=1500;
+            seen.push(a.playState,style.marginLeft);
+            a.finish();
+            __trust.runRenderingFrame(140);
+            seen.push(a.playState,style.marginLeft,box.getAnimations().length);
+            return seen.join('|');
+        })()"#
+            ),
+            "0px|true|true|margin-left|true|true|2000|25px|ready|transitionrun:margin-left:0|transitionstart:margin-left:0|paused|75px|transitionend:margin-left:2|finished|100px|0"
+        );
+    }
+
+    #[test]
+    fn web_animation_css_timing_overrides_and_removal_preserve_the_original_effect() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const sheet=document.createElement('style');
+            sheet.textContent='@keyframes fade {from {opacity:0} to {opacity:1}}';
+            document.head.append(sheet);
+            const box=document.body, seen=[];
+            box.style.animation='fade 2s linear both';
+            const a=box.getAnimations()[0], effect=a.effect;
+            seen.push(a instanceof CSSAnimation,a.animationName,effect.target===box,effect.getKeyframes().length);
+            a.pause(); a.currentTime=500;
+            seen.push(getComputedStyle(box).opacity);
+            effect.updateTiming({duration:1000});
+            box.style.animationDuration='6s';
+            box.style.animationDelay='100ms';
+            seen.push(box.getAnimations()[0]===a,a.effect===effect,effect.getTiming().duration,
+                effect.getTiming().delay,a.playState,getComputedStyle(box).opacity);
+            sheet.remove();
+            seen.push(a.playState,getComputedStyle(box).opacity,box.getAnimations().length);
+            a.play(); a.currentTime=600;
+            seen.push(getComputedStyle(box).opacity);
+            return seen.join('|');
+        })()"#
+            ),
+            "true|fade|true|2|0.25|true|true|1000|100|paused|0.4|idle|1|0|0.5"
+        );
+    }
+
+    #[test]
+    fn web_animation_declarative_order_includes_pseudo_and_duplicate_names_from_the_end() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const sheet=document.createElement('style');
+            sheet.textContent='@keyframes a{from{opacity:0}to{opacity:1}} '+
+              'body::before{content:"x";animation:a 10s}';
+            document.head.append(sheet);
+            document.body.style.animation='a 20s';
+            const a=document.body.getAnimations()[0], script=document.body.animate(null,1000);
+            document.body.style.animationName='a,a';
+            const all=document.getAnimations(), pseudo=document.body.getAnimations({pseudoElement:'::before'});
+            return [all.length,all[0]!==a,all[1]===a,all[2]===pseudo[0],all[3]===script,
+                    all[2].effect.pseudoElement, document.body.getAnimations().length].join(',');
+        })()"#
+            ),
+            "4,true,true,true,true,::before,3"
+        );
+    }
+
+    #[test]
+    fn web_animation_canceled_transition_can_replay_without_restarting_declarations() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const box=document.body, log=[];
+            box.style.cssText='opacity:0;transition:opacity 10s linear';
+            void getComputedStyle(box).opacity;
+            box.style.opacity='1';
+            const a=box.getAnimations()[0];
+            box.ontransitioncancel=e=>log.push(e.elapsedTime);
+            a.currentTime=2000;
+            __trust.runRenderingFrame(100);
+            a.cancel();
+            log.push(a.playState,getComputedStyle(box).opacity,box.getAnimations().length);
+            __trust.runRenderingFrame(120);
+            a.play();
+            log.push(a.playState,getComputedStyle(box).opacity,box.getAnimations()[0]===a);
+            return log.join(',');
+        })()"#
+            ),
+            "idle,1,0,2,running,0,true"
+        );
+    }
+
+    #[test]
     fn css_transition_events_precede_animation_frame_callbacks() {
         let dom = Rc::new(RefCell::new(Dom::parse_document(
             "<!doctype html><div id=box style='height:0px;transition:height 1s linear'></div>",
