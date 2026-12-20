@@ -8461,6 +8461,13 @@ async fn execute_js_with_presentation(
     } else if media != "text/html" && !xml && !text_document {
         return response;
     }
+    if let Some(history) = history.as_ref() {
+        let crossed = response
+            .timing
+            .as_ref()
+            .is_some_and(|t| t.navigation_cross_origin_redirect);
+        history.wait_for_unload(&response.url, crossed).await;
+    }
     let group = if history.as_ref().is_some_and(|history| {
         history.select_in_group(
             &response,

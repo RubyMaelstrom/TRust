@@ -10,6 +10,7 @@
 
 use crate::http::opener;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use url::Url;
 
@@ -19,7 +20,27 @@ pub(crate) type Load = Option<Arc<Snapshot>>;
 // Unload can finish after the frontend stored the outgoing slot. The
 // actor writes one serialized report, shared by all same-Document entries.
 // A new Document always gets a new cell, even on reload or traversal.
-type UnloadReport = Arc<OnceLock<String>>;
+type UnloadReport = Arc<UnloadState>;
+
+#[derive(Debug, Default)]
+struct UnloadState {
+    reasons: OnceLock<String>,
+    writers: AtomicUsize,
+    finished: tokio::sync::Notify,
+}
+
+// Only a Window that actually received this bootstrap can produce an
+// unload report. A static page has no writer. Discard and actor failure
+// drop the writer without ever serializing an unload.
+struct ReportWriter(UnloadReport);
+
+impl Drop for ReportWriter {
+    fn drop(&mut self) {
+        if self.0.writers.fetch_sub(1, Ordering::Release) == 1 {
+            self.0.finished.notify_waiters();
+        }
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -420,6 +441,37 @@ impl Snapshot {
         Some(entry)
     }
 
+    /// HTML #apply-the-history-step and #unload-a-document-and-its-descendants:
+    /// a rapid return can repopulate a target while its old actor is still
+    /// in pagehide or unload. Settle that Document's report before seeding
+    /// the returning Window. Never stall the UI, an engine, or the network
+    /// fetch, and use the same bound as retirement of an unresponsive page.
+    pub(crate) async fn wait_for_unload(&self, url: &Url, crossed: bool) {
+        if !matches!(self.mode, Mode::Traverse(_)) || crossed {
+            return;
+        }
+        let Some(entry) = self.active(url, false) else {
+            return;
+        };
+        let Some(report) = &entry.report else { return };
+        if report.reasons.get().is_some()
+            || report.writers.load(Ordering::Acquire) == 0
+            || self
+                .previous
+                .as_ref()
+                .and_then(|entry| entry.report.as_ref())
+                .is_some_and(|active| Arc::ptr_eq(active, report))
+        {
+            return;
+        }
+        // Create the waiter before rechecking both completion paths. A
+        // finish or cancellation between checks must not lose the wake.
+        let finished = report.finished.notified();
+        if report.reasons.get().is_none() && report.writers.load(Ordering::Acquire) != 0 {
+            let _ = tokio::time::timeout(crate::js::PAGE_END_GRACE, finished).await;
+        }
+    }
+
     /// Only descriptors travel into a fresh Realm. Serialized state stays
     /// in the joint history slot until an operation needs that value. The
     /// index is private to this Window and never indexes another origin.
@@ -490,16 +542,17 @@ impl Snapshot {
             kind: self.mode.label(),
         })
         .ok()?;
+        self.report.writers.fetch_add(1, Ordering::Release);
         Some(Restoration {
             header,
             values,
-            report: self.report.clone(),
+            writer: ReportWriter(self.report.clone()),
         })
     }
 }
 
 pub(crate) struct Restoration {
-    report: UnloadReport,
+    writer: ReportWriter,
     pub(crate) header: String,
     values: Vec<Arc<Entry>>,
 }
@@ -507,7 +560,9 @@ pub(crate) struct Restoration {
 impl Restoration {
     /// HTML #unload-a-document, after pagehide, visibilitychange and unload.
     pub(crate) fn finish_unload(&self, reasons: String) {
-        let _ = self.report.set(reasons);
+        if self.writer.0.reasons.set(reasons).is_ok() {
+            self.writer.0.finished.notify_waiters();
+        }
     }
 
     pub(crate) fn state(&self, index: usize, classic: bool) -> Option<&str> {
@@ -523,10 +578,10 @@ impl Restoration {
         let report = |r: &UnloadReport| {
             (
                 Arc::as_ptr(r) as usize,
-                std::mem::size_of::<OnceLock<String>>() + r.get().map_or(0, String::capacity),
+                std::mem::size_of::<UnloadState>() + r.reasons.get().map_or(0, String::capacity),
             )
         };
-        let (address, size) = report(&self.report);
+        let (address, size) = report(&self.writer.0);
         visit(address, size);
         if self.header.capacity() > 0 {
             visit(self.header.as_ptr() as usize, self.header.capacity());
@@ -595,7 +650,7 @@ impl<'a> Summary<'a> {
                 value
                     .report
                     .as_deref()
-                    .and_then(OnceLock::get)
+                    .and_then(|r| r.reasons.get())
                     .or(value.reasons.as_ref())
                     .map(String::as_str)
             } else {
@@ -767,6 +822,39 @@ mod tests {
         let restored = plan(&mut cursor, Mode::Traverse(-1), &url, &[old], &[]);
         assert_eq!(restored.blank(&url).unwrap().base, source.base);
         assert!(restored.blank(&here).is_none());
+    }
+
+    #[tokio::test]
+    async fn unload_reasons_wait_for_a_retired_writer_and_wake_on_discard() {
+        for finish in [false, true] {
+            let mut cursor = Cursor::default();
+            let url = address("page");
+            let away = address("away");
+            let first = plan(&mut cursor, Mode::Push, &url, &[], &[]);
+            let actor = first.bootstrap(&url, &url.origin(), false).unwrap();
+            cursor.complete(Some(&url), false);
+            let back = [cursor.current.clone()];
+            let here = plan(&mut cursor, Mode::Traverse(-1), &url, &back, &[]);
+            assert!(futures::poll!(std::pin::pin!(here.wait_for_unload(&url, false))).is_ready());
+            plan(&mut cursor, Mode::Push, &away, &back, &[]);
+            cursor.complete(Some(&away), false);
+            let history = plan(&mut cursor, Mode::Traverse(-1), &url, &back, &[]);
+            assert!(futures::poll!(std::pin::pin!(history.wait_for_unload(&url, true))).is_ready());
+            let mut wait = std::pin::pin!(history.wait_for_unload(&url, false));
+            assert!(futures::poll!(&mut wait).is_pending());
+            if finish {
+                actor.finish_unload("last blocker".into());
+                assert!(futures::poll!(&mut wait).is_ready());
+            } else {
+                drop(actor);
+                assert!(futures::poll!(&mut wait).is_ready());
+            }
+            let ready = history.bootstrap(&url, &url.origin(), false).unwrap();
+            assert_eq!(ready.header.contains("last blocker"), finish);
+            assert!(
+                futures::poll!(std::pin::pin!(history.wait_for_unload(&url, false))).is_ready()
+            );
+        }
     }
 
     #[test]
