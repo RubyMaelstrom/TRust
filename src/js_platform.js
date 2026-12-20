@@ -34988,10 +34988,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.queueHistoryDelta=function(delta,source) {
         const destination=sessionPosition+delta;
         if (destination<0 || destination>sessionSteps.length) return false;
-        // Classic traversal that may be observed or canceled by the
-        // Navigation API uses the same task queue as a keyed traversal.
-        if (!historyOwner.observed && !source.owner.observed && !source.flags.navigation) return false;
-        __queue_dom_task(()=>trust.traverseHistory(null,delta,undefined,undefined,undefined,source));
+        // HTML #apply-the-history-step sets each changing navigable's
+        // ongoing navigation to "traversal". Keep joint entries here even
+        // without Navigation API listeners. A frontend round trip would
+        // let an overlapping frame response commit and shift the cursor.
+        if (!historyOwner.observed && !source.owner.observed && !source.flags.navigation &&
+            source.owner===historyOwner && !childWindowTrusts.size) return false;
+        queueNavigationTask(()=>trust.traverseHistory(null,delta,undefined,undefined,undefined,source));
         return true;
     };
     // HTML #traverse-the-history-by-a-delta, #apply-the-history-step.

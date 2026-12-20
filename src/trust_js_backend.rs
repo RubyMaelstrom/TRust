@@ -23130,6 +23130,51 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn classic_frame_traversal_supersedes_an_overlapping_location_change() {
+            // HTML #apply-the-history-step and #navigate. Neither realm reads
+            // the Navigation API. Fast local responses must not shift the
+            // joint history cursor before the original back step is applied.
+            let server = crate::http::referer_server::Server::start(|_| {
+                (
+                    "text/html".into(),
+                    String::new(),
+                    b"<!doctype html>".to_vec(),
+                )
+            })
+            .await;
+            for back_first in [false, true] {
+                let html = r#"<!doctype html><output>waiting</output><script>
+                    const frame = document.createElement("iframe"), visits = [];
+                    frame.src = "/start";
+                    frame.onload = () => {
+                        const w = frame.contentWindow;
+                        visits.push(w.location.pathname);
+                        const step = visits.length;
+                        if (step > 5) return;
+                        setTimeout(() => {
+                            if (step < 3) w.location.href = "/" + step;
+                            if (step === 3) {
+                                if (BACK_FIRST) w.history.back();
+                                w.location.href = "/3";
+                                if (!BACK_FIRST) w.history.back();
+                                visits.push("sync" + w.location.pathname);
+                            }
+                            if (step === 5)
+                                document.querySelector("output").textContent = "message:" + visits.join("|");
+                        }, 0);
+                    };
+                    document.body.append(frame);
+                </script>"#.replace("BACK_FIRST", if back_first { "true" } else { "false" });
+                check_frame_message_at(
+                    &html,
+                    "/start|/1|/2|sync/2|/1",
+                    &format!("{}/parent", server.base),
+                )
+                .await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn queued_frame_traversals_use_the_last_successfully_loaded_document() {
             use std::sync::atomic::{AtomicUsize, Ordering};
 
