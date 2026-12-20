@@ -14125,6 +14125,43 @@ impl Dom {
         false
     }
 
+    /// CSSOM #dom-window-getcomputedstyle and CSS Cascade 5 §Value Processing.
+    /// An unassigned light child or displaced slot fallback is connected
+    /// but has no place in the flat tree. An undisplayed element in that
+    /// tree still has styles. Only a frame *container* needs a box here.
+    pub(crate) fn has_css_context(&self, mut id: NodeId) -> bool {
+        if self.shadow_roots.is_empty() && self.owner_document(id) == Some(self.document()) {
+            return self.is_connected(id);
+        }
+        let view = self.style_view();
+        while id != self.document() {
+            let Some(parent) = view.nodes.parent_of(id) else {
+                return false;
+            };
+            if view.nodes.is_document(id) {
+                if self.frame_document(parent) != Some(id)
+                    || !self.generates_principal_box(parent)
+                    || self.omitted_from_flat_box_tree(parent)
+                {
+                    return false;
+                }
+            } else if let Some(&host) = self.shadow_hosts.get(&parent) {
+                id = host;
+                continue;
+            } else if view.shadow_root(parent).is_some() {
+                let Some(slot) = view.find_a_slot(id) else {
+                    return false;
+                };
+                id = slot;
+                continue;
+            } else if view.is_slot(parent) && view.has_slottables(parent) {
+                return false;
+            }
+            id = parent;
+        }
+        true
+    }
+
     /// DOM #connected: any Document is a shadow-including root, including inactive Documents.
     /// Keep this distinct from `is_connected`, the top-level presentation/invalidation predicate.
     pub(crate) fn is_dom_connected(&self, id: NodeId) -> bool {

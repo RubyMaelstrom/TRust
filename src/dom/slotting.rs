@@ -179,13 +179,29 @@ impl StyleView<'_> {
 
     /// DOM #find-slotables.
     pub(super) fn find_slottables(&self, slot: NodeId) -> Vec<NodeId> {
+        let mut assigned = Vec::new();
+        self.visit_slottables(slot, |id| {
+            assigned.push(id);
+            true
+        });
+        assigned
+    }
+
+    /// CSS Shadow 1 §Flattening: suppress fallback as soon as the
+    /// first assignment is found, without collecting a sibling list.
+    pub(super) fn has_slottables(&self, slot: NodeId) -> bool {
+        !self.visit_slottables(slot, |_| false)
+    }
+
+    /// Return false when the visitor ended the walk early.
+    fn visit_slottables(&self, slot: NodeId, visit: impl FnMut(NodeId) -> bool) -> bool {
         // Steps 2–4: the slot's root must be a shadow root.
         let root = self.tree_scope(slot);
         let Some(&host) = self.state.shadow_hosts.get(&root) else {
-            return Vec::new();
+            return true;
         };
         if !self.is_slot(slot) {
-            return Vec::new();
+            return true;
         }
         // Step 5: the manually assigned nodes that are children of the host.
         if self.manual_slot_assignment(root) {
@@ -194,27 +210,26 @@ impl StyleView<'_> {
                 .manual_slots
                 .assigned
                 .get(&slot)
-                .map(|nodes| {
+                .is_none_or(|nodes| {
                     nodes
                         .iter()
                         .copied()
                         .filter(|&node| self.nodes.parent_of(node) == Some(host))
-                        .collect()
-                })
-                .unwrap_or_default();
+                        .all(visit)
+                });
         }
         // Step 6: each slottable child of the host whose found slot is this
         // one. Every child with this slot's name finds the first slot in tree
         // order with that name, so a later namesake receives nothing.
         let name = self.attr(slot, "name").unwrap_or("");
         if self.first_slot_named(root, name) != Some(slot) {
-            return Vec::new();
+            return true;
         }
         self.child_iter(host)
             .filter(|&child| {
                 self.nodes.is_slottable(child) && self.attr(child, "slot").unwrap_or("") == name
             })
-            .collect()
+            .all(visit)
     }
 }
 

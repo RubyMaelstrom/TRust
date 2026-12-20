@@ -67,8 +67,14 @@
         const got=Array.from(actual.getImageData(0,0,64,64).data), want=Array.from(expected.getImageData(0,0,64,64).data);
         check(want.some(v=>v!==0) && got.every((v,i)=>Math.abs(v-want[i])<=2),'off-canvas glyph shadow '+stroke);
     }
-    c.reset();c.canvas.style.color='rgb(12, 34, 56)';c.shadowColor='currentColor';
-    check(c.shadowColor==='#0c2238','currentColor resolves against canvas element');
+    c.reset();c.canvas.style.color='rgb(12, 34, 56)';
+    const root=document.appendChild(document.createElement("html"));
+    root.appendChild(c.canvas);
+    c.shadowColor='currentColor';
+    check(c.shadowColor==='#0c2238','currentColor resolves against attached canvas element');
+    c.canvas.remove();
+    c.shadowColor='currentColor';
+    check(c.shadowColor==='#000000','removed canvas has no CSS used color');
     c.shadowBlur=1e200;check(c.shadowBlur===1e200,'raster blur cap does not alter attribute');
     c.shadowOffsetX=-0;check(Object.is(c.shadowOffsetX,-0),'unrestricted double preserves negative zero');
     const wide=make(520,32),local=make(80,32);setup(wide,3,0,8);setup(local,3,0,8);

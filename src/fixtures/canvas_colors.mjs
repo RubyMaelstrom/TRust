@@ -50,7 +50,36 @@
     check(x.fillStyle === "#000000","detached fallback " + x.fillStyle);
     detached.style.color = "rgb(12, 34, 56)";
     x.strokeStyle = "currentColor";
-    check(x.strokeStyle === "#0c2238","detached explicit color " + x.strokeStyle);
+    check(x.strokeStyle === "#000000","detached declarations have no used color " + x.strokeStyle);
+    detached.style.fontSize = "22px";
+    x.fillStyle = "rgb(calc(1em / 1px) 0 0)";
+    check(x.fillStyle === "#100000", "detached color lengths use initial units " + x.fillStyle);
+    x.font = "2em sans-serif";
+    check(x.font === "20px sans-serif","detached font uses the canvas default " + x.font);
+    body.appendChild(detached);
+    x.shadowColor = "currentColor";
+    check(x.shadowColor === "#0c2238", "reattached color " + x.shadowColor);
+    detached.remove();
+    check(x.shadowColor === "#0c2238", "assignment captures the resolved color");
+    x.shadowColor = "currentColor";
+    check(x.shadowColor === "#000000","removed shadow " + x.shadowColor);
+    const host = body.appendChild(document.createElement("div"));
+    const root = host.attachShadow({mode:"closed"});
+    const slot = root.appendChild(document.createElement("slot"));
+    slot.name = "paint";
+    host.appendChild(detached);
+    x.fillStyle = "currentColor";
+    x.font = "2em sans-serif";
+    check(x.fillStyle === "#000000" && x.font === "20px sans-serif", "unassigned light child");
+    detached.slot="paint";
+    x.fillStyle = "currentColor";
+    x.font = "2em sans-serif";
+    check(x.fillStyle === "#0c2238" && x.font === "44px sans-serif","slotted canvas");
+    host.style.display="none";
+    x.strokeStyle = "currentColor";
+    x.font = "2em sans-serif";
+    check(x.strokeStyle === "#0c2238" && x.font === "20px sans-serif",
+          "display:none retains style but has no box for relative font keywords");
     // CSS Values 4 #font-relative-lengths and CSS Color 4
     // #parse-a-css-color-value. Without an element use initial metrics.
     const off = new OffscreenCanvas(1, 1).getContext("2d");

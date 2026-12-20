@@ -40743,7 +40743,9 @@ fn host_css_style<'s>(
                         .and_then(crate::dom::slider_pseudo_element),
                     _ => None,
                 };
-                if !dom.is_valid(id) || !dom.is_connected(id) || pseudo.is_some() && which.is_none()
+                if !dom.is_valid(id)
+                    || !dom.has_css_context(id)
+                    || pseudo.is_some() && which.is_none()
                 {
                     if op == "computed-names" {
                         serde_json::json!([])
@@ -41966,7 +41968,7 @@ fn host_computed_style<'s>(
     {
         let dom = host_dom(ctx);
         let dom = dom.borrow();
-        if host_arg_node(&dom, args, 0).is_none_or(|id| !dom.is_connected(id)) {
+        if host_arg_node(&dom, args, 0).is_none_or(|id| !dom.has_css_context(id)) {
             return Ok(Value::Null);
         }
     }
@@ -88188,6 +88190,67 @@ mod tests {
                 "{tier:?}"
             );
         }
+    }
+
+    #[test]
+    fn computed_style_live_declarations_track_flat_tree_and_frame_box_membership() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const snapshots=[];
+                const make=(parent,name)=>parent.appendChild(document.createElement(name));
+                const host=make(document.body,"div"), light=make(host,"div");
+                light.style.color="red";
+                const leaf=make(light,"span");
+                const lightStyle=getComputedStyle(leaf);
+                const before=getComputedStyle(leaf,"::before");
+                const root=host.attachShadow({mode:"closed"});
+                const slot=make(root,"slot");
+                slot.name="example";
+                const fallback=make(slot,"span");
+                fallback.style.color="blue";
+                const fallbackStyle=getComputedStyle(fallback);
+                function snapshot() {
+                    snapshots.push(lightStyle.length>0,lightStyle.color,before.length>0,
+                        fallbackStyle.length>0,fallbackStyle.color);
+                }
+                snapshot();
+                light.slot="example";
+                snapshot();
+                host.style.display="none";
+                snapshot();
+                host.remove();
+                snapshot();
+                document.body.appendChild(host);
+                slot.name="other";
+                snapshot();
+                return snapshots.join("|");
+            })()"#,
+            ),
+            "false||false|true|rgb(0, 0, 255)|true|rgb(255, 0, 0)|true|false||\
+             true|rgb(255, 0, 0)|true|false||false||false|false||false||false|true|rgb(0, 0, 255)"
+        );
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const host=document.body.appendChild(document.createElement("div"));
+                const frame=host.appendChild(document.createElement("iframe"));
+                const nested=frame.contentDocument.documentElement;
+                const a=getComputedStyle(nested), b=frame.contentWindow.getComputedStyle(nested);
+                const values=[];
+                for (const name of ["none","block","contents","none","block"]) {
+                    host.style.display=name;
+                    frame.style.visibility="hidden";
+                    values.push(a.length>0,b.color!=="");
+                }
+                return values.join();
+            })()"#,
+            ),
+            "false,false,true,true,true,true,false,false,true,true"
+        );
     }
 
     #[test]

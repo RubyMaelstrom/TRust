@@ -431,6 +431,15 @@ pub(super) fn canvas_line_height(value: &str) -> bool {
 }
 
 impl Dom {
+    /// HTML #dom-context-2d-font and #dom-context-2d-filter share the
+    /// font style source object and its default when no box is rendered.
+    pub(crate) fn canvas_font_source_rendered(&self, id: NodeId) -> bool {
+        self.tag_name(id) == Some("canvas")
+            && self.has_css_context(id)
+            && self.generates_principal_box(id)
+            && !self.omitted_from_flat_box_tree(id)
+    }
+
     /// HTML #dom-context-2d-font, CSS Values 4 #font-relative-lengths.
     /// The hypothetical inline box inherits from the canvas element.
     /// A relative size therefore reads the element itself (not its
@@ -442,19 +451,7 @@ impl Dom {
         weight: &str,
     ) -> Option<(f32, f32)> {
         let view = ComputeView(self);
-        let rendered = std::cell::LazyCell::new(|| {
-            if self.tag_name(source) != Some("canvas") || !self.is_connected(source) {
-                return false;
-            }
-            let mut ancestor = Some(source);
-            while let Some(node) = ancestor {
-                if self.computed_value_resolved(node, "display").as_deref() == Some("none") {
-                    return false;
-                }
-                ancestor = self.parent_flat(node);
-            }
-            true
-        });
+        let rendered = std::cell::LazyCell::new(|| self.canvas_font_source_rendered(source));
         let parent_weight = if matches!(weight, "lighter" | "bolder") && *rendered {
             self.computed_value_resolved(source, "font-weight")
                 .as_deref()

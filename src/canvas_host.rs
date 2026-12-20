@@ -151,17 +151,9 @@ impl<'a> Environment<'a> {
     /// weight 10px sans-serif default (HTML #dom-context-2d-font).
     fn font_units(&self) -> (crate::layout2::Units, f32) {
         let dom = self.dom;
-        let rendered = self.element.is_some_and(|id| {
-            let mut rendered = dom.is_connected(id);
-            let mut ancestor = Some(id);
-            while rendered && let Some(node) = ancestor {
-                if dom.computed_value_resolved(node, "display").as_deref() == Some("none") {
-                    rendered = false;
-                }
-                ancestor = dom.parent_flat(node);
-            }
-            rendered
-        });
+        let rendered = self
+            .element
+            .is_some_and(|id| dom.canvas_font_source_rendered(id));
         match self.element {
             Some(id) if rendered => (
                 crate::layout2::Units::of(dom, id),
@@ -192,7 +184,7 @@ impl<'a> Environment<'a> {
     /// CSS Color 4 #currentcolor-color: the canvas element's used color
     /// (inherited currentcolor included); black without an element.
     fn current_color(&self) -> String {
-        let mut current = self.element;
+        let mut current = self.element.filter(|&id| self.dom.has_css_context(id));
         while let Some(node) = current {
             if let Some(value) = self.dom.computed_value_resolved(node, "color")
                 && !value.trim().eq_ignore_ascii_case("currentcolor")

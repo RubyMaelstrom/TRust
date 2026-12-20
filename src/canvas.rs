@@ -984,6 +984,10 @@ impl Canvas {
         {
             return Some(paint);
         }
+        // CSS Color 4 #parse-a-css-color-value uses the element's
+        // properties only where CSS Cascade supplies them. Resolve
+        // currentColor, system colors, and relative lengths consistently.
+        let element = element.filter(|(dom, id)| dom.has_css_context(*id));
         let current = || {
             element
                 .and_then(|(dom, id)| dom.computed_value_resolved(id, "color"))
