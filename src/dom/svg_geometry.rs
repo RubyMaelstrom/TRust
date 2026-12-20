@@ -891,6 +891,79 @@ impl Dom {
         )
     }
 
+    // SVG 2 embedded.html#Placement and geometry.html#Sizing. The
+    // positioning rectangle, before preserveAspectRatio, is the bounding
+    // box. Resolve 'auto' against the accepted response only. Geometry
+    // queries must never load the href or borrow another request's bytes.
+    fn svg_positioning_rectangle(&self, id: NodeId, outer: (f64, f64)) -> [f64; 4] {
+        let reference = self
+            .svg_nearest_viewport(id)
+            .map_or(outer, |vp| self.svg_user_space_size(vp, outer));
+        let length = |name: &str, axis| {
+            if let Some(animated) = self.svg_animated_value(id, name) {
+                return self.svg_length(id, animated, axis, reference);
+            }
+            if self.author_declares(id, name)
+                && let Some(css) = self.computed_value_resolved(id, name)
+            {
+                if css == "auto" {
+                    return None;
+                }
+                if let Some(v) = self.svg_length(id, &css, axis, reference) {
+                    return Some(v);
+                }
+            }
+            self.attr(id, name)
+                .and_then(|text| self.svg_length(id, text, axis, reference))
+        };
+        let mut w = length("width", Axis::X);
+        let mut h = length("height", Axis::Y);
+        if w.is_some_and(|v| v < 0.) || h.is_some_and(|v| v < 0.) {
+            return [0.; 4];
+        }
+        if self.tag_name(id) == Some("image")
+            && (w.is_none() || h.is_none())
+            && let Some(data) = self
+                .element_states
+                .get(&id)
+                .and_then(|state| state.current_svg_image.as_ref())
+                .and_then(|image| image.known_natural_size())
+                .flatten()
+        {
+            // CSS Images 3 #default-sizing. SVG resources may have only
+            // an aspect ratio, or neither dimension nor a ratio.
+            let ((width, height), ratio) = if let Some(intrinsic) = data.svg {
+                let (width, height) = intrinsic.corrected(1.);
+                (
+                    (f64::from(width), f64::from(height)),
+                    intrinsic.ratio.map(f64::from),
+                )
+            } else {
+                let (width, height) = data.pixels;
+                (
+                    (f64::from(width), f64::from(height)),
+                    (height != 0).then(|| f64::from(width) / f64::from(height)),
+                )
+            };
+            let ratio = ratio.filter(|r| r.is_finite() && *r > 0.);
+            match (w, h) {
+                (Some(width), None) => h = Some(ratio.map_or(height, |ratio| width / ratio)),
+                (None, Some(height)) => w = Some(ratio.map_or(width, |ratio| height * ratio)),
+                (None, None) => {
+                    w = Some(width);
+                    h = Some(height);
+                }
+                _ => {}
+            }
+        }
+        [
+            length("x", Axis::X).unwrap_or(0.),
+            length("y", Axis::Y).unwrap_or(0.),
+            w.unwrap_or(0.),
+            h.unwrap_or(0.),
+        ]
+    }
+
     /// SVG 2 types.html#__svg__SVGGraphicsElement__getBBox: the bounding box
     /// algorithm (coords.html#BoundingBoxes) in `id`'s user space, as
     /// `[x, y, width, height]`.
@@ -901,6 +974,20 @@ impl Dom {
         outer: (f64, f64),
     ) -> [f64; 4] {
         let tag = self.tag_name(id).unwrap_or("");
+        // SVG 2 coords.html#BoundingBoxes: fill, stroke and markers do
+        // not affect the bounding box of image or foreignObject.
+        let embedded = matches!(tag, "image" | "foreignObject") && self.is_svg_element(id);
+        if embedded && !options.clipped {
+            return self.svg_positioning_rectangle(id, outer);
+        }
+        let options = if embedded {
+            BoundingBoxOptions {
+                clipped: true,
+                ..BoundingBoxOptions::OBJECT
+            }
+        } else {
+            options
+        };
         let computed = self
             .svg_geometry_tree(id, Purpose::BoundingBox(options), outer)
             .and_then(|tree| match tree.node_by_id(TARGET_ID) {
@@ -1167,6 +1254,7 @@ impl Dom {
         }
         let copy = GeometryCopy {
             target,
+            outer,
             purpose,
             forced,
             hide_others: text_root.is_some(),
@@ -1390,9 +1478,19 @@ impl Dom {
         };
         out.push('<');
         out.push_str(element);
+        if stand_in {
+            let [x, y, w, h] = self.svg_positioning_rectangle(id, copy.outer);
+            for (name, value) in [("x", x), ("y", y), ("width", w), ("height", h)] {
+                write_attr(out, name, &value.to_string());
+            }
+        }
         let presented = self.svg_presentation_attrs(id, attrs);
         for attr in presented.iter() {
             let local: &str = &attr.name.local;
+            if stand_in && matches!(local, "x" | "y" | "width" | "height") {
+                continue;
+            }
+
             if attr.name.ns == ns!(xml) && local == "space" {
                 write_attr(out, "xml:space", &attr.value);
                 continue;
@@ -1496,6 +1594,7 @@ impl Dom {
 
 struct GeometryCopy {
     target: NodeId,
+    outer: (f64, f64),
     purpose: Purpose,
     /// The target and its ancestors up to the copy root: copied even when
     /// `display: none`, since the queries answer as if they were rendered.
@@ -2619,6 +2718,45 @@ mod tests {
                 "{markup}"
             );
         }
+    }
+
+    #[test]
+    fn svg_image_auto_geometry_uses_only_accepted_intrinsic_dimensions() {
+        let mut dom = Dom::parse_document(
+            r#"<svg width="190" height="160"><g id="parent">
+            <image id="pic" x="10%" y="8" href="unused.svg"/></g></svg>"#,
+        );
+        let image = dom.get_by_id("pic").unwrap();
+        let group = dom.get_by_id("parent").unwrap();
+        let response=std::sync::Arc::new(crate::page_images::FetchedImage::new(
+            200,std::sync::Arc::from(br#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="120" height="80"/></svg>"#.as_slice()),
+            vec![],None));
+        response
+            .natural_size(|bytes| {
+                crate::img::probe_source_size("https://example.test/test.svg", bytes)
+            })
+            .unwrap();
+        dom.set_current_svg_image(image, Some(response));
+        let bounds = |dom: &Dom, node| dom.svg_bbox(node, BoundingBoxOptions::OBJECT, (190., 160.));
+        assert_eq!(bounds(&dom, image), [19., 8., 120., 80.]);
+        assert_eq!(bounds(&dom, group), [19., 8., 120., 80.]);
+        dom.set_attr(image, "width", "60");
+        assert_eq!(bounds(&dom, image), [19., 8., 60., 40.]);
+        dom.set_attr(image, "style", "width:auto;height:30px");
+        assert_eq!(bounds(&dom, image), [19., 8., 45., 30.]);
+        dom.set_attr(image, "style", "height:0");
+        assert_eq!(bounds(&dom, image), [19., 8., 60., 0.]);
+        assert_eq!(
+            dom.svg_bbox(
+                image,
+                BoundingBoxOptions {
+                    fill: false,
+                    ..BoundingBoxOptions::OBJECT
+                },
+                (190., 160.)
+            ),
+            [19., 8., 60., 0.]
+        );
     }
 
     #[test]
