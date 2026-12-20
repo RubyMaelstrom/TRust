@@ -23,6 +23,9 @@ mod resolver;
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 const FAILURE_DELAY: Duration = Duration::from_millis(100);
+// RFC 8305 §5. Keep the mandatory floor even for an immediate refusal
+// between loopback endpoints. No packet can congest the external network.
+const LOOPBACK_FAILURE_DELAY: Duration = Duration::from_millis(10);
 const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
 const LOCAL_SYNTHESIS_DELAY: Duration = Duration::from_secs(2);
 // Also the maximum accepted by Windows' native destination sorter.
@@ -48,6 +51,41 @@ impl Family {
 enum Query {
     Addresses(Family),
     Pref64,
+}
+
+/// Fetch #resolve-an-origin, Secure Contexts §3.1 and RFC 6761 §6.3.
+/// A final root label is optional. The entire last label has to match.
+pub(crate) fn localhost_name(host: &str) -> bool {
+    host.strip_suffix('.')
+        .unwrap_or(host)
+        .rsplit('.')
+        .next()
+        .is_some_and(|label| label.eq_ignore_ascii_case("localhost"))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Target {
+    Name,
+    Localhost,
+    Address(IpAddr),
+}
+
+impl Target {
+    fn for_host(host: &str) -> Self {
+        if localhost_name(host) {
+            Self::Localhost
+        } else {
+            host.parse().map_or(Self::Name, Self::Address)
+        }
+    }
+
+    fn loopback(self) -> bool {
+        match self {
+            Self::Name => false,
+            Self::Localhost => true,
+            Self::Address(address) => address.is_loopback(),
+        }
+    }
 }
 
 pub(crate) async fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
@@ -86,11 +124,12 @@ where
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
+    let target = Target::for_host(host);
     establish(
-        host.parse().ok(),
+        target,
         port,
         deadline,
-        destination::ipv6_only(),
+        !target.loopback() && destination::ipv6_only(),
         |query| {
             resolver::lookup(
                 if query == Query::Pref64 {
@@ -139,7 +178,7 @@ fn add_candidates(addresses: &mut Vec<SocketAddr>, new: impl IntoIterator<Item =
 // same state machine is exercised under deterministic clocks.
 #[allow(clippy::too_many_arguments)]
 async fn establish<T, L, LF, C, CF, R, S>(
-    literal: Option<IpAddr>,
+    target: Target,
     port: u16,
     deadline: Instant,
     ipv6_only: bool,
@@ -162,8 +201,8 @@ where
         let mut attempted = HashSet::new();
         let mut v4_addresses = Vec::new();
         let mut prefixes = Vec::new();
-        let mut v6_done = literal.is_some();
-        let mut v4_started = literal.is_some();
+        let mut v6_done = target != Target::Name;
+        let mut v4_started = target != Target::Name;
         let mut pref64_started = false;
         let mut resolution_until = None;
         let mut synthesis_at = None;
@@ -172,9 +211,20 @@ where
         let mut next = Instant::now();
         let mut attempts = FuturesUnordered::new();
         let mut error = io::Error::new(io::ErrorKind::AddrNotAvailable, "No addresses found");
-        if let Some(address) = literal {
+        // Hostname trust depends on keeping both loopback families local,
+        // even with only an IPv6 default route. Never use DNS or PREF64.
+        let failure_delay = if target == Target::Localhost {
+            LOOPBACK_FAILURE_DELAY
+        } else {
+            FAILURE_DELAY
+        };
+        if target == Target::Localhost {
+            addresses.push(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)));
+            addresses.push(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)));
+            sort(&mut addresses);
+        } else if let Target::Address(address) = target {
             addresses.push(SocketAddr::new(address, port));
-            if address.is_ipv4() && ipv6_only {
+            if address.is_ipv4() && ipv6_only && !address.is_loopback() {
                 v4_addresses.extend(addresses.iter().copied());
                 pref64_started = true;
                 queries.push(query_result(Query::Pref64, lookup(Query::Pref64)));
@@ -208,7 +258,7 @@ where
                         Ok(stream) => return Ok(stream),
                         Err(e) => {
                             error = e;
-                            if let Some(last) = last_start { next = next.min(last + FAILURE_DELAY) }
+                            if let Some(last) = last_start { next = next.min(last + failure_delay) }
                         }
                     }
                 }
@@ -385,7 +435,7 @@ mod tests {
         let launches = Rc::new(RefCell::new(Vec::new()));
         let a = addresses()[0];
         let result = establish(
-            None,
+            Target::Name,
             80,
             start + CONNECT_TIMEOUT,
             false,
@@ -430,7 +480,7 @@ mod tests {
         for (aaaa, delay, winner, elapsed) in [(vec![v6], 40, v6, 40), (vec![], 20, a, 20)] {
             let start = Instant::now();
             let result = establish(
-                None,
+                Target::Name,
                 80,
                 start + CONNECT_TIMEOUT,
                 false,
@@ -465,7 +515,7 @@ mod tests {
         let launches = Rc::new(RefCell::new(Vec::new()));
         let active = Rc::new(Cell::new(0));
         let result = establish(
-            None,
+            Target::Name,
             80,
             start + CONNECT_TIMEOUT,
             false,
@@ -518,7 +568,7 @@ mod tests {
             let active = Rc::new(Cell::new(0));
             let ready = Rc::new(Cell::new(0));
             let future = establish(
-                None,
+                Target::Name,
                 80,
                 start + Duration::from_millis(200),
                 false,
@@ -571,7 +621,7 @@ mod tests {
         let calls = Rc::new(RefCell::new(Vec::new()));
         let launches = Rc::new(RefCell::new(Vec::new()));
         let result = establish(
-            Some(raw.ip()),
+            Target::Address(raw.ip()),
             80,
             start + CONNECT_TIMEOUT,
             true,
@@ -623,7 +673,7 @@ mod tests {
         let active = Rc::new(Cell::new(0));
         let calls = Rc::new(RefCell::new(Vec::new()));
         let result = establish(
-            None,
+            Target::Name,
             80,
             start + CONNECT_TIMEOUT,
             true,
@@ -676,7 +726,7 @@ mod tests {
         let start = Instant::now();
         let synthetic: SocketAddr = "[64:ff9b::808:808]:80".parse().unwrap();
         let result = establish(
-            None,
+            Target::Name,
             80,
             start + CONNECT_TIMEOUT,
             true,
@@ -844,6 +894,94 @@ mod tests {
         let stream = connect_addresses(vec![closed, address], Instant::now() + CONNECT_TIMEOUT)
             .await
             .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), address);
+    }
+
+    #[test]
+    fn localhost_names_match_at_a_label_boundary() {
+        for name in [
+            "LOCALHOST",
+            "Localhost.",
+            "site.LoCaLhOsT",
+            "sub.site.localhost.",
+        ] {
+            assert_eq!(Target::for_host(name), Target::Localhost, "{name}");
+        }
+        for name in [
+            "localhost.localdomain",
+            "nonlocalhost",
+            "localhost.example",
+            "localhost..",
+            "host.local",
+        ] {
+            assert_eq!(Target::for_host(name), Target::Name, "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn localhost_uses_both_families_without_dns_or_synthesis() {
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8080));
+        let v4 = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 8080));
+        for reverse in [false, true] {
+            let start = Instant::now();
+            let mut launched = vec![];
+            let ready = Cell::new(false);
+            let winner = establish(
+                Target::for_host("page.localhost."),
+                8080,
+                start + CONNECT_TIMEOUT,
+                true,
+                |_| -> std::future::Ready<io::Result<Vec<SocketAddr>>> {
+                    panic!("unexpected DNS request")
+                },
+                |address| {
+                    assert!(ready.get());
+                    launched.push((address, Instant::now() - start));
+                    std::future::ready(if launched.len() == 1 {
+                        Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+                    } else {
+                        Ok(address)
+                    })
+                },
+                || ready.set(true),
+                |ordered| {
+                    assert_eq!(ordered, [v6, v4]);
+                    if reverse {
+                        ordered.reverse()
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            let [first, second] = if reverse { [v4, v6] } else { [v6, v4] };
+            assert_eq!(
+                launched,
+                [(first, Duration::ZERO), (second, LOOPBACK_FAILURE_DELAY)]
+            );
+            assert_eq!(winner, second);
+        }
+        let winner = establish(
+            Target::Address(v4.ip()),
+            8080,
+            Instant::now() + CONNECT_TIMEOUT,
+            true,
+            |_| -> std::future::Ready<io::Result<Vec<SocketAddr>>> {
+                panic!("unexpected NAT64 lookup")
+            },
+            |address| std::future::ready(Ok(address)),
+            || {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner, v4);
+    }
+
+    #[tokio::test]
+    async fn localhost_subdomain_connects_to_the_owned_ipv4_listener() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stream = connect("page.localhost.", address.port()).await.unwrap();
         assert_eq!(stream.peer_addr().unwrap(), address);
     }
 

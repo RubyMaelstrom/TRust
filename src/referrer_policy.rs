@@ -127,12 +127,13 @@ fn trustworthy(url: &Url) -> bool {
             .filter(|inner| inner.scheme() != "blob")
             .is_some_and(|inner| trustworthy(&inner));
     }
-    // Secure Contexts §3.1. Do not grant the optional localhost-name trust
-    // exemption without a resolver guarantee; numeric loopback is unambiguous.
+    // Secure Contexts §3.1. The shared resolver confines the reserved
+    // localhost namespace to loopback, even on IPv6-only networks.
     matches!(url.scheme(), "https" | "wss" | "file")
         || match url.host() {
             Some(Host::Ipv4(ip)) => ip.is_loopback(),
             Some(Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(Host::Domain(host)) => crate::net::localhost_name(host),
             _ => false,
         }
 }
@@ -184,6 +185,14 @@ mod tests {
             origin
         );
         let loopback = Url::parse("http://127.0.0.1:1234/").unwrap();
+        for host in ["localhost", "media.localhost."] {
+            let local = Url::parse(&format!("http://{host}:8000/private?view=1")).unwrap();
+            assert_eq!(ReferrerPolicy::default().determine(&local, &insecure), None);
+            assert_eq!(
+                ReferrerPolicy::default().determine(&local, &local),
+                Some(local)
+            );
+        }
         assert!(
             ReferrerPolicy::default()
                 .determine(&source, &loopback)

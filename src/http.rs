@@ -11349,7 +11349,10 @@ pub(crate) fn subresource_allowed(page: &Url, script: &Url) -> bool {
         return true;
     }
     match script.host() {
-        Some(url::Host::Domain(d)) => !d.eq_ignore_ascii_case("localhost"),
+        // Fetch #resolve-an-origin fixes every localhost subdomain to
+        // loopback. Treat the root label and subdomains alike, including
+        // forms with the final DNS dot (Local Network Access #local-network-request-section).
+        Some(url::Host::Domain(d)) => !crate::net::localhost_name(d) || loopback_url(page),
         Some(url::Host::Ipv4(ip)) => {
             !(ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified())
         }
@@ -11371,6 +11374,15 @@ pub(crate) fn same_origin_for_host(a: &Url, b: &Url) -> bool {
     same_origin(a, b)
 }
 
+fn loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(host)) => crate::net::localhost_name(host),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 /// A URL is potentially trustworthy when it uses authenticated transport or
 /// is a local development endpoint. This is the gate used by Fetch Metadata's
 /// integration algorithm; ordinary `http:` origins must not receive the
@@ -11385,15 +11397,7 @@ pub(crate) fn potentially_trustworthy(url: &Url) -> bool {
         }),
         "about" => about_blank(url) || url.as_str() == "about:srcdoc",
         "https" | "wss" => true,
-        "http" => match url.host() {
-            Some(Host::Domain(host)) => {
-                let host = host.strip_suffix('.').unwrap_or(host);
-                host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost")
-            }
-            Some(Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(Host::Ipv6(ip)) => ip.is_loopback(),
-            None => false,
-        },
+        "http" => loopback_url(url),
         _ => false,
     }
 }
@@ -24430,12 +24434,21 @@ customElements.define('lit-counter', LitCounter);
         assert!(ok("https://cdn.example.net/lib.js"));
         assert!(ok("https://example.com/own.js"));
         assert!(!ok("http://localhost/x.js"));
+        assert!(!ok("http://localhost./x.js"));
+        assert!(!ok("https://app.localhost/x.js"));
+        assert!(!ok("http://a.b.localhost./x.js"));
+        assert!(ok("http://nonlocalhost.example/x.js"));
+        assert!(ok("http://localhost.example/x.js"));
         assert!(!ok("http://127.0.0.1/x.js"));
         assert!(!ok("http://192.168.1.1/x.js"));
         assert!(!ok("http://10.0.0.7/x.js"));
         assert!(!ok("http://[::1]/x.js"));
         // ...but a page already on localhost may use its own host.
         let local_page = Url::parse("http://localhost:8000/").unwrap();
+        let dev = Url::parse("http://web.localhost.:8000/").unwrap();
+        assert!(potentially_trustworthy(&dev));
+        assert!(subresource_allowed(&local_page, &dev));
+        assert!(subresource_allowed(&dev, &local_page));
         assert!(subresource_allowed(
             &local_page,
             &Url::parse("http://localhost:8000/app.js").unwrap()
