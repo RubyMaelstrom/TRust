@@ -21294,7 +21294,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // `environment`: HTML #img-environment-changes, which keeps the current
     // request until a newly selected source loads and fires no error event.
-    function updateImageData(image, environment = false) {
+    function updateImageData(image, environment = false, omitUnchanged = false) {
         let state = imageState(image);
         if (!state) {
             state = {
@@ -21303,6 +21303,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             };
             imageApply(imageSet, imageSlots, [image, state]);
         }
+        const previousURL = state.url;
         const generation = ++state.generation;
         // A creation, adoption or insertion update still queued for the next
         // checkpoint would have run before this one. `selecting` names the
@@ -21334,7 +21335,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // event task runs. Never overwrite its URL.
                 if (state.current !== available) return;
                 state.url = available[11];
-                dispatch(image, createTrustedEvent(Event, "load"), false);
+                if (!omitUnchanged || state.url !== previousURL)
+                    dispatch(image, createTrustedEvent(Event, "load"), false);
             });
             if (previous) previous();
             return;
@@ -21373,7 +21375,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 __queue_dom_task(function () {
                     if (state.generation !== generation) return;
                     state.url = invalid ? source[0] : "";
-                    if (invalid || hasSource) dispatch(image, createTrustedEvent(Event, "error"), false);
+                    if ((invalid || hasSource) && (!omitUnchanged || state.url !== previousURL))
+                        dispatch(image, createTrustedEvent(Event, "error"), false);
                 });
                 if (previous) previous();
                 return;
@@ -21412,7 +21415,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                             // the current request", in its final state.
                             state.request = result ? "available" : "broken";
                             settleImageDecodes(state, !!result);
-                            if (result || hasSource) dispatch(image,
+                            if ((result || hasSource) && (!omitUnchanged || source !== previousURL)) dispatch(image,
                                 createTrustedEvent(Event, result ? "load" : "error"), false);
                         }
                     }
@@ -21462,7 +21465,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #when-to-obtain-images: images the parser, fragment parsing or
     // cloning created (or that another document adopted, a relevant mutation)
     // update their image data. A later attribute mutation already did.
-    trust.startCreatedImages = function (ids, adopted) {
+    trust.startCreatedImages = function (ids, adopted, omitUnchanged = false) {
         for (let i = 0; i < ids.length; i++) {
             const id = ids[i];
             const relevant = !!(adopted && adopted[i]);
@@ -21473,7 +21476,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 attachEarlyImageDecodes(image, imageState(image));
                 continue;
             }
-            try { updateImageData(image); }
+            try { updateImageData(image, false, omitUnchanged); }
             catch (e) { trust.errors.push("update the image data: " + ((e && e.message) || e)); }
         }
     };

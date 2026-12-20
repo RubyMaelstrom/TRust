@@ -1,0 +1,35 @@
+<!doctype html>
+<style>
+#holder{width:36px}
+#holder img{border:10px solid black; width:100%;height:14px;transform:scale(2);display:block}
+</style>
+<button>tick</button><div id=holder></div><output></output>
+<script>
+(async()=>{
+ const img=new Image(), holder=document.getElementById('holder');
+ const url=c=>'data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="100%" height="100%" fill="'+c+'"/></svg>');
+ const small=url('red'),large=url('green'),seen=[];
+ const loaded=()=>new Promise((ok,no)=>{
+    img.onload=()=>{seen.push(img.currentSrc===small?'small':img.currentSrc===large?'large':'other');ok()};
+    img.onerror=()=>no(Error('bad image'));
+ });
+ img.loading='lazy';img.sizes='auto';
+ const initial=loaded();
+ img.srcset=small+' 64w, '+large+' 512w';
+ holder.append(img);
+ await initial;
+ seen.push(img.naturalWidth);
+ const frame=()=>new Promise(requestAnimationFrame);
+ holder.style.width='50px';
+ await frame();await frame();await frame();
+ const resized=loaded();
+ holder.style.width='320px';
+ await resized;
+ seen.push(img.naturalWidth);
+ const restored=loaded();
+ holder.style.width='32px';
+ await restored;
+ seen.push(img.naturalWidth);
+ document.querySelector('output').textContent='done'+' '+seen.join('|');
+})().catch(e=>document.querySelector('output').textContent='done'+' '+e);
+</script>

@@ -231,6 +231,7 @@ impl Dom {
             self.canvases.get_mut().remove(&id);
             self.container_sizes.get_mut().remove(&id);
             self.contain_intrinsic_sizes.get_mut().forget(id);
+            self.auto_image_sizes.remove(&id);
             self.container_dependencies.get_mut().remove_node(id);
             self.details.remove(id);
             self.radios.remove(id);

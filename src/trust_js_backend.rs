@@ -8961,6 +8961,14 @@ mod desktop {
             return;
         }
         let created = page.dom.borrow_mut().take_created_images();
+        start_image_updates(page, created, false);
+    }
+
+    fn start_image_updates(
+        page: &mut TrustJsPage,
+        created: Vec<(usize, bool)>,
+        omit_unchanged: bool,
+    ) {
         let mut groups: Vec<(u64, Vec<TrustValue>, Vec<TrustValue>)> = Vec::new();
         let mut waiting = Vec::new();
         {
@@ -8999,7 +9007,11 @@ mod desktop {
             page.dom.borrow_mut().requeue_created_images(waiting);
         }
         for (context, ids, adopted) in groups {
-            let args = [TrustValue::Array(ids), TrustValue::Array(adopted)];
+            let args = [
+                TrustValue::Array(ids),
+                TrustValue::Array(adopted),
+                TrustValue::Bool(omit_unchanged),
+            ];
             if context == 0 {
                 let _ = call_trust(page, "startCreatedImages", &args, "created images");
                 continue;
@@ -9512,7 +9524,9 @@ mod desktop {
     }
 
     fn prepare_resize_observation_layout(page: &mut TrustJsPage) {
-        if !page.dom.borrow().has_contain_intrinsic_observations()
+        let auto_images = page.dom.borrow().has_auto_sized_images();
+        if !auto_images
+            && !page.dom.borrow().has_contain_intrinsic_observations()
             && !trust_bool(page, "hasResizeObserver")
         {
             return;
@@ -9520,8 +9534,16 @@ mod desktop {
         let geometry = page
             .engine
             .scope(|cx| ensure_host_geom_cache(cx, "resize-observations"));
+        let mut changed = Vec::new();
         if let Some(layout) = &geometry.borrow().fragments {
             page.dom.borrow().record_contain_intrinsic_sizes(layout);
+            if auto_images {
+                changed = page.dom.borrow_mut().changed_image_widths(layout);
+            }
+        }
+        if !changed.is_empty() {
+            let changed = changed.into_iter().map(|id| (id, true)).collect();
+            start_image_updates(page, changed, true);
         }
         // ResizeObserver can query the FontFaceSet in this callback. Publish
         // demand from its layout round now; later rounds may find more faces.
@@ -17895,6 +17917,14 @@ mod desktop {
                 page_result(html, env).await,
                 "true|true|false|false|false|resize|a:false|b:false|frame"
             );
+        }
+
+        #[tokio::test]
+        async fn auto_sized_images_use_the_concrete_width_and_reselect_without_duplicate_events() {
+            let mut env = PageEnv::bare("https://example.test/auto");
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = include_str!("fixtures/image_auto_size.html");
+            assert_eq!(page_result(html, env).await, "small|36|large|40|small|32");
         }
 
         #[tokio::test]
@@ -41445,31 +41475,60 @@ fn host_image_current_src<'s>(
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
-    let (selected, id, dom) = {
+    let (id, owner, frame, auto, dom) = {
         let state = ctx.host::<HostState>().expect("image host");
         let dom = state.dom.borrow();
         let Some(id) = host_arg_node(&dom, args, 0) else {
             return Ok(Value::Null);
         };
-        // HTML #fully-active, #updating-the-image-data. A document
-        // without a navigable (e.g. template contents or DOMParser)
+        // HTML #fully-active. A DOMParser or template contents document
         // waits for activation. Adoption starts a new update.
         let Some(owner) = node_window_context(state, &dom, id) else {
             return Ok(Value::Null);
         };
-        let base = state.window_request_urls.get(&owner).unwrap_or(&state.base);
+        let responsive = dom.tag_name(id) == Some("img")
+            && crate::responsive_image::uses_srcset_or_picture(&dom, id);
         (
-            crate::responsive_image::select_for_request(
-                &dom,
-                id,
-                base,
-                state.viewport.get(),
-                state.device_pixel_ratio.get(),
-            ),
             id,
+            owner,
+            if responsive {
+                dom.frame_owner(id)
+            } else {
+                None
+            },
+            responsive && crate::responsive_image::allows_auto_sizes(&dom, id),
             state.dom.clone(),
         )
     };
+    let mut viewport = ctx.host::<HostState>().expect("image host").viewport.get();
+    if auto || frame.is_some() {
+        // Read the retained layout once. Image requests without sizes=auto
+        // and without a nested viewport require no layout flush.
+        let geometry = ensure_host_geometry_for(ctx, "responsive-image", None, false);
+        let geometry = geometry.borrow();
+        if let Some(frame) = frame {
+            viewport = geometry.frame_viewports.get(&frame).map_or_else(
+                || crate::layout2::Viewport::new(0., 0.),
+                |r| crate::layout2::Viewport::new(r.width, r.height),
+            );
+        }
+        if auto {
+            let width = geometry
+                .fragments
+                .as_ref()
+                .and_then(|f| f.image_object_width(id));
+            dom.borrow_mut().observe_image_width(id, width);
+        }
+    }
+    let state = ctx.host::<HostState>().expect("image host");
+    let base = state.window_request_urls.get(&owner).unwrap_or(&state.base);
+    let selected = crate::responsive_image::select_for_request(
+        &dom.borrow(),
+        id,
+        base,
+        viewport,
+        state.device_pixel_ratio.get(),
+    );
     let environment = matches!(args.get(1).map(|v| v.kind()), Some(ValueKind::Bool(true)));
     let selected = match selected {
         Ok(selected) => selected,

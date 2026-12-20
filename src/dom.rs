@@ -950,6 +950,9 @@ pub struct Dom {
     /// Layout-provided query-container content sizes, in untransformed CSS px.
     container_sizes: RefCell<FxHashMap<NodeId, [f32; 2]>>,
     contain_intrinsic_sizes: RefCell<contain_intrinsic::Observations>,
+    /// HTML #the-img-element: last auto-sizes width, plus whether
+    /// the element had a concrete object in the last observed layout.
+    auto_image_sizes: FxHashMap<NodeId, (Option<f32>, bool)>,
     container_dependencies: RefCell<container_queries::Dependencies>,
     /// Memoized inherited `computed_value` results, keyed (node, property).
     /// `style_value_epoch` expires broad changes; dependency invalidation
@@ -1519,6 +1522,7 @@ impl Dom {
             parsed_sheets,
             container_sizes,
             contain_intrinsic_sizes,
+            auto_image_sizes,
             container_dependencies,
             computed_cache,
             style_sharing,
@@ -1865,6 +1869,7 @@ impl Dom {
             }
             Err(_) => unavailable += 1,
         }
+        bytes += auto_image_sizes.capacity() * std::mem::size_of::<(NodeId, (Option<f32>, bool))>();
         match contain_intrinsic_sizes.try_borrow() {
             Ok(observations) => bytes = bytes.saturating_add(observations.retained_bytes()),
             Err(_) => unavailable += 1,
@@ -2239,6 +2244,7 @@ impl Dom {
             parsed_sheets: RefCell::new(sheet_cache::Cache::default()),
             container_sizes: RefCell::new(FxHashMap::default()),
             contain_intrinsic_sizes: Default::default(),
+            auto_image_sizes: Default::default(),
             container_dependencies: RefCell::new(container_queries::Dependencies::default()),
             computed_cache: RefCell::new(((u64::MAX, u64::MAX), computed_cache::Values::default())),
             style_sharing: RefCell::new(style_sharing::State::default()),
@@ -5535,6 +5541,7 @@ impl Dom {
             self.note_picture_child_change(parent, id);
             self.media_child_left(parent, id, prev, false);
             self.note_track_parent_change(parent, id, false);
+            self.reset_auto_image_observations(id);
             self.reset_auto_content_subtree_observations(id);
             self.clear_top_layer_disconnected();
         }
@@ -5865,6 +5872,7 @@ impl Dom {
             self.media_child_left(parent, child, None, false);
             self.note_track_parent_change(parent, child, false);
             self.clear_focus_in_subtree(child);
+            self.reset_auto_image_observations(child);
             self.reset_auto_content_subtree_observations(child);
             let node = &mut self.nodes[child];
             node.parent = None;
@@ -15751,6 +15759,68 @@ impl Dom {
             }
             _ => {}
         }
+    }
+
+    /// HTML #the-img-element removing steps, including descendants.
+    /// A state-preserving move doesn't run the removing steps.
+    fn reset_auto_image_observations(&mut self, root: NodeId) {
+        if self.auto_image_sizes.is_empty() {
+            return;
+        }
+        let mut sizes = std::mem::take(&mut self.auto_image_sizes);
+        self.visit_shadow_including_subtree(root, |id| {
+            if let Some(entry) = sizes.get_mut(&id) {
+                *entry = (None, false);
+            }
+            true
+        });
+        self.auto_image_sizes = sizes;
+    }
+
+    pub(crate) fn last_auto_size_width(&self, id: NodeId) -> Option<Option<f32>> {
+        self.auto_image_sizes.get(&id).map(|entry| entry.0)
+    }
+
+    pub(crate) fn observe_image_width(&mut self, id: NodeId, width: Option<f32>) {
+        let entry = self.auto_image_sizes.entry(id).or_default();
+        if width.is_some() {
+            entry.0 = width;
+        }
+        entry.1 = width.is_some();
+    }
+
+    pub(crate) fn has_auto_sized_images(&self) -> bool {
+        !self.auto_image_sizes.is_empty()
+    }
+
+    /// HTML #reacting-to-dom-mutations: starting to be rendered or
+    /// changing the width of the concrete object is a relevant mutation.
+    /// A hidden image keeps its last width until removal.
+    pub(crate) fn changed_image_widths(
+        &mut self,
+        layout: &crate::layout2::LayoutFragments,
+    ) -> Vec<NodeId> {
+        let mut changed = Vec::new();
+        let mut entries = std::mem::take(&mut self.auto_image_sizes);
+        entries.retain(|&id, (last, rendered)| {
+            if !crate::responsive_image::allows_auto_sizes(self, id) {
+                return false;
+            }
+            match layout.image_object_width(id) {
+                Some(width) => {
+                    if !*rendered || *last != Some(width) {
+                        *last = Some(width);
+                        changed.push(id);
+                    }
+                    *rendered = true;
+                }
+                None => *rendered = false,
+            }
+            true
+        });
+        self.auto_image_sizes = entries;
+        changed.sort_unstable();
+        changed
     }
 
     /// HTML #updating-the-image-data. The lazy resumption steps start

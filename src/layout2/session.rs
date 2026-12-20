@@ -44,6 +44,7 @@ pub(crate) struct LayoutFragments {
     pub(super) anchors: Vec<(NodeId, f32)>,
     single_boxes: OnceLock<measure::SingleBoxIndex>,
     svg_viewports: OnceLock<measure::SvgViewports>,
+    image_widths: OnceLock<rustc_hash::FxHashMap<NodeId, f32>>,
     client_rects: OnceLock<rustc_hash::FxHashMap<NodeId, Vec<crate::render::CssRect>>>,
     range_text: OnceLock<range_text::Index>,
     layout_boxes: OnceLock<HashMap<NodeId, PxRect>>,
@@ -80,6 +81,7 @@ impl LayoutFragments {
                 anchors,
                 single_boxes: OnceLock::new(),
                 svg_viewports: OnceLock::new(),
+                image_widths: OnceLock::new(),
                 client_rects: OnceLock::new(),
                 range_text: OnceLock::new(),
                 layout_boxes: OnceLock::new(),
@@ -193,9 +195,51 @@ impl LayoutFragments {
             .copied()
     }
 
+    /// HTML #parsing-a-sizes-attribute uses the CSS Images 3 concrete
+    /// object width after object-fit, before transforms and clipping.
+    /// Build at most once per retained layout, even for large galleries.
+    pub(crate) fn image_object_width(&self, node: NodeId) -> Option<f32> {
+        self.image_widths
+            .get_or_init(|| {
+                let mut widths = rustc_hash::FxHashMap::default();
+                self.visit_fragments(|frag| {
+                    // Block images use a synthetic line and keep their box
+                    // edges on the block. Only atomic inline pieces have a
+                    // replaced_box, but both carry the fitted paint width.
+                    if let flow::FragKind::Line(line) = &frag.kind {
+                        for piece in line.laid_pieces() {
+                            if matches!(piece.item.kind, super::ItemKind::Image) {
+                                widths.insert(piece.item.node, piece.paint_width);
+                            }
+                        }
+                    }
+                });
+                widths
+            })
+            .get(&node)
+            .copied()
+    }
+
     /// The untransformed content sizes of principal box fragments. Atomic
     /// inline replaced boxes are represented by the line's laid pieces.
     pub(crate) fn for_each_content_size(&self, mut visit: impl FnMut(NodeId, [f32; 2])) {
+        self.visit_fragments(|frag| {
+            if let Some(size) = frag.content_size {
+                visit(frag.node, size);
+            }
+            if let flow::FragKind::Line(line) = &frag.kind {
+                for piece in line.laid_pieces() {
+                    let Some(replaced) = piece.replaced_box else {
+                        continue;
+                    };
+                    let size = replaced.content_size(piece, line.sideways);
+                    visit(piece.item.node, size);
+                }
+            }
+        });
+    }
+
+    fn visit_fragments(&self, mut visit: impl FnMut(&flow::Frag)) {
         for root in std::iter::once(&self.root)
             .chain(&self.fixed)
             .chain(self.top_layer.iter().map(|top| &top.fragment))
@@ -206,18 +250,7 @@ impl LayoutFragments {
                     pending.pop();
                     continue;
                 };
-                if let Some(size) = frag.content_size {
-                    visit(frag.node, size);
-                }
-                if let flow::FragKind::Line(line) = &frag.kind {
-                    for piece in line.laid_pieces() {
-                        let Some(replaced) = piece.replaced_box else {
-                            continue;
-                        };
-                        let size = replaced.content_size(piece, line.sideways);
-                        visit(piece.item.node, size);
-                    }
-                }
+                visit(frag);
                 if !frag.children.is_empty() {
                     pending.push(frag.children.iter());
                 }
@@ -396,6 +429,7 @@ impl LayoutFragments {
             anchors: anchors.to_vec(),
             single_boxes: OnceLock::new(),
             svg_viewports: OnceLock::new(),
+            image_widths: OnceLock::new(),
             client_rects: OnceLock::new(),
             range_text: OnceLock::new(),
             layout_boxes: OnceLock::new(),
@@ -469,6 +503,9 @@ impl LayoutFragments {
             })
             + self.layout_boxes.get().map_or(0, |boxes| {
                 boxes.capacity() * std::mem::size_of::<(NodeId, PxRect)>()
+            })
+            + self.image_widths.get().map_or(0, |widths| {
+                widths.capacity() * std::mem::size_of::<(NodeId, f32)>()
             })
             + self
                 .svg_viewports

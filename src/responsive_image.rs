@@ -523,28 +523,35 @@ fn parse_sizes(
     let mut input = Parser::new(raw);
     let vp = (viewport.width, viewport.height);
     while !input.is_exhausted() {
-        let result:Result<Option<f32>,ParseError<()>>=input.parse_until_before(Delimiter::Comma,|p|{
-            p.skip_whitespace();
-            let entry=p.position();
-            let mut last=None;
-            while !p.is_exhausted(){
-                let start=p.position();
-                let auto=matches!(p.next()?,Token::Ident(keyword) if keyword.eq_ignore_ascii_case("auto"));
+        let result: Result<Option<f32>, ParseError<()>> = input.parse_until_before(
+            Delimiter::Comma,
+            |p| {
                 p.skip_whitespace();
-                last=Some((start,auto));
-            }
-            let Some((start,auto))=last else{return Ok(None)};
-            let condition=p.slice(entry..start);
-            if auto {
-                return Ok(if condition.is_empty() {
-                    img.and_then(|img|auto_source_size(dom,img,viewport))
-                } else {None});
-            }
-            let Some(size)=crate::dom::source_size_length(p.slice_from(start),vp) else{return Ok(None)};
-            let matches=condition.is_empty() ||
-                dom.media_condition(element,condition,vp,vp,device_pixel_ratio);
-            Ok(matches.then_some(size))
-        });
+                let entry = p.position();
+                let mut last = None;
+                while !p.is_exhausted() {
+                    let start = p.position();
+                    let auto = matches!(p.next()?, Token::Ident(word) if word.eq_ignore_ascii_case("auto"));
+                    p.skip_whitespace();
+                    last = Some((start, auto));
+                }
+                let Some((start, auto)) = last else { return Ok(None) };
+                let condition = p.slice(entry..start);
+                if auto {
+                    return Ok(if condition.is_empty() {
+                        img.and_then(|img| auto_source_size(dom, img, viewport))
+                    } else {
+                        None
+                    });
+                }
+                let Some(size) = crate::dom::source_size_length(p.slice_from(start), vp) else {
+                    return Ok(None);
+                };
+                let matches = condition.is_empty()
+                    || dom.media_condition(element, condition, vp, vp, device_pixel_ratio);
+                Ok(matches.then_some(size))
+            },
+        );
         if let Ok(Some(size)) = result {
             return size;
         }
@@ -555,13 +562,15 @@ fn parse_sizes(
     viewport.width.max(0.0) // the specified 100vw fallback
 }
 
-/// `sizes=auto` is permitted only for lazy images. At source-selection time a
-/// declared CSS/HTML width is the concrete object width available without the
-/// selected resource; otherwise `auto` remains unresolved and the next list
-/// item is considered, exactly as the HTML algorithm requires.
+/// HTML #parsing-a-sizes-attribute. The live actor records the
+/// object's width when selecting a candidate and again after relayout.
+/// During an initial static pass only the declared size is available.
 fn auto_source_size(dom: &Dom, img: NodeId, viewport: Viewport) -> Option<f32> {
     if !allows_auto_sizes(dom, img) {
         return None;
+    }
+    if let Some(width) = dom.last_auto_size_width(img) {
+        return width;
     }
     if let Some(width) = dom
         .attr(img, "width")
@@ -576,7 +585,7 @@ fn auto_source_size(dom: &Dom, img: NodeId, viewport: Viewport) -> Option<f32> {
 
 /// HTML's exact `allows auto-sizes` predicate. Leading whitespace is
 /// significant: the value must be `auto` or start with `auto,`.
-fn allows_auto_sizes(dom: &Dom, img: NodeId) -> bool {
+pub(crate) fn allows_auto_sizes(dom: &Dom, img: NodeId) -> bool {
     dom.attr(img, "loading")
         .is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
         && dom.attr(img, "sizes").is_some_and(starts_with_auto_size)
