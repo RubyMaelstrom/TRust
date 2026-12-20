@@ -184,6 +184,12 @@ impl Production {
     /// layout resolves.
     fn text(self, value: f64, format: Format) -> Option<String> {
         let number = |value: f64| match format {
+            // CSS Values 4 #calc-computed-value. Keep the converted value
+            // through the intermediate canonical-unit string. CSSOM rounds
+            // the result once, just as it does for a bare radian or ms token.
+            Format::Computed if matches!(self.kind, Type::Angle | Type::Time) && value != 0. => {
+                value.to_string()
+            }
             Format::Computed | Format::Specified => math::number(value),
             Format::Resolved => crate::dom::cssom::css_number(value),
         };
@@ -807,6 +813,32 @@ mod tests {
             ("filter", "opacity(calc(1px))"),
         ] {
             assert!(!supports(property, value), "{property}: {value}");
+        }
+    }
+
+    #[test]
+    fn css_math_uses_the_same_precision_for_converted_literals_and_operands() {
+        let dom = Dom::parse_document(
+            "<style>#a{rotate:1.58rad}#b{rotate:max(1.58rad, 90deg)}</style><i id=a></i><i id=b></i>",
+        );
+        let angle = |id| {
+            dom.cssom_resolved_value(dom.get_by_id(id).unwrap(), "rotate")
+                .unwrap()
+        };
+        assert_eq!(angle("a"), angle("b"));
+        assert_eq!(angle("a"), "90.527332deg");
+        for (literal, expression) in [
+            ("1.58rad", "max(1.58rad, 90deg)"),
+            ("1.58rad", "calc(1.58rad)"),
+            ("230.27777grad", "calc(230.27777grad)"),
+            ("1.00001turn", "calc(1.00001turn)"),
+        ] {
+            let css = format!(
+                "<style>i{{rotate:{literal}}}b{{rotate:{expression}}}</style><i id=a></i><b id=b></b>"
+            );
+            let dom = Dom::parse_document(&css);
+            let angle = |id| dom.cssom_resolved_value(dom.get_by_id(id).unwrap(), "rotate");
+            assert_eq!(angle("a"), angle("b"), "{expression}");
         }
     }
 

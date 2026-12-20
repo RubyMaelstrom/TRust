@@ -481,14 +481,15 @@ fn value<'i>(
     if depth > MAX_DEPTH {
         return Err(cssparser::ParseError::custom(()));
     }
-    // CSS Syntax 3 #consume-number. Within a calculation preserve
-    // the precision of each operand through unit conversion and sums.
+    // CSS Syntax 3 #consume-number. Preserve the precision of each
+    // operand through unit conversion, including a lone dimension. A
+    // literal angle and the same angle in min() must round identically.
     // The lexer has already validated the syntax and decoded escapes.
     p.skip_whitespace();
     let start = p.position();
     let token = p.next()?.clone();
     let precise = |rounded: f64, suffix: usize| {
-        if !group {
+        if !group && suffix == 0 {
             return rounded;
         }
         let raw = p.slice_from(start);
