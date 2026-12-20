@@ -7285,6 +7285,30 @@ b</xmp></body>"#;
             assert!(
                 !run[..end]
                     .iter()
+                    .any(|cmd| matches!(cmd,DisplayCommand::HitRegion(hit) if hit.node==node))
+            );
+            for layout in [&before, &scrolled] {
+                let bounds = layout.boxes[&node];
+                let x = bounds.left as f32;
+                let y = (bounds.top + bounds.height / 2.) as f32;
+                let width = bounds.width as f32;
+                for (offset, inside) in [(1., true), (width - 2., true), (width + 12., false)] {
+                    let hits = crate::render::page_element_hits_at(
+                        &layout.paint,
+                        crate::core::CssSize::new(800., 600.),
+                        crate::core::CssPoint::default(),
+                        crate::core::CssPoint::new(x + offset, y),
+                    );
+                    assert_eq!(
+                        hits.iter().any(|hit| hit.node == node),
+                        inside,
+                        "{node} at {offset}: {hits:?}"
+                    );
+                }
+            }
+            assert!(
+                !run[..end]
+                    .iter()
                     .any(|cmd| matches!(cmd, DisplayCommand::FillRect { .. }))
             );
         }

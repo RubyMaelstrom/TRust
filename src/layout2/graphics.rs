@@ -3222,7 +3222,12 @@ fn paint_fragment_in_scope(
                     if style_node != NO_NODE {
                         (shaped.underline, shaped.strikethrough) = lines;
                     }
-                    if label_hidden {
+                    // HTML #the-input-element-as-a-text-entry-widget,
+                    // CSS Overflow 3 #scrolling. The single-line editor
+                    // already has a stationary hit region over its box.
+                    // Only the glyphs move. An extra hit for the whole
+                    // translated value would outgrow the control.
+                    if scroll_clip.is_none() {
                         push_label_hit_region(
                             builder,
                             label_owner,
@@ -3232,6 +3237,8 @@ fn paint_fragment_in_scope(
                             origin,
                             &shaped,
                         );
+                    }
+                    if label_hidden {
                         continue;
                     }
                     builder.push_marquee_content(
@@ -3281,15 +3288,6 @@ fn paint_fragment_in_scope(
                             builder.push_marquee_content(label_owner, DisplayCommand::PopClip);
                         }
                     }
-                    push_label_hit_region(
-                        builder,
-                        label_owner,
-                        piece,
-                        piece_rect,
-                        clip,
-                        origin,
-                        &shaped,
-                    );
                 }
                 if label_layer {
                     builder.push_marquee_content(label_owner, DisplayCommand::PopLayer);
