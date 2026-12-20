@@ -1864,17 +1864,26 @@ fn next_writer_turn(
     })
 }
 
-/// Whether the next writer can run, and whether that turn is ready
-/// navigation input. A pending fetch, an open empty stream and load-event
-/// dispatch are never reasons to defer an author timer.
-pub(super) fn resident_runnable(page: &mut TrustJsPage) -> (bool, bool) {
-    match next_writer_turn(page, true) {
-        None => (false, false),
-        Some((parser, turn)) => (
-            true,
-            !parser.script_created && matches!(turn, ResidentTurn::Parse),
-        ),
-    }
+/// Classify only runnable writers. A pending response, a blocked script
+/// or an open input stream with no data never postpones another source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WriterReady {
+    NavigationInput,
+    ChildCompletion,
+    Other,
+}
+
+pub(super) fn resident_runnable(page: &mut TrustJsPage) -> Option<WriterReady> {
+    let (parser, turn) = next_writer_turn(page, true)?;
+    Some(match turn {
+        ResidentTurn::Parse if !parser.script_created => WriterReady::NavigationInput,
+        ResidentTurn::DomContentLoaded | ResidentTurn::CompleteChild
+            if parser.child_context.is_some() =>
+        {
+            WriterReady::ChildCompletion
+        }
+        _ => WriterReady::Other,
+    })
 }
 
 /// Keep the fetch completion in its owning Document until the parser has

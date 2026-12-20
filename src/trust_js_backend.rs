@@ -5623,6 +5623,8 @@ mod desktop {
         platform_ready: bool,
         idle_deadline: Option<f64>,
         resident_parser_ready: bool,
+        completing_writer: bool,
+        completing_frame: bool,
         document_task_ready: bool,
         load_ready: bool,
     }
@@ -5686,7 +5688,8 @@ mod desktop {
         let render_due = page
             .render_deadline
             .is_some_and(|deadline| deadline <= Instant::now());
-        let platform_ready = trust_bool(page, "hasPlatformTask");
+        let platform = trust_number(page, "platformTaskState").unwrap_or_default();
+        let platform_ready = platform != 0.;
         let idle_deadline = if !platform_ready && trust_bool(page, "hasIdleRequest") {
             let end = deadline.map_or(now + 50.0, |deadline| deadline.min(now + 50.0));
             (end > now).then_some(end)
@@ -5697,7 +5700,8 @@ mod desktop {
             .engine
             .host::<HostState>()
             .is_some_and(buffered_parser::resident_active);
-        let (resident_parser_ready, navigation_input) = buffered_parser::resident_runnable(page);
+        let writer = buffered_parser::resident_runnable(page);
+        let navigation_input = writer == Some(buffered_parser::WriterReady::NavigationInput);
         let load_ready = !page.lifecycle_complete
             && !resident_parser
             && pending_resources(page) == 0
@@ -5714,7 +5718,9 @@ mod desktop {
             first_edit_render_due: render_due && page.first_edit_render.is_some(),
             platform_ready,
             idle_deadline,
-            resident_parser_ready,
+            resident_parser_ready: writer.is_some(),
+            completing_writer: writer == Some(buffered_parser::WriterReady::ChildCompletion),
+            completing_frame: platform == 2.,
             document_task_ready,
             load_ready,
         }
@@ -6058,6 +6064,7 @@ mod desktop {
         let mut interaction_burst_started: Option<Instant> = None;
         let mut background_service: Option<(Instant, usize)> = None;
         let mut document_task_service: Option<(Instant, usize)> = None;
+        let mut completion_service: Option<(Instant, usize)> = None;
         let mut task_gc_defer_until: Option<Instant> = None;
         // Whether anything happened since the actor last asked whether the
         // document has become inert (see `retire_if_inert`).
@@ -6214,6 +6221,27 @@ mod desktop {
             // author timer lets a busy page starve its own resize task forever.
             } else if prefer_command && let Some(wake) = take_any_command(page, turn_order(page)) {
                 immediate = Some(wake);
+            // HTML #the-end, #completely-finish-loading and #update-the-rendering.
+            // Coalesce a ready child's DOMContentLoaded, Window load and container
+            // load before rendering or taking another networking response. Each
+            // task still gets its own checkpoint. Never wait for a resource, and
+            // bound the preference even when a load handler creates more frames.
+            } else if completion_service
+                .is_none_or(|(start, count)| count < 6 && start.elapsed() < RENDER_INTERVAL)
+                && let Some(work) = plans.iter().find_map(|plan| {
+                    if plan.completing_frame {
+                        Some(Wake::Platform(plan.index))
+                    } else if plan.completing_writer {
+                        Some(Wake::ResidentParser(plan.index))
+                    } else {
+                        None
+                    }
+                })
+            {
+                completion_service
+                    .get_or_insert_with(|| (Instant::now(), 0))
+                    .1 += 1;
+                immediate = Some(work);
             } else if let Some(index) = render_index {
                 immediate = Some(Wake::Render(index));
             } else if (document_task_turn || (prefer_platform && (!timer_due || !prefer_timer)))
@@ -6423,6 +6451,9 @@ mod desktop {
 
             if !matches!(wake, Wake::Maintenance) {
                 retirement_check_due = true;
+            }
+            if !matches!(wake, Wake::ResidentParser(_) | Wake::Platform(_)) {
+                completion_service = None;
             }
             // Remember whether this turn started inside the bounded background-service
             // window. A completed rendering opportunity may start that window, but it must
@@ -24019,6 +24050,48 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test]
+        async fn iframe_loading_checkpoints_only_after_the_outer_listener_returns() {
+            // HTML #the-end and #clean-up-after-running-script. A ready
+            // child can render between tasks when the coalescing budget
+            // expires. Observe lifecycle and rendering order separately.
+            let html = r#"<!doctype html><output>waiting</output><script>
+                const frame = document.createElement("iframe"), log = [], paint = [];
+                window.logEvent = event => log.push(event);
+                window.recordPaint = event => paint.push(event);
+                frame.onload = () => {
+                    log.push("element");
+                    frame.contentWindow.requestAnimationFrame(() => {
+                        document.querySelector("output").textContent =
+                            "message:" + log.concat(paint).join("|");
+                    });
+                };
+                frame.srcdoc = `<!doctype html><scr` + `ipt>
+                    addEventListener("DOMContentLoaded", () => parent.logEvent("dcl"));
+                    addEventListener("nested", () => {
+                        parent.logEvent("nested");
+                        queueMicrotask(() => parent.logEvent("micro"));
+                    });
+                    onload = () => {
+                        parent.logEvent("load");
+                        dispatchEvent(new Event("nested"));
+                        parent.logEvent("returned");
+                    };
+                    addEventListener("load", () => parent.logEvent("next"));
+                    onpageshow = () => parent.logEvent("show");
+                    onpagereveal = () => parent.recordPaint("reveal");
+                    requestAnimationFrame(() => parent.recordPaint("raf"));
+                    </scr` + `ipt>`;
+                document.body.append(frame);
+            </script>"#;
+            check_frame_message_at(
+                html,
+                "dcl|load|nested|returned|micro|next|show|element|reveal|raf",
+                "https://example.com/",
+            )
+            .await;
+        }
+
+        #[tokio::test]
         async fn iframe_load_waits_for_parser_module_and_dom_content_loaded() {
             // HTML §4.12.1.1 and §13.2.7: a parser-created module without `async`
             // executes after parsing and before DOMContentLoaded. The nested
@@ -24497,6 +24570,7 @@ host_functions! {
     ("__listener_realm", 1, host_listener_realm, []),
     ("__html_constructor", 3, host_html_constructor, []),
     ("__invoke_callback", 4, host_invoke_callback, []),
+    ("__callback_checkpoint", 0, host_callback_checkpoint, []),
     ("__permissions_binding", 2, host_permissions_binding, []),
     ("__audio_context_binding", 2, host_audio_context_binding, []),
     ("__history_binding", 2, host_history_binding, []),
@@ -25675,6 +25749,21 @@ fn host_callback_api<'s>(
             )),
         ],
     ))
+}
+
+/// HTML #clean-up-after-running-script. When the last author callback
+/// returns into the private bootstrap, the outer host task is still
+/// running. Drain reactions here without ending that task or running
+/// finalizers. Reentrant author dispatch never requests this checkpoint.
+fn host_callback_checkpoint<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    _args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    if ctx.has_pending_jobs() {
+        ctx.drain_microtasks_for_host();
+    }
+    Ok(Value::Undefined)
 }
 
 /// JavaScript-driven task fallback uses the same source boundary as the native event loop.

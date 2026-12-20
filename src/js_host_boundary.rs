@@ -19,6 +19,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__listener_realm", 1),
     ("__html_constructor", 3),
     ("__invoke_callback", 4),
+    ("__callback_checkpoint", 0),
     ("__permissions_binding", 2),
     ("__audio_context_binding", 2),
     ("__history_binding", 2),

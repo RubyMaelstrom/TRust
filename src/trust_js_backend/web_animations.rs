@@ -1,5 +1,4 @@
-//! Private Window binding for the Web Animations CSS grammars and
-//! the checkpoint in #animation-frame-loop.
+//! Private Window binding for the Web Animations CSS grammars.
 use super::{
     Ctx, Value, ValueKind, host_arg_node, host_arg_string, host_dom, sync_css_transitions,
 };
@@ -11,15 +10,6 @@ pub(super) fn call<'s>(
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     let op = host_arg_string(ctx, args, 0);
-    if op == "checkpoint" {
-        if ctx.has_pending_jobs() {
-            // Rendering is driven from inside the private bootstrap.
-            // A full host checkpoint would defer until that call returns,
-            // after rAF. Drain only reactions here, without ending the job.
-            ctx.drain_microtasks_for_host();
-        }
-        return Ok(Value::Undefined);
-    }
     if let Some((action, pseudo)) = op.split_once(':') {
         let dom = host_dom(ctx);
         let Some(node) = host_arg_node(&dom.borrow(), args, 1) else {

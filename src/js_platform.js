@@ -2268,7 +2268,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // HTML #fire-a-page-transition-event at this Realm's Window.
     function firePageTransitionEvent(type, persisted) {
-        dispatch(g, createTrustedEvent(PageTransitionEvent, type,
+        const fire = type === "pageshow" ? dispatchTaskEvent : dispatch;
+        fire(g, createTrustedEvent(PageTransitionEvent, type,
             { persisted, bubbles: true, cancelable: true }), false, true);
     }
     // HTML #the-end, after the load event: the page is showing.
@@ -5559,11 +5560,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const previous = changeCurrent ? listener.swapCurrentEvent(ev) : undefined;
         if (passive) eventSlots.eventPassive = true;
         try {
-            const receiver = cur === g ? publicWindow : cur;
-            if (frame === trust.__activeFrame) {
-                if (typeof callback === "function" && !owner) invokeCallback(callback, receiver, [ev], source);
-                else listener.callListener(callback, receiver, ev, source);
-            } else runInFrame(frame, () => listener.callListener(callback, receiver, ev, source));
+            try {
+                const receiver = cur === g ? publicWindow : cur;
+                if (frame === trust.__activeFrame) {
+                    if (typeof callback === "function" && !owner) invokeCallback(callback, receiver, [ev], source);
+                    else listener.callListener(callback, receiver, ev, source);
+                } else runInFrame(frame, () => listener.callListener(callback, receiver, ev, source));
+            } finally {
+                // Web IDL #call-a-user-objects-operation cleans up before
+                // reporting a listener exception or advancing to the next
+                // listener. Only host-driven dispatch has an empty JS stack.
+                if (eventSlots.taskDispatch) __callback_checkpoint();
+            }
         } catch (e) {
             messageApply(trustedEventAdd, eventsWithListenerExceptions, [ev]);
             listener.reportListenerError(e, eventSlots.eventType);
@@ -5964,7 +5972,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return !eventSlots.eventCanceled;
     }
-    trust.fire = function (target, type, bubble) {
+    // Only for events dispatched directly by an HTML task. A nested
+    // event fired by author script gets no checkpoint of its own, even
+    // when it has the same type or is trusted.
+    function dispatchTaskEvent(target, event, bubbles, legacy = false) {
+        const slots = eventRecord(event);
+        slots.taskDispatch = true;
+        try { return dispatch(target, event, bubbles, legacy); }
+        finally { slots.taskDispatch = false; }
+    }
+    trust.fire = function (target, type, bubble, fromTask = false) {
         // HTML #the-end and Navigation Timing 2. A host entry can use
         // either reference to this Window. Dispatch and time the load
         // on the Window, then expose its proxy to the listeners.
@@ -5973,7 +5990,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             target === g.document && type === 'DOMContentLoaded' ? 'domContentLoadedEvent' : null;
         if (phase && trust.performanceLifecycle) trust.performanceLifecycle(phase + 'Start');
         try {
-            dispatch(target, createTrustedEvent(Event, type, { bubbles: !!bubble }), false,
+            const fire = fromTask ? dispatchTaskEvent : dispatch;
+            fire(target, createTrustedEvent(Event, type, { bubbles: !!bubble }), false,
                 target === g && type === "load");
         } finally {
             if (phase && trust.performanceLifecycle) trust.performanceLifecycle(phase + 'End');
@@ -5996,7 +6014,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (childWindowTrusts.size) updateDocumentObservers("updateDocumentAnimations");
         else trust.updateDocumentAnimations();
     };
-    trust.setDocumentReadiness = function (value) {
+    trust.setDocumentReadiness = function (value, fromTask = false) {
         const previous = realmRootFrame ? internalsFor(realmRootFrame).trustReadyState : trust.readyState;
         if (previous === value) return;
         if (realmRootFrame) internalsFor(realmRootFrame).trustReadyState = value;
@@ -6004,7 +6022,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         internalsFor(g.document).documentReadiness = value;
         if (trust.performanceLifecycle && (value === 'interactive' || value === 'complete'))
             trust.performanceLifecycle(value === 'interactive' ? 'domInteractive' : 'domComplete');
-        trust.fire(g.document,'readystatechange',false);
+        trust.fire(g.document,'readystatechange',false,fromTask);
         if (value === "complete" && trust.refreshFontSources) trust.refreshFontSources();
     };
     // --- iframe processing: HTML "process the iframe attributes" ----------
@@ -6106,13 +6124,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 retireFrameNavigationReservation(frame, reservation);
         }
     }
-    function fireIframeElementLoad(frame, document) {
+    function fireIframeElementLoad(frame, document, fromTask = false) {
         const flags = internalsFor(document);
         if (flags.muteIframeLoad) return;
         // HTML #iframe-load-event-steps: opening this same Document while the
         // container's load dispatch is in progress mutes its later loads.
         flags.iframeLoadInProgress = true;
-        try { dispatch(frame, createTrustedEvent(Event, "load"), false); }
+        const fire = fromTask ? dispatchTaskEvent : dispatch;
+        try { fire(frame, createTrustedEvent(Event, "load"), false); }
         finally { flags.iframeLoadInProgress = false; }
         // Permissions Policy #changes-to-html. Check the container's
         // current declarations after its load handlers have run.
@@ -6154,12 +6173,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     startTime:pendingTiming.start, responseEnd:navigationFloorTime(__clockNow()*10)/10,
                     renderBlockingStatus:'non-blocking'});
             }
-            try { fireIframeElementLoad(frame, document); } catch (e) {}
+            try { fireIframeElementLoad(frame, document, true); } catch (e) {}
             // Navigation remains load-delaying until the iframe element's
             // load-event steps have run. This is the completion point used by
             // the parent Document's own load-event delay list.
             retireFrameNavigation(frame, generation);
         }, realmRootFrame || frameOwnerForNode(frame) || 0);
+        completionSerial = domTaskSerial;
     }
     trust.queueFrameElementLoad = function (frameId, generation, document, streamGeneration) {
         const frame = wrap(Number(frameId));
@@ -6237,7 +6257,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 });
                 return;
             }
-            if (frame === realmRootFrame) trust.setDocumentReadiness('complete');
+            if (frame === realmRootFrame) trust.setDocumentReadiness('complete', true);
             else {
                 internalsFor(frame).trustReadyState = "complete";
                 internalsFor(frameDocument(frame)).documentReadiness = "complete";
@@ -6245,7 +6265,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!stillCurrent()) return;
             try { runInFrame(frame, function () {
                 svgDocumentLoad(document);
-                if (stillCurrent()) trust.fire(g, "load", false);
+                if (stillCurrent()) trust.fire(g, "load", false, true);
             }); } catch (e) {}
             if (!stillCurrent()) return;
             // HTML #the-end: this Realm's Document is showing. (A scoped
@@ -7426,7 +7446,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const generation = documentStreamGeneration;
         const fire = () => {
             if (generation !== documentStreamGeneration || trust.activeParserWasAborted) return;
-            trust.fire(g.document, "DOMContentLoaded", true);
+            trust.fire(g.document, "DOMContentLoaded", true, true);
             if (realmRootFrame && trust.takeScrollFragment) trust.takeScrollFragment();
         };
         // Navigation/traversal work shares this implementation's
@@ -7435,6 +7455,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         for (let i = 0; i < domTasks.length; i++) {
             if (!domTasks[i].navigation) {
                 __queue_dom_task(fire);
+                if (realmRootFrame) completionSerial = domTaskSerial;
                 return;
             }
         }
@@ -7455,11 +7476,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (trust.activeParserWasAborted) return;
         if (cfg.resumedDocument && !documentStreamGeneration) return;
         const generation = documentStreamGeneration;
-        trust.setDocumentReadiness("complete");
+        trust.setDocumentReadiness("complete", true);
         if (generation !== documentStreamGeneration) return;
         svgDocumentLoad(g.document);
         if (generation !== documentStreamGeneration) return;
-        trust.fire(g, "load", false);
+        trust.fire(g, "load", false, true);
         if (generation !== documentStreamGeneration) return;
         // Opening a writer keeps this Document and its page showing state.
         if (!pageShowing) showPage();
@@ -46568,6 +46589,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // together. A timer must yield to DOM tasks already queued when it
     // was scheduled. Later tasks cannot perpetually postpone it.
     let domTaskSerial = 0;
+    // HTML #the-end, #completely-finish-loading. Retain FIFO order
+    // through the ready load task without prioritizing any later work.
+    let completionSerial = 0;
     function earlierDomTask(timer) {
         return domTasks.length > 0 && domTasks[0].serial <= timer.afterDOM;
     }
@@ -46827,11 +46851,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 try { runInFrame(entry.frame, () => invokeCallback(entry.callback, undefined,
                     [trust.performanceTimestamp ? trust.performanceTimestamp(now) : now], entry.source)); }
                 catch (e) {
-                    __web_animation("checkpoint");
+                    __callback_checkpoint();
                     runInFrame(entry.frame, () => reportCallbackFailure(entry.callback,e,"animation frame"));
                     continue;
                 }
-                __web_animation("checkpoint");
+                __callback_checkpoint();
             } finally { animationFrames.invoking = false; }
         }
         if (animationFrames.q.length && animationFrames.deadline === null) {
@@ -48759,7 +48783,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             reveal(){
                 if (revealed || !active()) return;
                 revealed=true;
-                dispatch(g,createTrustedEvent(PageRevealEvent,"pagereveal"),false);
+                dispatchTaskEvent(g,createTrustedEvent(PageRevealEvent,"pagereveal"),false);
             }
         };
         const navigation=make(Navigation,"Navigation",{__proto__:null,controller,handlers:create(null)});
@@ -59428,15 +59452,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // coordinator queued for this realm are the eleventh; font loading has
     // its own FIFO as the twelfth.
     let platformSourceCursor = 0;
-    trust.hasPlatformTask = function () {
+    trust.hasPlatformTask = function () { return trust.platformTaskState() !== 0; };
+    // Preserve the fast, single query for a page with no pending tasks.
+    // 0 = empty, 1 = normal, 2 = ready frame completion in the DOM queue.
+    trust.platformTaskState = function () {
+        if (domTasks.length && domTasks[0].serial <= completionSerial) return 2;
         if (fontTasks.length > 0 || networkTasks.length > 0 || domTasks.length > 0 || intersectionTasks.length > 0 || controlSelectionTasks.length > 0 ||
             trust.hasMessageTask() || idleTasks.length > 0 || bitmapTasks.length > 0 || remoteEventTasks.length > 0 ||
             (trust.hasPerformanceTask && trust.hasPerformanceTask()) ||
-            (indexedDBTasks !== null && indexedDBTasks.has())) return true;
+            (indexedDBTasks !== null && indexedDBTasks.has())) return 1;
         for (const childTrust of childWindowTrusts) {
-            if (childTrust && childTrust.hasPlatformTask()) return true;
+            if (!childTrust) continue;
+            const state = childTrust.platformTaskState();
+            if (state) return state;
         }
-        return false;
+        return 0;
     };
     trust.runPlatformTask = function () {
         // A child can detach while its task runs. Snapshot when needed,

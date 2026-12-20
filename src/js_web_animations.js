@@ -1481,7 +1481,7 @@ function installWebAnimations(g, api) {
                     replaceTarget(target);
                 }]);
             }
-            host("checkpoint");
+            __callback_checkpoint();
             const queue = events;
             events = [];
             apply(sort,queue,[eventOrder]);
@@ -1489,7 +1489,7 @@ function installWebAnimations(g, api) {
                 queue[i].send();
                 // HTML #clean-up-after-running-script. Jobs from a playback
                 // event callback must run before the next rendering step.
-                host("checkpoint");
+                __callback_checkpoint();
             }
         } finally {
             ticking = false;
