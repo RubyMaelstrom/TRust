@@ -1,0 +1,1021 @@
+// Web Animations Level 1 (CSSWG 5e83e63e). Called inside the Window
+// bootstrap. Keep the timing model in the target Realm and use the DOM
+// cascade's parsers and typed interpolation for the actual style values.
+function installWebAnimations(g, api) {
+    "use strict";
+    const {trust, internalsFor, internalsOf, nodeIds, nodeDocumentForRegistry,
+        documentFullyActive, domString, trustOf, createTrustedEvent, dispatch,
+        setEventHandlerAttribute, getEventHandlerAttribute, promiseJob} = api;
+    const lower = String.prototype.toLowerCase;
+    const host = __web_animation, apply = Reflect.apply, define = Object.defineProperty;
+    const {Event, EventTarget, Element, Document, ShadowRoot, DOMException,
+        Promise, TypeError, WeakRef, Symbol, Map, Set} = g;
+    const keys = Object.keys, create = Object.create, descriptor = Object.getOwnPropertyDescriptor;
+    const serial = JSON.stringify, parse = JSON.parse;
+    const finite = Number.isFinite, floor = Math.floor, min = Math.min, max = Math.max;
+    const push = Array.prototype.push, sort = Array.prototype.sort, includes = Array.prototype.includes;
+    const get = Map.prototype.get, set = Map.prototype.set, mapEach = Map.prototype.forEach;
+    const add = Set.prototype.add, remove = Set.prototype.delete, each = Set.prototype.forEach;
+    const iterator = Symbol.iterator, pointAt = String.prototype.codePointAt;
+    const isObject = value => value !== null && (typeof value === "object" || typeof value === "function");
+    function invalid() { throw new TypeError("Invalid Web Animations argument"); }
+    function dict(value) {
+        if (value == null) return {__proto__:null};
+        if (!isObject(value)) invalid();
+        return value;
+    }
+    function number(value) {
+        const result = +value;
+        if (!finite(result)) invalid();
+        return result;
+    }
+    function optionalTime(value) { return value == null ? null : number(value); }
+    function choice(value, choices) {
+        const text = domString(value);
+        if (!apply(includes, choices, [text])) invalid();
+        return text;
+    }
+    function element(value) {
+        if (value == null) return null;
+        const id = nodeIds.get(value);
+        if (id === undefined || __dom_node_type(id) !== 1) invalid();
+        return value;
+    }
+    function brand(object, key) {
+        const record = internalsOf(object)[key];
+        if (!record) throw new TypeError("Illegal invocation");
+        return record;
+    }
+    const effectOf = object => brand(object, "animationEffect");
+    const animationOf = object => brand(object, "animationState");
+    const timelineOf = object => brand(object, "animationTimeline");
+    function expose(C) {
+        const proto = C.prototype;
+        define(proto, Symbol.toStringTag, {value:C.name, configurable:true});
+        // Web IDL #es-attributes and #es-operations.
+        for (const key of Object.getOwnPropertyNames(proto))
+            if (key !== "constructor") define(proto, key, {enumerable:true});
+        define(g, C.name, {value:C, configurable:true, writable:true});
+    }
+    const defaultTiming = {
+        __proto__: null, delay:0, direction:"normal", duration:"auto", easing:"linear",
+        endDelay:0, fill:"auto", iterationStart:0, iterations:1
+    };
+    const directions = ["normal","reverse","alternate","alternate-reverse"];
+    const fills = ["none","forwards","backwards","both","auto"];
+    const composites = ["replace","add","accumulate"];
+    const keyComposites = ["replace","add","accumulate","auto"];
+    const iterations = ["replace","accumulate"];
+    const readComposite = value => choice(value,keyComposites);
+    function parseEase(text) {
+        if (text === "linear") return text;
+        const result = host("easing", null, text);
+        if (result === null) invalid();
+        return result;
+    }
+    function ease(text, x, before) {
+        return text === "linear" ? x : host("sample",null,text,x,before);
+    }
+    // Web IDL #js-to-dictionary and #js-to-union. Observe each getter
+    // once, in lexical order within each dictionary, before validation.
+    function readTiming(input) {
+        const result = {__proto__:null};
+        let v;
+        if ((v = input.delay) !== undefined) result.delay = number(v);
+        if ((v = input.direction) !== undefined) result.direction = choice(v,directions);
+        if ((v = input.duration) !== undefined)
+            result.duration = typeof v === "number" ? v : domString(v);
+        if ((v = input.easing) !== undefined) result.easing = domString(v);
+        if ((v = input.endDelay) !== undefined) result.endDelay = number(v);
+        if ((v = input.fill) !== undefined) result.fill = choice(v,fills);
+        if ((v = input.iterationStart) !== undefined) result.iterationStart = number(v);
+        if ((v = input.iterations) !== undefined) result.iterations = +v;
+        return result;
+    }
+    function validateTiming(input) {
+        if (input.iterationStart < 0 ||
+            (input.iterations !== undefined && !(input.iterations >= 0)) ||
+            (input.duration !== undefined && input.duration !== "auto" &&
+             (typeof input.duration !== "number" || !(input.duration >= 0)))) invalid();
+        if (input.easing !== undefined) input.easing = parseEase(input.easing);
+    }
+    function readOptions(value, animate) {
+        const numeric = value != null && !isObject(value);
+        const input = numeric ? {__proto__:null} : dict(value);
+        const t = numeric ? {__proto__:null,duration:+value} : readTiming(input);
+        const result = {__proto__:null, timing:{__proto__:null, ...defaultTiming, ...t},
+            composite:"replace", iterationComposite:"replace", pseudoElement:null, id:""};
+        let v;
+        if ((v = input.composite) !== undefined) result.composite = choice(v,composites);
+        if ((v = input.iterationComposite) !== undefined) result.iterationComposite = choice(v,iterations);
+        if ((v = input.pseudoElement) != null) result.pseudoElement = domString(v);
+        if (animate) {
+            if ((v = input.id) !== undefined) result.id = domString(v);
+            if ((v = input.timeline) !== undefined) {
+                if (v !== null) timelineOf(v);
+                result.timeline = v;
+            }
+        }
+        return result;
+    }
+    function pseudoSelector(value) {
+        if (value == null) return null;
+        value = apply(lower,domString(value),[]);
+        // #pseudo-element-parsing only accepts supported pseudo-elements.
+        if (value === ":before" || value === ":after" ||
+            value === ":first-line" || value === ":first-letter") value = ":" + value;
+        if (!apply(includes, ["::before","::after","::first-line","::first-letter",
+            "::marker","::placeholder","::backdrop","::details-content","::selection",
+            "::slider-thumb","::slider-track","::slider-fill"], [value]))
+            throw new DOMException("Invalid target pseudo-element", "SyntaxError");
+        return value;
+    }
+    // #the-active-duration. Either zero operand wins over infinity.
+    function duration(t) { return t.duration === "auto" ? 0 : t.duration; }
+    function activeDuration(t) { return t.iterations && duration(t) ? t.iterations * t.duration : 0; }
+    function endTime(t) { return max(t.delay + activeDuration(t) + t.endDelay,0); }
+    function effectEnd(a) { return a.effect ? endTime(a.effect.timing) : 0; }
+
+    // #animation-effect-phases-and-states through #the-iteration-progress.
+    // Keep local times in milliseconds and distinguish the two sides of an
+    // exact iteration boundary, including a negative playback rate.
+    function computed(effect, local, inclusive = false) {
+        const t = effect.timing, span = duration(t), active = activeDuration(t);
+        const end = max(0, t.delay + active + t.endDelay);
+        const startAt = max(0, min(t.delay, end));
+        const stopAt = max(0, min(t.delay + active, end));
+        const reverse = effect.animation && effect.animation.rate < 0;
+        const before = local !== null && (local < startAt || (!inclusive && reverse && local === startAt));
+        const after = local !== null && (local > stopAt || (!inclusive && !reverse && local === stopAt));
+        const fill = t.fill === "auto" ? "none" : t.fill;
+        const result = {__proto__:null, phase:local === null ? "idle" : before ? "before" : after ? "after" : "active",
+            progress:null, currentIteration:null, activeDuration:active, endTime:end, localTime:local,
+            duration:span, fill};
+        if (local === null || before && fill !== "backwards" && fill !== "both" ||
+            after && fill !== "forwards" && fill !== "both") return result;
+        const elapsed = before ? max(local - t.delay,0) : after ?
+            max(0,min(local - t.delay,active)) : local - t.delay;
+        const overall = (span ? elapsed / span : before ? 0 : t.iterations) + t.iterationStart;
+        let fraction = (overall === Infinity ? t.iterationStart : overall) % 1;
+        if (fraction === 0 && !before && elapsed === active && t.iterations !== 0) fraction = 1;
+        const index = after && t.iterations === Infinity ? Infinity : floor(overall) - (fraction === 1 ? 1 : 0);
+        const backwards = t.direction === "reverse" || index !== Infinity &&
+            (t.direction === "alternate" && index % 2 === 1 ||
+             t.direction === "alternate-reverse" && index % 2 === 0);
+        result.currentIteration = index;
+        result.progress = ease(t.easing,backwards ? 1 - fraction : fraction,backwards ? after : before);
+        return result;
+    }
+    function timingResult(effect) {
+        const a = effect.animation;
+        const t = computed(effect, a ? currentTime(a) : null);
+        return {...effect.timing, startTime:0, duration:t.duration, fill:t.fill, activeDuration:t.activeDuration,
+            currentIteration:t.currentIteration, endTime:t.endTime, localTime:t.localTime, progress:t.progress};
+    }
+    // #processing-a-keyframes-argument. Read the iterator once. In
+    // particular, an inherited iterator can distinguish the two forms.
+    function sequence(input, method, convert) {
+        if (typeof method !== "function") invalid();
+        const iter = apply(method, input, []);
+        if (!isObject(iter)) invalid();
+        const next = iter.next, result = [];
+        for (;;) {
+            const step = apply(next,iter,[]);
+            if (!isObject(step)) invalid();
+            if (step.done) return result;
+            apply(push,result,[convert(step.value)]);
+        }
+    }
+    function values(input, convert) {
+        const method = isObject(input) ? input[iterator] : undefined;
+        return method == null ? [convert(input)] : sequence(input, method, convert);
+    }
+    function codepointOrder(a,b) {
+        for (let i=0, j=0; i<a.length && j<b.length;) {
+            const x = apply(pointAt,a,[i]), y = apply(pointAt,b,[j]);
+            if (x !== y) return x-y;
+            i += x > 65535 ? 2 : 1;
+            j += y > 65535 ? 2 : 1;
+        }
+        return a.length - b.length;
+    }
+    function rawFrame(input, lists) {
+        const object = dict(input);
+        const c = object.composite;
+        const composite = c === undefined ? (lists ? [] : "auto") :
+            lists ? values(c,readComposite) : readComposite(c);
+        const e = object.easing;
+        const easing = e === undefined ? (lists ? [] : "linear") :
+            lists ? values(e,domString) : domString(e);
+        const o = object.offset;
+        const offset = o === undefined ? (lists ? [] : null) :
+            lists ? values(o,optionalTime) : optionalTime(o);
+        const properties = {__proto__:null};
+        const names = keys(object);
+        apply(sort,names,[codepointOrder]);
+        for (let i=0; i<names.length; ++i) {
+            const idl = names[i];
+            if (idl === "offset" || idl === "composite" || idl === "easing") continue;
+            const css = host("property",null,idl);
+            if (css === null) continue;
+            const raw = object[idl];
+            properties[idl] = [css, lists ? values(raw,domString) : domString(raw)];
+        }
+        return {__proto__:null, composite,easing,offset,properties};
+    }
+    // #computing-keyframes. A single automatic keyframe is at the end.
+    function distribute(frames) {
+        const n = frames.length;
+        if (!n) return;
+        let previous = 0;
+        for (let i=0; i<n; ++i) {
+            const f = frames[i];
+            if (f.offset !== null) {
+                if (f.offset < previous || f.offset > 1) invalid();
+                previous = f.offset;
+            }
+            f.computedOffset = f.offset;
+        }
+        if (n > 1 && frames[0].offset === null) frames[0].computedOffset = 0;
+        if (frames[n-1].offset === null) frames[n-1].computedOffset = 1;
+        let left = 0;
+        for (let i=1; i<n; ++i) {
+            const end = frames[i].computedOffset;
+            if (end === null) continue;
+            const start = frames[left].computedOffset;
+            for (let j=left+1; j<i; ++j)
+                frames[j].computedOffset = start + (end-start)*(j-left)/(i-left);
+            left = i;
+        }
+    }
+    function processFrames(input) {
+        if (input == null) return [];
+        if (!isObject(input)) invalid();
+        let frames, easings;
+        const method = input[iterator];
+        if (method != null) {
+            frames = sequence(input,method,item=>rawFrame(item,false));
+        } else {
+            // Space each property's list independently. Merge equal
+            // positions before assigning offsets, easing and composite.
+            const index = new Map();
+            const f = rawFrame(input,true);
+            const props = keys(f.properties);
+            frames = [];
+            easings = f.easing;
+            for (let i=0; i<props.length; ++i) {
+                const name = props[i], pair = f.properties[name];
+                const list = pair[1];
+                for (let j=0; j<list.length; ++j) {
+                    const at = list.length === 1 ? 1 : j/(list.length-1);
+                    let frame = apply(get,index,[at]);
+                    if (frame === undefined) {
+                        frame = {__proto__:null,computedOffset:at,properties:{__proto__:null}};
+                        apply(set,index,[at,frame]);
+                        apply(push,frames,[frame]);
+                    }
+                    frame.properties[name] = [pair[0],list[j]];
+                }
+            }
+            apply(sort,frames,[(a,b)=>a.computedOffset-b.computedOffset]);
+            for (let i=0; i<frames.length; ++i) {
+                const frame = frames[i];
+                frame.offset = i < f.offset.length ? f.offset[i] : null;
+                frame.composite = f.composite.length ? f.composite[i%f.composite.length] : "auto";
+                frame.easing = easings.length ? easings[i%easings.length] : "linear";
+            }
+        }
+        distribute(frames);
+        // Wait until after every author getter to parse the values. Invalid
+        // property values are ignored. Invalid easings reject the whole set.
+        for (let i=0; i<frames.length; ++i) {
+            const f = frames[i], pairs = f.properties;
+            for (const name in pairs) {
+                const pair = pairs[name];
+                const value = host("component",null,pair[0],pair[1]);
+                if (value === null) delete pairs[name];
+                else pair[1] = value;
+            }
+            f.easing = parseEase(f.easing);
+        }
+        if (easings) for (let i=frames.length; i<easings.length; ++i) parseEase(easings[i]);
+        return frames;
+    }
+    function publicFrames(frames) {
+        const result = [];
+        for (let i=0; i<frames.length; ++i) {
+            const f = frames[i];
+            const out = {offset:f.offset, computedOffset:f.computedOffset, easing:f.easing, composite:f.composite};
+            for (const key in f.properties)
+                define(out,key,{value:f.properties[key][1], configurable:true, enumerable:true, writable:true});
+            apply(push,result,[out]);
+        }
+        return result;
+    }
+
+    const internal = {__proto__:null};
+    class AnimationEffect {
+        constructor(...args) { if (args[0] !== internal) invalid(); }
+        getTiming() { return {...effectOf(this).timing}; }
+        getComputedTiming() { return timingResult(effectOf(this)); }
+        updateTiming(timing = undefined) {
+            const effect = effectOf(this);
+            const change = readTiming(dict(timing));
+            validateTiming(change);
+            effect.timing = {__proto__:null, ...effect.timing, ...change};
+            effectChanged(effect);
+        }
+    }
+    class KeyframeEffect extends AnimationEffect {
+        constructor(target, ...args) {
+            super(internal);
+            let state;
+            if (arguments.length === 1) {
+                const source = effectOf(target);
+                // The normalized timing and frame tables are immutable
+                // snapshots. Replacing either on a copy cannot edit the source.
+                state = {__proto__:null, target:source.target, timing:source.timing,
+                    pseudo:source.pseudo, frames:source.frames, composite:source.composite,
+                    iterationComposite:source.iterationComposite};
+            } else {
+                target = element(target);
+                if (args[0] != null && !isObject(args[0])) invalid();
+                const options = args[2] === internal ? args[1] : readOptions(args[1],false);
+                const pseudo = pseudoSelector(options.pseudoElement);
+                validateTiming(options.timing);
+                state = {__proto__:null,target,pseudo,timing:options.timing, composite:options.composite,
+                    iterationComposite:options.iterationComposite,frames:processFrames(args[0])};
+            }
+            state.object = this;
+            state.animation = null;
+            internalsFor(this).animationEffect = state;
+        }
+        get target() { return effectOf(this).target; }
+        set target(value) {
+            const e = effectOf(this), next = element(value);
+            if (e.target !== next) { e.target = next; effectChanged(e); }
+        }
+        get pseudoElement() { return effectOf(this).pseudo; }
+        set pseudoElement(value) {
+            const e = effectOf(this), next = pseudoSelector(value);
+            if (e.pseudo !== next) { e.pseudo = next; effectChanged(e); }
+        }
+        get composite() { return effectOf(this).composite; }
+        set composite(value) {
+            const e = effectOf(this);
+            e.composite = choice(value,composites);
+            effectChanged(e);
+        }
+        get iterationComposite() { return effectOf(this).iterationComposite; }
+        set iterationComposite(value) {
+            const e = effectOf(this);
+            e.iterationComposite = choice(value,iterations);
+            effectChanged(e);
+        }
+        getKeyframes() { return publicFrames(effectOf(this).frames); }
+        setKeyframes(keyframes) {
+            const e = effectOf(this);
+            if (!arguments.length) invalid();
+            e.frames = processFrames(keyframes);
+            effectChanged(e);
+        }
+    }
+    // #the-animationtimeline-interface. A document's default timeline
+    // persists through document.open(). Discarding the Document makes
+    // the associated timeline inactive, even through retained references.
+    function clock(timeline) {
+        if (!timeline) return null;
+        const state = timelineOf(timeline);
+        return state.time();
+    }
+    function defaultTimeline(doc) {
+        const slots = internalsFor(doc);
+        if (slots.defaultTimeline) return slots.defaultTimeline;
+        const realm = slots.documentRealm && trustOf(slots.documentRealm);
+        if (realm && realm !== trust && realm.webAnimations)
+            return realm.webAnimations.timeline(doc);
+        return slots.defaultTimeline = new DocumentTimeline(internal, doc);
+    }
+    class AnimationTimeline {
+        constructor(...args) { if (args[0] !== internal) invalid(); }
+        get currentTime() { return clock(this); }
+        get duration() { timelineOf(this); return null; }
+        play(effect = null) {
+            timelineOf(this);
+            const animation = new Animation(effect,this);
+            play(animationOf(animation),true);
+            return animation;
+        }
+    }
+    class DocumentTimeline extends AnimationTimeline {
+        constructor(options = undefined, doc = undefined) {
+            super(internal);
+            const privateInit = options === internal;
+            if (!privateInit) doc = g.document;
+            const v = privateInit ? 0 : dict(options).originTime;
+            const origin = v === undefined ? 0 : number(v);
+            internalsFor(this).animationTimeline = {__proto__:null, doc, origin, scheduler,
+                time:() => documentFullyActive(doc) ? trust.documentTimelineTime() - origin : null};
+        }
+    }
+    class AnimationPlaybackEvent extends Event {
+        constructor(type, init = undefined) {
+            if (!arguments.length) invalid();
+            type = domString(type);
+            init = dict(init);
+            super(type,init);
+            internalsFor(this).animationPlayback = {__proto__:null,
+                currentTime:optionalTime(init.currentTime),timelineTime:optionalTime(init.timelineTime)};
+        }
+        get currentTime() { return brand(this,"animationPlayback").currentTime; }
+        get timelineTime() { return brand(this,"animationPlayback").timelineTime; }
+    }
+    const promiseThen = Promise.prototype.then;
+    function deferred() {
+        const d = {__proto__:null};
+        d.promise = new Promise((resolve,reject)=>{d.resolve=resolve; d.reject=reject;});
+        return d;
+    }
+    function abort(d) {
+        apply(promiseThen,d.promise,[undefined,()=>{}]);
+        d.reject(new DOMException("The animation was canceled", "AbortError"));
+    }
+    function currentTime(a,ignoreHold=false) {
+        if (!ignoreHold && a.hold !== null) return a.hold;
+        if (a.start === null) return null;
+        const now = clock(a.timeline);
+        return now === null ? null : (now-a.start)*a.rate + 0;
+    }
+    function effectiveRate(a) { return a.pendingRate === null ? a.rate : a.pendingRate; }
+    function applyRate(a) {
+        if (a.pendingRate !== null) {
+            a.rate = a.pendingRate;
+            a.pendingRate = null;
+        }
+    }
+    function playState(a) {
+        if (a.start === null && a.hold === null && !a.pending) return "idle";
+        if (a.pending === "pause" || (a.start === null && !a.pending)) return "paused";
+        const t = currentTime(a), rate = effectiveRate(a);
+        if (t !== null && (rate > 0 && t >= effectEnd(a) || rate < 0 && t <= 0)) return "finished";
+        return "running";
+    }
+    function setPending(a, task) {
+        if (!a.pending) a.ready = deferred();
+        a.pending = task;
+    }
+    function ready(a) {
+        a.pending = null;
+        a.ready.resolve(a.object);
+    }
+    // #updating-the-finished-state. Keep the unconstrained time
+    // separate from the hold imposed by reaching an endpoint.
+    function notify(a) {
+        a.finishQueued = false;
+        if (a.notified || playState(a) !== "finished") return;
+        a.notified = true;
+        a.finished.resolve(a.object);
+        queuePlayback(a,"finish");
+    }
+    function changed(a, seek = false, synchronous = false) {
+        const raw = currentTime(a,!seek), end = effectEnd(a);
+        if (raw !== null && a.start !== null && !a.pending) {
+            if (a.rate > 0 && raw >= end) {
+                a.hold = seek ? raw : max(a.previous === null ? end : a.previous,end);
+            } else if (a.rate < 0 && raw <= 0) {
+                a.hold = seek ? raw : min(a.previous === null ? 0 : a.previous,0);
+            } else if (a.rate !== 0) {
+                const now = clock(a.timeline);
+                if (now !== null) {
+                    if (seek && a.hold !== null) a.start = now - a.hold/a.rate;
+                    a.hold = null;
+                }
+            }
+        }
+        a.previous = currentTime(a);
+        const state = playState(a);
+        if (state === "finished" && !a.notified) {
+            if (synchronous) notify(a);
+            else if (!a.finishQueued) {
+                a.finishQueued = true;
+                promiseJob(()=>{ if (a.finishQueued) notify(a); });
+            }
+        } else if (state !== "finished" && a.notified) {
+            a.notified = false;
+            a.finished = deferred();
+        }
+        sync(a,state);
+    }
+    function associate(a,effect) {
+        if (a.effect === effect) return;
+        if (effect && effect.animation) associate(effect.animation,null);
+        if (a.effect) a.effect.animation = null;
+        a.effect = effect;
+        if (effect) effect.animation = a;
+        a.dirty = true;
+        changed(a);
+    }
+    function effectChanged(e) {
+        if (!e.animation) return;
+        e.animation.dirty = true;
+        changed(e.animation);
+    }
+    function seek(a,t,silent=false) {
+        if (t === null) {
+            if (currentTime(a) !== null) invalid();
+            return;
+        }
+        const now = clock(a.timeline);
+        if (a.hold !== null || a.start === null || now === null || a.rate === 0) a.hold = t;
+        else a.start = now - t/a.rate;
+        if (now === null) a.start = null;
+        a.previous = null;
+        if (silent) return;
+        if (a.pending === "pause") {
+            a.hold = t;
+            applyRate(a);
+            a.start = null;
+            ready(a);
+        }
+        changed(a,true);
+    }
+    function setStart(a,t) {
+        if (clock(a.timeline) === null && t !== null) a.hold = null;
+        const current = currentTime(a);
+        applyRate(a);
+        a.start = t;
+        if (t === null) a.hold = current;
+        else if (a.rate !== 0) a.hold = null;
+        if (a.pending) ready(a);
+        changed(a,true);
+    }
+    function cannotPlay() {
+        throw new DOMException("The animation cannot reach that boundary", "InvalidStateError");
+    }
+    // #playing-an-animation-section and #pausing-an-animation-section.
+    // Pending tasks share one ready promise until the next sample.
+    function play(a, rewind) {
+        const t = currentTime(a), rate = effectiveRate(a), end = effectEnd(a);
+        const abortPause = a.pending === "pause";
+        let at = null;
+        if (rewind) {
+            if (rate >= 0 && (t === null || t < 0 || t >= end)) at = 0;
+            if (rate < 0 && (t === null || t <= 0 || t > end)) {
+                if (end === Infinity) cannotPlay();
+                at = end;
+            }
+        }
+        if (at === null && a.start === null && t === null) at = 0;
+        if (at !== null) a.hold = at;
+        if (a.hold !== null) a.start = null;
+        if (a.hold === null && !abortPause && a.pendingRate === null) return;
+        setPending(a,"play");
+        changed(a);
+    }
+    function pause(a) {
+        if (playState(a) === "paused") return;
+        if (currentTime(a) === null) {
+            if (a.rate < 0 && effectEnd(a) === Infinity) cannotPlay();
+            a.hold = a.rate < 0 ? effectEnd(a) : 0;
+        }
+        setPending(a,"pause");
+        changed(a);
+    }
+    function advance(a) {
+        if (a.pending) {
+            const at = clock(a.timeline);
+            if (at === null) return;
+            if (a.pending === "pause") {
+                if (a.start !== null && a.hold === null) a.hold = (at-a.start)*a.rate;
+                applyRate(a);
+                a.start = null;
+            } else if (a.hold !== null || a.pendingRate !== null) {
+                const t = a.hold !== null ? a.hold : (at-a.start)*a.rate;
+                applyRate(a);
+                a.start = a.rate === 0 ? at : at - t/a.rate;
+                a.hold = a.rate === 0 ? t : null;
+            }
+            ready(a);
+        }
+        changed(a);
+    }
+    function cancel(a) {
+        if (playState(a) !== "idle") {
+            if (a.pending) {
+                a.pending = null;
+                applyRate(a);
+                abort(a.ready);
+                a.ready = deferred();
+                a.ready.resolve(a.object);
+            }
+            abort(a.finished);
+            a.finished = deferred();
+            a.notified = false;
+            a.finishQueued = false;
+            queuePlayback(a,"cancel");
+        }
+        a.start = a.hold = a.previous = null;
+        sync(a,"idle");
+    }
+    function finish(a) {
+        const rate = effectiveRate(a), end = effectEnd(a);
+        if (!rate || rate > 0 && end === Infinity) cannotPlay();
+        applyRate(a);
+        const limit = rate > 0 ? end : 0;
+        seek(a,limit,true);
+        const now = clock(a.timeline);
+        if (a.start === null && now !== null) a.start = now-limit/rate;
+        if (a.pending && a.start !== null) {
+            if (a.pending === "pause") a.hold = null;
+            ready(a);
+        }
+        changed(a,true,true);
+    }
+    function adjustRate(a,rate) {
+        const state = playState(a);
+        a.pendingRate = rate;
+        if (a.pending) return;
+        if (state === "idle" || state === "paused" || currentTime(a) === null) {
+            applyRate(a);
+            changed(a);
+        } else if (state === "finished") {
+            const now = clock(a.timeline);
+            a.start = rate === 0 ? now : now - currentTime(a,true)/rate;
+            applyRate(a);
+            changed(a);
+        } else play(a,false);
+    }
+    class Animation extends EventTarget {
+        constructor(effect = null, timeline = undefined) {
+            super();
+            const input = effect === null ? null : effectOf(effect);
+            if (timeline === undefined) timeline = defaultTimeline(g.document);
+            else if (timeline !== null) timelineOf(timeline);
+            const a = {__proto__:null, object:this, effect:null, timeline, start:null, hold:null, previous:null,
+                rate:1, pendingRate:null, pending:null, id:"", replace:"active", notified:false,
+                finishQueued:false, ready:deferred(), finished:deferred(), dirty:true, order:++agent.next,
+                registered:null, scheduled:null};
+            internalsFor(this).animationState = a;
+            a.ready.resolve(this);
+            associate(a,input);
+        }
+        get id() { return animationOf(this).id; }
+        set id(value) { animationOf(this).id = domString(value); }
+        get effect() { const e = animationOf(this).effect; return e && e.object; }
+        set effect(value) { associate(animationOf(this),value == null ? null : effectOf(value)); }
+        get timeline() { return animationOf(this).timeline; }
+        set timeline(value) {
+            const a = animationOf(this);
+            if (value == null) value = null;
+            else timelineOf(value);
+            if (a.timeline === value) return;
+            a.timeline = value;
+            if (a.start !== null) a.hold = null;
+            changed(a);
+        }
+        get startTime() { return animationOf(this).start; }
+        set startTime(value) { setStart(animationOf(this),optionalTime(value)); }
+        get currentTime() { return currentTime(animationOf(this)); }
+        set currentTime(value) { seek(animationOf(this),optionalTime(value)); }
+        get playbackRate() { return animationOf(this).rate; }
+        set playbackRate(value) {
+            const a = animationOf(this), rate = number(value);
+            const previous = currentTime(a);
+            a.pendingRate = null;
+            a.rate = rate;
+            if (a.timeline && previous !== null) seek(a,previous);
+            else changed(a,true);
+        }
+        get playState() { return playState(animationOf(this)); }
+        get replaceState() { return animationOf(this).replace; }
+        get pending() { return animationOf(this).pending !== null; }
+        get ready() {
+            try { return animationOf(this).ready.promise; }
+            catch (error) { return new Promise((_,reject)=>reject(error)); }
+        }
+        get finished() {
+            try { return animationOf(this).finished.promise; }
+            catch (error) { return new Promise((_,reject)=>reject(error)); }
+        }
+        get overallProgress() {
+            const a = animationOf(this), t = currentTime(a);
+            if (!a.effect || t === null) return null;
+            const end = effectEnd(a);
+            return !end ? (t < 0 ? 0 : 1) : end === Infinity ? 0 : min(1,max(t/end,0));
+        }
+        cancel() { cancel(animationOf(this)); }
+        finish() { finish(animationOf(this)); }
+        play() { play(animationOf(this),true); }
+        pause() { pause(animationOf(this)); }
+        updatePlaybackRate(playbackRate) {
+            const a = animationOf(this);
+            if (!arguments.length) invalid();
+            adjustRate(a,number(playbackRate));
+        }
+        reverse() {
+            const a = animationOf(this);
+            if (clock(a.timeline) === null) cannotPlay();
+            const old = a.pendingRate;
+            a.pendingRate = -effectiveRate(a) || 0;
+            try { play(a,true); }
+            catch (error) { a.pendingRate = old; throw error; }
+        }
+        persist() {
+            const a = animationOf(this);
+            a.replace = "persisted";
+            sync(a,playState(a));
+        }
+        commitStyles() { commit(animationOf(this)); }
+    }
+    for (const name of ["finish","cancel","remove"])
+        define(Animation.prototype,"on"+name,{configurable:true, enumerable:true,
+            get() { animationOf(this); return getEventHandlerAttribute(this,name); },
+            set(value) { animationOf(this); setEventHandlerAttribute(this,name,value); }});
+    for (const C of [AnimationEffect,KeyframeEffect,AnimationTimeline,DocumentTimeline,
+        AnimationPlaybackEvent,Animation]) expose(C);
+
+    const agent = internalsFor(api.shared).animations ||= {__proto__:null,next:0,
+        targets:new Set(), count:0, sweep:128};
+    const deref = WeakRef.prototype.deref;
+    function eachTarget(fn) {
+        apply(each,agent.targets,[ref=>{
+            const target = apply(deref,ref,[]);
+            if (target) fn(target);
+            else {
+                apply(remove,agent.targets,[ref]);
+                --agent.count;
+            }
+        }]);
+    }
+    function addTarget(target,a) {
+        const slots = internalsFor(target);
+        if (!slots.targetAnimations) {
+            // A detached target can disappear along with all its paused
+            // effects. Sweep the weak index on lookup and amortize cleanup
+            // on pages that never ask for subtree animations.
+            if (agent.count >= agent.sweep) {
+                eachTarget(()=>{});
+                agent.sweep = max(128,agent.count*2);
+            }
+            const ref = new WeakRef(target);
+            slots.targetAnimations = {__proto__:null,ref, entries:new Set(),count:0};
+            apply(add,agent.targets,[ref]);
+            ++agent.count;
+        }
+        const bucket = slots.targetAnimations;
+        apply(add,bucket.entries,[a]);
+        ++bucket.count;
+    }
+    function removeTarget(target,a) {
+        const slots = internalsOf(target), bucket = slots.targetAnimations;
+        if (!bucket || !apply(remove,bucket.entries,[a])) return;
+        if (--bucket.count) return;
+        apply(remove,agent.targets,[bucket.ref]);
+        --agent.count;
+        slots.targetAnimations = null;
+    }
+    function relevant(a,timing) {
+        return a.replace !== "removed" && (timing.progress !== null ||
+            timing.phase === "before" && a.rate > 0 || timing.phase === "after" && a.rate < 0);
+    }
+    function order(a,b) { return a.order-b.order; }
+    function list(root,subtree,pseudo) {
+        const found = [], rootId = nodeIds.get(root);
+        host("flush:",rootId);
+        function collect(target) {
+            const bucket = internalsOf(target).targetAnimations;
+            if (bucket) apply(each,bucket.entries,[a=>{
+                if (pseudo !== null || !subtree) {
+                    if (a.effect.pseudo !== pseudo || root !== target) return;
+                }
+                apply(push,found,[a]);
+            }]);
+        }
+        if (!subtree || pseudo !== null) collect(root);
+        else eachTarget(target=>{
+            if (root === target || __dom_contains(rootId,nodeIds.get(target))) collect(target);
+        });
+        apply(sort,found,[order]);
+        for (let i=0; i<found.length; ++i) found[i] = found[i].object;
+        return found;
+    }
+    function animateTarget(target,input,options) {
+        const effect = new KeyframeEffect(target,input,options,internal);
+        const timeline = options.timeline === undefined ?
+            defaultTimeline(nodeDocumentForRegistry(target)) : options.timeline;
+        const animation = new Animation(effect,timeline);
+        const a = animationOf(animation);
+        a.id = options.id;
+        play(a,true);
+        return animation;
+    }
+    function method(proto,fn) {
+        define(proto,fn.name,{value:fn, configurable:true,enumerable:true,writable:true});
+    }
+    method(Element.prototype,{animate(keyframes,options=undefined) {
+        if (!element(this) || !arguments.length || keyframes != null && !isObject(keyframes)) invalid();
+        const init = readOptions(options,true);
+        const realm = internalsOf(nodeDocumentForRegistry(this)).documentRealm;
+        const receiver = realm && trustOf(realm);
+        return (receiver && receiver.webAnimations || trust.webAnimations).animate(this,keyframes,init);
+    }}.animate);
+    method(Element.prototype,{getAnimations(options=undefined) {
+        if (!element(this)) invalid();
+        const input = dict(options), value = input.pseudoElement;
+        const name = value == null ? null : domString(value);
+        return list(this,!!input.subtree,pseudoSelector(name));
+    }}.getAnimations);
+    function checkRoot(root,kind) {
+        const id = nodeIds.get(root);
+        if (id === undefined || __dom_node_type(id) !== kind) invalid();
+    }
+    method(Document.prototype,{getAnimations() {
+        checkRoot(this,9);
+        return list(this,true,null);
+    }}.getAnimations);
+    method(ShadowRoot.prototype,{getAnimations() {
+        checkRoot(this,11);
+        return list(this,true,null);
+    }}.getAnimations);
+    define(Document.prototype,"timeline",{enumerable:true,configurable:true,
+        get() { checkRoot(this,9); return defaultTimeline(this); }});
+    // Only send a normalized definition when an effect changes. Do not
+    // call author Array.prototype.toJSON with any internal keyframe data.
+    const setProto = Object.setPrototypeOf;
+    function definition(e,timing) {
+        const frames = setProto([],null);
+        for (let j=0; j<e.frames.length; ++j) {
+            const f = e.frames[j], pairs = setProto([],null);
+            for (const key in f.properties) {
+                const pair = f.properties[key];
+                apply(push,pairs,[setProto([pair[0],pair[1]],null)]);
+            }
+            if (pairs.length) apply(push,frames,[setProto([f.computedOffset,f.easing,
+                f.composite === "auto" ? e.composite : f.composite,pairs],null)]);
+        }
+        return frames.length ? serial({__proto__:null,frames,accumulate:e.iterationComposite === "accumulate",
+            iteration:timing.currentIteration}) : null;
+    }
+    function sample(a,timing) {
+        const e = a.effect;
+        const target = a.registered && timing.progress !== null ? a.registered : null;
+        const pseudo = target && e.pseudo || "";
+        if (a.sampled && (a.sampled !== target || a.pseudo !== pseudo)) {
+            host("update:"+a.pseudo,nodeIds.get(a.sampled),a.order,null,0);
+            a.sampled = null;
+            a.dirty = true;
+        }
+        if (!target || !e.frames.length && !a.sampled) return;
+        const progress = timing.progress, iteration = timing.currentIteration;
+        const node = nodeIds.get(target);
+        if (!a.dirty) {
+            if (!a.sampled || a.progress === progress &&
+                (e.iterationComposite !== "accumulate" || a.iteration === iteration)) return;
+            a.progress = progress;
+            a.iteration = iteration;
+            if (host("update:"+pseudo,node,a.order,progress,iteration)) return;
+        }
+        const source = definition(e,timing);
+        if (source !== null) host("set:"+pseudo,node,a.order,source,progress);
+        else if (a.sampled) host("update:"+pseudo,node,a.order,null,0);
+        a.sampled = source !== null ? target : null;
+        a.pseudo = pseudo;
+        a.progress = progress;
+        a.iteration = iteration;
+        a.dirty = false;
+    }
+    function commit(a) {
+        const e = a.effect;
+        if (!e || !e.target) return;
+        if (e.pseudo || !api.canStyle(e.target))
+            throw new DOMException("The target cannot have a style attribute", "NoModificationAllowedError");
+        const timing = computed(e,currentTime(a),true);
+        const source = definition(e,timing) || '{"frames":[],"accumulate":false}';
+        const result = host("commit:",nodeIds.get(e.target),a.order,source,timing.progress);
+        if (result === null) throw new DOMException("The target is not rendered", "InvalidStateError");
+        api.commitDeclarations(e.target,parse(result));
+    }
+
+    // #animation-frame-loop. Active timelines share the rendering lane
+    // with requestAnimationFrame. Never keep a frame request alive solely
+    // for idle, paused, zero-rate or filling animations.
+    const running = new Set(), replacements = new Set();
+    let events = [], ticking = false;
+    let pendingFrames = 0, pendingRemoval = false;
+    function schedule() {
+        if (ticking) return;
+        if (pendingFrames || pendingRemoval || events.length) {
+            if (api.frames.webDeadline === null) api.frames.webDeadline = api.now()+16;
+        } else api.frames.webDeadline = null;
+    }
+    const scheduler = {__proto__:null,
+        begin(a) { apply(add,running,[a]); ++pendingFrames; schedule(); },
+        end(a) { if (apply(remove,running,[a])) --pendingFrames; schedule(); },
+        send(event) { apply(push,events,[event]); schedule(); },
+        replace(target) {
+            apply(add,replacements,[target]);
+            pendingRemoval = true;
+            schedule();
+        }
+    };
+    function sync(a,state) {
+        const e = a.effect, timing = e && computed(e,currentTime(a));
+        const target = e && e.target && relevant(a,timing) ? e.target : null;
+        if (target !== a.registered) {
+            if (a.registered) removeTarget(a.registered,a);
+            if (target) addTarget(target,a);
+            a.registered = target;
+        }
+        sample(a,timing);
+        const active = a.timeline && clock(a.timeline) !== null ? timelineOf(a.timeline).scheduler : null;
+        const owner = a.pending || state === "running" && a.rate !== 0 ? active : null;
+        if (a.scheduled !== owner) {
+            if (a.scheduled) a.scheduled.end(a);
+            if (owner) owner.begin(a);
+            a.scheduled = owner;
+        }
+        if (active && target && state === "finished" && timing.progress !== null)
+            active.replace(target);
+    }
+    function queuePlayback(a,type) {
+        const timelineTime = clock(a.timeline);
+        const event = createTrustedEvent(AnimationPlaybackEvent,type,{__proto__:null,
+            currentTime:type === "cancel" ? null : currentTime(a), timelineTime});
+        const send = () => dispatch(a.object,event,false);
+        if (!a.timeline) {
+            api.queueTask(send);
+            return;
+        }
+        const timeline = timelineOf(a.timeline);
+        let when = timelineTime;
+        if (type === "finish" && when !== null)
+            when = a.start === null || !a.rate || effectEnd(a) === Infinity ? null :
+                a.start + effectEnd(a)/a.rate;
+        timeline.scheduler.send({__proto__:null,when:when === null ? -Infinity : when+timeline.origin,
+            a,send});
+    }
+    // #removing-replaced-animations. Walk the stack top down, collecting
+    // the union of properties covered by higher replaceable effects.
+    function replaceTarget(target) {
+        const bucket = internalsOf(target).targetAnimations;
+        if (!bucket || !__dom_contains(nodeIds.get(g.document),nodeIds.get(target))) return;
+        const entries = [];
+        apply(each,bucket.entries,[a=>{
+            if (a.timeline && playState(a) === "finished" && computed(a.effect,currentTime(a)).progress !== null)
+                apply(push,entries,[a]);
+        }]);
+        apply(sort,entries,[order]);
+        const seen = {__proto__:null};
+        for (let i=entries.length-1; i>=0; --i) {
+            const a = entries[i], e = a.effect;
+            const covered = seen[e.pseudo] ||= {__proto__:null};
+            let replaced = true;
+            for (let j=0; j<e.frames.length; ++j) {
+                const props = e.frames[j].properties;
+                for (const name in props) {
+                    const longhands = parse(host("names:"+(e.pseudo || ""),nodeIds.get(target),props[name][0]));
+                    for (let k=0; k<longhands.length; ++k) {
+                        if (!covered[longhands[k]]) replaced = false;
+                        covered[longhands[k]] = true;
+                    }
+                }
+            }
+            if (replaced && a.replace === "active") {
+                a.replace = "removed";
+                sync(a,"finished");
+                queuePlayback(a,"remove");
+            }
+        }
+    }
+    function tick() {
+        if (ticking) return;
+        ticking = true;
+        api.frames.webDeadline = null;
+        try {
+            const work = [];
+            apply(each,running,[a=>apply(push,work,[a])]);
+            for (let i=0; i<work.length; ++i) advance(work[i]);
+            if (pendingRemoval) {
+                pendingRemoval = false;
+                apply(each,replacements,[target=>{
+                    apply(remove,replacements,[target]);
+                    replaceTarget(target);
+                }]);
+            }
+            host("checkpoint");
+            const queue = events;
+            events = [];
+            apply(sort,queue,[(x,y)=>x.when-y.when || order(x.a,y.a)]);
+            for (let i=0; i<queue.length; ++i) {
+                queue[i].send();
+                // HTML #clean-up-after-running-script. Jobs from a playback
+                // event callback must run before the next rendering step.
+                host("checkpoint");
+            }
+        } finally {
+            ticking = false;
+            schedule();
+        }
+    }
+    trust.webAnimations = {__proto__:null,animate:animateTarget,timeline:defaultTimeline,tick};
+}

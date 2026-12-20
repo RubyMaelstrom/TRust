@@ -116,6 +116,7 @@ pub(crate) fn css_transform_list_matrix(text: &str) -> Option<([f64; 16], bool)>
 }
 mod animations;
 pub(crate) use animations::CompositorStack;
+pub(crate) use animations::script as web_animations;
 pub(crate) mod icons;
 mod media_queries;
 pub use media_queries::set_grid_output;

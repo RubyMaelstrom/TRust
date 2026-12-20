@@ -49,6 +49,8 @@ pub(in crate::dom) enum Kind {
     FontWeight,
     /// CSS Display 4 #visibility.
     Visibility,
+    /// CSS Display 4 #display-animation.
+    Display,
     /// CSS Containment 2 #content-visibility-animation.
     ContentVisibility,
     /// CSS Position 4 #overlay.
@@ -134,6 +136,7 @@ impl Kind {
             },
             "font-weight" => Self::FontWeight,
             "visibility" => Self::Visibility,
+            "display" => Self::Display,
             "content-visibility" => Self::ContentVisibility,
             "overlay" => Self::Overlay,
             "filter" | "backdrop-filter" => Self::Filter,
@@ -736,7 +739,11 @@ impl Value {
                 vp,
             )
             .map(Self::Transform),
-            Kind::Visibility | Kind::ContentVisibility | Kind::Overlay | Kind::Discrete => None,
+            Kind::Visibility
+            | Kind::Display
+            | Kind::ContentVisibility
+            | Kind::Overlay
+            | Kind::Discrete => None,
         };
         parsed.unwrap_or_else(|| Self::Other(trimmed.to_string()))
     }
@@ -856,13 +863,19 @@ pub(in crate::dom) fn discrete_endpoint<'a>(
             return end;
         }
     }
-    // CSS Containment 2 #content-visibility-animation keeps the non-hidden
-    // value strictly between the endpoints when one endpoint is hidden.
-    if kind == Kind::ContentVisibility && t > 0.0 && t < 1.0 {
-        if matches!(start, Value::Other(value) if value.eq_ignore_ascii_case("hidden")) {
+    // CSS Display 4 #display-animation and CSS Containment 2
+    // #content-visibility-animation keep the visible value throughout
+    // the open interval with a hidden endpoint.
+    if matches!(kind, Kind::ContentVisibility | Kind::Display) && t > 0.0 && t < 1.0 {
+        let hidden = if kind == Kind::Display {
+            "none"
+        } else {
+            "hidden"
+        };
+        if matches!(start, Value::Other(value) if value.eq_ignore_ascii_case(hidden)) {
             return end;
         }
-        if matches!(end, Value::Other(value) if value.eq_ignore_ascii_case("hidden")) {
+        if matches!(end, Value::Other(value) if value.eq_ignore_ascii_case(hidden)) {
             return start;
         }
     }

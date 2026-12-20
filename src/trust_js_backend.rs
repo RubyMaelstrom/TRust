@@ -60,6 +60,7 @@ mod module_graph;
 mod module_policy;
 mod opener_reporting;
 mod permissions_policy;
+mod web_animations;
 use permissions_policy::host_permissions_policy;
 #[path = "page_spare.rs"]
 mod page_spare;
@@ -4037,7 +4038,12 @@ fn platform_prelude_override() -> Option<&'static str> {
         .get_or_init(|| {
             std::env::var_os("TRUST_PRELUDE_FILE")
                 .map(|path| {
-                    std::fs::read_to_string(path).ok().map(|source| {
+                    std::fs::read_to_string(path).ok().map(|mut source| {
+                        if source.contains("installWebAnimations(g,")
+                            && !source.contains("function installWebAnimations(")
+                        {
+                            source = format!("{}\n{source}", include_str!("js_web_animations.js"));
+                        }
                         if source.contains("globalThis.__trust_install_webgl =") {
                             source
                         } else {
@@ -24079,6 +24085,7 @@ host_functions! {
     ("__drag_feedback",4,guarded_drag_feedback,[0]),
     ("__dom_transition_events", 0, host_transition_events, []),
     ("__dom_animation_events", 0, host_animation_events, []),
+    ("__web_animation", 5, web_animations::call, [1]),
     ("__dom_offset_style", 1, guarded_offset_style, [0]),
     ("__image_current_src", 1, guarded_image_current_src, [0]),
     ("__media_failed", 2, guarded_media_failed, [0]),
@@ -40719,6 +40726,10 @@ fn host_css_style<'s>(
         return Ok(ctx.string_from_engine_text("null"));
     }
     if matches!(op.as_str(), "computed-names" | "computed-pseudo") {
+        // CSSOM #dom-window-getcomputedstyle and Web Animations
+        // #model-liveness. Pseudo-element reads and enumeration must
+        // flush pending style changes just like an element value read.
+        sync_css_transitions(ctx);
         let value = read_layout_dependent_style(ctx, |dom| {
             if let Ok((id, pseudo)) = serde_json::from_str::<(usize, Option<String>)>(&text) {
                 // CSSOM #dom-window-getcomputedstyle parses the argument as a
@@ -46839,6 +46850,200 @@ mod tests {
             );
             assert!(cache.borrow().paint.is_some());
         }
+    }
+
+    #[test]
+    fn web_animation_frames_are_normalized_without_reading_unknown_properties() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const input = { opacity:[0,1], marginLeft:['0px','10px','4em'],
+                    easing:['ease','step-end'], get makeBelieve(){throw 0}, get writingMode(){throw 1} };
+                const effect = new KeyframeEffect(null,input,{duration:120,iterations:2,direction:'alternate'});
+                const copy = new KeyframeEffect(effect);
+                input.opacity[0] = '0.8';
+                effect.setKeyframes(null);
+                let rejected = false;
+                try { copy.setKeyframes([{offset:.5},{offset:.3}]); }
+                catch(e){ rejected = e instanceof TypeError; }
+                const frames = copy.getKeyframes();
+                frames[0].opacity = 1;
+                return [rejected,copy.getKeyframes()[0].opacity,effect.getKeyframes().length,
+                        frames.length,frames[1].computedOffset,frames[1].easing,
+                        frames[1].marginLeft,frames[2].marginLeft,copy.getComputedTiming().endTime].join('|');
+            })()"#
+            ),
+            "true|0|0|3|0.5|steps(1)|10px|4em|240"
+        );
+    }
+
+    #[test]
+    fn web_animation_playback_jobs_events_and_frame_callbacks_share_the_rendering_update() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const a = document.body.animate(null,200), log = [];
+                a.oncancel = event => {
+                    log.push(event.isTrusted && event instanceof AnimationPlaybackEvent &&
+                        event.target === a && event.timelineTime === document.timeline.currentTime
+                        && event.currentTime === null ? 'cancel':'wrong event');
+                    Promise.resolve().then(()=>log.push('after'));
+                };
+                a.finished.catch(error=>log.push(error.name));
+                a.ready.then(value=>{
+                    log.push(value === a && !a.pending ? 'ready':'pending');
+                    requestAnimationFrame(t=>log.push(t === document.timeline.currentTime ? 'raf':'time'));
+                    a.cancel();
+                });
+                __trust.runRenderingFrame(100);
+                log.push(a.playState, __trust.hasAnimationFrameCallbacks());
+                return log.join(',');
+            })()"#
+            ),
+            "ready,AbortError,cancel,after,raf,idle,false"
+        );
+    }
+
+    #[test]
+    fn web_animation_effects_seek_change_targets_and_stop_requesting_frames() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const a = document.createElement('div'), b = document.createElement('div');
+                document.body.append(a,b);
+                const opacity = e=>getComputedStyle(e).opacity, log = [];
+                const anim = a.animate({opacity:[0,1]}, {duration:1000, fill:'both', id:'fade'});
+                anim.pause();
+                anim.currentTime = 250;
+                log.push(anim.id,anim.pending,anim.playState,opacity(a),opacity(b),a.hasAttribute('style'));
+                __trust.runRenderingFrame(500);
+                log.push(anim.currentTime,__trust.hasAnimationFrameCallbacks());
+                anim.effect.target=b;
+                log.push(opacity(a),opacity(b),a.getAnimations().length,b.getAnimations()[0]===anim);
+                anim.effect.setKeyframes({opacity:[1,0]});
+                log.push(opacity(b));
+                anim.currentTime = 750;
+                log.push(opacity(b));
+                anim.commitStyles();
+                anim.cancel();
+                __trust.runRenderingFrame(550);
+                log.push(b.style.opacity,opacity(b),document.getAnimations().length,__trust.hasAnimationFrameCallbacks());
+                return log.join(',');
+            })()"#
+            ),
+            "fade,false,paused,0.25,1,false,250,false,1,0.25,0,true,0.75,0.25,0.25,0.25,0,false"
+        );
+    }
+
+    #[test]
+    fn web_animation_effect_stack_commits_only_lower_layers_and_observes_importance() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const box=document.body, log=[];
+                box.style.cssText='margin-left: 10px; opacity: 0.4 !important; font-size: 10px';
+                const a = box.animate({marginLeft:['1em','3em'],opacity:[0,1]},100);
+                a.currentTime=50;
+                const style = getComputedStyle(box);
+                log.push(style.marginLeft,style.opacity);
+                const b = box.animate({marginLeft:['3px','9px']},{duration:100,composite:'add'});
+                b.currentTime=50;
+                log.push(style.marginLeft);
+                const c = box.animate({marginLeft:['2px','6px']},100);
+                c.currentTime=50;
+                log.push(style.marginLeft);
+                b.commitStyles();
+                log.push(box.style.marginLeft,style.marginLeft);
+                a.cancel(); b.cancel(); c.cancel();
+                log.push(style.marginLeft,style.opacity);
+                return log.join(',');
+            })()"#
+            ),
+            "20px,0.4,26px,4px,26px,4px,26px,0.4"
+        );
+    }
+
+    #[test]
+    fn web_animation_endpoints_and_replacement_preserve_event_and_composite_order() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const e=document.body, log=[];
+                const a=e.animate({opacity:[1,0]}, {duration:100,fill:'forwards'});
+                const b=e.animate({opacity:[0,1]}, {duration:100,fill:'forwards'});
+                a.onremove=()=>log.push('removed');
+                a.finished.then(()=>log.push('done'));
+                a.onfinish=()=>log.push('finish');
+                __trust.runRenderingFrame(50);
+                __trust.runRenderingFrame(190);
+                log.push(a.currentTime,a.replaceState,b.replaceState,e.getAnimations().length);
+                a.commitStyles();
+                log.push(e.style.opacity,getComputedStyle(e).opacity);
+                a.persist(); b.cancel();
+                log.push(a.replaceState,getComputedStyle(e).opacity);
+                return log.join(',');
+            })()"#
+            ),
+            "done,finish,removed,100,removed,active,1,0,1,persisted,0"
+        );
+    }
+
+    #[test]
+    fn web_animation_pseudo_style_flushes_retargeting_and_seeking_immediately() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const style = document.createElement('style');
+            style.textContent = "body::before,body::after { content:'x'; margin-left:10px }";
+            document.head.append(style);
+            const before=getComputedStyle(document.body,'::before'), after=getComputedStyle(document.body,':after');
+            const a=document.body.animate({marginLeft:['0px','100px']},
+                                           {duration:1000,pseudoElement:'::beFORE'});
+            a.currentTime=500;
+            const log=[before.marginLeft, after.marginLeft, a.effect.pseudoElement];
+            a.effect.pseudoElement=':after';
+            log.push(before.marginLeft, after.marginLeft);
+            a.cancel();
+            log.push(after.marginLeft);
+            return log.join(',');
+        })()"#
+            ),
+            "50px,10px,::before,10px,50px,10px"
+        );
+    }
+
+    #[test]
+    fn web_animation_registry_scopes_shadow_and_inactive_documents() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const root=document.body.attachShadow({mode:'open'}), e=document.createElement('div');
+                root.append(e);
+                const a=e.animate(null,500);
+                const doc=document.implementation.createHTMLDocument('detached');
+                const b=doc.body.animate(null,500);
+                __trust.runRenderingFrame(60);
+                return [doc.timeline===b.timeline,b.timeline.currentTime===null,b.pending,
+                    a.timeline===document.timeline,a.pending,root.getAnimations()[0]===a,
+                    document.getAnimations().length,doc.getAnimations()[0]===b].join(',');
+            })()"#
+            ),
+            "true,true,true,true,false,true,0,true"
+        );
     }
 
     #[test]
@@ -61284,7 +61489,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 340, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 341, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

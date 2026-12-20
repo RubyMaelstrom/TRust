@@ -1727,7 +1727,12 @@ fn build_sc(fragment: &Frag, builder: &mut Builder<'_>) {
 /// containing block (CSS Positioned Layout 3 §3.5), while transform
 /// percentages use the element's own border box (CSS Transforms 1 §9).
 fn paint_animation_scope(fragment: &Frag, builder: &Builder<'_>) -> Option<CssAnimationScope> {
-    if fragment.node == NO_NODE || fragment.paint.pseudo.is_some() {
+    // Scripted stacks (including any CSS effects underneath) are
+    // already sampled on the document timeline by the page actor.
+    if fragment.node == NO_NODE
+        || fragment.paint.pseudo.is_some()
+        || builder.dom.has_script_animation(fragment.node)
+    {
         return None;
     }
     // Terminal layout also builds a graphical snapshot, but its cell

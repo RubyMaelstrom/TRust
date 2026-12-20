@@ -776,9 +776,21 @@ fn property_names_uncached(property: &str) -> Vec<String> {
     }
 }
 
+/// Web Animations #processing-a-keyframes-argument. Keep the declared
+/// value, including relative units, for getKeyframes(). The target's
+/// style is consulted later when building the effect's tracks.
+pub(super) fn keyframe_component(property: &str, value: &str) -> Option<String> {
+    let declarations = expanded(property, value);
+    if declarations.is_empty() {
+        return None;
+    }
+    let result = public_value(property, get(property, &declarations));
+    (!result.is_empty() || property.starts_with("--")).then_some(result)
+}
+
 /// Parse with the same component and shorthand grammars used by the cascade.
 /// Each tuple is (longhand name, value, important flag).
-fn expanded(property: &str, value: &str) -> Vec<(String, String, bool)> {
+pub(super) fn expanded(property: &str, value: &str) -> Vec<(String, String, bool)> {
     expanded_in(property, value, false)
 }
 

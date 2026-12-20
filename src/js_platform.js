@@ -485,7 +485,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML §8.10: animation-frame callbacks belong to a per-target callback
     // map, not the timer task source. `q` preserves insertion order; `deadline`
     // represents the next rendering opportunity selected by the host.
-    const animationFrames = { q: [], deadline: null };
+    const animationFrames = { q: [], deadline: null, webDeadline: null };
     // The absolute epoch at prelude boot. Rust keeps the shared monotonic
     // clock; synchronization can only advance it for one-shot snapshots.
     // Stale timer samples must not shift it behind native fetch timestamps.
@@ -5853,8 +5853,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         refreshEmbedded();
         trust.dispatchCssTransitionEvents(__dom_transition_events());
         trust.dispatchCssAnimationEvents(__dom_animation_events());
-        if (childWindowTrusts.size) updateDocumentObservers("updateSvgAnimations");
-        else trust.updateSvgAnimations();
+        if (childWindowTrusts.size) updateDocumentObservers("updateDocumentAnimations");
+        else trust.updateDocumentAnimations();
     };
     trust.setDocumentReadiness = function (value) {
         const previous = realmRootFrame ? internalsFor(realmRootFrame).trustReadyState : trust.readyState;
@@ -11241,6 +11241,27 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (/^inset-(inline|block)-(start|end)$/.test(name)) return ["inset",true];
         return null;
     }
+    // CSSOM #set-a-css-declaration. Web Animations commitStyles()
+    // updates all targeted longhands in one observable attribute mutation.
+    function setDeclarations(state,pairs,priority) {
+        let changed = false;
+        for (const [k, v] of pairs) {
+            const index = state.pairs.findIndex((p) => p[0] === k);
+            const next = [k, v, !!priority];
+            if (index < 0) { state.pairs.push(next); changed = true; }
+            else if (state.pairs.slice(index+1).some(([other]) => {
+                // CSSOM #set-a-css-declaration: move past declarations
+                // in the same group with the opposite mapping logic.
+                const a = cssLogicalGroup(k), b = cssLogicalGroup(other);
+                return a && b && a[0] === b[0] && a[1] !== b[1];
+            })) {
+                state.pairs.splice(index,1); state.pairs.push(next); changed = true;
+            } else if (state.pairs[index][1] !== v || state.pairs[index][2] !== !!priority) {
+                state.pairs[index] = next; changed = true;
+            }
+        }
+        return changed;
+    }
     // CSSOM #the-cssstyledeclaration-interface. Inline and rule declarations
     // share Rust's grammar and ordered longhands, including priority flags and
     // case-sensitive custom properties. Rule writes invalidate the live sheet.
@@ -11301,23 +11322,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (pairs.length !== 1 || pairs[0][2] || priority || (state.descriptors === counterDescriptors && !cssOp("counter-descriptor", name, value))) return;
             } else pairs = cssOp(state.quirks() ? "expand-quirks" : "expand", name, value);
             if (!pairs.length) return;
-            let changed = false;
-            for (const [k, v] of pairs) {
-                const index = state.pairs.findIndex((p) => p[0] === k);
-                const next = [k, v, !!priority];
-                if (index < 0) { state.pairs.push(next); changed = true; }
-                else if (state.pairs.slice(index+1).some(([other]) => {
-                    // CSSOM #set-a-css-declaration: move past declarations
-                    // in the same group with the opposite mapping logic.
-                    const a = cssLogicalGroup(k), b = cssLogicalGroup(other);
-                    return a && b && a[0] === b[0] && a[1] !== b[1];
-                })) {
-                    state.pairs.splice(index,1); state.pairs.push(next); changed = true;
-                } else if (state.pairs[index][1] !== v || state.pairs[index][2] !== !!priority) {
-                    state.pairs[index] = next; changed = true;
-                }
-            }
-            if (changed) declarationChanged(state);
+            if (setDeclarations(state,pairs,priority)) declarationChanged(state);
         }
         removeProperty(name) {
             const state = declarationState.get(this);
@@ -31428,6 +31433,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function svgDocumentLoad(document) {
         svgDeliver(__svg_time(nodeIds.get(document), "load", 0, navigatorLanguages.join(",")));
     }
+    trust.updateDocumentAnimations = function() {
+        if (animationFrames.webDeadline !== null) trust.webAnimations.tick();
+        return trust.updateSvgAnimations();
+    };
     trust.updateSvgAnimations = function() {
         return svgDeliver(__svg_time(nodeIds.get(g.document), "tick", 0, null));
     };
@@ -46399,6 +46408,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function animationFrameDeadline() {
         if (documentVisibility === "hidden") return null;
         let deadline = animationFrames.deadline;
+        const web = animationFrames.webDeadline;
+        if (web !== null && (deadline === null || web < deadline)) deadline = web;
         if (deadline === null || (ioCheckAt !== null && ioCheckAt < deadline)) deadline = ioCheckAt;
         if (deadline === null) return null;
         const delay = renderBlockingDelay();
@@ -46424,7 +46435,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // Animation frame callbacks keep a page resident while it is hidden.
     trust.hasAnimationFrameCallbacks = function () {
-        if (animationFrames.q.length) return true;
+        if (animationFrames.q.length || animationFrames.webDeadline !== null) return true;
         for (const childTrust of childWindowTrusts)
             if (childTrust.hasAnimationFrameCallbacks()) return true;
         return false;
@@ -51246,108 +51257,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     /*__STREAMS_END__*/
     const markupStreams = g.__streams_api;
     const AbortSignal = g.AbortSignal;
-    // Web Animations remains a compatibility shell. The canonical page actor
-    // has no keyframe-effect stack or interpolated computed-style pipeline;
-    // desktop CSS paint tracks cannot supply those semantics. See CSS_REVIEW.md.
-    {
-        class Animation extends EventTarget {
-            constructor(effect, timeline) {
-                super();
-                this.effect = effect || null;
-                this.timeline = timeline || null;
-                this.id = "";
-                this.playbackRate = 1;
-                this.startTime = 0;
-                this.currentTime = 0;
-                this.pending = false;
-                this.playState = "running";
-                this.replaceState = "active";
-                this.onfinish = null;
-                this.oncancel = null;
-                this.onremove = null;
-                this._done = false;
-                let res;
-                this.finished = new PlatformPromise((r) => { res = r; });
-                const self = this;
-                this._settle = (kind) => {
-                    if (self._done) return;
-                    self._done = true;
-                    self.playState = kind === "cancel" ? "idle" : "finished";
-                    const ev = new Event(kind === "cancel" ? "cancel" : "finish");
-                    const cb = kind === "cancel" ? self.oncancel : self.onfinish;
-                    if (typeof cb === "function") { try { cb.call(self, ev); } catch (e) {} }
-                    self.dispatchEvent(ev);
-                    res(self);
-                };
-                setTimeout(() => this._settle("finish"), 0);
-            }
-            play() {}
-            pause() { this.playState = "paused"; }
-            reverse() {}
-            finish() { this._settle("finish"); }
-            cancel() { this._settle("cancel"); }
-            updatePlaybackRate(r) { this.playbackRate = r; }
-            persist() {}
-            commitStyles() {}
+    installWebAnimations(g, {
+        trust, internalsFor, internalsOf, nodeIds, nodeDocumentForRegistry,
+        documentFullyActive, domString, trustOf, createTrustedEvent, dispatch,
+        setEventHandlerAttribute, getEventHandlerAttribute, promiseJob,
+        shared:internalSlots, frames:animationFrames, now:currentTime, queueTask:__queue_dom_task,
+        canStyle(element) {
+            const ns = internalsOf(element).trustNS;
+            return ns === HTML_NS || ns === SVG_NS || ns === MATHML_NS;
+        },
+        commitDeclarations(element,pairs) {
+            const state = declarationData(elementInlineStyle(element,internalsFor(element)));
+            if (setDeclarations(state,pairs,false)) declarationChanged(state);
         }
-        g.Animation = Animation;
-        Element.prototype.animate = function (keyframes, options) { return new Animation(null, null); };
-        Element.prototype.getAnimations = function () { return []; };
-        // Web Animations 1 #the-animationtimeline-interface and
-        // #the-documenttimeline-interface: a document timeline's current
-        // time is the time value of the last "update animations and send
-        // events" (the time rAF callbacks receive, on performance.now()'s
-        // scale) minus its origin time; the default timeline's is zero.
-        // The page actor samples CSS animations and transitions, and paint
-        // composites them, on this same rendering-update clock.
-        const timelineApply = Reflect.apply, timelineGet = WeakMap.prototype.get;
-        const timelineSet = WeakMap.prototype.set;
-        const timelineOrigins = new WeakMap();
-        const timelineTime = trust.documentTimelineTime;
-        class AnimationTimeline {
-            constructor() { throw new TypeError("Illegal constructor"); }
-            get currentTime() {
-                const origin = timelineApply(timelineGet, timelineOrigins, [this]);
-                if (origin === undefined) throw new TypeError("Illegal invocation");
-                return timelineTime() - origin;
-            }
-            get [Symbol.toStringTag]() { return "AnimationTimeline"; }
-        }
-        class DocumentTimeline extends AnimationTimeline {
-            constructor(options = undefined) {
-                // Web IDL dictionary: undefined/null are empty; other
-                // non-objects are a TypeError.
-                if (options !== undefined && options !== null && typeof options !== "object" &&
-                    typeof options !== "function") throw new TypeError("DocumentTimelineOptions must be a dictionary");
-                const raw = options === undefined || options === null ? undefined : options.originTime;
-                const originTime = raw === undefined ? 0 : +raw;
-                if (!Number.isFinite(originTime)) throw new TypeError("originTime must be finite");
-                const timeline = Object.create(new.target.prototype);
-                timelineApply(timelineSet, timelineOrigins, [timeline, originTime]);
-                return timeline;
-            }
-            get [Symbol.toStringTag]() { return "DocumentTimeline"; }
-        }
-        g.AnimationTimeline = AnimationTimeline;
-        g.DocumentTimeline = DocumentTimeline;
-        // Web Animations 1 #extensions-to-the-document-interface: [SameObject]
-        // default document timeline, one per Document.
-        const defaultTimelines = new WeakMap();
-        Object.defineProperty(Document.prototype, "timeline", {
-            configurable: true, enumerable: true,
-            get() {
-                let timeline = timelineApply(timelineGet, defaultTimelines, [this]);
-                if (!timeline) {
-                    timeline = new DocumentTimeline();
-                    timelineApply(timelineSet, defaultTimelines, [this, timeline]);
-                }
-                return timeline;
-            },
-        });
-        if (g.document) {
-            g.document.getAnimations = function () { return []; };
-        }
-    }
+    });
     // ECMA-402: Intl and Number/Date locale methods are provided by TRust JS.
     // HTML #dom-Origin-from. Only a genuine Window goes through the
     // entry settings check. In particular Location is never a source.

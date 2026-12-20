@@ -28,6 +28,7 @@
 use super::*;
 use crate::layout2::value::Vp;
 
+pub(crate) mod script;
 pub(super) mod values;
 use transitions::Easing;
 use values::{Color, Kind, Value};
@@ -603,6 +604,9 @@ impl Dom {
     }
 
     pub(crate) fn css_composition_can_composite(&self, id: NodeId) -> bool {
+        if self.has_script_animation(id) {
+            return false;
+        }
         let Some(element) = self.animations.elements.get(&(id, None)) else {
             return false;
         };
@@ -748,6 +752,9 @@ pub(super) struct State {
     compositor_geometry_dirty: FxHashSet<NodeId>,
     defer_compositor_layout: bool,
     elements: FxHashMap<StyleTarget, Element>,
+    /// Web Animations script effects, in global animation list order.
+    scripts: FxHashMap<StyleTarget, Vec<script::Effect>>,
+    script_dirty: bool,
     /// Animation-origin values by target, then `PROPS` index.
     values: FxHashMap<StyleTarget, Vec<(u16, String)>>,
     /// Animated elements compute their own (unshared) style rows.
@@ -784,7 +791,7 @@ pub(super) struct State {
 impl State {
     pub(super) fn invalidate(&self, id: NodeId) {
         self.composited.borrow_mut().remove(&id);
-        if self.keyframes.get() || !self.elements.is_empty() {
+        if self.keyframes.get() || !self.elements.is_empty() || !self.scripts.is_empty() {
             self.invalid.borrow_mut().insert(id);
         }
     }
@@ -826,6 +833,13 @@ impl State {
     /// again at the transition origin (Web Animations #applying-the-composited-result).
     pub(super) fn composed_value(&self, target: StyleTarget, name: &str) -> Option<String> {
         let property = prop_index(name)? as u16;
+        if self.scripts.get(&target).is_some_and(|bucket| {
+            bucket
+                .iter()
+                .any(|effect| effect.tracks.iter().any(|track| track.property == property))
+        }) {
+            return self.target_value(target, name);
+        }
         self.elements
             .get(&target)?
             .animations
@@ -882,6 +896,7 @@ impl State {
             .map(|pseudo| (node, pseudo))
         {
             self.elements.remove(&target);
+            self.scripts.remove(&target);
             self.values.remove(&target);
         }
         self.private.remove(&node);
@@ -933,6 +948,7 @@ impl State {
         self.compositor_geometry_dirty.retain(|&id| live(id));
         self.invalid.get_mut().retain(|&id| live(id));
         self.elements.retain(|&(id, _), _| live(id));
+        self.scripts.retain(|&(id, _), _| live(id));
         self.values.retain(|&(id, _), _| live(id));
         self.private.retain(|&id| live(id));
         self.events.retain(|event| live(event.event.0));
@@ -947,7 +963,32 @@ impl State {
             Value::Other(text) => text.capacity(),
             _ => 0,
         };
-        self.elements.capacity() * std::mem::size_of::<(StyleTarget, Element)>()
+        let track_bytes = |tracks: &[Track]| {
+            tracks
+                .iter()
+                .map(|track| {
+                    std::mem::size_of::<Track>()
+                        + value_bytes(&track.underlying)
+                        + track
+                            .frames
+                            .iter()
+                            .map(|frame| {
+                                std::mem::size_of::<Frame>()
+                                    + frame.easing.as_ref().map_or(0, Easing::retained_bytes)
+                                    + frame.value.as_ref().map_or(0, value_bytes)
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+        };
+        self.scripts.capacity() * std::mem::size_of::<(StyleTarget, Vec<script::Effect>)>()
+            + self
+                .scripts
+                .values()
+                .flatten()
+                .map(|effect| effect.bytes() + track_bytes(&effect.tracks))
+                .sum::<usize>()
+            + self.elements.capacity() * std::mem::size_of::<(StyleTarget, Element)>()
             + (self.composited.borrow().capacity() + self.compositor_geometry_dirty.capacity())
                 * std::mem::size_of::<NodeId>()
             + self
@@ -958,26 +999,7 @@ impl State {
                     std::mem::size_of::<Animation>()
                         + animation.name.capacity()
                         + animation.timing.easing.retained_bytes()
-                        + animation
-                            .tracks
-                            .iter()
-                            .map(|track| {
-                                std::mem::size_of::<Track>()
-                                    + value_bytes(&track.underlying)
-                                    + track
-                                        .frames
-                                        .iter()
-                                        .map(|frame| {
-                                            std::mem::size_of::<Frame>()
-                                                + frame
-                                                    .easing
-                                                    .as_ref()
-                                                    .map_or(0, Easing::retained_bytes)
-                                                + frame.value.as_ref().map_or(0, value_bytes)
-                                        })
-                                        .sum::<usize>()
-                            })
-                            .sum::<usize>()
+                        + track_bytes(&animation.tracks)
                 })
                 .sum::<usize>()
             + self.values.capacity() * std::mem::size_of::<(StyleTarget, Vec<(u16, String)>)>()
@@ -1766,7 +1788,9 @@ impl Dom {
             self.animations.composited.get_mut().clear();
         }
         let invalid = std::mem::take(self.animations.invalid.get_mut());
+        let script_dirty = std::mem::take(&mut self.animations.script_dirty);
         if !full
+            && !script_dirty
             && invalid.is_empty()
             && (self.animations.elements.is_empty() || now == self.animations.now)
         {
@@ -1777,6 +1801,7 @@ impl Dom {
         let mut elements = std::mem::take(&mut self.animations.elements);
         let mut events = std::mem::take(&mut self.animations.events);
         if full || !invalid.is_empty() {
+            self.resolve_script_effects(full, &invalid);
             let keyframes = !self.style_index().keyframes.is_empty();
             self.animations.keyframes.set(keyframes);
             let candidates: Vec<NodeId> = if full {
@@ -1786,6 +1811,10 @@ impl Dom {
                     Vec::new()
                 };
                 candidates.extend(elements.keys().map(|&(id, _)| id));
+                // Also retire the private row of a script's last detached
+                // effect, even when a simultaneous stylesheet edit makes
+                // this a full rescan with no CSS keyframes left.
+                candidates.extend(self.animations.private.iter().copied());
                 candidates.sort_unstable();
                 candidates.dedup();
                 candidates
@@ -1874,6 +1903,20 @@ impl Dom {
         }
     }
 
+    fn privatize_animation_style(&mut self, (id, pseudo): StyleTarget) {
+        // Animated values must not be shared with equal cascades: retire
+        // the element's (possibly shared) rows before its first sample. A
+        // pseudo-element's style is computed for its own box, never shared.
+        if pseudo.is_none() && self.animations.private.insert(id) {
+            let mut cache = self.computed_cache.borrow_mut();
+            let mut stack = vec![id];
+            while let Some(node) = stack.pop() {
+                cache.1.remove_node(node);
+                self.push_composed_children(node, &mut stack);
+            }
+        }
+    }
+
     /// Rebuild one target's animations from its current `specs`.
     fn rescan_target(
         &mut self,
@@ -1895,7 +1938,10 @@ impl Dom {
                     cancel(events, target, animation, now, order, index);
                 }
             }
-            if pseudo.is_none() && self.animations.private.remove(&id) {
+            if pseudo.is_none()
+                && !self.has_script_animation(id)
+                && self.animations.private.remove(&id)
+            {
                 self.computed_cache.borrow_mut().1.remove_node(id);
             }
             return;
@@ -1910,32 +1956,23 @@ impl Dom {
             })
             .get(&id)
             .unwrap_or(&usize::MAX);
-        // Animated values must not be shared with equal cascades: retire
-        // the element's (possibly shared) rows before its first sample. A
-        // pseudo-element's style is computed for its own box, never shared.
-        if pseudo.is_none() && self.animations.private.insert(id) {
-            let mut cache = self.computed_cache.borrow_mut();
-            let mut stack = vec![id];
-            while let Some(node) = stack.pop() {
-                cache.1.remove_node(node);
-                self.push_composed_children(node, &mut stack);
-            }
-        }
+        self.privatize_animation_style(target);
         let important = self.important_properties(target);
         // Any additive effect requires the entire property stack, including
         // otherwise composited properties, to be sampled together. Retain
         // the existing compositor path for ordinary replace animations.
-        let sample_compositor = specs.iter().any(|spec| {
-            self.spec_needs_composition(spec)
-                || self
-                    .style_index()
-                    .keyframes
-                    .get(&spec.name)
-                    .is_some_and(|rule| {
-                        rule.properties.contains_key("transform")
-                            || rule.properties.contains_key("opacity")
-                    })
-        });
+        let sample_compositor = self.has_script_animation(id)
+            || specs.iter().any(|spec| {
+                self.spec_needs_composition(spec)
+                    || self
+                        .style_index()
+                        .keyframes
+                        .get(&spec.name)
+                        .is_some_and(|rule| {
+                            rule.properties.contains_key("transform")
+                                || rule.properties.contains_key("opacity")
+                        })
+            });
         let mut built: Vec<Option<Animation>> = (0..specs.len()).map(|_| None).collect();
         for (index, spec) in specs.iter().enumerate().rev() {
             let existing = old.as_mut().and_then(|old| {
@@ -2116,101 +2153,130 @@ impl Dom {
         elements: &FxHashMap<StyleTarget, Element>,
         now: f64,
     ) -> FxHashMap<StyleTarget, Vec<(u16, String)>> {
-        let color = prop_index("color").expect("color is tracked") as u16;
         let mut out = FxHashMap::default();
-        for (&target, element) in elements {
-            let (id, pseudo) = target;
-            let mut properties = element
-                .animations
+        let scripts = &self.animations.scripts;
+        for target in elements
+            .keys()
+            .chain(scripts.keys().filter(|key| !elements.contains_key(*key)))
+        {
+            let css = elements.get(target).map_or(&[][..], |e| &e.animations);
+            let effects = scripts.get(target).map_or(&[][..], |bucket| &bucket[..]);
+            let properties = css
                 .iter()
-                .flat_map(|animation| animation.tracks.iter().map(|track| track.property))
+                .flat_map(|a| &a.tracks)
+                .chain(effects.iter().flat_map(|e| &e.tracks))
+                .map(|track| track.property)
                 .collect::<Vec<_>>();
             if properties.is_empty() {
                 continue;
             }
-            properties.sort_unstable();
-            properties.dedup();
-            // `currentcolor` in other properties uses this frame's color.
-            if let Some(position) = properties.iter().position(|&property| property == color) {
-                properties.remove(position);
-                properties.insert(0, color);
-            }
-            let mut values: Vec<(u16, String)> = Vec::with_capacity(properties.len());
-            for property in properties {
-                let mut sampled: Option<(Kind, Value)> = None;
-                for animation in &element.animations {
-                    let Some(track) = animation.track(property) else {
-                        continue;
-                    };
-                    let Some((progress, _)) = animation.timing.progress(animation.current(now))
-                    else {
-                        continue;
-                    };
-                    let (a, b, t) = track.interval(progress, &animation.timing.easing);
-                    let underlying = sampled
-                        .as_ref()
-                        .map(|(_, value)| value.clone())
-                        .unwrap_or_else(|| {
-                            // A transition is a lower effect in an additive
-                            // stack, and must be sampled at this same time.
-                            let name = PROPS[usize::from(property)].name;
-                            let transition = match pseudo {
-                                None => self.transitions.value(id, name),
-                                Some(which) => self.transitions.pseudo_value(id, which, name),
-                            };
-                            transition
-                                .map(|value| {
-                                    Value::parse(
-                                        self,
-                                        id,
-                                        track.kind,
-                                        &value,
-                                        Vp {
-                                            w: self.viewport_px.0,
-                                            h: self.viewport_px.1,
-                                        },
-                                    )
-                                })
-                                .unwrap_or_else(|| track.underlying.clone())
-                        });
-                    let endpoint = |frame: &Frame| {
-                        frame.value.as_ref().map_or_else(
-                            || underlying.clone(),
-                            |value| values::compose(&underlying, value, frame.composition),
-                        )
-                    };
-                    let start = endpoint(a);
-                    let end = endpoint(b);
-                    let current = || {
-                        let text = values
-                            .iter()
-                            .find(|(property, _)| *property == color)
-                            .map(|(_, value)| value.clone())
-                            .or_else(|| match pseudo {
-                                None => self.computed_value_resolved(id, "color"),
-                                Some(which) => self.pseudo_layout_value(id, which, "color"),
-                            })?;
-                        Color::parse(self, id, &text)
-                    };
-                    sampled = Some((
-                        track.kind,
-                        values::sample(track.kind, &start, &end, t, &current),
-                    ));
-                }
-                // A discrete step to an unknown underlying value leaves the
-                // property to its ordinary computation.
-                if let Some(value) = sampled
-                    .map(|(kind, value)| value.final_css(kind))
-                    .filter(|value| !value.is_empty())
-                {
-                    values.push((property, value));
-                }
-            }
+            let values = self.sample_animation_target(*target, css, effects, None, now, properties);
             if !values.is_empty() {
-                out.insert(target, values);
+                out.insert(*target, values);
             }
         }
         out
+    }
+
+    // Web Animations #calculating-the-result-of-an-effect-stack. The
+    // same typed stack supplies painting, style reads and commitStyles.
+    fn sample_animation_target(
+        &self,
+        target: StyleTarget,
+        css: &[Animation],
+        effects: &[script::Effect],
+        committing: Option<&script::Effect>,
+        now: f64,
+        mut properties: Vec<u16>,
+    ) -> Vec<(u16, String)> {
+        let color = prop_index("color").expect("color is tracked") as u16;
+        let (id, pseudo) = target;
+        properties.sort_unstable();
+        properties.dedup();
+        // `currentcolor` in other properties uses this frame's color.
+        if let Some(position) = properties.iter().position(|&property| property == color) {
+            properties.remove(position);
+            properties.insert(0, color);
+        }
+        let mut values: Vec<(u16, String)> = Vec::with_capacity(properties.len());
+        for property in properties {
+            let mut sampled: Option<(Kind, Value)> = None;
+            let declared = css.iter().filter_map(|animation| {
+                let track = animation.track(property)?;
+                let (progress, _) = animation.timing.progress(animation.current(now))?;
+                Some((track, progress, &animation.timing.easing, 0))
+            });
+            let scripted = effects.iter().chain(committing).filter_map(|effect| {
+                let progress = effect.progress?;
+                let track = effect
+                    .tracks
+                    .iter()
+                    .find(|track| track.property == property)?;
+                Some((track, progress, &Easing::Linear, effect.iterations()))
+            });
+            for (track, progress, easing, iterations) in declared.chain(scripted) {
+                let (a, b, t) = track.interval(progress, easing);
+                let underlying = sampled
+                    .as_ref()
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or_else(|| {
+                        // A transition is a lower effect in an additive
+                        // stack, and must be sampled at this same time.
+                        let name = PROPS[usize::from(property)].name;
+                        let transition = match pseudo {
+                            None => self.transitions.value(id, name),
+                            Some(which) => self.transitions.pseudo_value(id, which, name),
+                        };
+                        transition
+                            .map(|value| {
+                                Value::parse(
+                                    self,
+                                    id,
+                                    track.kind,
+                                    &value,
+                                    Vp {
+                                        w: self.viewport_px.0,
+                                        h: self.viewport_px.1,
+                                    },
+                                )
+                            })
+                            .unwrap_or_else(|| track.underlying.clone())
+                    });
+                let endpoint = |frame: &Frame| {
+                    let value = frame.value.as_ref().map_or_else(
+                        || underlying.clone(),
+                        |value| values::compose(&underlying, value, frame.composition),
+                    );
+                    script::accumulate(track, &underlying, value, iterations)
+                };
+                let start = endpoint(a);
+                let end = endpoint(b);
+                let current = || {
+                    let text = values
+                        .iter()
+                        .find(|(property, _)| *property == color)
+                        .map(|(_, value)| value.clone())
+                        .or_else(|| match pseudo {
+                            None => self.computed_value_resolved(id, "color"),
+                            Some(which) => self.pseudo_layout_value(id, which, "color"),
+                        })?;
+                    Color::parse(self, id, &text)
+                };
+                sampled = Some((
+                    track.kind,
+                    values::sample(track.kind, &start, &end, t, &current),
+                ));
+            }
+            // A discrete step to an unknown underlying value leaves the
+            // property to its ordinary computation.
+            if let Some(value) = sampled
+                .map(|(kind, value)| value.final_css(kind))
+                .filter(|value| !value.is_empty())
+            {
+                values.push((property, value));
+            }
+        }
+        values
     }
 
     /// Publish a new animation origin and invalidate exactly what it can
@@ -2241,7 +2307,8 @@ impl Dom {
                 .animations
                 .elements
                 .get(&target)
-                .is_some_and(|element| element.svg);
+                .is_some_and(|element| element.svg)
+                || self.has_script_animation(id) && self.subtree_has_svg(id);
             fn lookup(values: Option<&Vec<(u16, String)>>, property: u16) -> Option<&str> {
                 values?
                     .iter()
