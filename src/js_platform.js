@@ -13524,7 +13524,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 videoWidth: 0, videoHeight: 0, mediaTracks: [], played: [], playedFrom: null,
                 candidate: null, waitingForSource: false, delaying: false, pendingMediaTasks: 0,
                 firstSettlement: null, lastSettlement: null,
-                lazyFetch: null, lazyPoster: null, autoplayObserver: null,
+                lazyFetch: null, lazyPoster: null, autoplayObserver: null, autoplayWaitingForText: false,
                 timeCache: null, controlsUntil: 0, controlsKey: "",
                 // The resource fetch waiting for the user to request it
                 // (preload none): {queued} until its tasks ran, with
@@ -14088,7 +14088,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function mediaPreloadChanged(element) {
         const state = mediaState(element);
-        if (state.autoplayObserver && contentAttribute(nodeIds.get(element), "autoplay") === null)
+        if ((state.autoplayObserver || state.autoplayWaitingForText) && contentAttribute(nodeIds.get(element), "autoplay") === null)
             forgetAutoplayObserver(state);
         if (state.deferredFetch !== null && !preloadNone(element, state)) resumeDeferredFetch(element, state);
     }
@@ -14367,6 +14367,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!textTracksReady(state)) return;
         if (state.pendingReady !== null) setReadyState(element, state, state.pendingReady);
         if (state.waitingToPlay) syncPlaying(element, state);
+        if (state.autoplayWaitingForText) considerAutoplay(element, state);
     }
     // #ready-states: the steps for a ready state change.
     function setReadyState(element, state, next) {
@@ -14413,13 +14414,32 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (!state.paused) notifyAboutPlaying(element, state);
             }
             queueFire(element, state, "canplaythrough");
-            if (!eligibleForAutoplay(element, state) || !allowedToPlay(element, state)) return;
-            if (htmlElementName(element) === "video" && mediaMuted(element, state) && inNavigableTree(element)) {
-                observeMutedAutoplay(element, state);
-            } else startAutoplay(element, state);
+            considerAutoplay(element, state);
         }
     }
+    function considerAutoplay(element, state) {
+        if (state.readyState < HAVE_FUTURE_DATA || state.ended || state.error ||
+            !eligibleForAutoplay(element, state) || !allowedToPlay(element, state)) return;
+        if (htmlElementName(element) === "video" && mediaMuted(element, state) && inNavigableTree(element)) {
+            observeMutedAutoplay(element, state);
+        } else startAutoplay(element, state);
+    }
     function startAutoplay(element, state) {
+        // HTML #ready-states leaves autoplay optional. A showing track
+        // selected by the queued automatic-selection task can start after
+        // the resource algorithm took its pending-track snapshot. Give
+        // those captions time to load without delaying an explicit play()
+        // or changing readyState for tracks outside the snapshot.
+        for (const track of mediaTextTracks(element, state)) {
+            const record = trackSlots.get(track);
+            if (record.mode === "showing" && record.element &&
+                (record.readiness === "loading" || trackElementState(record.element).starting)) {
+                forgetAutoplayObserver(state);
+                state.autoplayWaitingForText = true;
+                return;
+            }
+        }
+        state.autoplayWaitingForText = false;
         state.paused = false;
         publishMediaSelectors(state);
         if (state.showPoster) {
@@ -14435,6 +14455,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // autoplay videos in a document. Explicit play/pause, removal and
     // source changes cancel the observation, including queued callbacks.
     function forgetAutoplayObserver(state) {
+        state.autoplayWaitingForText = false;
         if (state.autoplayObserver === null) return;
         messageApply(autoplayDisconnect, state.autoplayObserver, []);
         state.autoplayObserver = null;
@@ -16006,6 +16027,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             startTrackProcessing(record.element);
             restartTrackProcessing(record.element);
             abortTrackFetchOnChange(record.element);
+            if (value !== "showing") {
+                const media = trackMedia(record);
+                if (media && mediaState(media).autoplayWaitingForText)
+                    resumeAfterTextTracks(media, mediaState(media));
+            }
         }
     }
     // #honor-user-preferences-for-automatic-text-track-selection. TRust has
@@ -16053,10 +16079,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const record = trackSlots.get(track), media = trackMedia(record);
         for (const element of media ? [media] : []) {
             const state = mediaState(element), pending = state.pendingTextTracks, index = pending.indexOf(track);
-            if (index >= 0) {
-                pending.splice(index, 1);
-                resumeAfterTextTracks(element, state);
-            }
+            if (index >= 0) pending.splice(index, 1);
+            if (index >= 0 || state.autoplayWaitingForText) resumeAfterTextTracks(element, state);
         }
     }
     // The text track readiness state changes (#text-track-readiness-state);

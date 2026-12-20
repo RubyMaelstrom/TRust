@@ -396,6 +396,78 @@ fn a_superseded_seek_cannot_complete_a_new_seek_with_an_old_report() {
 }
 
 #[test]
+fn showing_tracks_gate_autoplay_but_leave_explicit_play_and_pause_alone() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    for (action, expected) in [
+        ("t.track.mode = 'disabled'", "false,playing"),
+        ("t.remove()", "false,playing"),
+        ("v.play().catch(()=>{})", "false,playing"),
+        ("v.pause(); t.remove()", "true,"),
+        ("v.autoplay=false; t.remove()", "true,"),
+    ] {
+        let (mut engine, _tasks) = page(&runtime, &format!("{base}/page.html"));
+        eval(
+            &mut engine,
+            r#"
+            globalThis.v = document.createElement("audio");
+            v.src = "pcm.wav";
+            v.muted = v.autoplay = true;
+            v.onplaying = () => log.push("playing");
+            globalThis.t = document.createElement("track");
+            t.default = true;
+            t.src = "pending-captions.vtt";
+            v.appendChild(t);
+        "#,
+            "autoplay and a default track",
+        )
+        .unwrap();
+        // Resource selection's stable state occurs before the queued
+        // automatic track selection. Hold the HTTP replies while the
+        // player reports enough data.
+        run_microtask_checkpoint(&mut engine);
+        eval(
+            &mut engine,
+            "while (__trust.hasPlatformTask()) __trust.runPlatformTask();",
+            "select track",
+        )
+        .unwrap();
+        run_microtask_checkpoint(&mut engine);
+        eval(
+            &mut engine,
+            r#"
+            __trust.mediaEvent(1, "metadata", 1, true, '{"tracks":[]}');
+            __trust.mediaEvent(1, "ready", 4);
+            while (__trust.hasPlatformTask()) __trust.runPlatformTask();
+        "#,
+            "sufficient media data",
+        )
+        .unwrap();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "[v.paused,v.readyState,t.track.mode,t.readyState,log.length].join()"
+            ),
+            "true,4,showing,1,0",
+            "{action}"
+        );
+        eval(&mut engine, action, "user action").unwrap();
+        run_microtask_checkpoint(&mut engine);
+        eval(
+            &mut engine,
+            "while (__trust.hasPlatformTask()) __trust.runPlatformTask();",
+            "finish tasks",
+        )
+        .unwrap();
+        assert_eq!(
+            string_value(&mut engine, "[v.paused,log.join()].join()"),
+            expected,
+            "{action}"
+        );
+    }
+}
+
+#[test]
 fn computed_inline_replaced_sizes_track_box_sizing_and_media_metadata() {
     let runtime = runtime();
     let base = serve(&runtime);
