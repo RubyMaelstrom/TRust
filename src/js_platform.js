@@ -2338,6 +2338,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             try { child.unloadTree(); } catch (e) {}
         }
         unloadDocument();
+        if (!realmRootFrame) trust.finishUnloadReport();
     };
     trust.isInitialDocument = isInitialDocument;
     trust.retireInitialDocument = function () {
@@ -2381,6 +2382,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 firePageTransitionEvent("pagehide", false);
                 updateVisibilityState("hidden");
             }
+            // A once-listener can remove itself in dispatch. Keep the
+            // state at the decision point, including pagehide changes.
+            internalsFor(g.document).hadUnloadListener = hasWindowListener("unload");
             dispatch(g, createTrustedEvent(Event, "unload", {}), false, true);
         } catch (e) {
             trust.errors.push("unload: " + ((e && e.message) || e));
@@ -47754,10 +47758,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return restoredReasons;
         }
         // HTML #build-not-restored-reasons-for-a-top-level-traversable-and-its-descendants.
-        // A history traversal in TRust reloads instead of retaining a Window.
-        // Record "masked" for that UA-specific decision. Never expose the
-        // navigated URL or descendants of a cross-origin child.
-        trust.restorationDetails=function(topOrigin) {
+        // Collect the reasons before redaction. The top-level Window only
+        // learns whether any cross-origin descendant prevented restoration.
+        // Neither a child's navigated URL nor any subframe of a redacted
+        // child is included in the serialized report.
+        trust.restorationDetails=function(topOrigin,summary) {
             const frame=realmRootFrame;
             const data={__proto__:null,src:null,id:null,name:null,url:null,reasons:null,children:null};
             if (frame && htmlElementName(frame)==="iframe") {
@@ -47767,19 +47772,51 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 data.name=contentAttribute(node,"name") || "";
                 data.id=contentAttribute(node,"id") || "";
             }
-            if (messageWindowState.originKey!==topOrigin) return data;
-            data.url=locState.href;
-            data.reasons=["masked"];
-            data.children=[];
+            const visible=messageWindowState.originKey===topOrigin;
+            const state=internalsFor(g.document);
+            const reasons=[], children=[];
             // Neither Array.prototype.toJSON nor expandos on DOM nodes may
             // observe the internal history report.
-            define(data.reasons,"toJSON",{value:null});
-            define(data.children,"toJSON",{value:null});
-            if (hasWindowListener("unload")) listAppend(data.reasons,"unload-listener");
-            const children=renderingChildren();
-            for (let i=0;i<children.length;++i)
-                listAppend(data.children,children[i].restorationDetails(topOrigin));
+            define(reasons,"toJSON",{__proto__:null,value:null});
+            define(children,"toJSON",{__proto__:null,value:null});
+            // HTML #abort-a-document counts discarded delivery work too.
+            // A keepalive transfer continues on the network (Fetch
+            // #concept-fetch-group-terminate), but the destroyed Document
+            // cannot receive its outstanding response or body tasks.
+            if (state.abortedFetch || (documentUnloaded && fetchAPI.hasPendingDelivery()))
+                listAppend(reasons,"fetch");
+            if (trust.activeParserWasAborted) listAppend(reasons,"parser-aborted");
+            if (trust.wsWillClose()) listAppend(reasons,"websocket");
+            const status=trust.navigationResponseStatus();
+            if (status && (status<200 || status>299)) listAppend(reasons,"response-status-not-ok");
+            if (state.hadUnloadListener ?? hasWindowListener("unload"))
+                listAppend(reasons,"unload-listener");
+            if (reasons.length) {
+                if (visible) summary.known=true;
+                else summary.masked=true;
+            }
+            const frames=renderingChildren();
+            for (let i=0;i<frames.length;++i) {
+                const child=frames[i].restorationDetails(topOrigin,summary);
+                if (visible) listAppend(children,child);
+            }
+            if (visible) {
+                data.url=locState.href;
+                data.reasons=reasons;
+                data.children=children;
+            }
             return data;
+        };
+        function serializeReport() {
+            const summary={__proto__:null,known:false,masked:false};
+            const data=trust.restorationDetails(messageWindowState.originKey,summary);
+            // A traversal currently creates a fresh Document even when no
+            // precise blocker exists. Mask that UA decision only at the root.
+            if (summary.masked || !summary.known) listAppend(data.reasons,"masked");
+            return initialNavigationStringify(data);
+        }
+        trust.finishUnloadReport=function() {
+            if (seeded) historyBinding("finishUnload",context,serializeReport());
         };
         class Navigation extends EventTarget {
             constructor() {throw new TypeError("Illegal constructor");}
@@ -48036,8 +48073,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const raw=historyOwner.point.entry;
             raw.document.referrerPolicy=historyBinding("policy",context);
             const navState=ongoing?.dest.parts[0]===destination ? ongoing?.dest.state : undefined;
-            publish(raw,destination,navState,
-                initialNavigationStringify(trust.restorationDetails(messageWindowState.originKey)));
+            // Preserve a provisional report for a discarded actor. If
+            // unload runs, its final report supersedes this one.
+            publish(raw,destination,navState,serializeReport());
         };
         trust.swapTopPage=function(serialized) {
             if (realmRootFrame || !active() || documentUnloaded) return;
@@ -56080,6 +56118,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         blobURLEntry(href) { return adapter.resolveBlobURL(href); },
         fetchForEventSource,
         abortFetchGroup,
+        hasPendingDelivery() { return fetchGroup.length !== 0; },
         incrementallyReadBody,
         terminateBody,
         isURLSearchParams,
@@ -56138,6 +56177,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let canceled = fetchAPI.abortFetchGroup();
         if (typeof trust.wsFailConnecting === "function" && trust.wsFailConnecting()) canceled = true;
         return canceled;
+    };
+    trust.noteAbortedFetch = function () {
+        internalsFor(g.document).abortedFetch = true;
     };
     // HTML #abort-a-document step 4 once the host threw away the parser's
     // pending input: set the Document's active parser was aborted, then
@@ -59339,7 +59381,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const frame = trust.__activeFrame || null;
             return function (fn) { __queue_network_task(fn, frame); };
         },
-        bind(event, failConnecting) { trust.wsEvent = event; trust.wsFailConnecting = failConnecting; },
+        bind(event, failConnecting, willClose) {
+            trust.wsEvent = event;
+            trust.wsFailConnecting = failConnecting;
+            trust.wsWillClose = willClose;
+        },
     };
     /*__WEBSOCKET_BEGIN__*/
     // WebSockets Standard (local whatwg/websockets@9879e5c), shared verbatim by
@@ -59594,18 +59640,31 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // then sees a network error and fails the WebSocket connection (error,
     // then close with code 1006). An established connection has no fetch and
     // is not affected. Returns whether a handshake was canceled.
+    const forEachSocket = Map.prototype.forEach;
     function failConnecting() {
         let canceled = false;
-        for (const [id, target] of sockets) {
+        apply(forEachSocket, sockets, [function (target, id) {
             const socket = state(target);
-            if (socket.readyState !== CONNECTING || socket.failing) continue;
+            if (socket.readyState !== CONNECTING || socket.failing) return;
             socket.failing = true;
             canceled = true;
             adapter.close(id, 0, "");
-        }
+        }]);
         return canceled;
     }
-    adapter.bind(event, failConnecting);
+    // WebSockets #make-disappear. The host drops these channels on
+    // unloading. An established socket then closes with 1001. A failed
+    // handshake or an already closing socket needs no further action.
+    function willClose() {
+        let affected = false;
+        apply(forEachSocket, sockets, [function (target) {
+            const socket = state(target);
+            if (!socket.failing && (socket.readyState === OPEN || socket.readyState === CONNECTING))
+                affected = true;
+        }]);
+        return affected;
+    }
+    adapter.bind(event, failConnecting, willClose);
     })(globalThis);
     /*__WEBSOCKET_END__*/
     // The shared EVENTSOURCE block's view of this Window: its events, the
@@ -64965,6 +65024,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         owner.legacyTiming.responseEnd = legacyEnd;
     };
     host.performanceTimestamp = clockTimestamp;
+    // Use the private response status, never a script-overridden getter.
+    if (!worker) host.navigationResponseStatus = () =>
+        owner.navigation ? read(owner.navigation).responseStatus : 0;
     host.replaceNavigationTiming = function (data) {
         const kept = [];
         for (let i=0;i<owner.entries.length;i++)

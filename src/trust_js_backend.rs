@@ -14939,6 +14939,7 @@ mod desktop {
                     assert_eq!(page.selected, owner);
                     checkpoint(&mut page, "socket feedback");
                 }
+                assert!(trust_bool(&mut page, "wsWillClose"));
                 // The direct dispatcher is shared by agents and non-page-actor callers.
                 // It must build a binary payload in the owner Realm on its own.
                 select_traversable(&mut page, 1 - owner);
@@ -14955,6 +14956,7 @@ mod desktop {
                     &mut page,
                     TrustJsHostTask::WebSocket { id, event: close() },
                 );
+                assert!(!trust_bool(&mut page, "wsWillClose"));
                 let trace =
                     evaluate_task(&mut page, "socketTrace.join(',')", "socket result").unwrap();
                 assert_eq!(
@@ -25037,6 +25039,19 @@ fn host_history_binding<'s>(
         }
         return Ok(Value::Undefined);
     }
+    if op == "finishUnload" {
+        let Some(context) = value.as_num_opt().map(|v| v as u64) else {
+            return Ok(Value::Undefined);
+        };
+        let report = host_arg_string(ctx, args, 2);
+        if let Some(history) = ctx
+            .host::<HostState>()
+            .and_then(|state| state.restored_history.get(&context))
+        {
+            history.finish_unload(report);
+        }
+        return Ok(Value::Undefined);
+    }
     let state = ctx
         .host_mut::<HostState>()
         .expect("History requires HostState");
@@ -29063,6 +29078,11 @@ fn abort_document<'s>(ctx: &mut Ctx<'s>, context: u64) -> bool {
     canceled |= call_trust_in_context(ctx, context, "abortDocumentFetches", &[])
         .is_some_and(|value| ctx.to_boolean(&value));
     canceled |= abort_document_fetches(ctx, context);
+    // HTML #abort-a-document step 2 includes tasks or network data
+    // discarded by the host, even if no JS fetch records were present.
+    if canceled {
+        call_trust_in_context(ctx, context, "noteAbortedFetch", &[]);
+    }
     // A worker's own script fetch stays: its request is a non-subresource
     // request (destination "worker"/"sharedworker") whose reserved client
     // is the worker's environment, so Fetch #concept-fetch never
@@ -91821,6 +91841,40 @@ mod tests {
             );
             assert_eq!(string_value(&mut engine, "__wkr.takeErrors()"), "");
         }
+    }
+
+    #[test]
+    fn navigation_timing_blockers_use_private_state_and_ignore_page_serializers() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            const blockers=()=>{
+                __trust.captureNavigation();
+                const changes=JSON.parse(__trust.takeHistoryUpdates(true));
+                const report=JSON.parse(changes[changes.length-1].metadata.entry.reasons);
+                return report.reasons.join('/');
+            };
+            const statuses=[];
+            for(const status of [0,199,200,299,300,404]){
+                __trust.replaceNavigationTiming({name:location.href,responseStatus:status});
+                const n=performance.getEntriesByType('navigation')[0];
+                Object.defineProperty(n,'responseStatus',{get(){throw Error('visible getter')}});
+                statuses.push(blockers());
+            }
+            __trust.replaceNavigationTiming({name:location.href,responseStatus:200});
+            __trust.abortParser();
+            __trust.noteAbortedFetch();
+            let calls=0;
+            Array.prototype.toJSON=Object.prototype.toJSON=()=>{calls++;return 'leaked'};
+            try {statuses.push(blockers(),calls);}
+            finally {delete Array.prototype.toJSON;delete Object.prototype.toJSON;}
+            statuses.join(',')
+        "#
+            ),
+            "masked,response-status-not-ok,masked,masked,response-status-not-ok,response-status-not-ok,fetch/parser-aborted,0"
+        );
     }
 
     #[test]

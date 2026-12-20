@@ -8424,11 +8424,68 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn navigation_timing_unload_reasons_include_late_handlers_and_discarded_fetch_delivery() {
+        let server = crate::http::referer_server::Server::start(|path| {
+            let body = match path {
+                "/first" => {
+                    r#"<!doctype html><iframe src="/child" id="child"></iframe>
+                    <script>
+                    onload=()=>setTimeout(()=>{
+                        const n=performance.getEntriesByType('navigation')[0];
+                        if(n.type!=='back_forward'){
+                            onpagehide=()=>{
+                                fetch('/keepalive',{keepalive:true});
+                                addEventListener('unload',()=>{},{once:true});
+                            };
+                            location.href='/away';
+                            return;
+                        }
+                        const report=n.notRestoredReasons;
+                        const top=report.reasons.map(x=>x.reason).sort().join(',');
+                        const child=report.children[0];
+                        const nested=child.reasons.map(x=>x.reason).join(',');
+                        fetch('/report/'+top+'/'+child.id+'/'+nested);
+                    },0);
+                    </script>"#
+                }
+                "/child" => {
+                    r#"<!doctype html><script>
+                    onpagehide=()=>addEventListener('unload',()=>{},{once:true});
+                    </script>"#
+                }
+                "/away" => {
+                    r#"<!doctype html><script>onload=()=>setTimeout(()=>history.back(),0)</script>"#
+                }
+                _ => "ok",
+            };
+            ("text/html".into(), String::new(), body.as_bytes().to_vec())
+        })
+        .await;
+        let mut browser =
+            BrowserController::new(Handle::current(), || {}, CssSize::new(800., 600.));
+        browser.handle_action(UserAction::Navigate(format!("{}/first", server.base)));
+        let report = observe_browser(&mut browser, "final not restored reasons", |_| {
+            let log = server.log.lock().unwrap();
+            if !log.iter().any(|(path, _)| path == "/keepalive") {
+                return None;
+            }
+            log.iter()
+                .find(|(path, _)| path.starts_with("/report/"))
+                .map(|(path, _)| path.clone())
+        })
+        .await;
+        assert_eq!(
+            report,
+            "/report/fetch,unload-listener/child/unload-listener"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn navigation_api_cross_document_round_trip_restores_identity_and_serialized_state() {
         let server=crate::http::referer_server::Server::start(|path|{
             let body=match path {
                 "/first"=>r##"<!doctype html><iframe src="/same" name="visible"></iframe>
-                    <iframe sandbox src="/opaque" id="hidden"></iframe>
+                    <iframe sandbox="allow-scripts" src="/opaque" id="hidden"></iframe>
                     <script>
                     const check=(ok,m)=>{if(!ok)throw Error(m)};
                     const send=s=>fetch('/observed/'+s,{keepalive:true});
@@ -8460,8 +8517,8 @@ mod tests {
                             const reasons=timing.notRestoredReasons;
                             check(timing.type==='back_forward' && reasons instanceof NotRestoredReasons,'timing');
                             check(reasons.children.length===2 && Object.isFrozen(reasons.children) &&
-                                reasons.reasons[0] instanceof NotRestoredReasonDetails &&
-                                reasons.reasons[0].reason==='masked','details');
+                                reasons.reasons.some(r=>r instanceof NotRestoredReasonDetails && r.reason==='masked'),
+                                'details');
                             check(reasons.children[0].name==='visible' && reasons.children[0].url.endsWith('/same'),'child');
                             const redacted=reasons.children[1].toJSON();
                             check(redacted.id==='hidden' && redacted.url===null && redacted.reasons===null &&
@@ -8473,6 +8530,9 @@ mod tests {
                         } catch(e){await send('error-'+encodeURIComponent(e.message));}
                     },0);
                     </script>"##,
+                "/opaque"=>r#"<!doctype html><script>
+                    addEventListener('unload',()=>{},{once:true});
+                    </script>"#,
                 "/second"=>r#"<!doctype html><script>
                     const nav=navigation,entry=nav.currentEntry,from=nav.activation.from;
                     const reloading=nav.activation.navigationType==='reload';

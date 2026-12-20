@@ -10,11 +10,16 @@
 
 use crate::http::opener;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use url::Url;
 
 pub(crate) type Slot = Option<Arc<Entry>>;
 pub(crate) type Load = Option<Arc<Snapshot>>;
+
+// Unload can finish after the frontend stored the outgoing slot. The
+// actor writes one serialized report, shared by all same-Document entries.
+// A new Document always gets a new cell, even on reload or traversal.
+type UnloadReport = Arc<OnceLock<String>>;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +38,8 @@ pub(crate) struct Entry {
     nav_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasons: Option<String>,
+    #[serde(skip)]
+    report: Option<UnloadReport>,
 }
 
 /// A browser-internal history report. State is HTML's structured serialization
@@ -83,7 +90,8 @@ pub(crate) struct Snapshot {
     initial_blank: bool,
     source: bool,
     script_replacement: bool,
-    selection: std::sync::OnceLock<opener::Selection>,
+    selection: OnceLock<opener::Selection>,
+    report: UnloadReport,
     mode: Mode,
     previous: Slot,
     entries: Vec<Slot>,
@@ -107,10 +115,14 @@ fn uuid(bytes: &[u8]) -> String {
 
 impl Entry {
     pub(crate) fn fresh(url: &Url) -> Slot {
-        Self::with_source(url, None)
+        Self::with_source(url, None, None)
     }
 
-    fn with_source(url: &Url, blank: Option<Arc<crate::http::BlankDocument>>) -> Slot {
+    fn with_source(
+        url: &Url,
+        blank: Option<Arc<crate::http::BlankDocument>>,
+        report: Option<UnloadReport>,
+    ) -> Slot {
         let origin = blank
             .as_ref()
             .map_or_else(|| url.origin(), |b| b.origin.clone())
@@ -132,6 +144,7 @@ impl Entry {
             serialized: None,
             nav_state: None,
             reasons: None,
+            report,
         }))
     }
 
@@ -161,6 +174,11 @@ impl Cursor {
         {
             return;
         }
+        entry.report = self
+            .current
+            .as_ref()
+            .filter(|old| old.origin == entry.origin)
+            .and_then(|old| old.report.clone());
         self.current = Some(Arc::new(entry));
         // An initial about:blank has no Navigation API entries. It
         // can start publishing them after document.open() replaces its URL.
@@ -199,7 +217,8 @@ impl Cursor {
         } else {
             None
         };
-        let fresh = Entry::with_source(url, source)?;
+        let report = UnloadReport::default();
+        let fresh = Entry::with_source(url, source, Some(report.clone()))?;
         let mut entries: Vec<_> = back.iter().map(|e| slot(e).clone()).collect();
         let position = match mode {
             Mode::Push => {
@@ -258,6 +277,7 @@ impl Cursor {
                 .opener
                 .is_source(initiator.and_then(|source| source.referrer.as_ref())),
             selection: Default::default(),
+            report,
             mode,
             previous,
             entries,
@@ -287,7 +307,7 @@ impl Cursor {
         let next = url.and_then(|url| {
             pending
                 .as_deref()
-                .and_then(|s| s.active(url, crossed))
+                .and_then(|s| s.committed_entry(url, crossed))
                 .or_else(|| Entry::fresh(url))
         });
         std::mem::replace(&mut self.current, next)
@@ -384,6 +404,22 @@ impl Snapshot {
         Some(selected)
     }
 
+    fn committed_entry(&self, url: &Url, crossed: bool) -> Slot {
+        let mut entry = self.active(url, crossed)?;
+        // Keep the old entry readable by bootstrap(), whichever runs
+        // first. A fresh push already owns this Document's report.
+        if !entry
+            .report
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(r, &self.report))
+        {
+            let current = Arc::make_mut(&mut entry);
+            current.report = Some(self.report.clone());
+            current.reasons = None;
+        }
+        Some(entry)
+    }
+
     /// Only descriptors travel into a fresh Realm. Serialized state stays
     /// in the joint history slot until an operation needs that value. The
     /// index is private to this Window and never indexes another origin.
@@ -454,16 +490,26 @@ impl Snapshot {
             kind: self.mode.label(),
         })
         .ok()?;
-        Some(Restoration { header, values })
+        Some(Restoration {
+            header,
+            values,
+            report: self.report.clone(),
+        })
     }
 }
 
 pub(crate) struct Restoration {
+    report: UnloadReport,
     pub(crate) header: String,
     values: Vec<Arc<Entry>>,
 }
 
 impl Restoration {
+    /// HTML #unload-a-document, after pagehide, visibilitychange and unload.
+    pub(crate) fn finish_unload(&self, reasons: String) {
+        let _ = self.report.set(reasons);
+    }
+
     pub(crate) fn state(&self, index: usize, classic: bool) -> Option<&str> {
         let entry = self.values.get(index)?;
         if classic {
@@ -474,6 +520,14 @@ impl Restoration {
     }
 
     pub(crate) fn allocations(&self, mut visit: impl FnMut(usize, usize)) {
+        let report = |r: &UnloadReport| {
+            (
+                Arc::as_ptr(r) as usize,
+                std::mem::size_of::<OnceLock<String>>() + r.get().map_or(0, String::capacity),
+            )
+        };
+        let (address, size) = report(&self.report);
+        visit(address, size);
         if self.header.capacity() > 0 {
             visit(self.header.as_ptr() as usize, self.header.capacity());
         }
@@ -484,6 +538,10 @@ impl Restoration {
             );
         }
         for v in &self.values {
+            if let Some(r) = &v.report {
+                let (address, size) = report(r);
+                visit(address, size);
+            }
             visit(
                 Arc::as_ptr(v) as usize,
                 std::mem::size_of::<Entry>()
@@ -533,7 +591,16 @@ impl<'a> Summary<'a> {
             policy: &value.policy,
             mode: &value.mode,
             state,
-            reasons: value.reasons.as_deref().filter(|_| include_reasons),
+            reasons: if include_reasons {
+                value
+                    .report
+                    .as_deref()
+                    .and_then(OnceLock::get)
+                    .or(value.reasons.as_ref())
+                    .map(String::as_str)
+            } else {
+                None
+            },
         }
     }
 }
@@ -700,6 +767,76 @@ mod tests {
         let restored = plan(&mut cursor, Mode::Traverse(-1), &url, &[old], &[]);
         assert_eq!(restored.blank(&url).unwrap().base, source.base);
         assert!(restored.blank(&here).is_none());
+    }
+
+    #[test]
+    fn unload_reasons_reach_only_a_same_origin_traversal_of_the_retired_document() {
+        let url = address("history");
+        let second = address("second");
+        let mut c = Cursor::default();
+        let first = plan(&mut c, Mode::Push, &url, &[], &[]);
+        let actor = first.bootstrap(&url, &url.origin(), false).unwrap();
+        c.complete(Some(&url), false);
+        let initial = c.current.clone();
+        let mut pushed = (**initial.as_ref().unwrap()).clone();
+        pushed.reasons = Some("early".into());
+        pushed.id = "new".into();
+        pushed.report = None;
+        c.observe(
+            Metadata {
+                entry: pushed,
+                destination: None,
+                state: None,
+            },
+            Some(&url),
+        );
+        let past = c.current.clone();
+        let outgoing = plan(
+            &mut c,
+            Mode::Push,
+            &second,
+            std::slice::from_ref(&initial),
+            &[],
+        );
+        c.complete(Some(&second), false);
+        actor.finish_unload("late".into());
+        actor.finish_unload("duplicate".into());
+        let hidden = outgoing
+            .bootstrap(&second, &second.origin(), false)
+            .unwrap();
+        assert!(!hidden.header.contains("reasons"));
+        let back = [initial, past];
+        let history = plan(&mut c, Mode::Traverse(-1), &url, &back, &[]);
+        assert!(history.bootstrap(&url, &url.origin(), true).is_none());
+        let other = c.complete(Some(&url), false);
+        let restored = history.bootstrap(&url, &url.origin(), false).unwrap();
+        let header: serde_json::Value = serde_json::from_str(&restored.header).unwrap();
+        assert_eq!(header["entries"][1]["reasons"], "late");
+        assert!(header["entries"][0].get("reasons").is_none());
+        assert!(!restored.header.contains("early"));
+        assert!(!restored.header.contains("duplicate"));
+        restored.finish_unload("next".into());
+        let reload = plan(&mut c, Mode::Reload, &url, &[], &[other]);
+        assert!(
+            !reload
+                .bootstrap(&url, &url.origin(), false)
+                .unwrap()
+                .header
+                .contains("reasons")
+        );
+        let view = plan(&mut c, Mode::Push, &second, &[], &[]);
+        assert!(
+            !view
+                .bootstrap(&second, &second.origin(), false)
+                .unwrap()
+                .header
+                .contains("reasons")
+        );
+        let retired = c.complete(Some(&second), false);
+        let next = plan(&mut c, Mode::Traverse(-1), &url, &[retired], &[]);
+        let header = next.bootstrap(&url, &url.origin(), false).unwrap().header;
+        assert!(header.contains(r#""reasons":"next""#));
+        assert!(!header.contains("late"));
     }
 
     #[test]
