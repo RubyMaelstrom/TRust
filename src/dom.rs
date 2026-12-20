@@ -14389,18 +14389,69 @@ impl Dom {
         }
     }
 
-    /// Whether `root`'s shadow-including inclusive subtree holds a possible
-    /// frame, object or embed: the navigable containers whose insertion creates
-    /// and whose removal destroys a child navigable (HTML #the-iframe-element
-    /// insertion and removing steps). Every other subtree can skip that work.
+    /// HTML #descendant-navigables, DOM #concept-shadow-including-tree-order.
+    /// A frame's child Document is a layout edge. Its own containers belong
+    /// to a separate traversal. Replace-all visits the old children, leaving
+    /// the target's own shadow tree alone. Defer only the following siblings
+    /// along this path, so a wide subtree requires no width-sized buffer.
+    fn visit_frame_containers(
+        &self,
+        root: NodeId,
+        children_only: bool,
+        mut visit: impl FnMut(NodeId) -> bool,
+    ) {
+        if !self.is_valid(root) {
+            return;
+        }
+        let mut pending = Vec::new();
+        let mut current = Some(root);
+        while let Some(id) = current {
+            let node = &self.nodes[id];
+            let mut next = if id == root { None } else { node.next_sibling };
+            if id == root || !matches!(node.data, NodeData::Document) {
+                let include = id != root || !children_only;
+                if include
+                    && let NodeData::Element { name, .. } = &node.data
+                    && name.ns == ns!(html)
+                    && matches!(name.local.as_ref(), "iframe" | "frame" | "object" | "embed")
+                    && !visit(id)
+                {
+                    return;
+                }
+                if let Some(first) = node.first_child {
+                    if let Some(sibling) = next {
+                        pending.push(sibling);
+                    }
+                    next = Some(first);
+                }
+                if include
+                    && !self.shadow_hosts.is_empty()
+                    && let Some(shadow) = self.shadow_root(id)
+                {
+                    if let Some(light) = next {
+                        pending.push(light);
+                    }
+                    next = Some(shadow);
+                }
+            }
+            current = next.or_else(|| pending.pop());
+        }
+    }
+
+    pub(crate) fn frame_containers(&self, root: NodeId, children_only: bool) -> Vec<NodeId> {
+        let mut frames = Vec::new();
+        self.visit_frame_containers(root, children_only, |id| {
+            frames.push(id);
+            true
+        });
+        frames
+    }
+
     pub(crate) fn shadow_including_subtree_has_frames(&self, root: NodeId) -> bool {
         let mut found = false;
-        self.visit_shadow_including_subtree(root, |id| {
-            found = matches!(
-                self.tag_name(id),
-                Some("iframe" | "frame" | "object" | "embed")
-            );
-            !found
+        self.visit_frame_containers(root, false, |_| {
+            found = true;
+            false
         });
         found
     }

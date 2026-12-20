@@ -407,7 +407,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // Only navigable containers can contribute a child Document.
             // Filter natively before crossing into JS: ordinary input edits
             // also advance the DOM epoch, without changing the frame list.
-            for (const id of __dom_rendering_frames(realmRootFrame ? nodeIds.get(realmRootFrame) : topDocumentId)) {
+            const doc = realmRootFrame ? __dom_frame_document(nodeIds.get(realmRootFrame)) : topDocumentId;
+            for (const id of __dom_rendering_frames(doc)) {
                 const child = byFrame.get(id);
                 if (child) children.push(child);
             }
@@ -3170,11 +3171,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         frameResponsePolicies.delete(frame);
         frameBasePolicies.delete(frame);
         frameAboutBaseURLs.delete(frame);
-        let descendants = [];
-        try { descendants = internalsOf(frame).contentDoc ? internalsOf(frame).contentDoc.querySelectorAll("iframe, frame, object, embed") : []; } catch (e) {}
-        for (let i = descendants.length - 1; i >= 0; i--)
-            if (embeddedTag(descendants[i])) discardEmbedded(descendants[i]);
-            else destroyFrameNavigable(descendants[i]);
+        // A retained Document can have shadow descendants and an
+        // author-defined querySelectorAll. Use the same internal walk.
+        destroyFrameNavigablesIn(internalsOf(frame).contentDoc);
         const pending = internalsFor(frame).trustPendingNavigationReservations;
         if (pending) {
             for (const reservation of pending.slice())
@@ -3215,34 +3214,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // node document stops being fully active.
         rejectImageDecodesAfterDiscard(discardedWindow);
     }
-    function destroyFrameNavigableDescendantsIn(root) {
-        if (!root || typeof nodeIds.get(root) !== "number") return;
-        if (!__dom_has_frames(nodeIds.get(root))) return;
-        // HTML's navigable destruction is an internal tree operation. Do not
-        // call author-overridable querySelectorAll/contains during textContent
-        // or child replacement (forms may also have named-property collisions).
-        const descendants = __dom_query(nodeIds.get(root), "iframe, frame, object, embed", false)[0];
-        for (const id of descendants) {
-            const frame = wrap(id);
-            const owner = frameOwnerForNode(frame);
-            if (!owner || !__dom_contains(nodeIds.get(root), nodeIds.get(owner))) {
-                if (embeddedTag(frame)) discardEmbedded(frame);
-                else destroyFrameNavigable(frame);
-            }
+    function destroyFrameNavigablesIn(root, childrenOnly = false) {
+        const rootId = root && nodeIds.get(root);
+        if (typeof rootId !== "number") return;
+        // HTML #destroy-a-child-navigable, DOM #concept-node-remove.
+        // Snapshot just the affected containers in shadow-including order.
+        // Child Documents are visited when their own navigable is destroyed.
+        const ids = __dom_rendering_frames(rootId, childrenOnly);
+        for (let i = 0; i < ids.length; ++i) {
+            const frame = wrap(ids[i]);
+            if (embeddedTag(frame)) discardEmbedded(frame);
+            else destroyFrameNavigable(frame);
         }
-    }
-    function destroyFrameNavigablesIn(root) {
-        if (!root) return;
-        // HTML's iframe removing steps have nothing to destroy in a subtree
-        // without a navigable container.
-        const rootId = nodeIds.get(root);
-        if (typeof rootId === "number" && !__dom_has_frames(rootId)) return;
-        if (embeddedTag(root)) discardEmbedded(root);
-        if (internalsFor(root).trustLN === "iframe" || internalsFor(root).trustLN === "frame") {
-            destroyFrameNavigable(root);
-            return;
-        }
-        destroyFrameNavigableDescendantsIn(root);
     }
     function windowStateForFrame(frame) {
         if (frame === realmRootFrame) return topWindowState;
@@ -10630,7 +10613,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const id = nodeIds.get(target);
         const removedRoots = __dom_children(id);
         const removedWrapperIds = snapshotRemovedWrapperSubtrees(target, removedRoots);
-        if (removedRoots.length) destroyFrameNavigableDescendantsIn(target);
+        if (removedRoots.length) destroyFrameNavigablesIn(target, true);
         const removed = MO.length ? Array.from(target.childNodes) : null;
         const resources = parseMarkupInto(id, markup, undefined, declarative, sanitizer, runScripts);
         if (removedRoots.length && speculationAgent.used) speculation.removed(target,removedRoots);
@@ -10714,12 +10697,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!MO.length) {
                 const id = nodeIds.get(this);
                 const removedRoots = __dom_children(id);
-                // Only children holding a navigable container need a wrapper
-                // for HTML's iframe removing steps.
-                if (removedRoots.length && __dom_has_frames(id)) {
-                    for (let i = 0; i < removedRoots.length; i++)
-                        if (__dom_has_frames(removedRoots[i])) destroyFrameNavigablesIn(wrap(removedRoots[i]));
-                }
+                if (removedRoots.length) destroyFrameNavigablesIn(this, true);
                 // Listener discovery changes only below a listener-bearing wrapper.
                 const listenerIds = removedRoots.length ? __dom_listener_subtree(id) : null;
                 __dom_set_text(id, v);
@@ -22765,7 +22743,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                         assign(v) { try { frame.setAttribute("src", String(v)); } catch (e) {} },
                     };
                 },
-                parent: g, top: g, frames: g, frameElement: this,
+                get parent() { return navigable.closed ? null : publicWindow; },
+                get top() { return navigable.closed ? null : windowAttributes.top; },
+                frames: g,
+                get frameElement() { return navigable.closed ? null : frame; },
                 // Parent code may address a child browsing context
                 // through WindowProxy.postMessage. Route the task to
                 // the child's scoped global rather than dropping it;
@@ -34079,9 +34060,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     defineWindowAttribute("closed", "readonly", () => trust.navigableClosed());
     // HTML #dom-top ([LegacyUnforgeable]) and #dom-parent ([Replaceable]).
     windowAttributes.top = cfg.topWindow || g;
-    defineWindowAttribute("top", "unforgeable", () => windowAttributes.top);
+    defineWindowAttribute("top", "unforgeable", () => navigableRecord.closed ? null : windowAttributes.top);
     windowAttributes.parent = cfg.parentWindow || g;
-    defineWindowAttribute("parent", "replaceable", () => windowAttributes.parent);
+    defineWindowAttribute("parent", "replaceable", () => navigableRecord.closed ? null : windowAttributes.parent);
     // `window.frames` is the WindowProxy itself in a browser (an array-like of
     // child browsing contexts). With no child frames it's just `window`, so
     // `window.frames[name]` is a plain undefined lookup rather than a throw.
@@ -42221,7 +42202,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const origin = parent.pointerOrigin(), rect = parent.frameRect(this.frameId);
             return {x:origin.x+rect.left,y:origin.y+rect.top};
         },
-        parent() { return cfg.parentWindow ? windowMessageState(cfg.parentWindow) : null; },
+        hasNavigable() { return !navigableRecord.closed; },
+        parent() { return !navigableRecord.closed && cfg.parentWindow ? windowMessageState(cfg.parentWindow) : null; },
         // HTML #activation-notification: each Window of this Realm (its own
         // and its same-Realm, same-origin child navigables') records the
         // activation and notifies its close watcher manager.
@@ -42573,10 +42555,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 }
                 case "length": return state.childCount();
                 case "parent": {
+                    if (!state.hasNavigable()) return null;
                     const parent = state.parent();
                     return windowProxyFor(parent ? parent.window : target);
                 }
                 case "top": {
+                    if (!state.hasNavigable()) return null;
                     let current = state;
                     for (let next = current.parent(); next; next = next.parent()) current = next;
                     return windowProxyFor(current.window);

@@ -40050,16 +40050,10 @@ fn host_rendering_frames<'s>(
     let dom = host_dom(ctx);
     let ids = {
         let dom = dom.borrow();
-        let mut ids = host_arg_node(&dom, args, 0)
-            .map(|root| dom.shadow_including_subtree(root))
-            .unwrap_or_default();
-        ids.retain(|&id| {
-            matches!(
-                dom.tag_name(id),
-                Some("iframe" | "frame" | "object" | "embed")
-            ) && dom.is_html_element(id)
-        });
-        ids
+        let children_only = matches!(args.get(1).map(|v| v.kind()), Some(ValueKind::Bool(true)));
+        host_arg_node(&dom, args, 0)
+            .map(|root| dom.frame_containers(root, children_only))
+            .unwrap_or_default()
     };
     Ok(host_ids_array(ctx, ids))
 }
@@ -82184,6 +82178,97 @@ mod tests {
             check(first!==window[2] && Reflect.ownKeys(window).slice(0,3).join()==="0,1,2", "keys");
             "#,
             "indexed Window properties",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn iframe_removal_clears_parentage_across_origins_and_reinsertion() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r#"
+            const check=(value,name)=>{if(!value)throw Error(name)};
+            for(const cross of [false,true]){
+                const child=document.createElement("iframe");
+                if(cross)child.src="data:text/html,<body>opaque";
+                document.body.appendChild(child);
+                __trust.hydrateFrames();
+                const old=child.contentWindow, doc=child.contentDocument;
+                check(!old.closed && old.top===window && old.parent===window,"initial parentage");
+                child.remove();
+                check(old.closed && old.top===null && old.parent===null && child.contentWindow===null,"detached "+cross);
+                if(!cross)check(old.frameElement===null && doc.defaultView===null && old.document===doc,"retained document");
+                document.body.appendChild(child);
+                __trust.hydrateFrames();
+                check(child.contentWindow!==old && child.contentWindow.parent===window && old.parent===null,"fresh navigable");
+                child.remove();
+            }
+        "#,"parent and top on discarded windows").unwrap();
+    }
+
+    #[test]
+    fn iframe_removal_visits_shadow_descendants_without_calling_page_selectors() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r#"
+            const check=(value,name)=>{if(!value)throw Error(name)};
+            const outer=document.body.appendChild(document.createElement('iframe'));
+            const child=outer.contentWindow, doc=child.document;
+            const host=doc.body.appendChild(doc.createElement('div'));
+            const shadow=host.attachShadow({mode:"closed"});
+            const inner=shadow.appendChild(doc.createElement("iframe"));
+            const grand=inner.contentWindow;
+            const light=doc.body.appendChild(doc.createElement('iframe'));
+            const other=light.contentWindow;
+            check(grand.parent===child && grand.top===window && other.parent===child,"parentage");
+            check(__dom_rendering_frames(document.__id).join()===String(outer.__id),"child boundary");
+            check(__dom_rendering_frames(doc.__id).join()===[inner.__id,light.__id].join(),"shadow walk");
+            let called=false;
+            doc.querySelectorAll=()=>{called=true;throw Error("page selector")};
+            outer.remove();
+            check(!called,"queried page");
+            for(const win of [child,grand,other]){
+                check(win.closed && win.top===null && win.parent===null && win.document.defaultView===null,"closed child");
+            }
+            check(inner.contentWindow===null && light.contentWindow===null,"descendant navigables");
+            check(shadow.firstChild===inner && doc.body.lastChild===light,"retained trees");
+        "#,"internal child navigable traversal").unwrap();
+    }
+
+    #[test]
+    fn iframe_removal_replacing_children_leaves_the_hosts_own_shadow_tree_active() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r#"
+            const check=(value,name)=>{if(!value)throw Error(name)};
+            for(const method of ["innerHTML","textContent","replaceChildren"]){
+                const host=document.body.appendChild(document.createElement('div'));
+                const root=host.attachShadow({mode:"closed"});
+                const stays=root.appendChild(document.createElement("iframe")).contentWindow;
+                const nested=host.appendChild(document.createElement('div')).attachShadow({mode:"open"});
+                const removed=nested.appendChild(document.createElement("iframe")).contentWindow;
+                const light=host.appendChild(document.createElement("iframe")).contentWindow;
+                if(method==="replaceChildren")host.replaceChildren();
+                else host[method]="new";
+                check(!stays.closed && stays.parent===window,method+" removed the host shadow");
+                check(light.closed && removed.closed,method+" left a live window");
+                host.remove();
+                check(stays.closed && stays.parent===null,method+" host removal");
+            }
+        "#,"replace-all light tree").unwrap();
+    }
+
+    #[test]
+    fn iframe_removal_by_adoption_into_own_content_keeps_a_detached_tree() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            const child=document.body.appendChild(document.createElement("iframe"));
+            const view=child.contentWindow;
+            view.document.body.appendChild(child);
+            if(!view.closed || view.parent!==null || view.top!==null ||
+                child.contentWindow!==null || view.document.body.firstChild!==child)
+                throw Error("retained former container");
+        "#,
+            "adopt frame into own document",
         )
         .unwrap();
     }
