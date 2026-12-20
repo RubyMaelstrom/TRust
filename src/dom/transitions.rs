@@ -808,6 +808,9 @@ impl Running {
 #[derive(Default)]
 pub(super) struct State {
     sample_changed: bool,
+    /// Owners removed since the last style change. Shared with CSS
+    /// Animations so a subtree removal needs at most one walk.
+    disconnected: FxHashSet<NodeId>,
     retired: Vec<(NodeId, u64, f64)>,
     epoch: Option<u64>,
     style_stamp: (u64, u64),
@@ -873,6 +876,7 @@ impl State {
     }
 
     pub(super) fn remove_node(&mut self, node: NodeId) {
+        self.disconnected.remove(&node);
         self.invalid.get_mut().remove(&node);
         for target in std::iter::once(None)
             .chain(PseudoEl::ALL.map(Some))
@@ -919,6 +923,7 @@ impl State {
 
     pub(super) fn retain_nodes(&mut self, live: &dyn Fn(NodeId) -> bool) {
         self.retired.retain(|(doc, _, _)| live(*doc));
+        self.disconnected.retain(|&id| live(id));
         self.invalid.get_mut().retain(|&id| live(id));
         self.before.retain(|&(id, _), _| live(id));
         self.before_extended.retain(|&(id, _), _| live(id));
@@ -938,6 +943,7 @@ impl State {
             )+};
         }
         shrink!(
+            disconnected,
             before,
             before_extended,
             snapshots,
@@ -1046,7 +1052,8 @@ impl State {
         self.values.get(&((id, Some(which)), property)).cloned()
     }
     pub(super) fn retained_bytes(&self) -> usize {
-        self.invalid.borrow().capacity() * std::mem::size_of::<NodeId>()
+        (self.invalid.borrow().capacity() + self.disconnected.capacity())
+            * std::mem::size_of::<NodeId>()
             + self.before.capacity() * std::mem::size_of::<(StyleTarget, Values)>()
             + self
                 .before_extended
@@ -1814,7 +1821,63 @@ impl Dom {
             .map(|e| (e.event, (e.time - now) * 1000., e.generation, e.tree_order))
             .collect()
     }
+    /// DOM #concept-node-remove, CSS Transitions 2 #starting and CSS
+    /// Animations 2 #owning-element-section. Ordinary reparenting
+    /// disconnects owners even when the next style read sees them
+    /// connected again. A state-preserving moveBefore never comes here.
+    pub(super) fn note_css_removal(&mut self, root: NodeId) {
+        if (self.transitions.running.is_empty()
+            && self.transitions.completed.is_empty()
+            && !self.animations.has_declarations())
+            || self.tag_name(root).is_none()
+        {
+            return;
+        }
+        let mut removed = std::mem::take(&mut self.transitions.disconnected);
+        if self.node(root).first_child.is_none() && self.shadow_root(root).is_none() {
+            removed.insert(root);
+        } else {
+            let owner = self.owner_document(root);
+            self.visit_shadow_including_subtree(root, |node| {
+                if self.tag_name(node).is_some() && self.owner_document(node) == owner {
+                    removed.insert(node);
+                }
+                true
+            });
+        }
+        self.transitions.disconnected = removed;
+    }
+
+    /// Batch removal steps at the next sample, before matching any new
+    /// declarations. Scan active effects once for the whole set of
+    /// changes. Script-created animations keep their targets and clocks.
+    pub(super) fn flush_css_removals(&mut self) {
+        if self.transitions.disconnected.is_empty() {
+            return;
+        }
+        let removed = std::mem::take(&mut self.transitions.disconnected);
+        self.animations.cancel_departed(&removed);
+        let state = &mut self.transitions;
+        // A returned owner starts without the old effect's endpoints.
+        let mut targets = FxHashSet::default();
+        for &(target, _) in state.running.keys().chain(state.completed.keys()) {
+            if removed.contains(&target.0) {
+                targets.insert(target);
+            }
+        }
+        for target in targets {
+            state.before.remove(&target);
+            state.before_extended.remove(&target);
+            state.snapshots.remove(&target);
+        }
+        state
+            .completed
+            .retain(|&(target, _), _| !removed.contains(&target.0));
+        state.cancel_departed(&removed);
+    }
+
     pub(crate) fn update_css_transitions(&mut self, seconds: f64) {
+        self.flush_css_removals();
         self.flush_style_invalidations();
         let now = seconds.max(self.transitions.now);
         let stamp = (

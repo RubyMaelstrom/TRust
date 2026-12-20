@@ -802,6 +802,10 @@ impl State {
         self.invalid.borrow_mut().clear();
     }
 
+    pub(super) fn has_declarations(&self) -> bool {
+        !self.elements.is_empty()
+    }
+
     /// No animation supplies an animation-origin value.
     pub(super) fn supplies_no_values(&self) -> bool {
         self.values.is_empty() && self.variables.is_empty()
@@ -1818,6 +1822,7 @@ impl Dom {
 
     /// Sample every CSS animation at `seconds` on the document timeline.
     pub(crate) fn update_css_animations(&mut self, seconds: f64) {
+        self.flush_css_removals();
         if !self.animations.defer_compositor_layout {
             let dirty: Vec<_> = self.animations.compositor_geometry_dirty.drain().collect();
             if !dirty.is_empty() {

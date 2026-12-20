@@ -46605,6 +46605,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let deadline = animationFrames.deadline;
         const capture = animationFrames.captureDeadline;
         if (capture !== null && (deadline===null || capture < deadline)) deadline=capture;
+        if (animationFrames.webDeadline === null && animationFrames.webObserved &&
+            trust.webAnimations.needsStyleUpdate()) animationFrames.webDeadline = currentTime() + 16;
         const web = animationFrames.webDeadline;
         if (web !== null && (deadline === null || web < deadline)) deadline = web;
         if (deadline === null || (ioCheckAt !== null && ioCheckAt < deadline)) deadline = ioCheckAt;

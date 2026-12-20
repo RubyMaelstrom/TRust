@@ -5602,6 +5602,7 @@ impl Dom {
             self.prolog_change(old_parent, id);
             self.before_base_removal(id);
             self.clear_focus_in_subtree(id);
+            self.note_css_removal(id);
             self.note_tree_style_mutation(parent, id);
             self.invalidate_style_subtree(id, true);
         }
@@ -5967,6 +5968,7 @@ impl Dom {
             self.media_child_left(parent, child, None, false);
             self.note_track_parent_change(parent, child, false);
             self.clear_focus_in_subtree(child);
+            self.note_css_removal(child);
             self.reset_auto_image_observations(child);
             self.reset_auto_content_subtree_observations(child);
             let node = &mut self.nodes[child];

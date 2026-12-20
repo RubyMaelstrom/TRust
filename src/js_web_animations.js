@@ -1027,8 +1027,13 @@ function installWebAnimations(g, api) {
         listenerEpoch=epoch;
         refresh(g.document,2);
     }
+    // A paused CSS effect has no ticking deadline. A style mutation
+    // still needs a rendering checkpoint to discover cancellation.
+    function needsStyleUpdate() {
+        return api.frames.webObserved && observedEpoch !== __dom_epoch();
+    }
     function flushChanges() {
-        if (observing || !api.frames.webObserved || observedEpoch === __dom_epoch()) return;
+        if (observing || !needsStyleUpdate()) return;
         refresh(g.document,-1);
     }
     function refresh(root,mode) {
@@ -1465,5 +1470,5 @@ function installWebAnimations(g, api) {
             schedule();
         }
     }
-    trust.webAnimations = {__proto__:null,animate:animateTarget,timeline:defaultTimeline,tick,adopted,agent,refresh,nativeEvents,queueNative,flushChanges,observeEvents};
+    trust.webAnimations = {__proto__:null,animate:animateTarget,timeline:defaultTimeline,tick,adopted,agent,refresh,nativeEvents,queueNative,needsStyleUpdate,flushChanges,observeEvents};
 }

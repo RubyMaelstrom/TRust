@@ -47438,6 +47438,79 @@ mod tests {
     }
 
     #[test]
+    fn web_animation_disconnected_paused_owner_wakes_once_and_cancels_asynchronously() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const box=document.body.appendChild(document.createElement("div"));
+                const sheet=document.head.appendChild(document.createElement("style"));
+                sheet.textContent="@keyframes wait {from {left:0px} to {left:50px}}";
+                box.style.animation="wait 100s paused";
+                const a=box.getAnimations()[0], events=[];
+                a.oncancel=e=>events.push(e.type);
+                box.onanimationcancel=e=>events.push(e.type);
+                __trust.runRenderingFrame(20);
+                __trust.runRenderingFrame(40);
+                const idle=__trust.nextDeadline()===null;
+                box.remove();
+                const wake=__trust.nextDeadline();
+                const before=[idle,events.length,wake!==null,__trust.nextDeadline()===wake];
+                __trust.runRenderingFrame(60);
+                __trust.runRenderingFrame(80);
+                return before.concat(events,a.playState,__trust.nextDeadline()===null).join();
+            })()"#,
+            ),
+            "true,0,true,true,cancel,animationcancel,idle,true"
+        );
+    }
+
+    #[test]
+    fn web_animation_reparenting_replaces_css_owners_but_keeps_script_and_atomic_moves() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const style=document.head.appendChild(document.createElement("style"));
+                style.textContent="@keyframes still { to {opacity:0.5} }";
+                const a=document.body.appendChild(document.createElement("section"));
+                const b=document.body.appendChild(document.createElement("section"));
+                const root=a.appendChild(document.createElement("main"));
+                const el=root.appendChild(document.createElement("div"));
+                const events=[];
+                el.style.cssText="transition:left 100s linear;left:0px;animation:still 100s paused";
+                void getComputedStyle(el).left;
+                el.style.left="100px";
+                const [transition,anim]=el.getAnimations();
+                const script=el.animate({top:["0px","10px"]},100000);
+                script.pause();
+                el.addEventListener("animationcancel",e=>events.push(e.type));
+                el.addEventListener("transitioncancel",e=>events.push(e.type));
+                __trust.runRenderingFrame(10);
+                b.moveBefore(root,null);
+                const moved=el.getAnimations();
+                const out=[moved[0]===transition,moved[1]===anim,moved[2]===script];
+                b.appendChild(root);
+                const next=el.getAnimations();
+                out.push(events.length,transition.playState,anim.playState,next.length,
+                    next[0]!==anim,next[1]===script,getComputedStyle(el).left);
+                __trust.runRenderingFrame(30);
+                out.push(events.sort().join("/"));
+                events.length=0;
+                b.replaceChildren();
+                a.appendChild(root);
+                const after=el.getAnimations();
+                __trust.runRenderingFrame(50);
+                return out.concat(after[0]!==next[0],after[1]===script,events).join();
+            })()"#,
+            ),
+            "true,true,true,0,idle,idle,2,true,true,100px,animationcancel/transitioncancel,true,true,animationcancel"
+        );
+    }
+
+    #[test]
     fn web_animation_transition_seeks_do_not_split_a_pending_style_change() {
         let mut engine = platform_engine_with_body();
         assert_eq!(
