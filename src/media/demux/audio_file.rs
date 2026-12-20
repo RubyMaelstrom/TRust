@@ -72,6 +72,9 @@ pub(super) struct AudioFileDemuxer {
     time_bases: Vec<Option<TimeBase>>,
     duration: Option<Micros>,
     seekable: bool,
+    // HTML #seeking includes duration. There is no sample at that
+    // endpoint for a container reader to seek to (e.g. Ogg, RFC 3533).
+    at_end: bool,
 }
 
 fn to_micros(ts: Timestamp, base: Option<TimeBase>) -> Micros {
@@ -175,6 +178,7 @@ impl AudioFileDemuxer {
             time_bases,
             duration,
             seekable,
+            at_end: false,
         })
     }
 }
@@ -189,6 +193,9 @@ impl Demuxer for AudioFileDemuxer {
     }
 
     fn read(&mut self, track: u32) -> Result<Option<Packet>, Error> {
+        if self.at_end {
+            return Ok(None);
+        }
         let Some(index) = self.tracks.iter().position(|t| t.id == track) else {
             return Ok(None);
         };
@@ -232,6 +239,14 @@ impl Demuxer for AudioFileDemuxer {
     }
 
     fn seek(&mut self, time: Micros) -> Result<Micros, Error> {
+        if self.seekable
+            && let Some(end) = self.duration
+            && end > 0
+            && time >= end
+        {
+            self.at_end = true;
+            return Ok(end);
+        }
         let to = SeekTo::Time {
             time: Time::from_micros(time.max(0)),
             track_id: self.tracks.first().map(|t| t.id),
@@ -240,6 +255,7 @@ impl Demuxer for AudioFileDemuxer {
             .reader
             .seek(SeekMode::Coarse, to)
             .map_err(|e| Error::Malformed(e.to_string()))?;
+        self.at_end = false;
         let index = self
             .tracks
             .iter()

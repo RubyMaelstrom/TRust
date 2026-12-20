@@ -1388,6 +1388,11 @@ impl Control {
             }
             for command in self.take_commands() {
                 self.apply(command);
+                // A failed seek ends this player. Never use the previous
+                // buffers to report SeekDone or Ended for the new target.
+                if self.shared.stop.load(Ordering::Acquire) {
+                    return;
+                }
             }
             // Work while any queue wants data, checking commands between
             // packets.
@@ -1407,6 +1412,9 @@ impl Control {
                     break;
                 }
                 worked = true;
+            }
+            if self.shared.stop.load(Ordering::Acquire) {
+                return;
             }
             self.publish_text_tracks();
             self.check_seek();

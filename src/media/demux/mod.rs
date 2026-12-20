@@ -166,7 +166,9 @@ pub trait Demuxer: Send {
     /// The next packet of `track` in decode order; `None` at its end.
     fn read(&mut self, track: u32) -> Result<Option<Packet>, Error>;
     /// Position every track at its last random access point at or before
-    /// `time`; returns the earliest such point.
+    /// `time` and return the earliest such point. A seek to the end may
+    /// instead return the duration and place every track at EOF, until
+    /// the next seek.
     fn seek(&mut self, time: Micros) -> Result<Micros, Error>;
     fn seekable(&self) -> bool;
     /// The start of the media timeline (HTML's "earliest possible

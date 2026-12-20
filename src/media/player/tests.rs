@@ -132,6 +132,39 @@ fn seeks_land_accurately() {
 }
 
 #[test]
+fn playing_audio_can_loop_after_a_seek_to_the_end() {
+    for name in ["vorbis.ogg", "opus.ogg"] {
+        let (player, events) = open(name);
+        let mut seen = Vec::new();
+        wait_for(&events, &mut seen, Duration::from_secs(6), |e| {
+            *e == Event::ReadyState(ReadyState::EnoughData)
+        });
+        let end = player.duration().unwrap();
+        player.play();
+        player.seek(end, false);
+        wait_for(&events, &mut seen, Duration::from_secs(6), |e| {
+            *e == Event::Ended
+        });
+        assert!(seen.contains(&Event::SeekDone(end)), "{name}: {seen:?}");
+        assert_eq!(player.current_time(), end);
+        player.seek(0, false);
+        wait_for(&events, &mut seen, Duration::from_secs(6), |e| {
+            *e == Event::SeekDone(0)
+        });
+        wait_for(
+            &events,
+            &mut seen,
+            Duration::from_secs(6),
+            |e| matches!(e, Event::Time(t) if *t > 0 && *t < end),
+        );
+        assert!(
+            !seen.iter().any(|e| matches!(e, Event::Error(..))),
+            "{name}: {seen:?}"
+        );
+    }
+}
+
+#[test]
 fn paused_seek_reaches_end_without_playing_audio_padding() {
     for name in ["av1_mp3.mp4", "av1.mp4"] {
         let (player, events) = open(name);
@@ -353,7 +386,10 @@ fn synthetic_video(
         fn seekable(&self) -> bool {
             true
         }
-        fn seek(&mut self, _: Micros) -> Result<Micros, demux::Error> {
+        fn seek(&mut self, time: Micros) -> Result<Micros, demux::Error> {
+            if time > self.duration {
+                return Err(demux::Error::Malformed("missing seek target".into()));
+            }
             self.position = 0;
             Ok(0)
         }
@@ -394,6 +430,24 @@ fn synthetic_video(
         },
     );
     (player, receiver)
+}
+
+#[test]
+fn a_terminal_seek_error_does_not_also_complete_the_seek() {
+    let (player, receiver) =
+        synthetic_video(400_000, 400_000, Arc::new(AtomicUsize::new(usize::MAX)));
+    let mut seen = Vec::new();
+    wait_for(&receiver, &mut seen, Duration::from_secs(6), |e| {
+        *e == Event::ReadyState(ReadyState::EnoughData)
+    });
+    player.seek(400_001, false);
+    wait_for(&receiver, &mut seen, Duration::from_secs(6), |e| {
+        matches!(e, Event::Error(..))
+    });
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(6)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
 }
 
 #[test]

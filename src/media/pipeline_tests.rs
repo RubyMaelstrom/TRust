@@ -195,6 +195,25 @@ fn bundled_audio_decodes_a_second_of_sine() {
 }
 
 #[test]
+fn audio_file_seek_to_duration_is_reversible_even_without_a_sample_there() {
+    for name in ["vorbis.ogg", "opus.ogg", "pcm.wav", "flac.flac", "sine.mp3"] {
+        let mut demuxer = demux::open(Box::new(MemorySource::new(fixture(name))), None).unwrap();
+        let track = demuxer.tracks()[0].id;
+        let end = demuxer.duration().unwrap();
+        let first = demuxer.read(track).unwrap().unwrap();
+        for target in [end, end + 1] {
+            assert_eq!(demuxer.seek(target).unwrap(), end, "{name}");
+            assert!(demuxer.read(track).unwrap().is_none(), "{name}");
+            assert!(demuxer.read(track).unwrap().is_none(), "{name}");
+            demuxer.seek(0).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let again = demuxer.read(track).unwrap().unwrap();
+            assert_eq!(again.pts, first.pts, "{name}");
+            assert_eq!(again.data, first.data, "{name}");
+        }
+    }
+}
+
+#[test]
 fn seeking_lands_on_keyframes() {
     for name in ["av1.mp4", "av1_opus.webm", "av1_flac_frag.mp4"] {
         let mut demuxer = demux::open(Box::new(MemorySource::new(fixture(name))), None).unwrap();
