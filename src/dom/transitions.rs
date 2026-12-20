@@ -13,6 +13,7 @@ use crate::layout2::value::{Len, Node as Length, Vp};
 
 mod bindings;
 use super::animations::bindings::Controller;
+use super::animations::script::TransitionEffect;
 pub(super) mod transform;
 use transform::Transform;
 
@@ -159,7 +160,7 @@ fn property_name(index: usize) -> &'static str {
     }
 }
 
-fn property_index(name: &str) -> Option<usize> {
+pub(super) fn property_index(name: &str) -> Option<usize> {
     PROPERTIES.iter().position(|p| *p == name).or_else(|| {
         EXTENDED
             .iter()
@@ -831,6 +832,7 @@ pub(super) struct State {
     /// The style revision `watch` was collected for.
     watch_epoch: Option<u64>,
     running: FxHashMap<Key, Running>,
+    replacements: FxHashMap<Key, TransitionEffect>,
     completed: FxHashMap<Key, Animated>,
     values: FxHashMap<Key, String>,
     background_color_only: bool,
@@ -923,6 +925,7 @@ impl State {
         self.snapshots.retain(|&(id, _), _| live(id));
         self.release_snapshots();
         self.running.retain(|((id, _), _), _| live(*id));
+        self.replacements.retain(|((id, _), _), _| live(*id));
         self.completed.retain(|((id, _), _), _| live(*id));
         self.values.retain(|((id, _), _), _| live(*id));
         self.update_sampled_value_scope();
@@ -939,6 +942,7 @@ impl State {
             before_extended,
             snapshots,
             running,
+            replacements,
             completed,
             values,
             events
@@ -1060,6 +1064,12 @@ impl State {
                 .sum::<usize>()
             + self.retired.capacity() * std::mem::size_of::<(NodeId, u64, f64)>()
             + self.running.capacity() * std::mem::size_of::<(Key, Running)>()
+            + self.replacements.capacity() * std::mem::size_of::<(Key, TransitionEffect)>()
+            + self
+                .replacements
+                .values()
+                .map(TransitionEffect::bytes)
+                .sum::<usize>()
             + self
                 .running
                 .values()
@@ -1110,6 +1120,9 @@ impl State {
 
     fn remove_transition(&mut self, key: Key, now: f64) -> Option<Running> {
         let old = self.running.remove(&key)?;
+        if !self.replacements.is_empty() {
+            self.replacements.remove(&key);
+        }
         if let Some(control) = &old.controller {
             self.retired.push((control.document, control.id, now));
             control.progress?;
@@ -1213,47 +1226,73 @@ fn endpoints_with(
             .as_deref()
             .or_else(|| cssom_initial_value(PROPERTIES[i]))?
             .trim();
-        if i == 19 {
-            return Transform::parse(value, units, vp).map(Animated::Transform);
-        }
-        if i == 18 {
-            return parse_alpha(value).map(|px| {
-                Animated::Linear(Linear {
-                    px: px.clamp(0., 1.),
-                    pct: 0.,
-                })
-            });
-        }
-        if matches!(
-            value,
-            "auto" | "none" | "min-content" | "max-content" | "fit-content"
-        ) {
-            return None;
-        }
-        if let Some(px) = value
-            .strip_suffix("px")
-            .unwrap_or(value)
-            .parse::<f32>()
-            .ok()
-            .filter(|v| v.is_finite())
-        {
-            return Some(Animated::Linear(Linear { px, pct: 0. }));
-        }
-        if let Some(pct) = value
-            .strip_suffix('%')
-            .and_then(|s| s.parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-        {
-            return Some(Animated::Linear(Linear {
-                px: 0.,
-                pct: pct / 100.,
-            }));
-        }
-        match Len::parse(value, units, vp)? {
-            Len::Val(Length::Lin { k, b }) => Some(Animated::Linear(Linear { px: b, pct: k })),
-            _ => None,
-        }
+        parse_endpoint(i, value, units, vp)
     })
+}
+
+fn parse_endpoint(i: usize, value: &str, units: crate::layout2::Units, vp: Vp) -> Option<Animated> {
+    if i == 19 {
+        return Transform::parse(value, units, vp).map(Animated::Transform);
+    }
+    if i == 18 {
+        return parse_alpha(value).map(|px| {
+            Animated::Linear(Linear {
+                px: px.clamp(0., 1.),
+                pct: 0.,
+            })
+        });
+    }
+    if matches!(
+        value,
+        "auto" | "none" | "min-content" | "max-content" | "fit-content"
+    ) {
+        return None;
+    }
+    if let Some(px) = value
+        .strip_suffix("px")
+        .unwrap_or(value)
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+    {
+        return Some(Animated::Linear(Linear { px, pct: 0. }));
+    }
+    if let Some(pct) = value
+        .strip_suffix('%')
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+    {
+        return Some(Animated::Linear(Linear {
+            px: 0.,
+            pct: pct / 100.,
+        }));
+    }
+    match Len::parse(value, units, vp)? {
+        Len::Val(Length::Lin { k, b }) => Some(Animated::Linear(Linear { px: b, pct: k })),
+        _ => None,
+    }
+}
+
+fn replacement_endpoint(
+    dom: &Dom,
+    target: StyleTarget,
+    i: usize,
+    value: &str,
+    vp: Vp,
+) -> Option<Animated> {
+    if i < PROPERTIES.len() {
+        let units = match target.1 {
+            None => crate::layout2::Units::of(dom, target.0),
+            Some(which) => crate::layout2::pseudo_units(dom, target.0, which),
+        };
+        parse_endpoint(i, value.trim(), units, vp)
+    } else {
+        let kind = Kind::of(property_name(i));
+        Some(Animated::Value(
+            kind,
+            values::Value::parse(dom, target.0, kind, value, vp),
+        ))
+    }
 }
 
 /// The `EXTENDED` endpoints, as animation-model computed values.
@@ -1401,6 +1440,7 @@ struct Pass<'a> {
     now: f64,
     /// Targets with running transitions before this update.
     active: FxHashSet<StyleTarget>,
+    replacements: FxHashMap<Key, String>,
 }
 
 /// `target`'s computed value of `name`: the element's, or its
@@ -1579,7 +1619,21 @@ impl Dom {
                     continue;
                 }
                 let old = state.remove_transition(key, now);
-                let start = old.as_ref().map(|r| r.value(now, &color)).or(before_value);
+                // The current value can come from an entirely different
+                // effect. If script removed this property from the effect,
+                // its base remains the previous after-change value. Only
+                // the shortening factor uses the original timing below.
+                let start = if let Some(value) = pass.replacements.get(&key) {
+                    replacement_endpoint(self, target, i, value, vp)
+                } else if let Some(r) = old.as_ref() {
+                    if r.controller.as_ref().is_some_and(|c| c.substitute) {
+                        Some(r.to.clone())
+                    } else {
+                        Some(r.value(now, &color))
+                    }
+                } else {
+                    before_value
+                };
                 let Some(start) = start else {
                     continue;
                 };
@@ -1847,6 +1901,7 @@ impl Dom {
                 h: self.viewport_px.1,
             };
             let mut pass = Pass {
+                replacements: state.replacement_values(self),
                 prepared: prepared.as_ref(),
                 participation: FxHashMap::default(),
                 tree_order: None,
@@ -1877,7 +1932,7 @@ impl Dom {
             state.release_snapshots();
         }
         state.advance(now);
-        let values: FxHashMap<Key, String> = state
+        let mut values: FxHashMap<Key, String> = state
             .running
             .iter()
             .filter(|(_, r)| {
@@ -1893,6 +1948,9 @@ impl Dom {
                 (key, r.value(now, &color).css(key.1))
             })
             .collect();
+        if !state.replacements.is_empty() {
+            values.extend(state.replacement_values(self));
+        }
         if state.values != values {
             // A presentation revision, not a DOM mutation: live collections
             // and MutationObservers must not see style interpolation as edits.

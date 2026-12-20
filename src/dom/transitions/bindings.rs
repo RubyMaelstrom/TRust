@@ -161,3 +161,97 @@ impl Dom {
         true
     }
 }
+
+impl State {
+    /// The replacement effects are ordered only against others on the
+    /// same target. A generation's property names are in Unicode order.
+    pub(super) fn replacement_values(&mut self, dom: &Dom) -> FxHashMap<Key, String> {
+        let mut out: FxHashMap<Key, String> = FxHashMap::default();
+        if self.replacements.is_empty() {
+            return out;
+        }
+        let mut order: Vec<_> = self.replacements.keys().copied().collect();
+        order.sort_unstable_by_key(|key| {
+            (
+                self.running.get(key).map(|r| r.generation),
+                property_name(key.1),
+            )
+        });
+        for key in order {
+            let target = key.0;
+            let Some(t) = self
+                .running
+                .get(&key)
+                .and_then(|r| r.controller.as_ref())
+                .and_then(|c| c.progress)
+            else {
+                continue;
+            };
+            let Some(effect) = self.replacements.get_mut(&key) else {
+                continue;
+            };
+            let sampled = effect.sample(dom, target, t, |name| {
+                let index = property_index(name)?;
+                if let Some(prior) = out.get(&(target, index)) {
+                    return Some(prior.clone());
+                }
+                if index < PROPERTIES.len() {
+                    self.before.get(&target)?[index]
+                        .as_ref()
+                        .map(|v| v.css(index))
+                } else {
+                    self.before_extended.get(&target)?[index - PROPERTIES.len()]
+                        .as_ref()
+                        .map(|v| v.css(index))
+                }
+            });
+            for (name, value) in sampled {
+                if let Some(index) = property_index(name) {
+                    out.insert((target, index), value);
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Dom {
+    pub(crate) fn set_transition_effect(
+        &mut self,
+        node: NodeId,
+        pseudo: &str,
+        uid: u64,
+        name: &str,
+        source: &str,
+    ) -> bool {
+        let (Some(target), Some(index)) = (
+            super::super::animations::script::target(node, pseudo),
+            property_index(name),
+        ) else {
+            return false;
+        };
+        let key = (target, index);
+        if !self
+            .transitions
+            .running
+            .get(&key)
+            .and_then(|r| r.controller.as_ref())
+            .is_some_and(|c| c.id == uid && c.substitute)
+        {
+            return false;
+        }
+        let effect = if source.is_empty() {
+            None
+        } else {
+            TransitionEffect::new(self, target, source)
+        };
+        self.transitions.sample_changed = true;
+        if let Some(effect) = effect {
+            self.transitions.replacements.insert(key, effect);
+            true
+        } else {
+            self.transitions.replacements.remove(&key);
+            false
+        }
+    }
+}

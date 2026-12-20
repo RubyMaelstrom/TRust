@@ -47320,6 +47320,68 @@ mod tests {
     }
 
     #[test]
+    fn web_animation_reversals_start_from_the_substituted_effect_or_previous_base() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const samples=[];
+            function reverse(frames,force) {
+                const box=document.body.appendChild(document.createElement('div'));
+                box.style.cssText='position:relative;left:0px;transition:left 100s linear';
+                void getComputedStyle(box).left;
+                box.style.left='100px';
+                const old=box.getAnimations()[0];
+                old.currentTime=50000;
+                old.effect.setKeyframes(frames);
+                if (force) samples.push(getComputedStyle(box).left);
+                box.style.left='0px';
+                const next=box.getAnimations()[0];
+                samples.push(next.transitionProperty, next.effect.getKeyframes()[0].left,
+                    next.effect.getComputedTiming().activeDuration);
+            }
+            reverse({left:['200px','300px','100px']},false);
+            reverse({top:['200px','300px','100px']},false);
+            reverse({},false);
+            reverse([{offset:0,left:'-50px',composite:'add',easing:'linear'}],true);
+            return samples.join();
+        })()"#
+            ),
+            "left,300px,50000,left,100px,50000,left,100px,50000,75px,left,75px,50000"
+        );
+    }
+
+    #[test]
+    fn web_animation_transition_replacement_orders_cancellation_across_fractional_frames() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const box=document.body, events=[];
+            box.style.cssText='transition:left 100s linear;left:0px';
+            void getComputedStyle(box).left;
+            for (const name of ['transitionrun','transitionstart','transitioncancel'])
+                box.addEventListener(name,e=>events.push(e.type));
+            box.style.left='100px';
+            box.getAnimations()[0].currentTime=50000;
+            __trust.runRenderingFrame(10.077);
+            for (let i=0;i<6;++i) {
+                events.length=0;
+                box.style.left=200+i*20+'px';
+                __trust.runRenderingFrame(30.001+i*20.077);
+                if (events.join()!=='transitioncancel,transitionrun,transitionstart')
+                    return i+':'+events.join();
+            }
+            return 'ordered';
+        })()"#
+            ),
+            "ordered"
+        );
+    }
+
+    #[test]
     fn web_animation_transition_cancellation_precedes_the_replacement_start_on_a_later_frame() {
         let mut engine = platform_engine_with_body();
         assert_eq!(

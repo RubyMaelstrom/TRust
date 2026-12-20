@@ -106,6 +106,63 @@ pub(super) struct Effect {
     iteration: f64,
 }
 
+/// Replacing a CSSTransition's keyframes leaves the effect in the
+/// transition class (CSS Transitions 2 #reversing and #animation-composite-order).
+/// Keeping this sample out of the ordinary animation origin is important:
+/// it contributes to the before-change style but not the after-change style.
+pub(in crate::dom) struct TransitionEffect(Effect);
+
+impl TransitionEffect {
+    pub(in crate::dom) fn new(dom: &Dom, target: StyleTarget, text: &str) -> Option<Self> {
+        let mut effect = Effect::new(0, text, None)?;
+        if effect.has_custom {
+            return None;
+        }
+        effect.resolve(dom, target, &FxHashSet::default());
+        effect
+            .tracks
+            .iter()
+            .all(|track| transitions::property_index(PROPS[track.property as usize].name).is_some())
+            .then_some(Self(effect))
+    }
+
+    pub(in crate::dom) fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+
+    pub(in crate::dom) fn sample(
+        &mut self,
+        dom: &Dom,
+        target: StyleTarget,
+        progress: f64,
+        base: impl Fn(&str) -> Option<String>,
+    ) -> Vec<(&'static str, String)> {
+        let e = &mut self.0;
+        e.progress = Some(progress);
+        let vp = Vp {
+            w: dom.viewport_px.0,
+            h: dom.viewport_px.1,
+        };
+        let mut properties = Vec::with_capacity(e.tracks.len());
+        for track in &mut e.tracks {
+            let name = PROPS[usize::from(track.property)].name;
+            if track
+                .frames
+                .iter()
+                .any(|f| f.value.is_none() || f.composition != Composition::Replace)
+            {
+                let value = base(name).unwrap_or_else(|| dom.underlying_value(target, name));
+                track.underlying = Value::parse(dom, target.0, track.kind, &value, vp);
+            }
+            properties.push(track.property);
+        }
+        dom.sample_animation_target(target, &[], &[], Some(e), dom.animations.now, properties)
+            .into_iter()
+            .map(|(index, value)| (PROPS[usize::from(index)].name, value))
+            .collect()
+    }
+}
+
 impl Effect {
     fn new(order: u64, text: &str, progress: Option<f64>) -> Option<Self> {
         let input: Definition = serde_json::from_str(text).ok()?;
@@ -282,7 +339,7 @@ fn repeat_accumulation<T: Clone>(
     }
 }
 
-pub(super) fn target(id: NodeId, pseudo: &str) -> Option<StyleTarget> {
+pub(in crate::dom) fn target(id: NodeId, pseudo: &str) -> Option<StyleTarget> {
     if pseudo.is_empty() {
         return Some((id, None));
     }

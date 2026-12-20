@@ -1110,9 +1110,31 @@ function installWebAnimations(g, api) {
             css.progress=progress;
             css.substitute=custom;
         }
+        // CSS Transitions 2 #reversing. Replacement keyframes on the
+        // owning target still participate at the transition origin.
+        if (custom && css.kind===0) {
+            const e=a.effect;
+            const same=e && e.target===css.owner && (e.pseudo || "")===(css.pseudo || "");
+            const iteration=e && e.iterationComposite==="accumulate" ? timing.currentIteration : 0;
+            if (a.dirty || css.ownEffect!==same || css.sampleIteration!==iteration) {
+                if (same || css.replaced) {
+                    const source=same ? definition(e,timing) : null;
+                    css.replaced=host("transition-frames:"+css.pseudo,nodeIds.get(css.owner),
+                        css.uid,css.name,source || "");
+                    if (same && !source && !a.sampled) a.dirty=false;
+                    if (css.replaced) {
+                        if (a.sampled) host("update:"+a.pseudo,nodeIds.get(a.sampled),a.order,null,0);
+                        a.sampled=null;
+                        a.dirty=false;
+                    }
+                }
+                css.ownEffect=same;
+                css.sampleIteration=iteration;
+            }
+        }
         apply(add,styleChanges,[a]);
         schedule();
-        return !custom;
+        return !custom || !!css.replaced;
     }
 
     // CSS Animations 2 and Transitions 2 #event-dispatch. Detect phase
@@ -1135,8 +1157,14 @@ function installWebAnimations(g, api) {
         const now=clock(a.timeline);
         let when=now===null ? -Infinity : now+timelineOf(a.timeline).origin;
         if (kind==="cancel" && a.css.retiredAt!==undefined) when=a.css.retiredAt;
-        if (kind!=="cancel" && now!==null && a.start!==null && a.rate && finite(at))
-            when=a.start+at/a.rate+timelineOf(a.timeline).origin;
+        if (kind!=="cancel" && now!==null && a.start!==null && a.rate && finite(at)) {
+            // Compare CSS effects on the same clock as their native
+            // cancellation records. Coarsen the time of the boundary
+            // once, after applying the offset to the raw frame sample.
+            const timeline=timelineOf(a.timeline);
+            when=timeline.doc===g.document ? api.eventTime((a.start-now)+at/a.rate)
+                : a.start+at/a.rate+timeline.origin;
+        }
         scheduler.send({__proto__:null,when,a:target,cancel:kind==="cancel",
             send:()=>dispatch(css.owner,event,false)});
     }

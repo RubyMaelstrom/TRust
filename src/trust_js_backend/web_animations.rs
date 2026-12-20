@@ -48,6 +48,14 @@ pub(super) fn call<'s>(
                     .declared_animations(node, number(2).unwrap_or_default() as i32);
                 ctx.string_from_engine_text(serde_json::to_string(&result).unwrap())
             }
+            "transition-frames" => {
+                let name = host_arg_string(ctx, args, 3);
+                let source = host_arg_string(ctx, args, 4);
+                Value::Bool(
+                    dom.borrow_mut()
+                        .set_transition_effect(node, pseudo, order, &name, &source),
+                )
+            }
             "drive" | "substitute" => {
                 let name = host_arg_string(ctx, args, 3);
                 Value::Bool(dom.borrow_mut().drive_declared_animation(
