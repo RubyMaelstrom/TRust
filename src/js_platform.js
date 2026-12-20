@@ -13519,7 +13519,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 lastCueTime: null, nextCue: Infinity, armedCue: Infinity,
                 nextBoundary: Infinity, nextStamp: Infinity,
                 // Inline playback state.
-                player: -1, readyState: HAVE_NOTHING, paused: true, seeking: false, ended: false,
+                player: -1, readyState: HAVE_NOTHING, paused: true, seeking: false, seekSerial: 0, ended: false,
                 duration: NaN, position: 0, seekable: false, playPromises: [], loadedData: false,
                 videoWidth: 0, videoHeight: 0, mediaTracks: [], played: [], playedFrom: null,
                 candidate: null, waitingForSource: false, delaying: false, pendingMediaTasks: 0,
@@ -14095,6 +14095,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // The element's new player: send it the element's state.
     function adoptPlayer(element, state, id, candidate) {
         state.player = id;
+        state.seekSerial = 0;
         state.candidate = candidate;
         mediaPlayers.set(id, element);
         publishCaptions(state, true);
@@ -14274,10 +14275,36 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         armCueClock(element, state, state.nextCue);
         return true;
     }
+    // HTML #dom-media-seekable and MSE #htmlmediaelement-extensions-seekable.
+    // Both supported resource types expose at most one seekable interval.
+    function mediaSeekRange(state) {
+        const source = state.mediaSource;
+        if (source === null) {
+            return state.readyState < HAVE_METADATA || !state.seekable ? null : [0, state.duration];
+        }
+        const duration = __media_source("duration", source.id);
+        if (Number.isNaN(duration)) return null;
+        if (duration !== Infinity) return [0, duration];
+        const buffered = mseRanges(__media_source("buffered", source.id, -1));
+        const live = mseRanges(__media_source("liveRange", source.id));
+        if (!buffered.length) return live.length ? live[0] : null;
+        const last = buffered[buffered.length - 1][1];
+        if (!live.length) return [0, last];
+        return [Math.min(live[0][0], buffered[0][0]), Math.max(live[0][1], last)];
+    }
     // #dom-media-seek
     function seekMedia(element, state, time, approximate) {
         setShowPoster(element, state, false);
         if (state.readyState === HAVE_NOTHING) return;
+        const range = mediaSeekRange(state);
+        if (range === null) {
+            // #seeking: no ranges means no position change or seek events.
+            if (state.seeking) {
+                state.seeking = false;
+                publishMediaSelectors(state);
+            }
+            return;
+        }
         // Snapshot the live clock before seeking suppresses reads of
         // it. No time traversed by the seek belongs to the played ranges.
         if (!state.paused && state.playedFrom !== null) {
@@ -14292,13 +14319,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             state.fragmentEnd = Infinity;
             armCueClock(element, state, state.nextCue);
         }
-        if (Number.isFinite(state.duration) && time > state.duration) time = state.duration;
-        if (time < 0) time = 0;
-        if (!state.seekable) time = Math.min(time, 0);
+        time = Math.max(range[0], Math.min(time, range[1]));
         state.ended = false;
         queueFire(element, state, "seeking");
         state.position = time;
-        mediaControl(element, state, "seek", time, !!approximate);
+        state.seekSerial = mediaControl(element, state, "seek", time, !!approximate);
     }
     // #reaches-the-end
     function mediaReachedEnd(element, state) {
@@ -14487,6 +14512,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         processMediaReport(element, state, kind, a, b, c);
     };
     function processMediaReport(element, state, kind, a, b, c) {
+        // #seeking aborts any previous seek, including completion
+        // reports already queued behind another media element task.
+        if ((kind === "seeked" || kind === "time" || kind === "cue" || kind === "ended")
+            && b !== undefined && b !== state.seekSerial) return;
         switch (kind) {
         case "texttracks":
             updateInBandTextTracks(element, state, JSON.parse(c));
@@ -14721,26 +14750,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             notePlayed(snapshot, state.playedFrom, currentPosition(this, state));
             return timeRanges(snapshot.played);
         }
-        // #dom-media-seekable: the whole timeline of a seekable resource.
+        // #dom-media-seekable: return a fresh normalized TimeRanges.
         get seekable() {
-            const state = mediaRecord(this);
-            // MSE #htmlmediaelement-extensions-seekable
-            if (state.mediaSource !== null) {
-                const source = state.mediaSource;
-                const duration = __media_source("duration", source.id);
-                if (Number.isNaN(duration)) return emptyTimeRanges();
-                if (duration !== Infinity) return timeRanges([[0, duration]]);
-                const buffered = mseRanges(__media_source("buffered", source.id, -1));
-                const live = mseRanges(__media_source("liveRange", source.id));
-                if (live.length) {
-                    const union = live.concat(buffered);
-                    return timeRanges([[Math.min(...union.map(r => r[0])), Math.max(...union.map(r => r[1]))]]);
-                }
-                if (!buffered.length) return emptyTimeRanges();
-                return timeRanges([[0, buffered[buffered.length - 1][1]]]);
-            }
-            if (state.readyState < HAVE_METADATA || !state.seekable) return emptyTimeRanges();
-            return timeRanges([[0, state.duration]]);
+            const range = mediaSeekRange(mediaRecord(this));
+            return range === null ? emptyTimeRanges() : timeRanges([range]);
         }
         get textTracks() { return textTrackListOf(mediaRecord(this)); }
         get audioTracks() {

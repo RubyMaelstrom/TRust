@@ -69,6 +69,17 @@ impl From<super::webm::Error> for Error {
     }
 }
 
+/// Why a blocked media read must yield to the player's control loop.
+pub enum ReadInterrupt {
+    /// A newer seek supersedes this read without closing the resource.
+    Reposition,
+    /// The player has been retired.
+    Abort,
+}
+
+pub type InterruptRead = Arc<dyn Fn(ReadInterrupt) + Send + Sync>;
+pub type BeforeWait = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Random access to a media resource's bytes. Reads may block while the
 /// bytes are fetched; an aborted read fails with
 /// [`io::ErrorKind::Interrupted`].
@@ -84,15 +95,16 @@ pub trait ByteSource: Send {
     /// fully held resource).
     fn seekable(&self) -> bool;
 
-    /// A player can be dropped while another thread is blocked inside
-    /// read_at. This callback must only signal cancellation, never join.
-    fn abort_callback(&self) -> Option<Waker> {
+    /// A player can be retired or repositioned while another thread is
+    /// blocked inside read_at. Only signal it, never join that thread.
+    fn interrupt_callback(&self) -> Option<InterruptRead> {
         None
     }
 
     /// Notify the player synchronously when a read must wait for remote
     /// bytes. A cached read, local file or EOF never needs this callback.
-    fn set_wait_callback(&mut self, _callback: Waker) {}
+    /// Return false if the read has been superseded.
+    fn set_wait_callback(&mut self, _callback: BeforeWait) {}
 
     /// Read exactly `len` bytes at `offset`, failing with
     /// `UnexpectedEof` at the end of the resource.

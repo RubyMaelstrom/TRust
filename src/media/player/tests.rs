@@ -133,7 +133,14 @@ fn seeks_land_accurately() {
 
 #[test]
 fn playing_audio_can_loop_after_a_seek_to_the_end() {
+    use crate::media::container::Capabilities;
     for name in ["vorbis.ogg", "opus.ogg"] {
+        // Vorbis is bundled. Opus depends on an available OS decoder.
+        if name == "opus.ogg"
+            && !Registry::get().decodes(&crate::media::codec::parse("opus").unwrap())
+        {
+            continue;
+        }
         let (player, events) = open(name);
         let mut seen = Vec::new();
         wait_for(&events, &mut seen, Duration::from_secs(6), |e| {

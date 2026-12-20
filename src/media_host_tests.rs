@@ -316,6 +316,86 @@ fn ready_reports_cannot_pass_metadata_queued_behind_loadstart() {
 }
 
 #[test]
+fn an_empty_seekable_range_does_not_rewind_or_request_a_seek() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    let (mut engine, _tasks) = page(&runtime, &format!("{base}/page.html"));
+    eval(
+        &mut engine,
+        "globalThis.v = document.createElement('video'); v.src = 'av1_mp3.mp4';",
+        "video",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    eval(
+        &mut engine,
+        r#"
+        __trust.mediaEvent(1, "metadata", 5, false, '{"width":96,"height":64,"tracks":[]}');
+        __trust.mediaEvent(1, "ready", 4);
+        while (__trust.hasPlatformTask()) __trust.runPlatformTask();
+        v.onseeking = v.onseeked = e => log.push(e.type);
+        v.currentTime = 4;
+        v.fastSeek(1);
+        while (__trust.hasPlatformTask()) __trust.runPlatformTask();
+    "#,
+        "no seekable position",
+    )
+    .unwrap();
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[v.currentTime,v.seekable.length,v.seeking,log.length].join()"
+        ),
+        "0,0,false,0"
+    );
+}
+
+#[test]
+fn a_superseded_seek_cannot_complete_a_new_seek_with_an_old_report() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    let (mut engine, _tasks) = page(&runtime, &format!("{base}/page.html"));
+    eval(
+        &mut engine,
+        "globalThis.v = document.createElement('video'); v.src = 'av1_mp3.mp4';",
+        "video",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    eval(
+        &mut engine,
+        r#"
+        __trust.mediaEvent(1, "metadata", 1, true, '{"width":96,"height":64,"tracks":[]}');
+        __trust.mediaEvent(1, "ready", 4);
+        while (__trust.hasPlatformTask()) __trust.runPlatformTask();
+        v.onseeked = v.onended = v.ontimeupdate = e => log.push(e.type);
+        // The first seek's reports reached the page before the second
+        // command, but were queued behind its "seeking" task.
+        v.currentTime = 1;
+        __trust.mediaEvent(1, "seeked", 1, 1);
+        __trust.mediaEvent(1, "ended", undefined, 1);
+        v.currentTime = 0.35;
+        while (__trust.hasPlatformTask()) __trust.runPlatformTask();
+        globalThis.pending = [v.currentTime,v.seeking,v.ended,log.length].join();
+        __trust.mediaEvent(1, "seeked", 0.35, 2);
+        while (__trust.hasPlatformTask()) __trust.runPlatformTask();
+        __trust.mediaEvent(1, "ended", undefined, 1);
+        while (__trust.hasPlatformTask()) __trust.runPlatformTask();
+    "#,
+        "overlapping seeks",
+    )
+    .unwrap();
+    assert_eq!(string_value(&mut engine, "pending"), "0.35,true,false,0");
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[v.currentTime,v.seeking,v.ended,log.join()].join()"
+        ),
+        "0.35,false,false,timeupdate,seeked"
+    );
+}
+
+#[test]
 fn computed_inline_replaced_sizes_track_box_sizing_and_media_metadata() {
     let runtime = runtime();
     let base = serve(&runtime);

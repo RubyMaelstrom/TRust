@@ -152,6 +152,7 @@ fn seek_wait_is_signalled_only_on_a_real_cache_miss() {
     let count = hits.clone();
     source.set_wait_callback(Arc::new(move || {
         count.fetch_add(1, Ordering::SeqCst);
+        true
     }));
     assert_eq!(source.read_exact_at(0, bytes.len()).unwrap(), *bytes);
     let fills = hits.load(Ordering::SeqCst);
@@ -274,6 +275,78 @@ fn replacing_a_stalled_player_cancels_the_transfer_and_releases_the_reader() {
         }
         assert_eq!(shared.strong_count(), 0);
     }
+}
+
+#[test]
+fn a_new_seek_can_leave_a_blocked_http_range_without_losing_the_cached_start() {
+    use crate::media::player::{AudioMode, Event, Input, Options, Player, ReadyState};
+
+    let runtime = runtime();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (asked, request) = std::sync::mpsc::channel();
+    runtime.spawn(async move {
+        // 100 seconds of mono 8 kHz PCM. Only the initial part is sent,
+        // and no bytes arrive on the range request for the later seek.
+        let mut wav = fixture("pcm.wav");
+        let data = wav.windows(4).position(|s| s == b"data").unwrap();
+        const AUDIO: u32 = 1_600_000;
+        let length = data + 8 + AUDIO as usize;
+        wav[4..8].copy_from_slice(&((length - 8) as u32).to_le_bytes());
+        wav[data+4..data+8].copy_from_slice(&AUDIO.to_le_bytes());
+        wav.resize(256 * 1024, 0);
+        let mut held = Vec::new();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            let start: usize = head.lines().find_map(|s| s.strip_prefix("range: bytes="))
+                .and_then(|s| s.split_once('-')).unwrap().0.parse().unwrap();
+            let response = format!("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n", length-start, start, length-1, length);
+            socket.write_all(response.as_bytes()).await.unwrap();
+            if start < wav.len() {
+                socket.write_all(&wav[start..]).await.unwrap();
+            } else {
+                let _ = asked.send(start);
+            }
+            held.push(socket);
+        }
+    });
+    let (events, reports) = std::sync::mpsc::channel();
+    let player = Player::new(
+        Input::Resource {
+            source: Box::new(source(&runtime, port)),
+            hint: None,
+        },
+        Options {
+            audio: AudioMode::Silent,
+        },
+        move |event| {
+            let _ = events.send(event);
+        },
+    );
+    let next = || reports.recv_timeout(Duration::from_secs(5)).unwrap();
+    while !matches!(
+        next(),
+        Event::ReadyState(ReadyState::FutureData | ReadyState::EnoughData)
+    ) {}
+    player.set_rate(0., true);
+    player.play();
+    player.seek(80_000_000, false);
+    assert!(request.recv_timeout(Duration::from_secs(5)).unwrap() > 1_000_000);
+    while !matches!(next(), Event::ReadyState(ReadyState::Metadata)) {}
+    assert_eq!(next(), Event::Waiting);
+    player.seek(100_000, false);
+    loop {
+        match next() {
+            Event::SeekDone(100_000) => break,
+            e @ (Event::SeekDone(_) | Event::Ended | Event::Error(..)) => panic!("{e:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(player.current_time(), 100_000);
 }
 
 #[test]

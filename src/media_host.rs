@@ -37,7 +37,7 @@ use crate::media::{Micros, micros_to_seconds, seconds_to_micros};
 
 /// A player's report, carried to the actor as a host task.
 pub(super) enum MediaTask {
-    Player(Event),
+    Player(Event, u64),
     Network(NetworkEvent),
 }
 
@@ -923,12 +923,7 @@ fn start<'s>(
                     crate::media::audio::Mute::new(state.audio_muted_at(node, context)),
                 )
             });
-    let player = if deferred {
-        Player::deferred
-    } else {
-        Player::new
-    };
-    let player = player(
+    let player = Player::deferred_tagged(
         input,
         Options {
             audio: match tap {
@@ -937,15 +932,18 @@ fn start<'s>(
                 None => AudioMode::Device(mute.clone()),
             },
         },
-        move |event| {
+        move |event, generation| {
             if let Ok(sender) = player_sender.lock() {
                 let _ = sender.send(TrustJsHostTask::Media {
                     id,
-                    task: MediaTask::Player(event),
+                    task: MediaTask::Player(event, generation),
                 });
             }
         },
     );
+    if !deferred {
+        player.start();
+    }
     let surface = player.surface().id();
     {
         let dom = host_dom(ctx);
@@ -1162,7 +1160,10 @@ pub(super) fn control<'s>(
             // Never fire just *before* a fractional microsecond boundary.
             (t * 1_000_000.).ceil() as i64
         })),
-        "seek" => player.seek(seconds_to_micros(number(&a)), flag(&b)),
+        "seek" => {
+            let id = player.seek_tagged(seconds_to_micros(number(&a)), flag(&b));
+            return Ok(Value::Num(id as f64));
+        }
         "volume" => player.set_volume(number(&a) as f32, flag(&b)),
         "rate" => player.set_rate(number(&a), flag(&b)),
         "time" => return Ok(Value::Num(micros_to_seconds(player.current_time()))),
@@ -1198,9 +1199,9 @@ pub(super) fn dispatch(
     let string = TrustValue::from_text;
     if logging() {
         match &task {
-            MediaTask::Player(Event::Time(_) | Event::TextTracks(_))
+            MediaTask::Player(Event::Time(_) | Event::TextTracks(_), _)
             | MediaTask::Network(NetworkEvent::Progress) => {}
-            MediaTask::Player(event) => media_log!("player {id}: {event:?}"),
+            MediaTask::Player(event, _) => media_log!("player {id}: {event:?}"),
             MediaTask::Network(event) => media_log!("player {id}: network {event:?}"),
         }
     }
@@ -1221,7 +1222,7 @@ pub(super) fn dispatch(
                 NetworkEvent::Complete => "complete",
             });
         }
-        MediaTask::Player(event) => match event {
+        MediaTask::Player(event, generation) => match event {
             Event::TextTracks(batch) => {
                 // HTML #concept-media-load-resource. Do not pass the
                 // track declaration or any text of an opaque response
@@ -1293,16 +1294,22 @@ pub(super) fn dispatch(
             Event::SeekDone(time) => {
                 args[1] = string("seeked");
                 args[2] = TrustValue::Num(micros_to_seconds(time));
+                args[3] = TrustValue::Num(generation as f64);
             }
             Event::Cue(time) => {
                 args[1] = string("cue");
                 args[2] = TrustValue::Num(micros_to_seconds(time));
+                args[3] = TrustValue::Num(generation as f64);
             }
             Event::Time(time) => {
                 args[1] = string("time");
                 args[2] = TrustValue::Num(micros_to_seconds(time));
+                args[3] = TrustValue::Num(generation as f64);
             }
-            Event::Ended => args[1] = string("ended"),
+            Event::Ended => {
+                args[1] = string("ended");
+                args[3] = TrustValue::Num(generation as f64);
+            }
             Event::WaitingForKey => args[1] = string("waitingforkey"),
             Event::Error(kind, message) => {
                 args[1] = string("error");

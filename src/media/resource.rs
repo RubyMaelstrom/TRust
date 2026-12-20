@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::demux::{ByteSource, Waker};
+use super::demux::{BeforeWait, ByteSource, InterruptRead, ReadInterrupt};
 
 /// How far a download may run ahead of the reader before it pauses.
 const READ_AHEAD: u64 = 16 << 20;
@@ -52,6 +52,8 @@ struct Download {
 
 #[derive(Default)]
 struct State {
+    // Position changes wake a read even if this range never responds.
+    repositioned: u64,
     /// Cached runs of bytes keyed by their start offset; never overlapping.
     runs: BTreeMap<u64, Vec<u8>>,
     cached: u64,
@@ -126,7 +128,7 @@ pub struct HttpSource {
     request: crate::http::Request,
     runtime: tokio::runtime::Handle,
     events: NetworkEvents,
-    on_wait: Option<Waker>,
+    on_wait: Option<BeforeWait>,
 }
 
 /// Interrupts a source's blocked reads from another thread (seeking,
@@ -634,16 +636,25 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
 }
 
 impl ByteSource for HttpSource {
-    fn abort_callback(&self) -> Option<Waker> {
+    fn interrupt_callback(&self) -> Option<InterruptRead> {
         let weak = Arc::downgrade(&self.shared);
-        Some(Arc::new(move || {
-            if let Some(shared) = weak.upgrade() {
-                AbortHandle(shared).abort();
+        Some(Arc::new(move |why| {
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            match why {
+                ReadInterrupt::Abort => AbortHandle(shared).abort(),
+                ReadInterrupt::Reposition => {
+                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.repositioned = state.repositioned.wrapping_add(1);
+                    drop(state);
+                    shared.arrived.notify_all();
+                }
             }
         }))
     }
 
-    fn set_wait_callback(&mut self, callback: Waker) {
+    fn set_wait_callback(&mut self, callback: BeforeWait) {
         self.on_wait = Some(callback);
     }
 
@@ -653,6 +664,7 @@ impl ByteSource for HttpSource {
         }
         let mut state = self.lock();
         state.position = offset;
+        let position_id = state.repositioned;
         let mut started = false;
         let mut on_wait = self.on_wait.as_ref();
         // Requests made for this read; a server that keeps answering
@@ -664,6 +676,11 @@ impl ByteSource for HttpSource {
                     io::ErrorKind::Interrupted,
                     "media load aborted",
                 ));
+            }
+            if state.repositioned != position_id {
+                // This is a restart at a new position, not a retry of
+                // the same read (which "Interrupted" would request).
+                return Err(io::ErrorKind::WouldBlock.into());
             }
             let copied = Self::copy_cached(&state, offset, buf);
             if copied > 0 {
@@ -683,7 +700,9 @@ impl ByteSource for HttpSource {
                 // Don't run a player callback under the cache lock. Check
                 // the cache again in case data arrived during the callback.
                 drop(state);
-                notify();
+                if !notify() {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
                 state = self.lock();
                 continue;
             }

@@ -139,7 +139,7 @@ enum Command {
     Cue(Option<Micros>),
     Play,
     Pause,
-    Seek { time: Micros, fast: bool },
+    Seek { time: Micros, fast: bool, id: u64 },
     Volume { volume: f32, muted: bool },
     Rate { rate: f64, preserves_pitch: bool },
     Keys(Option<super::eme::KeyRing>),
@@ -158,6 +158,10 @@ struct Readiness {
 }
 
 struct Shared {
+    // HTML #seeking aborts the previous algorithm immediately. The
+    // consumer may have reports in its own task queue when this happens.
+    requested: AtomicU64,
+    generation: Arc<AtomicU64>,
     commands: Mutex<VecDeque<Command>>,
     /// Woken for commands, and by the sinks when they need data.
     wake: Arc<(Mutex<bool>, Condvar)>,
@@ -172,9 +176,9 @@ struct Shared {
 
 /// One media element's playback engine.
 pub struct Player {
-    /// Independent of the control thread so replacing a source can
-    /// interrupt a blocked range read (HTML #media-element-load-algorithm).
-    abort: Option<demux::Waker>,
+    /// Independent of the control thread so replacing a source or
+    /// seeking can interrupt a blocked range read.
+    interrupt: Option<demux::InterruptRead>,
     shared: Arc<Shared>,
     control: Mutex<Option<JoinHandle<()>>>,
     /// A deferred player's input until it starts.
@@ -215,11 +219,22 @@ impl Player {
         options: Options,
         events: impl Fn(Event) + Send + Sync + 'static,
     ) -> Self {
-        let abort = match &input {
-            Input::Resource { source, .. } => source.abort_callback(),
+        Self::deferred_tagged(input, options, move |event, _| events(event))
+    }
+
+    pub(crate) fn deferred_tagged(
+        input: Input,
+        options: Options,
+        events: impl Fn(Event, u64) + Send + Sync + 'static,
+    ) -> Self {
+        let interrupt = match &input {
+            Input::Resource { source, .. } => source.interrupt_callback(),
             Input::Demuxer(_) => None,
         };
+        let generation = Arc::new(AtomicU64::new(0));
         let shared = Arc::new(Shared {
+            requested: AtomicU64::new(0),
+            generation: generation.clone(),
             commands: Mutex::new(VecDeque::new()),
             wake: Arc::new((Mutex::new(false), Condvar::new())),
             clock: Arc::new(Clock::new()),
@@ -235,12 +250,12 @@ impl Player {
         });
         Self {
             shared,
-            abort,
+            interrupt,
             control: Mutex::new(None),
             pending: Mutex::new(Some(Pending {
                 input,
                 options,
-                events: Arc::new(events),
+                events: Arc::new(move |event| events(event, generation.load(Ordering::Acquire))),
             })),
         }
     }
@@ -303,7 +318,18 @@ impl Player {
     }
 
     pub fn seek(&self, time: Micros, fast: bool) {
-        self.command(Command::Seek { time, fast });
+        self.seek_tagged(time, fast);
+    }
+
+    pub(crate) fn seek_tagged(&self, time: Micros, fast: bool) -> u64 {
+        let id = self.shared.requested.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(interrupt) = &self.interrupt
+            && self.ready_state() != ReadyState::Nothing
+        {
+            interrupt(demux::ReadInterrupt::Reposition);
+        }
+        self.command(Command::Seek { time, fast, id });
+        id
     }
 
     /// HTML #time-marches-on. Only the next cue boundary is armed. The
@@ -371,8 +397,8 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        if let Some(abort) = self.abort.take() {
-            abort();
+        if let Some(interrupt) = self.interrupt.take() {
+            interrupt(demux::ReadInterrupt::Abort);
         }
         let (flag, condvar) = &*self.shared.wake;
         *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -586,7 +612,6 @@ struct Control {
     demuxer: Box<dyn Demuxer>,
     audio: Option<AudioState>,
     video: Option<VideoState>,
-    generation: Arc<AtomicU64>,
     shared: Arc<Shared>,
     events: EventSink,
     options: Options,
@@ -646,12 +671,19 @@ impl Control {
                     // cannot publish the readiness drop after a blocking
                     // read, since the response may never arrive.
                     let mut ready = state.ready.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.stop.load(Ordering::Acquire)
+                        || (ready.state != ReadyState::Nothing
+                            && state.requested.load(Ordering::Acquire)
+                                != state.generation.load(Ordering::Acquire))
+                    {
+                        return false;
+                    }
                     let Some(playing) = ready.seeking else {
-                        return;
+                        return true;
                     };
                     let previous = ready.state;
-                    if previous <= ReadyState::Metadata || state.stop.load(Ordering::Acquire) {
-                        return;
+                    if previous <= ReadyState::Metadata {
+                        return true;
                     }
                     ready.state = ReadyState::Metadata;
                     drop(ready);
@@ -659,6 +691,7 @@ impl Control {
                     if playing && previous >= ReadyState::FutureData {
                         notify(Event::Waiting);
                     }
+                    true
                 }));
                 match demux::open(source, hint) {
                     Ok(demuxer) => demuxer,
@@ -696,7 +729,6 @@ impl Control {
             demuxer,
             audio: None,
             video: None,
-            generation: Arc::new(AtomicU64::new(0)),
             shared,
             events,
             options,
@@ -780,7 +812,7 @@ impl Control {
                     let thread_track = Arc::new(track.clone());
                     let (thread_sink, generation, flight, events, shared) = (
                         sink.clone(),
-                        self.generation.clone(),
+                        self.shared.generation.clone(),
                         in_flight.clone(),
                         self.events.clone(),
                         self.shared.clone(),
@@ -929,7 +961,11 @@ impl Control {
                 self.playing = false;
                 self.update_running();
             }
-            Command::Seek { time, fast } => self.seek(time, fast),
+            Command::Seek { time, fast, id } => {
+                if id == self.shared.requested.load(Ordering::Acquire) {
+                    self.seek(time, fast, id);
+                }
+            }
             Command::Volume { volume, muted } => {
                 self.volume = (volume, muted);
                 if let Some(sink) = self.audio.as_ref().and_then(|a| a.sink.as_ref()) {
@@ -991,8 +1027,14 @@ impl Control {
         }
     }
 
-    fn seek(&mut self, time: Micros, fast: bool) {
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+    fn superseded(&self) -> bool {
+        self.shared.stop.load(Ordering::Acquire)
+            || self.shared.requested.load(Ordering::Acquire)
+                != self.shared.generation.load(Ordering::Acquire)
+    }
+
+    fn seek(&mut self, time: Micros, fast: bool, generation: u64) {
+        self.shared.generation.store(generation, Ordering::Release);
         self.ended = false;
         self.seeking = Some(time);
         self.update_running();
@@ -1005,6 +1047,7 @@ impl Control {
         }
         let landed = match self.demuxer.seek(time.max(0)) {
             Ok(landed) => landed,
+            Err(_) if self.superseded() => return,
             Err(error) => {
                 self.emit(Event::Error(ErrorKind::Decode, error.to_string()));
                 self.shared.stop.store(true, Ordering::Release);
@@ -1050,6 +1093,9 @@ impl Control {
         let Some(target) = self.seeking else {
             return;
         };
+        if self.superseded() {
+            return;
+        }
         let video_ready = self.video.as_ref().is_none_or(|v| v.sink.seek_ready());
         let audio_ready = self.audio.as_ref().is_none_or(|a| {
             a.end_of_stream
@@ -1104,7 +1150,7 @@ impl Control {
         if let Some(video) = self.video.as_mut()
             && let Some(packet) = video.pending.take()
         {
-            let generation = self.generation.load(Ordering::Acquire);
+            let generation = self.shared.generation.load(Ordering::Acquire);
             video.in_flight.fetch_add(1, Ordering::AcqRel);
             match video
                 .messages
@@ -1329,7 +1375,7 @@ impl Control {
                 return;
             }
         };
-        let generation = self.generation.load(Ordering::Acquire);
+        let generation = self.shared.generation.load(Ordering::Acquire);
         let Some(packet) = packet else {
             video.end_of_stream = true;
             let _ = video.messages.send(VideoMessage::EndOfStream(generation));
@@ -1375,7 +1421,7 @@ impl Control {
     }
 
     fn read_failed(&mut self, error: demux::Error) {
-        if self.shared.stop.load(Ordering::Acquire) {
+        if self.superseded() {
             return;
         }
         if let demux::Error::Io(io) = &error
@@ -1494,7 +1540,7 @@ impl Control {
             // packets.
             let mut worked = false;
             for _ in 0..8 {
-                if self.shared.stop.load(Ordering::Acquire)
+                if self.superseded()
                     || !self
                         .shared
                         .commands
