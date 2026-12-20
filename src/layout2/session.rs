@@ -45,6 +45,7 @@ pub(crate) struct LayoutFragments {
     single_boxes: OnceLock<measure::SingleBoxIndex>,
     svg_viewports: OnceLock<measure::SvgViewports>,
     image_widths: OnceLock<rustc_hash::FxHashMap<NodeId, f32>>,
+    image_sizes: OnceLock<measure::ImageSizes>,
     client_rects: OnceLock<rustc_hash::FxHashMap<NodeId, Vec<crate::render::CssRect>>>,
     range_text: OnceLock<range_text::Index>,
     layout_boxes: OnceLock<HashMap<NodeId, PxRect>>,
@@ -82,6 +83,7 @@ impl LayoutFragments {
                 single_boxes: OnceLock::new(),
                 svg_viewports: OnceLock::new(),
                 image_widths: OnceLock::new(),
+                image_sizes: OnceLock::new(),
                 client_rects: OnceLock::new(),
                 range_text: OnceLock::new(),
                 layout_boxes: OnceLock::new(),
@@ -193,6 +195,18 @@ impl LayoutFragments {
             .get_or_init(|| measure::client_metrics(&self.root, &self.fixed, &self.top_layer))
             .get(&node)
             .copied()
+    }
+
+    /// HTML #determine-dimensions. A gallery can read width and height
+    /// repeatedly without walking the entire layout for each getter.
+    pub(crate) fn image_content_size(&self, dom: &Dom, node: NodeId) -> Option<[f32; 2]> {
+        self.image_sizes
+            .get_or_init(|| {
+                let mut sizes = measure::ImageSizes::default();
+                self.visit_fragments(|frag| sizes.record(dom, frag));
+                sizes
+            })
+            .get(node)
     }
 
     /// HTML #parsing-a-sizes-attribute uses the CSS Images 3 concrete
@@ -430,6 +444,7 @@ impl LayoutFragments {
             single_boxes: OnceLock::new(),
             svg_viewports: OnceLock::new(),
             image_widths: OnceLock::new(),
+            image_sizes: OnceLock::new(),
             client_rects: OnceLock::new(),
             range_text: OnceLock::new(),
             layout_boxes: OnceLock::new(),
@@ -504,6 +519,10 @@ impl LayoutFragments {
             + self.layout_boxes.get().map_or(0, |boxes| {
                 boxes.capacity() * std::mem::size_of::<(NodeId, PxRect)>()
             })
+            + self
+                .image_sizes
+                .get()
+                .map_or(0, measure::ImageSizes::retained_bytes)
             + self.image_widths.get().map_or(0, |widths| {
                 widths.capacity() * std::mem::size_of::<(NodeId, f32)>()
             })

@@ -21522,22 +21522,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return state.partial ? Math.floor(state.partial[axis] / state.partial[2]) : 0;
     }
     function imageDimension(image, axis) {
-        if (image.isConnected && image.getClientRects().length) {
-            const style = g.getComputedStyle(image);
-            // HTML's dimensions algorithm uses the untransformed content box,
-            // not getBoundingClientRect's transformed border box.
-            const value = parseFloat(style.getPropertyValue(axis ? "height" : "width"));
-            if (Number.isFinite(value)) {
-                let content = value;
-                if (style.getPropertyValue("box-sizing") === "border-box") {
-                    for (const edge of (axis ? ["top", "bottom"] : ["left", "right"])) {
-                        content -= (parseFloat(style.getPropertyValue("padding-" + edge)) || 0) +
-                            (parseFloat(style.getPropertyValue("border-" + edge + "-width")) || 0);
-                    }
-                }
-                return Math.max(0, Math.floor(content));
-            }
-        }
+        // HTML #determine-dimensions: layout knows the content box of
+        // both replaced images and their alternate-text representation.
+        const rendered = imageNative("dimension", nodeIds.get(image), !!axis);
+        if (typeof rendered === "number") return rendered;
         const attr = reflectedValue(image, axis ? "height" : "width");
         const parsed = attr === null ? null : htmlNonNegativeInteger(attr);
         if (parsed !== null) return Math.min(4294967295, parsed);
@@ -30142,10 +30130,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #dom-input-width / #dom-input-height and #input-img-dimensions.
     function inputImageDimension(input, axis) {
         if (htmlElementName(input) !== "input" || asciiLower(reflectedValue(input, "type") || "") !== "image") return 0;
-        if (input.isConnected && input.getClientRects().length) {
-            const box = __dom_rect(elementIdentity(input), true);
-            if (box) return Math.max(0, Math.floor(axis ? box[3] : box[2]));
-        }
+        const rendered = imageNative("dimension", nodeIds.get(input), axis);
+        if (typeof rendered === "number") return rendered;
         const value = reflectedValue(input, axis ? "height" : "width");
         const parsed = value === null ? null : htmlNonNegativeInteger(value);
         return parsed === null ? 0 : Math.min(parsed, 4294967295);

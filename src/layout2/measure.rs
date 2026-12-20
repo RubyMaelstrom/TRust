@@ -355,7 +355,7 @@ pub(super) fn frame_viewport(
 
 /// Canonical fragment rectangle in CSS pixels. CSSOM View geometry is read
 /// before any terminal adaptation or device-pixel presentation.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 struct Rect {
     x0: f32,
     y0: f32,
@@ -393,6 +393,65 @@ impl Rect {
             y0: a.y0.min(b.y0),
             x1: a.x1.max(b.x1),
             y1: a.y1.max(b.y1),
+        }
+    }
+}
+
+/// HTML #determine-dimensions and #input-img-dimensions. Content sizes
+/// precede transforms, border-box sizing and object-fit. In particular a
+/// failed image can have an inline text box even though its CSS width is
+/// auto and its CSSOM View clientWidth is zero.
+#[derive(Debug, Default)]
+pub(super) struct ImageSizes {
+    boxes: FxHashMap<NodeId, [f32; 2]>,
+    text: FxHashMap<NodeId, Rect>,
+}
+impl ImageSizes {
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.boxes.capacity() * std::mem::size_of::<(NodeId, [f32; 2])>()
+            + self.text.capacity() * std::mem::size_of::<(NodeId, Rect)>()
+    }
+
+    pub(super) fn get(&self, node: NodeId) -> Option<[f32; 2]> {
+        self.boxes.get(&node).copied().or_else(|| {
+            let r = self.text.get(&node)?;
+            Some([(r.x1 - r.x0).max(0.), (r.y1 - r.y0).max(0.)])
+        })
+    }
+
+    pub(super) fn record(&mut self, dom: &Dom, f: &Frag) {
+        let image = |node| node != NO_NODE && matches!(dom.tag_name(node), Some("img" | "input"));
+        if let Some(size) = f.content_size
+            && image(f.node)
+        {
+            self.boxes.insert(f.node, size);
+        }
+        let FragKind::Line(line) = &f.kind else {
+            return;
+        };
+        let mut alt = false;
+        for piece in line.laid_pieces() {
+            if let Some(replaced) = piece.replaced_box {
+                if image(piece.item.node) {
+                    self.boxes
+                        .insert(piece.item.node, replaced.content_size(piece, line.sideways));
+                }
+            } else if piece.item.kind == super::ItemKind::Image && !piece.item.text.is_empty() {
+                alt = true;
+            }
+        }
+        if !alt {
+            return;
+        }
+        // CSS 2 #inline-width and #inline-non-replaced. Union content
+        // fragments, trimming only the two actual decoration edges.
+        for run in
+            super::inline::line_box_fragments(line.laid_pieces().iter(), &line.empty_boxes, |e| {
+                e.key.1.is_none() && image(e.key.0)
+            })
+        {
+            let rect = inline_fragment_rect(f, line, &run, false);
+            add(&mut self.text, run.entry.key.0, rect);
         }
     }
 }
@@ -538,30 +597,49 @@ fn inline_box_fragments(f: &Frag, line: &LineFrag) -> Vec<(NodeId, Rect)> {
     )
     .into_iter()
     .map(|run| {
-        let (top, bottom) = run.entry.content_area(
-            0.,
-            if line.sideways { f.w } else { line.height },
-            line.baseline,
-        );
-        let [above, below] = run.entry.vertical_edges;
-        let rect = if line.sideways {
-            Rect {
-                x0: f.x + f.w - bottom - below,
-                x1: f.x + f.w - top + above,
-                y0: f.y + run.x0,
-                y1: f.y + run.x1.max(run.x0),
-            }
-        } else {
-            Rect {
-                x0: f.x + run.x0,
-                y0: f.y + top - above,
-                x1: f.x + run.x1.max(run.x0),
-                y1: f.y + bottom + below,
-            }
-        };
+        let rect = inline_fragment_rect(f, line, &run, true);
         (run.entry.key.0, rect)
     })
     .collect()
+}
+
+/// CSS 2 #inline-non-replaced. CSSOM View reads the decorated fragment,
+/// HTML dimension getters read its content in the same coordinate system.
+fn inline_fragment_rect(
+    f: &Frag,
+    line: &LineFrag,
+    run: &super::inline::BoxFragment,
+    border_box: bool,
+) -> Rect {
+    let (top, bottom) = run.entry.content_area(
+        0.,
+        if line.sideways { f.w } else { line.height },
+        line.baseline,
+    );
+    let [above, below] = if border_box {
+        run.entry.vertical_edges
+    } else {
+        [0., 0.]
+    };
+    let first = !border_box && run.left_edge;
+    let last = !border_box && run.right_edge;
+    let x0 = run.x0 + if first { run.entry.edges[1] } else { 0. };
+    let x1 = (run.x1 - if last { run.entry.edges[2] } else { 0. }).max(x0);
+    if line.sideways {
+        Rect {
+            x0: f.x + f.w - bottom - below,
+            x1: f.x + f.w - top + above,
+            y0: f.y + x0,
+            y1: f.y + x1,
+        }
+    } else {
+        Rect {
+            x0: f.x + x0,
+            y0: f.y + top - above,
+            x1: f.x + x1,
+            y1: f.y + bottom + below,
+        }
+    }
 }
 
 /// CSSOM View #dom-element-getclientrects. Project fragment border areas in

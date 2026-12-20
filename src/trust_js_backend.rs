@@ -17920,6 +17920,33 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn image_dimensions_use_content_boxes_including_alt_text_and_image_buttons() {
+            let mut env = PageEnv::bare("https://example.test/dimensions");
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><style>
+                .edges{padding:3px;border:2px solid}
+                .sized{box-sizing:border-box;width:54px;height:34px;transform:scale(2)}
+            </style><button>hold</button><output></output>
+            <img id=a alt="testing"><img id=b class=edges alt="testing" width=400 height=300>
+            <img id=c class="sized edges" alt=""><input type=image id=d class="sized edges" alt="go">
+            <input id=e width=100 height=50><img id=f hidden width=123 height=4>
+            <script>
+            const ids=["a","b","c","d","e","f"].map(id=>document.getElementById(id));
+            const [ia,ib,ic,id]=ids;
+            const log=[ia.width>0,ia.height>0,ia.width===ib.width,ia.height===ib.height,
+                       ib.offsetWidth===ia.offsetWidth+10,ib.offsetHeight===ia.offsetHeight+10];
+            for(const i of ids.slice(2)) log.push(i.width+"x"+i.height);
+            id.style.width="90px";
+            log.push(id.width);
+            document.querySelector('output').textContent="done"+" "+log.join("|");
+            </script>"#;
+            assert_eq!(
+                page_result(html, env).await,
+                "true|true|true|true|true|true|44x24|44x24|0x0|123x4|80"
+            );
+        }
+
+        #[tokio::test]
         async fn responsive_image_holds_its_box_until_broken_and_recovers_with_the_same_dimensions()
         {
             let mut env = PageEnv::bare("https://example.test/alt");

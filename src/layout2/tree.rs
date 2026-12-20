@@ -748,16 +748,7 @@ impl Builder<'_> {
         if let Replaced::Atom(kind) = &rep
             && let Some(alt) = self.alt_text_box(id, disp, kind)
         {
-            let alt = Arc::new(alt);
-            return if Pos::of(self.dom, id).out_of_flow() {
-                Built::Inline(Inline::OutOfFlow(alt))
-            } else if super::float::float_side(self.dom, id).is_some() {
-                Built::Inline(Inline::Float(alt))
-            } else if atomic_inline_disp(self.dom, id).is_some() {
-                Built::Inline(Inline::AtomBox(alt))
-            } else {
-                Built::Block(alt)
-            };
+            return alt;
         }
         if let Disp::Ruby { block } = disp
             && !matches!(&rep, Replaced::Atom(_))
@@ -1216,7 +1207,7 @@ impl Builder<'_> {
     /// width and height attributes to its dimension properties, and their
     /// pixel pair to `aspect-ratio: auto w / h`, which a non-replaced box
     /// uses; author declarations outrank both hints.
-    fn alt_text_box(&self, id: NodeId, disp: Disp, kind: &AtomKind) -> Option<BoxNode> {
+    fn alt_text_box(&self, id: NodeId, disp: Disp, kind: &AtomKind) -> Option<Built> {
         let AtomKind::Img {
             url,
             dimension_source,
@@ -1230,18 +1221,26 @@ impl Builder<'_> {
             && atomic_inline_disp(self.dom, id).is_none()
             && !Pos::of(self.dom, id).out_of_flow()
             && super::float::float_side(self.dom, id).is_none();
-        if inline
-            || !super::replaced::represents_alt_text(
-                self.dom,
-                id,
-                *dimension_source,
-                url.as_deref(),
-                self.vp,
-            )
-        {
+        if !super::replaced::represents_alt_text(
+            self.dom,
+            id,
+            *dimension_source,
+            url.as_deref(),
+            self.vp,
+        ) {
             return None;
         }
         let mut style = BoxStyle::of(self.dom, id, self.vp);
+        let text = Inline::Text(crate::dom::display_text(alt).into_owned(), TextOrigin::NONE);
+        if inline {
+            // CSS 2 #inline-non-replaced. The font, padding and borders
+            // belong to the img's own inline box, not its parent line.
+            return Some(Built::Inline(Inline::Box {
+                node: id,
+                style: Arc::new(style),
+                kids: Arc::from([text]),
+            }));
+        }
         if !self.dom.author_declares(id, "width")
             && let Some(width) =
                 super::replaced::dimension_attribute(self.dom, *dimension_source, "width")
@@ -1260,18 +1259,24 @@ impl Builder<'_> {
         {
             style.aspect_ratio = Some(ratio);
         }
-        Some(BoxNode {
+        let alt = Arc::new(BoxNode {
             node: id,
             style,
-            content: Content::Inlines(vec![Inline::Text(
-                crate::dom::display_text(alt).into_owned(),
-                TextOrigin::NONE,
-            )]),
+            content: Content::Inlines(vec![text]),
             marker: None,
             marker_image: None,
             marker_inside: false,
             legend: None,
             oof: Vec::new(),
+        });
+        Some(if Pos::of(self.dom, id).out_of_flow() {
+            Built::Inline(Inline::OutOfFlow(alt))
+        } else if super::float::float_side(self.dom, id).is_some() {
+            Built::Inline(Inline::Float(alt))
+        } else if atomic_inline_disp(self.dom, id).is_some() {
+            Built::Inline(Inline::AtomBox(alt))
+        } else {
+            Built::Block(alt)
         })
     }
 

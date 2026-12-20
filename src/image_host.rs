@@ -549,6 +549,28 @@ pub(super) fn call<'s>(
         ));
     }
     match op.as_str() {
+        "dimension" => {
+            let dom = super::host_dom(ctx);
+            let Some(id) = super::host_arg_node(&dom.borrow(), args, 1) else {
+                return Ok(Value::Null);
+            };
+            if !dom.borrow().is_connected(id) {
+                return Ok(Value::Null);
+            }
+            let geometry = super::ensure_host_geometry_for(ctx, "image-dimension", None, false);
+            let axis = usize::from(matches!(
+                args.get(2).map(|v| v.kind()),
+                Some(ValueKind::Bool(true))
+            ));
+            let size = geometry
+                .borrow()
+                .fragments
+                .as_ref()
+                .and_then(|f| f.image_content_size(&dom.borrow(), id));
+            return Ok(size.map_or(Value::Null, |s| {
+                Value::Num(f64::from(s[axis]).clamp(0., f64::from(u32::MAX)).trunc())
+            }));
+        }
         "supports" => {
             return Ok(Value::Bool(crate::img::raster_mime_supported(
                 &host_arg_string(ctx, args, 1),

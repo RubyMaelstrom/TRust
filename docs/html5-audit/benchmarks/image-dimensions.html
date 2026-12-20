@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>TRust image dimensions workload</title>
+<style>
+img { width: 38px; height: 23px; padding: 2px; border: 1px solid; box-sizing: border-box }
+main { width: 860px }
+</style>
+<main></main>
+<pre></pre>
+<script>
+const main = document.querySelector('main');
+const imgs = Array.from({length: 96}, function () {
+    const img = new Image();
+    img.alt = '';
+    main.appendChild(img);
+    return img;
+});
+const report = [];
+function measure(name, count, callback) {
+    let pixels = 0;
+    const start = performance.now();
+    for (let index = 0; index < count; ++index) pixels += callback(index);
+    report.push(name + '=' + Math.round(performance.now() - start) + ' width=' + pixels);
+}
+imgs[0].width;
+measure('single', 2000, () => imgs[0].width + imgs[0].height);
+measure('gallery', 2000, index => imgs[index % 96].width + imgs[index % 96].height);
+measure('resized', 48, index => {
+    imgs[index].style.width = (42 + index % 2) + 'px';
+    return imgs[index].width + imgs[index].height;
+});
+document.querySelector('pre').textContent = report.join('\n');
+</script>
