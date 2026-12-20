@@ -41385,13 +41385,6 @@ fn ensure_host_paint_index<'s>(
     ctx: &mut Ctx<'s>,
     visibility: bool,
 ) -> Rc<RefCell<TrustJsGeomCache>> {
-    let make_index = |paint: &crate::render::PagePaint| {
-        if visibility {
-            crate::render::PageHitIndex::with_visibility(paint)
-        } else {
-            crate::render::PageHitIndex::new(paint)
-        }
-    };
     let cache = ensure_host_geom_cache(ctx, "elements-from-point");
     let top_key = top_hit_key(ctx);
     let (dom, base, viewport, images) = {
@@ -41404,6 +41397,13 @@ fn ensure_host_paint_index<'s>(
         )
     };
     let dom = dom.borrow();
+    let make_index = |paint: &crate::render::PagePaint| {
+        if visibility {
+            crate::render::PageHitIndex::with_visibility(paint, &dom)
+        } else {
+            crate::render::PageHitIndex::new(paint)
+        }
+    };
     {
         let mut cached = cache.borrow_mut();
         if cached.paint.is_some()
@@ -83970,6 +83970,34 @@ mod tests {
         })()"#,
         );
         assert_eq!(result, "0.004/0.25|0.004/1.00");
+    }
+
+    #[test]
+    fn intersection_observer_visibility_accounts_for_svg_filter_overflow() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+          document.body.innerHTML='<div id=target style="position:absolute;left:20px;top:20px;width:40px;height:40px;background:green"></div>'+
+           '<svg style="position:absolute;left:120px;top:120px;width:100px;height:100px;overflow:visible">'+
+           '<defs><filter id="blur" x="-100%" y="-100%" width="300%" height="300%"><feGaussianBlur stdDeviation="30"/></filter></defs>'+
+           '<g id="graphic"><rect width="100" height="100" fill="blue"/></g></svg>';
+          const t=document.getElementById("target"),g=document.getElementById("graphic"),log=[];
+          function sample(){
+              const o=new IntersectionObserver(()=>{},{trackVisibility:true});
+              o.observe(t);__trust.updateIntersections();const entry=o.takeRecords()[0];o.disconnect();
+              log.push(Number(entry.isVisible));
+          }
+          sample();
+          g.style.filter="drop-shadow(-90px -90px red)";sample();
+          g.parentElement.style.overflow="hidden";sample();
+          g.parentElement.style.overflow="visible";g.style.filter="drop-shadow(-5px -5px red)";sample();
+          g.style.filter="url(#blur)";sample();
+          g.style.filter="none";sample();
+          return log.join("");
+        })()"#,
+        );
+        assert_eq!(result, "101101");
     }
 
     #[test]

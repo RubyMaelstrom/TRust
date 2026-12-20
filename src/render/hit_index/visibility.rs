@@ -96,7 +96,13 @@ impl Visibility {
         });
     }
 
-    pub(super) fn record(&mut self, command: &Primitive, space: SpaceRef, clip: Option<usize>) {
+    pub(super) fn record(
+        &mut self,
+        dom: &crate::dom::Dom,
+        command: &Primitive,
+        space: SpaceRef,
+        clip: Option<usize>,
+    ) {
         match command {
             Primitive::PushLayer(layer) => {
                 self.layers.push(self.effects);
@@ -163,10 +169,112 @@ impl Visibility {
                 }
                 Some(*node)
             }
-            Primitive::Image { node, .. } => Some(*node),
+            Primitive::Image {
+                node,
+                rect: viewport,
+                ..
+            } => {
+                if dom.is_valid(*node) && dom.tag_name(*node) == Some("svg") {
+                    self.svg_effects(dom, *node, *viewport, space, clip);
+                }
+                Some(*node)
+            }
             _ => None,
         };
         self.push(owner, rect, space, clip);
+    }
+
+    // An inline SVG occupies a single replaced-image command. When
+    // overflow is visible, effects on its contents can reach outside
+    // that rectangle. Map the ink of each such effect through the SVG
+    // CTM before applying the surrounding CSS clip and scroll chain.
+    fn svg_effects(
+        &mut self,
+        dom: &crate::dom::Dom,
+        root: usize,
+        viewport: CssRect,
+        space: SpaceRef,
+        clip: Option<usize>,
+    ) {
+        use crate::layout2::{Units, absolute_length_px, filter::filters};
+        let overflow =
+            if dom.author_declares(root, "overflow-x") || dom.author_declares(root, "overflow") {
+                dom.computed_value_resolved(root, "overflow-x")
+            } else {
+                dom.attr(root, "overflow").map(str::to_owned)
+            };
+        if overflow.as_deref() != Some("visible") {
+            return;
+        }
+        let size = (f64::from(viewport.width), f64::from(viewport.height));
+        for node in dom.descendants(root) {
+            if dom.namespace_uri(node) != Some("http://www.w3.org/2000/svg") {
+                continue;
+            }
+            let value = if dom.author_declares(node, "filter") {
+                dom.computed_value_resolved(node, "filter")
+            } else {
+                dom.attr(node, "filter").map(str::to_owned)
+            };
+            let Some(value) = value.filter(|value| value != "none") else {
+                continue;
+            };
+            if dom.visibility_hidden(node) || dom.effective_opacity(node) <= 0. {
+                continue;
+            }
+            let units = Units::of(dom, node);
+            let Some(filters) = filters(
+                &value,
+                &|v| absolute_length_px(v, units, dom.viewport_px()),
+                PaintColor::Foreground,
+            ) else {
+                continue;
+            };
+            if filters.is_empty() {
+                continue;
+            }
+            let Some(matrix) = dom.svg_ctm(node, true, size) else {
+                continue;
+            };
+            let map = Affine2d::translate(viewport.x, viewport.y)
+                .then(Affine2d(matrix.map(|n| n as f32)));
+            let [x, y, w, h] = dom
+                .svg_bbox(
+                    node,
+                    crate::dom::svg_geometry::BoundingBoxOptions::OBJECT,
+                    size,
+                )
+                .map(|n| n as f32);
+            let object = CssRect::new(x, y, w, h);
+            let mut area = object;
+            for filter in filters {
+                match filter {
+                    CssFilter::Blur(radius) => area = expand_rect(area, (3. * radius).ceil()),
+                    CssFilter::DropShadow {
+                        dx,
+                        dy,
+                        std_deviation,
+                        color,
+                    } if !matches!(color, PaintColor::Rgba(_, _, _, 0)) => {
+                        let shadow =
+                            expand_rect(area.translate(dx, dy), (3. * std_deviation).ceil());
+                        self.push(Some(root), transformed_bounds(shadow, map), space, clip);
+                        area = union_rect(area, shadow);
+                    }
+                    CssFilter::Reference(url) => {
+                        if let Some(target) = dom.svg_resource_target(node, &url, None)
+                            && dom.tag_name(target) == Some("filter")
+                        {
+                            area = dom.svg_filter_region(target, object);
+                        }
+                    }
+                    _ => continue,
+                }
+            }
+            if area != object && area.width > 0. && area.height > 0. {
+                self.push(Some(root), transformed_bounds(area, map), space, clip);
+            }
+        }
     }
 
     fn push(&mut self, owner: Option<usize>, rect: CssRect, space: SpaceRef, clip: Option<usize>) {

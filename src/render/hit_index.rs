@@ -187,17 +187,17 @@ impl PageHitIndex {
         self.entries.as_ptr() as usize
     }
     pub(crate) fn new(page: &PagePaint) -> Self {
-        Self::build(page, false)
+        Self::build(page, None)
     }
-    pub(crate) fn with_visibility(page: &PagePaint) -> Self {
-        Self::build(page, true)
+    pub(crate) fn with_visibility(page: &PagePaint, dom: &crate::dom::Dom) -> Self {
+        Self::build(page, Some(dom))
     }
     pub(crate) fn tracks_visibility(&self) -> bool {
         self.visibility.is_some()
     }
-    fn build(page: &PagePaint, track_visibility: bool) -> Self {
+    fn build(page: &PagePaint, visibility_dom: Option<&crate::dom::Dom>) -> Self {
         let mut index = Self {
-            visibility: track_visibility.then(Box::default),
+            visibility: visibility_dom.map(|_| Box::default()),
             spaces: vec![
                 Space {
                     parent: SpaceRef::root(0),
@@ -230,13 +230,37 @@ impl PageHitIndex {
         // dynamic property by parent space and exact static transform, rather
         // than creating one group/transform per repeated display-list marker.
         let mut interned = HashMap::new();
-        index.compile(&page.fixed_under_primitives, false, &scrolls, &mut interned);
-        index.compile(&page.primitives, true, &scrolls, &mut interned);
+        index.compile(
+            &page.fixed_under_primitives,
+            false,
+            &scrolls,
+            &mut interned,
+            visibility_dom,
+        );
+        index.compile(
+            &page.primitives,
+            true,
+            &scrolls,
+            &mut interned,
+            visibility_dom,
+        );
         if !page.fixed_interleaved {
-            index.compile(&page.fixed_primitives, false, &scrolls, &mut interned);
+            index.compile(
+                &page.fixed_primitives,
+                false,
+                &scrolls,
+                &mut interned,
+                visibility_dom,
+            );
         }
         for entry in &page.top_layer {
-            index.compile(&entry.primitives, !entry.fixed, &scrolls, &mut interned);
+            index.compile(
+                &entry.primitives,
+                !entry.fixed,
+                &scrolls,
+                &mut interned,
+                visibility_dom,
+            );
         }
         for group in &mut index.groups {
             group.build(&index.entries);
@@ -258,14 +282,15 @@ impl PageHitIndex {
         document: bool,
         scrolls: &HashMap<usize, usize>,
         interned: &mut HashMap<(usize, [u32; 6], usize), usize>,
+        visibility_dom: Option<&crate::dom::Dom>,
     ) {
         let mut space = SpaceRef::root(usize::from(document));
         let mut transforms = Vec::new();
         let mut clip = None;
         let mut fixed_depth = 0usize;
         for command in commands {
-            if let Some(visibility) = &mut self.visibility {
-                visibility.record(command, space, clip);
+            if let (Some(visibility), Some(dom)) = (&mut self.visibility, visibility_dom) {
+                visibility.record(dom, command, space, clip);
             }
             match command {
                 Primitive::PushTransform(matrix) => {

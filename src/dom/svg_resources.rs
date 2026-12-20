@@ -380,6 +380,42 @@ impl Dom {
         (paint("fill"), paint("stroke"))
     }
 
+    fn svg_filter_units(
+        &self,
+        filter: NodeId,
+        bbox: CssRect,
+        attribute: &str,
+        initial_bbox: bool,
+    ) -> Units {
+        Units {
+            bounding_box: match self.attr(filter, attribute).map(str::trim) {
+                Some("userSpaceOnUse") => false,
+                Some("objectBoundingBox") => true,
+                _ => initial_bbox,
+            },
+            bbox,
+            font_size: self.font_px(filter).max(0.),
+        }
+    }
+
+    /// Filter Effects 1 #FilterEffectsRegion. The same hard clip
+    /// bounds rendered filter primitives and a visibility query's ink.
+    pub(crate) fn svg_filter_region(&self, filter: NodeId, bbox: CssRect) -> CssRect {
+        let filter_units = self.svg_filter_units(filter, bbox, "filterUnits", true);
+        let region_value = |name: &str, initial: &str, axis: usize, offset: bool| {
+            self.attr(filter, name)
+                .and_then(|value| filter_units.length(value, axis, offset))
+                .or_else(|| filter_units.length(initial, axis, offset))
+                .unwrap_or(0.0)
+        };
+        CssRect::new(
+            region_value("x", "-10%", 0, true),
+            region_value("y", "-10%", 1, true),
+            region_value("width", "120%", 0, false),
+            region_value("height", "120%", 1, false),
+        )
+    }
+
     /// Filter Effects 1 #FilterElement / #FilterEffectsRegion /
     /// #FilterPrimitivesOverview: resolve `filter` (a `filter` element of
     /// this document) for a referencing element whose border box (its object
@@ -392,32 +428,8 @@ impl Dom {
         bbox: CssRect,
         filter_use: &FilterUse<'_>,
     ) -> FilterGraph {
-        let font_size = self.font_px(filter).max(0.0);
-        let units_of = |attribute: &str, initial_bbox: bool| Units {
-            bounding_box: match self.attr(filter, attribute).map(str::trim) {
-                Some("userSpaceOnUse") => false,
-                Some("objectBoundingBox") => true,
-                _ => initial_bbox,
-            },
-            bbox,
-            font_size,
-        };
-        // #FilterEffectsRegion: filterUnits defaults to objectBoundingBox,
-        // x/y to -10% and width/height to 120%.
-        let filter_units = units_of("filterUnits", true);
-        let region_value = |name: &str, initial: &str, axis: usize, offset: bool| {
-            self.attr(filter, name)
-                .and_then(|value| filter_units.length(value, axis, offset))
-                .or_else(|| filter_units.length(initial, axis, offset))
-                .unwrap_or(0.0)
-        };
-        let region = CssRect::new(
-            region_value("x", "-10%", 0, true),
-            region_value("y", "-10%", 1, true),
-            region_value("width", "120%", 0, false),
-            region_value("height", "120%", 1, false),
-        );
-        let primitive_units = units_of("primitiveUnits", false);
+        let region = self.svg_filter_region(filter, bbox);
+        let primitive_units = self.svg_filter_units(filter, bbox, "primitiveUnits", false);
         let mut graph = FilterGraph {
             region,
             primitives: Vec::new(),
