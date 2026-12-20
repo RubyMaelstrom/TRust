@@ -743,7 +743,13 @@ function installWebAnimations(g, api) {
             catch (error) { return new Promise((_,reject)=>reject(error)); }
         }
         get finished() {
-            try { return animationOf(this).finished.promise; }
+            // A seek on a sibling isn't a style read. Expose the current
+            // promise until the next sample actually cancels this effect.
+            try {
+                const a=brand(this,"animationState");
+                if (a.css) a.css.refresh(false);
+                return a.finished.promise;
+            }
             catch (error) { return new Promise((_,reject)=>reject(error)); }
         }
         get overallProgress() {
@@ -921,7 +927,7 @@ function installWebAnimations(g, api) {
     expose(CSSAnimation);
     expose(CSSTransition);
     const observed = new Map(), mapDelete=Map.prototype.delete;
-    let observing = false, observedEpoch = -1, observations = 0;
+    let observing = false, observedEpoch = -1, observations = 0, boxBoundary = false;
     const upper=String.prototype.toUpperCase;
     function attributeName(css) {
         if (css === "float") return "cssFloat";
@@ -1032,8 +1038,8 @@ function installWebAnimations(g, api) {
     function needsStyleUpdate() {
         return api.frames.webObserved && observedEpoch !== __dom_epoch();
     }
-    function flushChanges() {
-        if (observing || !needsStyleUpdate()) return;
+    function flushChanges(includeSeeks = true) {
+        if (observing || !(includeSeeks && boxBoundary || needsStyleUpdate())) return;
         refresh(g.document,-1);
     }
     function refresh(root,mode) {
@@ -1044,6 +1050,7 @@ function installWebAnimations(g, api) {
             if (input === null) return;
             const records=parse(input);
             observedEpoch=__dom_epoch();
+            boxBoundary=false;
             ++observations;
             for (let i=0; i<records.length; ++i) {
                 const record=records[i];
@@ -1064,7 +1071,11 @@ function installWebAnimations(g, api) {
             apply(mapEach,observed,[(a,uid)=>{
                 if (a.css.seen===observations) return;
                 apply(mapDelete,observed,[uid]);
-                cancel(a);
+                // CSS Transitions 1 #starting: complete transitions that
+                // reached their end before canceling running transitions
+                // on an element that has stopped generating boxes.
+                if (a.css.kind===0 && playState(a)==="finished") styleFrame(a);
+                else cancel(a);
                 a.css.owner=null;
                 a.css=null;
                 a.dirty=true;
@@ -1117,6 +1128,9 @@ function installWebAnimations(g, api) {
         if (css.progress !== progress || css.substitute!==custom) {
             host((custom ? "substitute:" : "drive:")+css.pseudo,nodeIds.get(css.owner),css.uid,
                  css.kind===0 ? css.name : "",progress);
+            if (css.kind===0 && (css.name==="display" || css.name==="overlay") &&
+                css.progress!==undefined && (progress===null || progress>=1 || css.progress===null || css.progress>=1))
+                boxBoundary=true;
             css.progress=progress;
             css.substitute=custom;
         }
@@ -1447,6 +1461,9 @@ function installWebAnimations(g, api) {
             const work = [];
             apply(each,running,[a=>apply(push,work,[a])]);
             for (let i=0; i<work.length; ++i) advance(work[i]);
+            // Advance all controls at the same timeline sample first. The
+            // last display/overlay frame may retire sibling transitions.
+            if (boxBoundary) flushChanges();
             apply(each,styleChanges,[styleFrame]);
             if (pendingRemoval) {
                 pendingRemoval = false;

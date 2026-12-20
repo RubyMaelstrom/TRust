@@ -96,7 +96,7 @@ pub(super) const PROPERTIES: [&str; 20] = [
 ];
 /// Additional transition endpoints, including discrete pairs when an
 /// author opts in (CSS Transitions 2 #transition-behavior-property).
-pub(super) const EXTENDED: [&str; 52] = [
+pub(super) const EXTENDED: [&str; 54] = [
     "color",
     "background-color",
     "border-top-color",
@@ -151,6 +151,8 @@ pub(super) const EXTENDED: [&str; 52] = [
     "translate",
     "scale",
     "rotate",
+    "display",
+    "content-visibility",
 ];
 /// Every transitioned property: `PROPERTIES`, then `EXTENDED`.
 const COUNT: usize = PROPERTIES.len() + EXTENDED.len();
@@ -786,6 +788,21 @@ impl Running {
                 .sample(((now - self.start) / self.duration).clamp(0., 1.) as f32)
         }
     }
+
+    fn sampled(&self) -> bool {
+        self.controller
+            .as_ref()
+            .is_none_or(|c| !c.substitute && c.progress.is_some())
+    }
+
+    /// CSS Display 4 #display-animation and CSS Position 4 #overlay.
+    /// The open interval uses the visible value. Test the already parsed
+    /// endpoints directly, without allocating CSS strings during a walk.
+    fn exiting(&self, now: f64) -> bool {
+        matches!(&self.to, Animated::Value(Kind::Display | Kind::Overlay, values::Value::Other(v)) if v == "none")
+            && self.sampled()
+            && self.progress(now) < 1.
+    }
     fn value(&self, now: f64, current: Current<'_>) -> Animated {
         self.from.mix(&self.to, self.progress(now), current)
     }
@@ -814,6 +831,9 @@ pub(super) struct State {
     /// Owners removed since the last style change. Shared with CSS
     /// Animations so a subtree removal needs at most one walk.
     disconnected: FxHashSet<NodeId>,
+    /// CSS Display 4 #display-animation: the transition keeps a box for
+    /// painting an exit even though the underlying display is already none.
+    pub(super) exiting_display: FxHashSet<NodeId>,
     retired: Vec<(NodeId, u64, f64)>,
     epoch: Option<u64>,
     style_stamp: (u64, u64),
@@ -880,6 +900,7 @@ impl State {
 
     pub(super) fn remove_node(&mut self, node: NodeId) {
         self.disconnected.remove(&node);
+        self.exiting_display.remove(&node);
         self.invalid.get_mut().remove(&node);
         for target in std::iter::once(None)
             .chain(PseudoEl::ALL.map(Some))
@@ -927,6 +948,7 @@ impl State {
     pub(super) fn retain_nodes(&mut self, live: &dyn Fn(NodeId) -> bool) {
         self.retired.retain(|(doc, _, _)| live(*doc));
         self.disconnected.retain(|&id| live(id));
+        self.exiting_display.retain(|&id| live(id));
         self.invalid.get_mut().retain(|&id| live(id));
         self.before.retain(|&(id, _), _| live(id));
         self.before_extended.retain(|&(id, _), _| live(id));
@@ -947,6 +969,7 @@ impl State {
         }
         shrink!(
             disconnected,
+            exiting_display,
             before,
             before_extended,
             snapshots,
@@ -987,6 +1010,70 @@ impl State {
                 .get(&target)
                 .is_some_and(|s| s[property_index("overlay").unwrap() - PROPERTIES.len()].is_some())
     }
+
+    /// Inspect an exit while computing the after-change style with the
+    /// transition origin temporarily detached.
+    fn exiting(&self, id: NodeId, name: &str, now: f64) -> bool {
+        self.running
+            .get(&((id, None), property_index(name).unwrap()))
+            .is_some_and(|r| r.exiting(now))
+    }
+
+    /// CSS Transitions 2 #transition-behavior-property. A new, matching
+    /// discrete display transition keeps the element and descendants
+    /// rendered for the style change that would otherwise drop their
+    /// before-change style. Hidden subtrees cannot start one from scratch.
+    fn keeps_display(&self, dom: &Dom, id: NodeId, now: f64) -> bool {
+        let target = (id, None);
+        if !self.before.contains_key(&target) {
+            return false;
+        }
+        let property = property_index("display").unwrap();
+        let active = self.exiting(id, "display", now);
+        let j = property - PROPERTIES.len();
+        let from_visible = self.before_extended.get(&target)
+            .and_then(|values| values[j].as_ref())
+            .map(|v| matches!(v, Animated::Value(Kind::Display, values::Value::Other(v)) if v != "none"))
+            .unwrap_or_else(|| self.snapshots.get(&target)
+                .is_some_and(|s| s[j].as_deref().is_some_and(|v| v != "none")));
+        (from_visible || active)
+            && declares_transition(dom, target)
+            && parameters(dom, target)[property]
+                .as_ref()
+                .is_some_and(|p| p.allow_discrete && (p.duration + p.delay > 0. || active))
+    }
+
+    /// Only at the boundary where the last displayed box disappears do
+    /// we have to revisit the subtree. Walk overlapping exits once, even
+    /// when parent and child finish on the same frame.
+    fn expire_boxes(&mut self, dom: &Dom, now: f64) {
+        if !self.exiting_display.is_empty() {
+            let mut roots = self
+                .exiting_display
+                .iter()
+                .copied()
+                .filter(|&id| !self.exiting(id, "display", now))
+                .collect::<Vec<_>>();
+            let mut visited = FxHashSet::default();
+            while let Some(id) = roots.pop() {
+                if dom.is_valid(id) && visited.insert(id) {
+                    dom.push_composed_children(id, &mut roots);
+                }
+            }
+            self.invalid.get_mut().extend(visited);
+        }
+        for &id in &dom.top_layer {
+            if dom
+                .element_states
+                .get(&id)
+                .is_some_and(|e| e.pending_overlay_removal)
+                && !self.exiting(id, "overlay", now)
+            {
+                self.invalid.get_mut().insert(id);
+            }
+        }
+    }
+
     /// No transition is running or holds a transition-origin value.
     pub(super) fn idle(&self) -> bool {
         self.running.is_empty() && self.values.is_empty()
@@ -1055,7 +1142,9 @@ impl State {
         self.values.get(&((id, Some(which)), property)).cloned()
     }
     pub(super) fn retained_bytes(&self) -> usize {
-        (self.invalid.borrow().capacity() + self.disconnected.capacity())
+        (self.invalid.borrow().capacity()
+            + self.disconnected.capacity()
+            + self.exiting_display.capacity())
             * std::mem::size_of::<NodeId>()
             + self.before.capacity() * std::mem::size_of::<(StyleTarget, Values)>()
             + self
@@ -1414,6 +1503,15 @@ pub(super) fn participates<B: StyleBackend + ?Sized>(
     node: NodeId,
     memo: &mut FxHashMap<NodeId, bool>,
 ) -> bool {
+    participates_with(dom, node, memo, |_| false)
+}
+
+fn participates_with<B: StyleBackend + ?Sized>(
+    dom: ComputeView<'_, B>,
+    node: NodeId,
+    memo: &mut FxHashMap<NodeId, bool>,
+    keep: impl Fn(NodeId) -> bool,
+) -> bool {
     let mut path = Vec::new();
     let mut cursor = Some(node);
     let mut result = loop {
@@ -1433,9 +1531,9 @@ pub(super) fn participates<B: StyleBackend + ?Sized>(
     for &id in path.iter().rev() {
         result = result
             && dom.is_valid(id)
-            && !(dom.tag_name(id).is_some()
-                && (dom.computed_display(id).as_deref() == Some("none")
-                    || dom.subtree_omitted_from_box_tree(id)));
+            && (dom.tag_name(id).is_none()
+                || dom.computed_display(id).as_deref() != Some("none")
+                || keep(id));
         memo.insert(id, result);
     }
     result
@@ -1457,6 +1555,7 @@ struct Pass<'a> {
 /// pseudo-element's (which inherits from the element).
 fn target_value(dom: &Dom, (id, pseudo): StyleTarget, name: &str) -> Option<String> {
     match pseudo {
+        None if name == "display" => dom.effective_display(id),
         None => dom.computed_value_resolved(id, name),
         Some(which) => dom.pseudo_layout_value(id, which, name),
     }
@@ -1502,10 +1601,17 @@ impl Dom {
             Some(_) => None,
         };
         let participating = match known {
-            Some(values) => values.is_some(),
-            None => {
-                participates(ComputeView(self), id, &mut pass.participation)
-                    && pseudo.is_none_or(|which| self.pseudo_generated(id, which))
+            Some(Some(_)) => true,
+            Some(None) if !state.before.contains_key(&target) => false,
+            _ => {
+                participates_with(ComputeView(self), id, &mut pass.participation, |node| {
+                    state.keeps_display(self, node, now)
+                }) && pseudo.is_none_or(|which| {
+                    self.pseudo_generated(id, which)
+                        || which == PseudoEl::Backdrop
+                            && self.top_layer.contains(&id)
+                            && state.exiting(id, "overlay", now)
+                })
             }
         };
         if !participating {
@@ -1914,6 +2020,7 @@ impl Dom {
         // style. Interpolated values are never written into author declarations.
         let mut state = std::mem::take(&mut self.transitions);
         state.advance(now);
+        state.expire_boxes(self, now);
         let explicitly_invalid = state.all_invalid.replace(false);
         let full = state.epoch.is_none() || state.style_stamp != stamp || explicitly_invalid;
         let invalid = std::mem::take(state.invalid.get_mut());
@@ -2007,15 +2114,15 @@ impl Dom {
             state.release_snapshots();
         }
         state.advance(now);
+        state.exiting_display.clear();
         let mut values: FxHashMap<Key, String> = state
             .running
             .iter()
-            .filter(|(_, r)| {
-                r.controller
-                    .as_ref()
-                    .is_none_or(|c| !c.substitute && c.progress.is_some())
-            })
+            .filter(|(_, r)| r.sampled())
             .map(|(&key, r)| {
+                if key.0.1.is_none() && property_name(key.1) == "display" && r.exiting(now) {
+                    state.exiting_display.insert(key.0.0);
+                }
                 let color = || {
                     target_value(self, key.0, "color")
                         .and_then(|value| values::Color::parse(self, key.0.0, &value))
@@ -2951,6 +3058,106 @@ mod tests {
                 (b, "height", "transitionend"),
                 (a, "height", "transitionend"),
             ]
+        );
+    }
+
+    #[test]
+    fn display_transition_keeps_a_popover_and_its_backdrop_painted_but_inert() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            [popover] {opacity:0; transition:display 1s allow-discrete, overlay 1s allow-discrete, opacity 1s linear}
+            [popover]::backdrop {opacity:0; transition:opacity 1s linear}
+            [popover]:popover-open, [popover]:popover-open::backdrop {opacity:1}
+            button {color:black; transition:color 3s}
+            :popover-open button {color:red}
+        </style><div popover id=p><button id=b>Close</button></div>"#,
+        );
+        let p = dom.get_by_id("p").unwrap();
+        let b = dom.get_by_id("b").unwrap();
+        dom.set_popover_open(p, true);
+        dom.update_css_transitions(0.);
+        assert!(!dom.is_inert(b));
+        dom.set_popover_open(p, false);
+        dom.update_css_transitions(1.);
+        dom.update_css_transitions(1.5);
+        assert!(dom.in_top_layer(p));
+        assert!(dom.pseudo_generated(p, PseudoEl::Backdrop));
+        assert_eq!(dom.effective_display(p).as_deref(), Some("block"));
+        assert!(dom.is_inert(p) && dom.is_inert(b));
+        let html = dom.serialize_live(DOCUMENT, &std::collections::HashSet::new());
+        let copy = Dom::parse_document(&html);
+        assert!(copy.is_inert(copy.get_by_id("b").unwrap()), "{html}");
+        assert_eq!(dom.computed_value(p, "opacity").as_deref(), Some("0.5"));
+        assert_eq!(
+            dom.pseudo_layout_value(p, PseudoEl::Backdrop, "opacity")
+                .as_deref(),
+            Some("0.5")
+        );
+        dom.update_css_transitions(2.);
+        assert_eq!(dom.effective_display(p).as_deref(), Some("none"));
+        assert!(!dom.in_top_layer(p));
+        assert!(!dom.css_transitions_active());
+        let events = dom.take_css_transition_events();
+        assert_eq!(
+            events.iter().filter(|e| e.2 == "transitionend").count(),
+            4,
+            "{events:?}"
+        );
+        let cancel: Vec<_> = events
+            .iter()
+            .filter(|e| e.2 == "transitioncancel")
+            .map(|e| (e.0, e.1))
+            .collect();
+        assert_eq!(cancel, [(b, "color")]);
+        dom.set_popover_open(p, true);
+        dom.update_css_transitions(3.);
+        assert!(!dom.is_inert(b) && !dom.css_transitions_active());
+    }
+
+    #[test]
+    fn display_transition_requires_discrete_opt_in_and_reverses_without_hiding() {
+        let (mut dom, id) = setup("display:grid;transition:display 1s linear,opacity 2s linear");
+        dom.set_attr(id, "style", "display:none;opacity:0");
+        dom.update_css_transitions(1.);
+        assert!(!dom.css_transitions_active());
+        dom.set_attr(id, "style", "transition-behavior:allow-discrete");
+        dom.update_css_transitions(2.);
+        dom.set_attr(
+            id,
+            "style",
+            "transition-behavior:allow-discrete;display:none;opacity:0",
+        );
+        dom.update_css_transitions(3.);
+        dom.update_css_transitions(3.6);
+        assert_eq!(dom.effective_display(id).as_deref(), Some("grid"));
+        assert!(dom.is_inert(id));
+        dom.set_attr(id, "style", "transition-behavior:allow-discrete");
+        dom.update_css_transitions(3.7);
+        assert_eq!(dom.effective_display(id).as_deref(), Some("grid"));
+        assert!(!dom.is_inert(id));
+        dom.update_css_transitions(6.);
+        assert!(!dom.css_transitions_active());
+        dom.set_attr(
+            id,
+            "style",
+            "transition:content-visibility 1s allow-discrete",
+        );
+        dom.update_css_transitions(7.);
+        dom.set_attr(
+            id,
+            "style",
+            "transition:content-visibility 1s allow-discrete; content-visibility:hidden",
+        );
+        dom.update_css_transitions(8.);
+        dom.update_css_transitions(8.8);
+        assert_eq!(
+            dom.computed_value(id, "content-visibility").as_deref(),
+            Some("visible")
+        );
+        dom.update_css_transitions(9.);
+        assert_eq!(
+            dom.computed_value(id, "content-visibility").as_deref(),
+            Some("hidden")
         );
     }
 

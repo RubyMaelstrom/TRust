@@ -47470,6 +47470,69 @@ mod tests {
     }
 
     #[test]
+    fn web_animation_display_exit_only_cancels_unfinished_transitions() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const box=document.body.appendChild(document.createElement("div"));
+                box.style.cssText="transition:opacity 100s, display 100s allow-discrete";
+                const events=[];
+                for (const type of ["transitioncancel","transitionend"])
+                    box.addEventListener(type,e=>events.push(type+"-"+e.propertyName));
+                const out=[getComputedStyle(box).display];
+                box.style.cssText+=";opacity:0;display:none";
+                const [display,opacity]=box.getAnimations();
+                out.push(display.transitionProperty,opacity.transitionProperty);
+                __trust.runRenderingFrame(10);
+                display.currentTime=100000;
+                const pending=opacity.finished;
+                pending.catch(e=>events.push(e.name));
+                out.push(getComputedStyle(box).display);
+                __trust.runRenderingFrame(30);
+                __trust.runRenderingFrame(50);
+                return out.concat(display.playState,opacity.playState,box.getAnimations().length,
+                    events.sort(),__trust.nextDeadline()===null).join();
+            })()"#,
+            ),
+            "block,display,opacity,none,finished,idle,0,AbortError,transitioncancel-opacity,transitionend-display,true"
+        );
+    }
+
+    #[test]
+    fn web_animation_display_transition_dismisses_dialog_after_all_seeks() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const sheet=document.head.appendChild(document.createElement("style"));
+                sheet.textContent="dialog{opacity:0;scale:.5;transition:opacity 100s,scale 100s,overlay 100s allow-discrete,display 100s allow-discrete}"+
+                    "dialog::backdrop{opacity:0;transition:opacity 100s}dialog[open],dialog[open]::backdrop{opacity:1;scale:1}";
+                const d=document.body.appendChild(document.createElement('dialog'));
+                const b=d.appendChild(document.createElement("button"));
+                d.showModal();
+                const out=[getComputedStyle(d).display];
+                d.close();
+                const anims=d.getAnimations({subtree:true});
+                const events=[];
+                d.ontransitionend=e=>events.push(e.pseudoElement+":"+e.propertyName);
+                __trust.runRenderingFrame(10);
+                b.focus();
+                out.push(anims.length,getComputedStyle(d).display,document.activeElement!==b);
+                for (const a of anims) a.currentTime=100000;
+                out.push(getComputedStyle(d).display);
+                __trust.runRenderingFrame(30);
+                __trust.runRenderingFrame(50);
+                return out.concat(anims.every(a=>a.playState==="finished"),events.sort()).join();
+            })()"#,
+            ),
+            "block,5,block,true,none,true,::backdrop:opacity,:display,:opacity,:overlay,:scale"
+        );
+    }
+
+    #[test]
     fn web_animation_disconnected_paused_owner_wakes_once_and_cancels_asynchronously() {
         let mut engine = platform_engine_with_body();
         assert_eq!(

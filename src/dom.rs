@@ -2893,13 +2893,13 @@ impl Dom {
         self.may_be_inert() && self.style_view().is_inert(id)
     }
 
-    /// Whether any node can be inert (`StyleView::is_inert`): only an
-    /// `inert` attribute, a blocking modal dialog or a presentation arena's
-    /// `data-trust-blocked` marker makes one so. Paint and hit testing ask
+    /// Whether any node can be inert (`StyleView::is_inert`) through an
+    /// `inert` attribute, a closing display transition, a blocking modal
+    /// dialog or presentation markers. Paint and hit testing ask
     /// for every box, and the answer otherwise walks all flat-tree
     /// ancestors; the attribute scan runs once per DOM revision.
     fn may_be_inert(&self) -> bool {
-        if !self.modal_dialogs.is_empty() {
+        if !self.modal_dialogs.is_empty() || !self.transitions.exiting_display.is_empty() {
             return true;
         }
         let (epoch, found) = self.inert_attributes.get();
@@ -2910,7 +2910,7 @@ impl Dom {
             matches!(&node.data, NodeData::Element { attrs, .. }
             if attrs.iter().any(|attr| {
                 let name = &*attr.name.local;
-                name == "inert" || name == "data-trust-blocked"
+                name == "inert" || name == "data-trust-blocked" || name == "data-trust-inert-exit"
             }))
         });
         self.inert_attributes.set((self.epoch, found));
@@ -14965,6 +14965,9 @@ impl Dom {
         {
             out.push_str(&format!(" data-trust-top-layer=\"{order}\""));
         }
+        if self.transitions.exiting_display.contains(&id) {
+            out.push_str(r#" data-trust-inert-exit="""#);
+        }
         if self.popover_open.contains(&id) {
             out.push_str(" data-trust-popover-open=\"\"");
         }
@@ -18891,7 +18894,10 @@ impl<'a> StyleView<'a> {
                 // document, whose blocking state is independent.
                 escaped = false;
             } else if self.nodes.is_element(node) && !escaped {
-                if self.attr(node, "inert").is_some() {
+                if self.attr(node, "inert").is_some()
+                    || self.state.exiting_display.contains(&node)
+                    || self.presentation_marker(node, "data-trust-inert-exit")
+                {
                     return true;
                 }
                 if self.is_blocking_dialog(node) {
