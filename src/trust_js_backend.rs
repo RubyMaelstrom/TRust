@@ -1728,6 +1728,7 @@ struct Traversables {
 /// A top-level traversable a page created (HTML
 /// #creating-a-new-auxiliary-browsing-context), until the page actor adopts it.
 struct CreatedTraversable {
+    features: crate::js::WindowFeatures,
     opener_policy: crate::http::opener::Policy,
     popup_sandbox: Sandbox,
     id: TraversableId,
@@ -5470,6 +5471,7 @@ mod desktop {
                 events: event_rx,
                 name: created.name,
                 popup: created.popup,
+                features: created.features,
                 storage_shed: created.storage_shed,
             };
             // Without its opener's frontend nobody presents it: dropping it
@@ -12633,6 +12635,10 @@ mod desktop {
                 .and_then(|entry| url::Url::parse(&entry.origin).ok())
                 .is_some_and(|origin| !crate::site_storage::same_site(&origin, &top_level));
             opened.push(crate::js::NewTraversable {
+                popup: flag(10),
+                features: crate::js::WindowFeatures::from_getter(|index| {
+                    request.get(11 + index).and_then(serde_json::Value::as_f64)
+                }),
                 popup_sandbox: sandbox.for_popup(),
                 url,
                 initiator,
@@ -23957,7 +23963,7 @@ host_functions! {
     ("__dom_fetch_classic_script", 1, guarded_fetch_classic_script, [0]),
     ("__dom_allocate_job_context", 0, host_allocate_job_context, []),
     ("__dom_create_window_realm", 9, guarded_create_window_realm, [1]),
-    ("__traversable_create", 6, host_create_auxiliary_traversable, []),
+    ("__traversable_create", 10, host_create_auxiliary_traversable, []),
     ("__dom_top_document", 0, host_top_document, []),
     ("__dom_set_job_context", 1, host_set_job_context, []),
     ("__dom_release_job_context", 1, host_release_job_context, []),
@@ -29023,7 +29029,7 @@ fn main_window_config(
     let origin =
         service_client.map_or_else(|| response_url.origin(), |client| client.client().origin());
     format!(
-        "globalThis.__trust_cfg = {{ url: {}, environmentOrigin: {}, cookieOpaque: {}, referrer: {}, ua: {}, navigatorMode: {}, platform: {}, language: {}, languages: [{}, {}], width: {}, height: {}, devicePixelRatio: {}, hardwareConcurrency: {}, globalPrivacyControl: {}, secureContext: {}, frameTrace: {}, challengeMessageTrace: {}, navigationTiming: {}, lastModified: {}, fullscreenSupported: {}, inlineMedia: {}, allowAutoplay: {}, hidden: {}, systemFocus: {}, wasDiscarded: {}, newTraversables: {}, popupAllowance: {}, storageShed: {}, audioMuted: {} }};",
+        "globalThis.__trust_cfg = {{ url: {}, environmentOrigin: {}, cookieOpaque: {}, referrer: {}, ua: {}, navigatorMode: {}, platform: {}, language: {}, languages: [{}, {}], width: {}, height: {}, devicePixelRatio: {}, hardwareConcurrency: {}, globalPrivacyControl: {}, secureContext: {}, frameTrace: {}, challengeMessageTrace: {}, navigationTiming: {}, lastModified: {}, fullscreenSupported: {}, inlineMedia: {}, allowAutoplay: {}, hidden: {}, systemFocus: {}, wasDiscarded: {}, newTraversables: {}, popupAllowance: {}, storageShed: {}, audioMuted: {}, virtualScreenWidth: {}, virtualScreenHeight: {}, isPopup: {} }};",
         json_string(response_url.as_str()),
         json_string(&if sandbox.contains(Sandbox::ORIGIN) {
             "null".to_string()
@@ -29063,6 +29069,9 @@ fn main_window_config(
         traversable.popup_allowance,
         traversable.storage_shed,
         traversable.audio_muted,
+        traversable.virtual_screen.unwrap_or_default().0,
+        traversable.virtual_screen.unwrap_or_default().1,
+        traversable.is_popup,
     )
 }
 
@@ -29602,6 +29611,8 @@ fn host_create_window_realm<'s>(
             "allowAutoplay",
             "newTraversables",
             "popupAllowance",
+            "virtualScreenWidth",
+            "virtualScreenHeight",
             "storageShed",
             // A nested Document starts with its traversable's current system
             // visibility state (HTML #set-the-initial-visibility-state),
@@ -29747,6 +29758,17 @@ fn host_create_auxiliary_traversable<'s>(
         .filter(|value| value.is_finite() && *value >= 0.0)
         .unwrap_or(0.0);
     let creator_base = host_arg_usv(ctx, args, 5);
+    let features =
+        crate::js::WindowFeatures::from_getter(|i| args.get(6 + i).and_then(Value::as_num_opt));
+    let width = ctx
+        .member_get(&source_config, "virtualScreenWidth")?
+        .as_num_opt()
+        .unwrap_or(0.) as u16;
+    let height = ctx
+        .member_get(&source_config, "virtualScreenHeight")?
+        .as_num_opt()
+        .unwrap_or(0.) as u16;
+    let screen = (width != 0 && height != 0).then_some((width, height));
     let creator_context = ctx.host_job_context();
     let creator_url = request_client_url(ctx);
     let shed = ctx
@@ -29783,8 +29805,10 @@ fn host_create_auxiliary_traversable<'s>(
     let base = url::Url::parse(&creator_base).unwrap_or_else(|_| creator_url.clone());
     // HTML #populate-with-html/head/body, in a quirks-mode Document.
     let dom = Rc::new(RefCell::new(Dom::parse_document_in_group("", Some(ids))));
+    let (viewport, screen_position) = features
+        .on_screen(screen)
+        .unwrap_or_else(|| (state.viewport.get(), state.screen_position.get()));
     {
-        let viewport = state.viewport.get();
         let creator_dom = state.dom.borrow();
         let mut dom = dom.borrow_mut();
         if let Some(cancellation) = creator_dom.wheel_cancellation() {
@@ -29808,19 +29832,14 @@ fn host_create_auxiliary_traversable<'s>(
     state.traversables.next += 1;
     let context = state.next_window_context;
     state.next_window_context = context.saturating_add(1);
-    let mut host = TraversableHost::new(
-        dom,
-        base,
-        state.viewport.get(),
-        state.device_pixel_ratio.get(),
-        context,
-    );
+    let mut host =
+        TraversableHost::new(dom, base, viewport, state.device_pixel_ratio.get(), context);
     // An auxiliary's initial about:blank is already parsed. Scripts
     // inserted by a new document.open() stream are driven by the event
     // loop, even before the opener has yielded to its new frontend.
     host.parser.resident_allowed = true;
     host.opener_policy = opener_policy.clone();
-    host.screen_position.set(state.screen_position.get());
+    host.screen_position.set(screen_position);
     state.traversables.parked.push((id, host));
     state.traversables.contexts.insert(context, id);
     // HTML #determining-the-origin: about:blank with the creator's origin;
@@ -29839,6 +29858,7 @@ fn host_create_auxiliary_traversable<'s>(
     let storage_shed = crate::js::new_storage_shed();
     crate::js::clone_storage_shed(&state.storage, shed, storage_shed);
     state.traversables.created.push(CreatedTraversable {
+        features,
         opener_policy,
         popup_sandbox,
         id,
@@ -29869,8 +29889,6 @@ fn host_create_auxiliary_traversable<'s>(
             "platform",
             "language",
             "languages",
-            "width",
-            "height",
             "devicePixelRatio",
             "hardwareConcurrency",
             "globalPrivacyControl",
@@ -29883,12 +29901,17 @@ fn host_create_auxiliary_traversable<'s>(
             "allowAutoplay",
             "newTraversables",
             "popupAllowance",
+            "virtualScreenWidth",
+            "virtualScreenHeight",
             "systemFocus",
         ] {
             if let Ok(value) = realm_ctx.member_get(&source_config, key) {
                 realm_ctx.member_set(&config, key, value)?;
             }
         }
+        // The opener may inspect the initial about:blank synchronously.
+        realm_ctx.member_set(&config, "width", Value::Num(f64::from(viewport.width)))?;
+        realm_ctx.member_set(&config, "height", Value::Num(f64::from(viewport.height)))?;
         // The frontend shows the new traversable at once.
         realm_ctx.member_set(&config, "hidden", Value::Bool(false))?;
         realm_ctx.member_set(&config, "url", realm_ctx.string("about:blank".to_string()))?;

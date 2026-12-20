@@ -997,6 +997,8 @@ pub struct BrowserController {
     /// for a frontend that can create them (`set_new_traversables_available`).
     new_traversables_available: bool,
     popup_allowance: u8,
+    virtual_screen: Option<(u16, u16)>,
+    is_popup: bool,
     allow_autoplay: bool,
     pending_new_traversables: VecDeque<NewTraversableRequest>,
     /// The page asked to close its traversable (`PageEvt::CloseTraversable`)
@@ -1173,6 +1175,8 @@ impl BrowserController {
             input_picker: None,
             new_traversables_available: false,
             popup_allowance: 0,
+            virtual_screen: None,
+            is_popup: false,
             allow_autoplay: false,
             pending_new_traversables: VecDeque::new(),
             close_requested: false,
@@ -1707,6 +1711,8 @@ impl BrowserController {
                     }
                     self.pending_new_traversables
                         .push_back(NewTraversableRequest::Navigate(crate::js::NewTraversable {
+                            popup: false,
+                            features: Default::default(),
                             popup_sandbox: Default::default(),
                             url: url.to_string(),
                             initiator: Some(Box::new(initiator)),
@@ -1744,6 +1750,8 @@ impl BrowserController {
             was_discarded: false,
             new_traversables: self.new_traversables_available,
             popup_allowance: self.popup_allowance,
+            virtual_screen: self.virtual_screen,
+            is_popup: self.is_popup,
             allow_autoplay: self.allow_autoplay,
             storage_shed: self.storage_shed,
             audio_muted: self.audio_muted,
@@ -2321,6 +2329,26 @@ impl BrowserController {
         self.popup_allowance = allowance;
         self.window_environment
             .send_modify(|env| env.traversable.popup_allowance = allowance);
+    }
+
+    /// Set the virtual screen used by headless secondary windows before
+    /// navigating. A desktop tab always uses its actual native viewport.
+    pub fn set_virtual_screen(&mut self, screen: CssSize) {
+        let size = Some((
+            (screen.width.round() as u16).max(1),
+            (screen.height.round() as u16).max(1),
+        ));
+        self.virtual_screen = size;
+        self.window_environment
+            .send_modify(|env| env.traversable.virtual_screen = size);
+    }
+
+    fn apply_window_features(&mut self, popup: bool, features: crate::js::WindowFeatures) {
+        self.is_popup = popup;
+        if let Some((view, (x, y))) = features.on_screen(self.virtual_screen) {
+            self.handle_action(UserAction::Resize(CssSize::new(view.width, view.height)));
+            self.handle_action(UserAction::ScreenPosition(x, y));
+        }
     }
 
     /// The next top-level traversable the page asked for: a navigation to
@@ -5614,6 +5642,8 @@ impl BrowserController {
     /// sessionStorage its opener's copy gave it.
     pub fn adopt_auxiliary(&mut self, auxiliary: crate::js::AuxiliaryTraversable) {
         let crate::js::AuxiliaryTraversable {
+            popup,
+            features,
             opener_policy,
             agent_group,
             handle,
@@ -5632,10 +5662,12 @@ impl BrowserController {
         self.navigation.agent_group = agent_group;
         self.navigation.opener = opener_policy;
         self.navigation.initial_blank = true;
+        self.apply_window_features(popup, features);
         self.popup_sandbox = popup_sandbox;
         self.window_environment.send_modify(|env| {
             env.traversable.storage_shed = storage_shed;
             env.traversable.popup_sandbox = popup_sandbox;
+            env.traversable.is_popup = popup;
         });
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -5696,15 +5728,20 @@ impl BrowserController {
     /// checks.
     pub fn open_new_traversable(&mut self, request: crate::js::NewTraversable) {
         let crate::js::NewTraversable {
+            popup,
+            features,
             popup_sandbox,
             url,
             initiator,
             submission,
             ..
         } = request;
+        self.apply_window_features(popup, features);
         self.popup_sandbox = popup_sandbox;
-        self.window_environment
-            .send_modify(|env| env.traversable.popup_sandbox = popup_sandbox);
+        self.window_environment.send_modify(|env| {
+            env.traversable.popup_sandbox = popup_sandbox;
+            env.traversable.is_popup = popup;
+        });
         let initiator = initiator.map(|initiator| *initiator);
         match submission {
             Some(submission) => self.begin_form_navigation(submission, initiator),
@@ -7422,6 +7459,110 @@ mod tests {
             browser.snapshot().address,
             format!("{}/start#place", server.base)
         );
+    }
+
+    #[test]
+    fn window_open_clamps_only_requested_dimensions_to_the_virtual_screen() {
+        use crate::js::WindowFeatures;
+        let tiny = WindowFeatures {
+            left: i32::MAX,
+            top: -1,
+            width: -1,
+            height: 1,
+        };
+        assert!(tiny.on_screen(None).is_none());
+        let (viewport, point) = tiny.on_screen(Some((800, 80))).unwrap();
+        assert_eq!(viewport, crate::layout2::Viewport::new(100., 80.));
+        assert_eq!(point, (700, 0));
+        let large = WindowFeatures {
+            width: i32::MAX,
+            height: 0,
+            ..tiny
+        };
+        let (viewport, point) = large.on_screen(Some((1024, 700))).unwrap();
+        assert_eq!(viewport, crate::layout2::Viewport::new(1024., 700.));
+        assert_eq!(point, (0, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn window_open_features_size_the_initial_and_navigated_viewports_together() {
+        use crate::http::referer_server::Server;
+        for (headless, isolated) in [(true, false), (true, true), (false, false)] {
+            let flags = if isolated { "noopener," } else { "" };
+            let server=Server::start(move|path|{
+                let script=match path {
+                    "/opener"=>r#"
+                        const w=open("/opened","aux","FLAGSwidth=270,screenX=+123.4,innerWIDTH=405px,innerheight=201e2,top=-10");
+                        if(w) fetch("/initial/"+[w.innerWidth,w.innerHeight,w.screenX,w.screenY,w.screen.width,w.locationbar.visible].join("-"));
+                        else fetch("/initial/null");
+                    "#.replace("FLAGS",flags),
+                    "/opened"=>r#"
+                        const info=[innerWidth,innerHeight,screenLeft,screenTop,screen.width,screen.height,
+                            matchMedia("(width:405px)").matches,locationbar.visible,!!opener];
+                        fetch("/observed/"+info.join("-"));
+                    "#.to_string(),
+                    _=>String::new()
+                };
+                ("text/html".into(),String::new(),format!("<!doctype html><script>{script}</script>").into_bytes())
+            }).await;
+            let screen = CssSize::new(800., 600.);
+            let mut main = BrowserController::new(Handle::current(), || {}, screen);
+            main.set_new_traversables_available(true);
+            main.set_popup_allowance(1);
+            if headless {
+                main.set_virtual_screen(screen);
+            }
+            main.handle_action(UserAction::Navigate(format!("{}/opener", server.base)));
+            let request = observe_browser(&mut main, "window.open request", |b| {
+                b.take_new_traversable()
+            })
+            .await;
+            let mut popup = main.new_in_same_profile(|| {}, screen);
+            if headless {
+                popup.set_virtual_screen(screen);
+            }
+            match request {
+                NewTraversableRequest::Auxiliary(page) => {
+                    assert!(!isolated);
+                    popup.adopt_auxiliary(page);
+                }
+                NewTraversableRequest::Navigate(request) => {
+                    assert!(isolated);
+                    popup.open_new_traversable(request);
+                }
+            }
+            let (initial, loaded) = observe_browser(&mut main, "both popup geometries", |_| {
+                popup.process_async_events();
+                let records = server.log.lock().unwrap();
+                let find = |prefix: &str| {
+                    records
+                        .iter()
+                        .find_map(|(path, _)| path.strip_prefix(prefix).map(String::from))
+                };
+                Some((find("/initial/")?, find("/observed/")?))
+            })
+            .await;
+            popup.close();
+            main.close();
+            let geometry = if headless {
+                "405-201-123-0-800"
+            } else {
+                "800-600-0-0-800"
+            };
+            assert_eq!(
+                loaded,
+                format!("{geometry}-600-{headless}-false-{}", !isolated),
+                "initial {initial}, headless={headless},isolated={isolated}"
+            );
+            assert_eq!(
+                initial,
+                if isolated {
+                    "null".to_owned()
+                } else {
+                    format!("{geometry}-false")
+                }
+            );
+        }
     }
 
     async fn observe_popup_result(
@@ -9759,6 +9900,8 @@ mod tests {
         }
         let request = |url: String, submission: Option<crate::js::FormSubmission>| {
             Box::new(crate::js::NewTraversable {
+                popup: false,
+                features: Default::default(),
                 popup_sandbox: Default::default(),
                 url,
                 initiator: Some(Box::new(http::NavigationInitiator::document(

@@ -22484,6 +22484,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function screenDimension(axis) {
         const parent = cfg.parentWindow && trustOf(cfg.parentWindow);
         if (parent && parent.screenDimension) return parent.screenDimension(axis);
+        if (cfg.virtualScreenWidth && cfg.virtualScreenHeight)
+            return axis === "width" ? cfg.virtualScreenWidth : cfg.virtualScreenHeight;
         return axis === "width" ? windowViewportWidth : windowViewportHeight;
     }
     trust.screenDimension = screenDimension;
@@ -37610,9 +37612,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // browsing context: a new top-level traversable of this browsing context
     // group with target name `name` (empty for _blank), whose initial
     // about:blank Window the host creates in this Agent. Returns its record.
-    function createAuxiliaryTraversable(name, popup) {
+    function createAuxiliaryTraversable(name, popup, left=0, top=0, width=0, height=0) {
         const created = __traversable_create(cfg, g, name, !!popup,
-            trust.now ? trust.now() : 0, documentBaseURL(realmRootFrame));
+            trust.now ? trust.now() : 0, documentBaseURL(realmRootFrame), left, top, width, height);
         const control = created && trustOf(created);
         if (control && activeSandbox & SANDBOX_NAVIGATION) control.permitNavigator(historyOwner.navigatorToken);
         return control && typeof control.traversableRecord === "function" ? control.traversableRecord() : null;
@@ -37621,15 +37623,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function featureSeparator(c) {
         return c === "=" || c === "," || c === " " || c === "\t" || c === "\n" || c === "\f" || c === "\r";
     }
+    const featureSlice = String.prototype.slice;
     function tokenizeFeatures(features) {
-        const tokenized = new Map();
+        const tokenized = {__proto__:null};
         let position = 0;
         const length = features.length;
         while (position < length) {
-            let name = "", value = "";
+            let value = "";
             while (position < length && featureSeparator(features[position])) position++;
-            while (position < length && !featureSeparator(features[position])) name += features[position++];
-            name = asciiLower(name);
+            const start = position;
+            while (position < length && !featureSeparator(features[position])) position++;
+            let name = asciiLower(messageApply(featureSlice, features, [start, position]));
             // #normalizing-the-feature-name.
             if (name === "screenx") name = "left";
             else if (name === "screeny") name = "top";
@@ -37644,34 +37648,47 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     if (features[position] === ",") break;
                     position++;
                 }
-                while (position < length && !featureSeparator(features[position])) value += features[position++];
+                const first = position;
+                while (position < length && !featureSeparator(features[position])) position++;
+                value = messageApply(featureSlice, features, [first, position]);
             }
-            if (name !== "") tokenized.set(name, value);
+            if (name !== "") tokenized[name] = value;
         }
         return tokenized;
     }
+    // HTML #rules-for-parsing-integers and CSSOM View #the-features-
+    // argument-to-the-open()-method. Whitespace was already separated.
+    // Consume an ASCII integer prefix only. Saturate outside the largest
+    // screen dimension the frontend can represent.
+    function featureInteger(value) {
+        if (!value) return 0;
+        const negative = value[0] === "-";
+        let result = 0;
+        for (let i = negative || value[0] === "+" ? 1 : 0; i < value.length; ++i) {
+            const digit = value[i];
+            if (digit < "0" || digit > "9") break;
+            result = result * 10 + (+digit);
+            if (result >= 65535) { result = 65535; break; }
+        }
+        return negative ? -result : result;
+    }
     // HTML #concept-window-open-features-parse-boolean.
     function parseBooleanFeature(value) {
+        if (value === undefined) return false;
         if (value === "") return true;
         const lower = asciiLower(value);
-        if (lower === "yes" || lower === "true") return true;
-        // Rules for parsing integers: leading whitespace, sign, digits.
-        const match = /^[\t\n\f\r ]*([+-]?)(\d+)/.exec(value);
-        if (!match) return false;
-        return Number(match[2]) !== 0;
+        return lower === "yes" || lower === "true" || featureInteger(value) !== 0;
     }
     // HTML #popup-window-is-requested.
     function popupWindowRequested(tokenized) {
-        if (tokenized.size === 0) return false;
-        if (tokenized.has("popup")) return parseBooleanFeature(tokenized.get("popup"));
-        const flag = (name) => tokenized.has(name) ? parseBooleanFeature(tokenized.get(name)) : false;
-        const location = flag("location"), toolbar = flag("toolbar");
-        if (!location && !toolbar) return true;
-        if (!flag("menubar")) return true;
-        if (!flag("resizable") && tokenized.has("resizable")) return true;
-        if (!flag("scrollbars")) return true;
-        if (!flag("status")) return true;
-        return false;
+        if ("popup" in tokenized) return parseBooleanFeature(tokenized.popup);
+        let empty = true;
+        for (const key in tokenized) { empty = false; break; }
+        if (empty) return false;
+        return (!parseBooleanFeature(tokenized.location) && !parseBooleanFeature(tokenized.toolbar))
+            || !parseBooleanFeature(tokenized.menubar)
+            || ("resizable" in tokenized && !parseBooleanFeature(tokenized.resizable))
+            || !parseBooleanFeature(tokenized.scrollbars) || !parseBooleanFeature(tokenized.status);
     }
     // HTML #window-open-steps.
     function windowOpenSteps(url, target, features, incumbent=g) {
@@ -37690,13 +37707,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // 6.
         const tokenized = tokenizeFeatures(features);
         // 7-8.
-        let noreferrer = tokenized.has("noreferrer") ? parseBooleanFeature(tokenized.get("noreferrer")) : false;
+        const noreferrer = parseBooleanFeature(tokenized.noreferrer);
         // 9. #get-noopener-for-window-open.
         let noopener = (urlRecord && urlRecord[1] === "blob:" && blobURLAPI && blobURLAPI.crossSite(urlRecord[0]))
-            || (tokenized.has("noopener") ? parseBooleanFeature(tokenized.get("noopener")) : false);
+            || parseBooleanFeature(tokenized.noopener);
         // 10.
-        tokenized.delete("noopener");
-        tokenized.delete("noreferrer");
+        delete tokenized.noopener;
+        delete tokenized.noreferrer;
         // 11-12.
         let referrerPolicy = "";
         if (noreferrer) {
@@ -37733,16 +37750,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 windowType = "new";
                 const isolated = openerPolicyRequiresNoopener(sourceDocument);
                 const targetName = isolated || keyword === "_blank" ? "" : target;
+                const popup = popupWindowRequested(tokenized);
+                const left = featureInteger(tokenized.left), top = featureInteger(tokenized.top);
+                const width = featureInteger(tokenized.width), height = featureInteger(tokenized.height);
                 if (isolated || noopener) {
                     // A new browsing context group, which the frontend
                     // creates and navigates; no Window reaches it.
                     const requestURL = urlRecord ? urlRecord[0] : "about:blank";
                     if (urlRecord && urlRecord[1] === "blob:" && blobURLAPI) blobURLAPI.hold(requestURL);
                     newTraversableRequests.push([requestURL, referrerPolicy,
-                        activeWindowState().hostSettingsContext, targetName, true, true, -1, -1, -1, activeSandbox]);
+                        activeWindowState().hostSettingsContext, targetName, true, true, -1, -1, -1, activeSandbox,
+                        popup, left, top, width, height]);
                     return null;
                 }
-                const record = createAuxiliaryTraversable(targetName, popupWindowRequested(tokenized));
+                const record = createAuxiliaryTraversable(targetName, popup, left, top, width, height);
                 if (!record) return null;
                 chosen = {kind: "traversable", record};
             }

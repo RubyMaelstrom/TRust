@@ -405,7 +405,7 @@ commands.
 | `--focused` | Simulate a foreground window with system focus. Interaction steps imply this option. | off |
 | `--virtual-fullscreen` | Model an output screen the size of the headless viewport and acknowledge authorized Fullscreen API requests. Activation and policy checks still apply. The WPT runner accepts the same option. | off |
 | `--allow-autoplay` | Allow audio, video and Web Audio to start without a gesture. Output stays silent and user activation stays unchanged. | off |
-| `--allow-popups` | Allow up to 16 extra windowless browsing contexts, including script-opened windows. Only the original window is dumped. Sandboxing still applies. | off |
+| `--allow-popups` | Allow up to 16 extra windowless browsing contexts, including script-opened windows. Only the original window is dumped. Sandboxing still applies. New windows use the original viewport as their virtual screen. The `window.open()` position and size features apply from the initial blank document. Dimensions fit the screen with a 100 CSS pixel minimum where possible. | off |
 | `--popup-limit N` | Opt into a specific lifetime limit of 1 to 32 additional windows. The WPT runner accepts this option for tests that open several groups of windows. | off |
 | `--click X,Y` | Primary mouse click at a viewport point in CSS pixels | — |
 | `--tap X,Y` | Primary touch tap at a viewport point | — |

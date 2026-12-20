@@ -247,7 +247,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__dom_fetch_classic_script", 1),
     ("__dom_allocate_job_context", 0),
     ("__dom_create_window_realm", 9),
-    ("__traversable_create", 6),
+    ("__traversable_create", 10),
     ("__dom_top_document", 0),
     ("__dom_set_job_context", 1),
     ("__dom_release_job_context", 1),

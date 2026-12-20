@@ -436,7 +436,8 @@ impl SecondaryWindows {
         }
     }
 
-    fn configure(&self, window: &mut BrowserController) {
+    fn configure(&self, window: &mut BrowserController, screen: CssSize) {
+        window.set_virtual_screen(screen);
         window.set_fullscreen_available(self.virtual_fullscreen);
         window.set_new_traversables_available(true);
         window.set_popup_allowance(self.limit - self.opened);
@@ -473,7 +474,7 @@ impl SecondaryWindows {
             }
             self.opened += 1;
             let mut child = main.new_in_same_profile(|| {}, viewport);
-            self.configure(&mut child);
+            self.configure(&mut child, viewport);
             match request {
                 NewTraversableRequest::Navigate(navigation) => {
                     child.open_new_traversable(navigation)
@@ -858,7 +859,7 @@ async fn navigate_and_settle(
     controller.set_fullscreen_available(options.virtual_fullscreen);
     let mut secondary = SecondaryWindows::new(options.popup_limit, options.virtual_fullscreen);
     if options.popup_limit > 0 {
-        secondary.configure(controller);
+        secondary.configure(controller, CssSize::new(options.width, options.height));
     }
     controller.handle_action(UserAction::Navigate(options.address.clone()));
 
@@ -1875,7 +1876,7 @@ mod tests {
             let mut secondary =
                 super::SecondaryWindows::new(options.popup_limit, options.virtual_fullscreen);
             if allow_popups {
-                secondary.configure(&mut controller);
+                secondary.configure(&mut controller, CssSize::new(options.width, options.height));
             }
             controller.handle_action(UserAction::Focus(true));
             controller.handle_action(UserAction::Navigate(options.address.clone()));

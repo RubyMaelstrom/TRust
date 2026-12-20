@@ -124,6 +124,8 @@ async fn a_page_loaded_in_the_background_starts_hidden_without_an_event() {
             was_discarded: true,
             new_traversables: true,
             popup_allowance: 0,
+            virtual_screen: None,
+            is_popup: false,
             allow_autoplay: false,
             storage_shed: 0,
             audio_muted: false,

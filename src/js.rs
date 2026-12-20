@@ -279,6 +279,11 @@ pub use crate::http::sandbox::Sandbox;
 /// #system-focus, and Page Lifecycle #discarding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TraversableState {
+    /// CSSOM View #the-features-argument-to-the-open()-method. A
+    /// windowless frontend can provide one screen for all of its windows.
+    pub virtual_screen: Option<(u16, u16)>,
+    /// HTML #is-popup, distinct from the popup creation allowance.
+    pub is_popup: bool,
     /// HTML #popup-sandboxing-flag-set, retained across navigations.
     pub popup_sandbox: Sandbox,
     /// The traversable cannot be seen: a background tab, or an occluded or
@@ -315,6 +320,8 @@ impl TraversableState {
     /// A traversable that can be seen and has the keyboard, as a single-page
     /// frontend's always does.
     pub const SHOWN: Self = Self {
+        virtual_screen: None,
+        is_popup: false,
         popup_sandbox: Sandbox::NONE,
         hidden: false,
         focused: true,
@@ -1072,11 +1079,58 @@ impl FormSubmission {
     }
 }
 
+/// CSSOM View #the-features-argument-to-the-open()-method. The same
+/// limits apply when window.open creates the initial Window synchronously
+/// and when a frontend creates a window in a separate group.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WindowFeatures {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+}
+
+impl WindowFeatures {
+    pub(crate) fn from_getter(get: impl Fn(usize) -> Option<f64>) -> Self {
+        let integer = |key| get(key).unwrap_or_default() as i32;
+        Self {
+            left: integer(0),
+            top: integer(1),
+            width: integer(2),
+            height: integer(3),
+        }
+    }
+
+    pub(crate) fn on_screen(
+        self,
+        screen: Option<(u16, u16)>,
+    ) -> Option<(crate::layout2::Viewport, (i32, i32))> {
+        let (w, h) = screen?;
+        let axis = |origin: i32, size: i32, available: u16| {
+            let limit = i32::from(available.max(1));
+            // A zero or unparseable dimension leaves the default size.
+            // Fit each requested axis to the virtual display, with a
+            // 100 CSS pixel minimum when the display permits it.
+            let extent = if size == 0 {
+                limit
+            } else {
+                size.clamp(limit.min(100), limit)
+            };
+            (extent as f32, origin.clamp(0, limit - extent))
+        };
+        let (width, x) = axis(self.left, self.width, w);
+        let (height, y) = axis(self.top, self.height, h);
+        Some((crate::layout2::Viewport::new(width, height), (x, y)))
+    }
+}
+
 /// A navigation the page asks to happen in a new top-level traversable
 /// (HTML #the-rules-for-choosing-a-navigable: "a new top-level traversable
 /// is being requested"), or a hyperlink the user asked to follow in one.
 #[derive(Debug)]
 pub struct NewTraversable {
+    pub(crate) features: WindowFeatures,
+    pub popup: bool,
     /// HTML #popup-sandboxing-flag-set, retained across navigations.
     pub popup_sandbox: Sandbox,
     pub url: String,
@@ -1102,6 +1156,7 @@ pub struct NewTraversable {
 /// the opener and keeps `handle.link()` while it shares the group.
 #[derive(Debug)]
 pub struct AuxiliaryTraversable {
+    pub(crate) features: WindowFeatures,
     pub(crate) opener_policy: crate::http::opener::Policy,
     pub(crate) agent_group: crate::agent_cluster::Group,
     /// HTML #popup-sandboxing-flag-set, retained across navigations.
