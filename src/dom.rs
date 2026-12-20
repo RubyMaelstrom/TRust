@@ -132,6 +132,7 @@ pub(crate) use svg_external::{ExternalSvg, ExternalSvgRequest, SvgResources};
 #[cfg(test)]
 pub(crate) use svg_external::{ExternalSvgKey, ExternalSvgOutcome};
 pub(crate) mod svg_geometry;
+mod svg_path;
 mod svg_references;
 mod svg_resources;
 pub(crate) use svg_resources::FilterUse;
@@ -8365,8 +8366,8 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         // Per-node list ordinals (including explicit CSS inheritance
         // of them) must never enter a shared computed row. The generated
         // counter pass already memoizes the used numbers for layout.
-        let cacheable =
-            !matches!(name, "counter-reset" | "counter-set") && !self.transition_affects(name);
+        let cacheable = !matches!(name, "counter-reset" | "counter-set" | "d")
+            && !self.transition_affects(name);
         if name.starts_with("--") {
             return self.custom_prop(id, name);
         }
@@ -8646,6 +8647,14 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             });
         }
         let value = self.computed_value_unschemed(id, name);
+        if name == "d" {
+            return Some(
+                value
+                    .as_deref()
+                    .and_then(|v| svg_path::Data::from_css(v, true))
+                    .map_or_else(|| String::from("none"), |path| path.css()),
+            );
+        }
         // CSSWG #8407 adjusts the computed intrinsic-size longhands even
         // when their authored value does not include auto.
         if is_contain_intrinsic_longhand(name)
@@ -11001,6 +11010,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     fn cascaded(&self, id: NodeId, prop: &str) -> Option<String> {
         let maps = self.cascaded_maps(id);
         let value = maps.elem.get(prop)?;
+        if value == svg_path::PRESENTATION {
+            return self.attr(id, "d").and_then(svg_path::Data::presentation);
+        }
         if value == html_hints::LIST_COUNTER_HINT {
             return self.style_view().list_counter_hint(id, prop);
         }
@@ -23090,6 +23102,7 @@ const PROPS: &[PropDef] = &[
     // SVG 2 §6.6 presentation attributes participate in the CSS cascade.
     // These paint properties are consumed when an inline SVG is serialized
     // into the desktop image pipeline; they are not layout snapshot fields.
+    prop("d", false, false),
     prop("fill", true, false),
     prop("fill-opacity", true, false),
     prop("fill-rule", true, false),
@@ -26516,6 +26529,13 @@ impl StyleView<'_> {
             "animate" | "animateMotion" | "animateTransform" | "animateColor" | "set"
         );
         for (name, value) in self.nodes.attrs_in_no_namespace(id) {
+            // SVG 2 #TheDProperty. Keep the path in its original
+            // attribute. Only a CSSOM read or an animation needs to
+            // parse it here, the renderer already consumes path data.
+            if tag == "path" && name == "d" {
+                declaration("d", svg_path::PRESENTATION);
+                continue;
+            }
             if !SVG_PRESENTATION_ATTRIBUTES.contains(&name) || animation && name == "fill" {
                 continue;
             }

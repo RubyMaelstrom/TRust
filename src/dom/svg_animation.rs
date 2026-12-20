@@ -331,11 +331,23 @@ impl Dom {
         attrs: &'a [super::Attribute],
     ) -> std::borrow::Cow<'a, [super::Attribute]> {
         use super::{Attribute, QualName, ns};
-        let Some(properties) = self.svg_presentation(id) else {
-            return std::borrow::Cow::Borrowed(attrs);
+        let properties = self.svg_presentation(id);
+        let path = if self.tag_name(id) == Some("path") {
+            self.svg_path_override(id)
+        } else {
+            None
         };
+        if properties.is_none() && path.is_none() {
+            return std::borrow::Cow::Borrowed(attrs);
+        }
         let mut presented = attrs.to_vec();
-        for (name, value) in properties {
+        for (name, value) in properties
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| *name != "d")
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .chain(path.as_deref().map(|path| ("d", path)))
+        {
             // References are rewritten by the SVG dependency resolver.
             if name == "href" {
                 continue;
@@ -344,11 +356,11 @@ impl Dom {
                 .iter_mut()
                 .find(|a| a.name.ns.is_empty() && &*a.name.local == name)
             {
-                attr.value = value.as_str().into();
+                attr.value = value.into();
             } else {
                 presented.push(Attribute {
-                    name: QualName::new(None, ns!(), name.as_str().into()),
-                    value: value.as_str().into(),
+                    name: QualName::new(None, ns!(), name.into()),
+                    value: value.into(),
                 });
             }
         }

@@ -2,6 +2,7 @@
 //! Parse a value program when the timing graph is rebuilt. Sampling never
 //! parses a key-time list, searches for elements or expands repeats.
 
+use super::super::svg_path::{self, Data as PathData};
 use super::super::{
     animations::values::{Color, serialize_color},
     svg_geometry::Axis,
@@ -16,6 +17,7 @@ const MAX_COMPONENTS: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
+    Path,
     Number,
     Integer,
     IntegerPair,
@@ -34,6 +36,7 @@ impl Kind {
     fn attribute(tag: &str, name: &str) -> Option<Self> {
         use Kind::*;
         Some(match name {
+            "d" if tag == "path" => Path,
             "opacity" | "fill-opacity" | "stroke-opacity" | "stop-opacity" | "flood-opacity" => {
                 Opacity
             }
@@ -146,6 +149,7 @@ impl Kind {
         };
         let finite = |v: &[f64]| v.iter().all(|n| n.is_finite());
         Some(match self {
+            Self::Path => Value::Path(PathData::from_attribute(s)?),
             Self::Number | Self::Integer | Self::Opacity => {
                 let n = if let Some(percent) = s
                     .strip_suffix('%')
@@ -270,6 +274,7 @@ fn numbers(text: &str) -> Option<Vec<f64>> {
 
 #[derive(Clone, Debug)]
 enum Value {
+    Path(PathData),
     Scalar(f64),
     Color(DynamicColor),
     Current,
@@ -280,6 +285,7 @@ enum Value {
 impl Value {
     fn retained_bytes(&self) -> usize {
         match self {
+            Self::Path(path) => path.retained_bytes(),
             Self::Text(s) => s.capacity(),
             Self::List(v) => v.capacity() * std::mem::size_of::<f64>(),
             _ => 0,
@@ -305,6 +311,7 @@ impl Value {
 
     fn add(&self, other: &Self, scale: f64) -> Option<Self> {
         Some(match (self, other) {
+            (Self::Path(a), Self::Path(b)) => Self::Path(a.combine(b, 1., scale)?),
             (Self::Scalar(a), Self::Scalar(b)) => Self::Scalar(a + b * scale),
             (Self::List(a), Self::List(b)) if a.len() == b.len() => {
                 Self::List(a.iter().zip(b).map(|(v, w)| v + w * scale).collect())
@@ -324,6 +331,10 @@ impl Value {
     fn interpolate(&self, other: &Self, t: f64, space: Space) -> Self {
         let lerp = |a: f64, b: f64| a * (1. - t) + b * t;
         match (self, other) {
+            (Self::Path(a), Self::Path(b)) => a.combine(b, 1. - t, t).map_or_else(
+                || if t < 0.5 { self.clone() } else { other.clone() },
+                Self::Path,
+            ),
             (Self::Scalar(a), Self::Scalar(b)) => Self::Scalar(lerp(*a, *b)),
             (Self::List(a), Self::List(b)) if a.len() == b.len() => {
                 Self::List(a.iter().zip(b).map(|(&a, &b)| lerp(a, b)).collect())
@@ -365,6 +376,7 @@ impl Value {
             })
         };
         match self {
+            Self::Path(path) => Some(path.attribute()),
             Self::Scalar(v) => atom(*v),
             Self::Color(c) => Some(serialize_color(c.convert(Space::Srgb), true)),
             Self::Current => Some(String::from("currentcolor")),
@@ -582,7 +594,10 @@ impl Program {
         };
         let accumulate =
             !set && !to_only && attr("accumulate").is_some_and(|s| s.trim_ascii() == "sum");
-        let base = if to_only || sum {
+        let base = if (to_only || sum) && kind == Kind::Path {
+            let css = dom.computed_value_resolved(target, name)?;
+            Some(Value::Path(PathData::from_css(&css, true)?))
+        } else if to_only || sum {
             let css = dom.cascaded(target, name);
             let source = css
                 .as_deref()
@@ -694,10 +709,13 @@ impl Program {
         {
             value = added;
         }
-        if self.sum
-            && let Some(added) = underlying().and_then(|v| v.add(&value, 1.))
-        {
-            value = added;
+        if self.sum {
+            let added = underlying().and_then(|base| base.add(&value, 1.));
+            if self.kind == Kind::Path {
+                value = added?;
+            } else if let Some(added) = added {
+                value = added;
+            }
         }
         Some(value)
     }
@@ -786,6 +804,7 @@ pub(super) fn compose(
 
 pub(super) fn property_value(target: &str, name: &str, raw: &str) -> Option<String> {
     match Kind::attribute(target, name)? {
+        Kind::Path => Some(svg_path::css_path(raw)),
         Kind::Length => Some(format!("{raw}px")),
         Kind::LengthList if !matches!(name, "stroke-dasharray") && raw.parse::<f64>().is_ok() => {
             Some(format!("{raw}px"))

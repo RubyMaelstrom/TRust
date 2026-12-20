@@ -814,8 +814,9 @@ fn expanded_in(property: &str, value: &str, quirks: bool) -> Vec<(String, String
         .map(|(name, value)| {
             // CSSOM #serialize-a-css-component-value. A unitless zero in
             // the scroll-padding/margin length arm is a zero-pixel length.
-            let value = if (name.starts_with("scroll-padding-")
-                || name.starts_with("scroll-margin-"))
+            let value = if name == "d" {
+                super::svg_path::Data::from_css(&value, false).map_or(value, |path| path.css())
+            } else if (name.starts_with("scroll-padding-") || name.starts_with("scroll-margin-"))
                 && value.parse::<f64>() == Ok(0.)
             {
                 "0px".into()
@@ -1159,6 +1160,10 @@ pub(super) fn accepts_longhand(property: &str, value: &str) -> bool {
         return false;
     }
     let property = logical_to_physical(property).unwrap_or(property);
+    if property == "d" {
+        return super::svg_path::Data::from_css(value, false).is_some();
+    }
+
     if property == "anchor-name" {
         return anchor_name_value(value).is_some();
     }

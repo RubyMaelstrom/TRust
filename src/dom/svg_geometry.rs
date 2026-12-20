@@ -726,7 +726,9 @@ impl Dom {
                 [x1.min(x2), y1.min(y2), (x2 - x1).abs(), (y2 - y1).abs()]
             }
             "path" => self
-                .attr(id, "d")
+                .svg_path_override(id)
+                .as_deref()
+                .or_else(|| self.attr(id, "d"))
                 .and_then(|d| match svgtypes::SimplifyingPathParser::from(d).next() {
                     Some(Ok(svgtypes::SimplePathSegment::MoveTo { x, y })) => {
                         Some([x, y, 0.0, 0.0])
