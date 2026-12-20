@@ -17414,7 +17414,7 @@ impl Dom {
                 {
                     serialized_attrs.push_str(&format!(" lang=\"{}\"", escape_attr(language)));
                 }
-                let presented_attrs = self.svg_presentation_attrs(id, attrs);
+                let presented_attrs = self.svg_rendered_attributes(id, attrs, None);
                 self.write_attrs_with_extra_style(
                     id,
                     &presented_attrs,
@@ -23900,6 +23900,15 @@ const PROPS: &[PropDef] = &[
     // into the desktop image pipeline; they are not layout snapshot fields.
     prop("d", false, false),
     prop("path-length", false, false),
+    // SVG 2 #GeometryProperties. These affect the geometry of the
+    // isolated SVG and CSSOM, without participating in HTML box layout.
+    prop("x", false, false),
+    prop("y", false, false),
+    prop("cx", false, false),
+    prop("cy", false, false),
+    prop("r", false, false),
+    prop("rx", false, false),
+    prop("ry", false, false),
     prop("fill", true, false),
     prop("fill-opacity", true, false),
     prop("fill-rule", true, false),
@@ -24273,6 +24282,8 @@ fn cssom_initial_value(name: &str) -> Option<&'static str> {
         "stroke" => Some("none"),
         "lighting-color" => Some("white"),
         "d" | "path-length" => Some("none"),
+        "x" | "y" | "cx" | "cy" | "r" => Some("0px"),
+        "rx" | "ry" => Some("auto"),
         "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end"
         | "grid-auto-columns" | "grid-auto-rows" => Some("auto"),
         "grid-auto-flow" => Some("row"),
@@ -27458,6 +27469,17 @@ impl StyleView<'_> {
                 declaration("d", svg_path::PRESENTATION);
                 continue;
             }
+            // SVG 2 styling.html#PresentationAttributes. On a text
+            // element x is a list, and on a radialGradient r is a gradient
+            // parameter. Neither is a geometry presentation attribute.
+            if !matches!(name, "width" | "height")
+                && svg_geometry::geometry_properties(tag).contains(&name)
+            {
+                if let Some(value) = svg_geometry::geometry_hint(name, value) {
+                    declaration(name, &value);
+                }
+                continue;
+            }
             if !SVG_PRESENTATION_ATTRIBUTES.contains(&name) || animation && name == "fill" {
                 continue;
             }
@@ -29402,7 +29424,13 @@ fn property_rejects_unitless_nonzero_length(property: &str) -> bool {
     }
     matches!(
         property,
-        "width"
+        "x" | "y"
+            | "cx"
+            | "cy"
+            | "r"
+            | "rx"
+            | "ry"
+            | "width"
             | "min-width"
             | "max-width"
             | "height"
@@ -31174,6 +31202,8 @@ fn used_value_longhands(name: &str) -> Option<&'static [&'static str]> {
 /// property.
 fn length_percentage_minimum(name: &str) -> Option<f64> {
     match name {
+        "x" | "y" | "cx" | "cy" => Some(f64::NEG_INFINITY),
+        "r" | "rx" | "ry" => Some(0.0),
         "top"
         | "right"
         | "bottom"

@@ -1014,6 +1014,14 @@ pub(super) fn compose(
 }
 
 pub(super) fn property_value(target: &str, name: &str, raw: &str) -> Option<String> {
+    // SVG 2 #PresentationAttributes. Animated lists on text and the
+    // parameters of a gradient do not supply similarly named CSS values.
+    if matches!(name, "x" | "y" | "cx" | "cy" | "r" | "rx" | "ry")
+        && !super::super::svg_geometry::geometry_properties(target).contains(&name)
+    {
+        return None;
+    }
+
     if name == "transform" {
         return transforms::matrix(raw);
     }

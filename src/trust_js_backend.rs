@@ -78993,7 +78993,7 @@ mod tests {
                 string_value(
                     &mut engine,
                     r##"(() => {
-                document.body.innerHTML='<style>.front {fill: blue}</style><svg width="200" height="100"><rect class="base" width="10"><animate attributeName="width" from="100px" to="100%" dur="4s"/><set attributeName="class" to="front" begin="1s" dur="2s"/></rect></svg>';
+                document.body.innerHTML='<style>.front {fill: blue}</style><svg width="200" height="100"><rect class="base" width="10" height="4"><animate attributeName="width" from="100px" to="100%" dur="4s"/><set attributeName="class" to="front" begin="1s" dur="2s"/></rect></svg>';
                 const svg=document.querySelector('svg'), r=document.querySelector('rect');
                 svg.pauseAnimations();
                 __trust.completeDocumentLoad();
@@ -79006,10 +79006,16 @@ mod tests {
                 svg.setCurrentTime(3);
                 out.push(width.unitType,width.value,width.valueInSpecifiedUnits,r.getBBox().width,
                    r.width.animVal===width,cls.animVal,getComputedStyle(r).fill,mo.takeRecords().length);
+                // SVG 2 #__svg__SVGGraphicsElement__getBBox. A missing
+                // height disables the shape, even with an animated width.
+                r.removeAttribute("height");
+                out.push(r.getBBox().width,width.value);
+                r.setAttribute("height","0");
+                out.push(r.getBBox().width);
                 return out.join('|');
             })()"##
                 ),
-                "5|150|150px|10|front|base|base|rgb(0, 0, 255)|2|175|87.5|175|true|base|rgb(0, 0, 0)|0",
+                "5|150|150px|10|front|base|base|rgb(0, 0, 255)|2|175|87.5|175|true|base|rgb(0, 0, 0)|0|0|175|175",
                 "{tier:?}"
             );
         }

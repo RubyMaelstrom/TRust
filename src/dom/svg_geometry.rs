@@ -121,6 +121,48 @@ const INHERITED_GEOMETRY_PROPERTIES: &[&str] = &[
     "marker-end",
 ];
 
+/// SVG 2 styling.html#PresentationAttributes and geometry.html#Sizing.
+/// SVG viewport dimensions have their own sizing rules. In particular,
+/// the width and height attributes on a use are viewport overrides.
+pub(super) fn geometry_properties(tag: &str) -> &'static [&'static str] {
+    match tag {
+        "rect" => &["x", "y", "width", "height", "rx", "ry"],
+        "circle" => &["cx", "cy", "r"],
+        "ellipse" => &["cx", "cy", "rx", "ry"],
+        "image" | "foreignObject" => &["x", "y", "width", "height"],
+        "use" | "symbol" | "svg" => &["x", "y"],
+        _ => &[],
+    }
+}
+
+/// SVG 2 types.html#presentation-attribute-css-value adds <number>
+/// with the property's range. Avoid a full CSS parse for the ordinary
+/// presentation attribute consisting of a single number in user units.
+pub(super) fn geometry_hint<'a>(name: &str, text: &'a str) -> Option<Cow<'a, str>> {
+    let value = text.trim_ascii();
+    if value.is_empty() {
+        return None;
+    }
+    let nonnegative = matches!(name, "r" | "rx" | "ry");
+    // CSS comments can surround a number but cannot join separate tokens.
+    {
+        let mut p = cssparser::Parser::new(value);
+        if let Ok(n) = p.expect_number()
+            && n.is_finite()
+            && p.is_exhausted()
+        {
+            return (!nonnegative || n >= 0.).then(|| Cow::Owned(format!("{n}px")));
+        }
+    }
+    if !super::cssom::supports(name, value) {
+        return None;
+    }
+    let (_, parsed, false) = super::parse_decl(&format!("{name}:{value}"))? else {
+        return None;
+    };
+    Some(Cow::Owned(parsed))
+}
+
 /// Single-length attributes of the copied elements that may hold CSS units
 /// usvg does not resolve (see `Dom::usvg_length`).
 pub(super) const GEOMETRY_LENGTH_ATTRIBUTES: &[&str] = &[
@@ -649,10 +691,30 @@ impl Dom {
         axis: Axis,
         reference: (f64, f64),
     ) -> f64 {
+        self.svg_used_length(id, name, axis, reference)
+            .unwrap_or(default)
+    }
+
+    fn svg_used_length(
+        &self,
+        id: NodeId,
+        name: &str,
+        axis: Axis,
+        reference: (f64, f64),
+    ) -> Option<f64> {
+        if geometry_properties(self.tag_name(id)?).contains(&name) {
+            let value = self.computed_value_resolved(id, name)?;
+            return self.svg_length(id, &value, axis, reference).map(|v| {
+                if matches!(name, "r" | "rx" | "ry" | "width" | "height") {
+                    v.max(0.)
+                } else {
+                    v
+                }
+            });
+        }
         self.svg_animated_value(id, name)
             .or_else(|| self.attr(id, name))
             .and_then(|value| self.svg_length(id, value, axis, reference))
-            .unwrap_or(default)
     }
 
     fn svg_view_box(&self, id: NodeId) -> Option<svgtypes::ViewBox> {
@@ -899,28 +961,9 @@ impl Dom {
         let reference = self
             .svg_nearest_viewport(id)
             .map_or(outer, |vp| self.svg_user_space_size(vp, outer));
-        let length = |name: &str, axis| {
-            if let Some(animated) = self.svg_animated_value(id, name) {
-                return self.svg_length(id, animated, axis, reference);
-            }
-            if self.author_declares(id, name)
-                && let Some(css) = self.computed_value_resolved(id, name)
-            {
-                if css == "auto" {
-                    return None;
-                }
-                if let Some(v) = self.svg_length(id, &css, axis, reference) {
-                    return Some(v);
-                }
-            }
-            self.attr(id, name)
-                .and_then(|text| self.svg_length(id, text, axis, reference))
-        };
+        let length = |name: &str, axis| self.svg_used_length(id, name, axis, reference);
         let mut w = length("width", Axis::X);
         let mut h = length("height", Axis::Y);
-        if w.is_some_and(|v| v < 0.) || h.is_some_and(|v| v < 0.) {
-            return [0.; 4];
-        }
         if self.tag_name(id) == Some("image")
             && (w.is_none() || h.is_none())
             && let Some(data) = self
@@ -956,11 +999,18 @@ impl Dom {
                 _ => {}
             }
         }
+        // SVG 2 types.html#__svg__SVGGraphicsElement__getBBox requires
+        // the zero rectangle for absent or invalid geometry that prevents
+        // rendering. Test this after intrinsic sizing and the cascade.
+        // An explicit zero dimension is valid (coords.html#BoundingBoxes).
+        let (Some(w), Some(h)) = (w, h) else {
+            return [0.; 4];
+        };
         [
             length("x", Axis::X).unwrap_or(0.),
             length("y", Axis::Y).unwrap_or(0.),
-            w.unwrap_or(0.),
-            h.unwrap_or(0.),
+            w,
+            h,
         ]
     }
 
@@ -1004,39 +1054,34 @@ impl Dom {
         }
     }
 
-    /// The bounding box of an element usvg does not convert because its
-    /// geometry has no area: a zero-sized rect or circle still "has a bounding
-    /// box, with a positive value for the positive dimension", and a `use` of
-    /// an unresolved reference is positioned at its `x`/`y`. Invalid
-    /// (negative) dimensions give the zero rectangle.
+    /// SVG 2 coords.html#BoundingBoxes. Valid zero-area geometry keeps
+    /// its position and any positive dimension. An unresolved use also
+    /// has a position. Account for missing/invalid geometry separately
+    /// per types.html#__svg__SVGGraphicsElement__getBBox.
     fn svg_degenerate_bbox(&self, id: NodeId, tag: &str, outer: (f64, f64)) -> [f64; 4] {
+        if matches!(tag, "rect" | "image" | "foreignObject") {
+            return self.svg_positioning_rectangle(id, outer);
+        }
         let reference = self
             .svg_nearest_viewport(id)
             .map_or(outer, |viewport| self.svg_user_space_size(viewport, outer));
         let length = |name: &str, axis| self.svg_length_attr(id, name, 0.0, axis, reference);
         let zero = [0.0; 4];
         match tag {
-            "rect" | "image" | "foreignObject" => {
-                let (width, height) = (length("width", Axis::X), length("height", Axis::Y));
-                if width < 0.0 || height < 0.0 {
-                    zero
-                } else {
-                    [length("x", Axis::X), length("y", Axis::Y), width, height]
-                }
-            }
             "circle" | "ellipse" => {
                 let (rx, ry) = if tag == "circle" {
-                    let r = length("r", Axis::Other);
+                    let r = self.svg_used_length(id, "r", Axis::Other, reference);
                     (r, r)
                 } else {
-                    (length("rx", Axis::X), length("ry", Axis::Y))
+                    let x = self.svg_used_length(id, "rx", Axis::X, reference);
+                    let y = self.svg_used_length(id, "ry", Axis::Y, reference);
+                    (x.or(y), y.or(x))
                 };
-                if rx < 0.0 || ry < 0.0 {
-                    zero
-                } else {
-                    let (cx, cy) = (length("cx", Axis::X), length("cy", Axis::Y));
-                    [cx - rx, cy - ry, 2.0 * rx, 2.0 * ry]
-                }
+                let (Some(rx), Some(ry)) = (rx, ry) else {
+                    return zero;
+                };
+                let (cx, cy) = (length("cx", Axis::X), length("cy", Axis::Y));
+                [cx - rx, cy - ry, 2.0 * rx, 2.0 * ry]
             }
             "line" => {
                 let (x1, y1) = (length("x1", Axis::X), length("y1", Axis::Y));
@@ -1364,6 +1409,105 @@ impl Dom {
         push_declaration(style, "font-size", &format!("{size}px"));
     }
 
+    /// The isolated renderer consumes shape coordinates from XML. Project
+    /// the cascade into the private copy used by both painting and geometry.
+    /// Leave the source DOM alone, including SVGAnimatedLength.baseVal.
+    pub(super) fn svg_rendered_attributes<'a>(
+        &self,
+        id: NodeId,
+        attrs: &'a [super::Attribute],
+        outer: Option<(f64, f64)>,
+    ) -> Cow<'a, [super::Attribute]> {
+        use super::{Attribute, QualName};
+        let mut rendered = self.svg_presentation_attrs(id, attrs);
+        let tag = self.tag_name(id).unwrap_or_default();
+        let names = geometry_properties(tag);
+        if names.is_empty() || !self.is_svg_element(id) {
+            return rendered;
+        }
+        let maps = self.cascaded_maps(id);
+        let mut basis = None;
+        for &name in names {
+            let existing = rendered
+                .iter()
+                .position(|a| a.name.ns.is_empty() && &*a.name.local == name);
+            let radius = matches!(name, "rx" | "ry");
+            let animated = self.svg_animated_value(id, name).is_some()
+                || self.animations.value(id, name).is_some()
+                || self.transitions.value(id, name).is_some();
+            if !animated {
+                let Some(declared) = maps.elem.get(name) else {
+                    // An invalid hint contributes nothing. In particular
+                    // an ellipse with one invalid radius copies the other.
+                    if let Some(i) = existing {
+                        rendered.to_mut().remove(i);
+                    }
+                    continue;
+                };
+                if existing.is_some_and(|i| {
+                    let v: &str = &rendered[i].value;
+                    (v == declared || declared.strip_suffix("px") == Some(v))
+                        && !v.contains('(')
+                        && !(tag == "rect" && radius && v.contains('%'))
+                }) {
+                    continue;
+                }
+            }
+            let css = self.computed_value_resolved(id, name);
+            let mut value = css
+                .as_deref()
+                .unwrap_or_else(|| super::cssom_initial_value(name).unwrap_or("auto"));
+            let resolved;
+            if (tag == "rect" && radius && value.contains('%')) || value.contains('(') {
+                // SVG 2 shapes.html#RectElement. Rounded rectangle
+                // percentages refer to the used width and height, before
+                // copying an auto axis and clamping each radius to half.
+                let viewport = *basis.get_or_insert_with(|| {
+                    let outer = outer.unwrap_or_else(|| self.svg_initial_size(id));
+                    self.svg_nearest_viewport(id)
+                        .map_or(outer, |vp| self.svg_user_space_size(vp, outer))
+                });
+                let axis = match name {
+                    "x" | "cx" | "rx" | "width" => Axis::X,
+                    "y" | "cy" | "ry" | "height" => Axis::Y,
+                    _ => Axis::Other,
+                };
+                let reference = if tag == "rect" && radius {
+                    (
+                        self.svg_length_attr(id, "width", 0., Axis::X, viewport),
+                        self.svg_length_attr(id, "height", 0., Axis::Y, viewport),
+                    )
+                } else {
+                    viewport
+                };
+                if let Some(v) = self.svg_length(id, value, axis, reference) {
+                    resolved = if radius || matches!(name, "r" | "width" | "height") {
+                        v.max(0.)
+                    } else {
+                        v
+                    }
+                    .to_string();
+                    value = &resolved;
+                }
+            }
+            if value.eq_ignore_ascii_case("auto") {
+                if let Some(i) = existing {
+                    rendered.to_mut().remove(i);
+                }
+            } else if let Some(i) = existing {
+                if &*rendered[i].value != value {
+                    rendered.to_mut()[i].value = value.into();
+                }
+            } else {
+                rendered.to_mut().push(Attribute {
+                    name: QualName::new(None, ns!(), name.into()),
+                    value: value.into(),
+                });
+            }
+        }
+        rendered
+    }
+
     /// A length attribute as usvg reads it: an SVG `<length>` (whose `em`
     /// and `ex` use the computed font size the copy states) unchanged; any
     /// other CSS length that needs no viewport percentage (`rem`, `ch`,
@@ -1484,7 +1628,7 @@ impl Dom {
                 write_attr(out, name, &value.to_string());
             }
         }
-        let presented = self.svg_presentation_attrs(id, attrs);
+        let presented = self.svg_rendered_attributes(id, attrs, Some(copy.outer));
         for attr in presented.iter() {
             let local: &str = &attr.name.local;
             if stand_in && matches!(local, "x" | "y" | "width" | "height") {
@@ -2757,6 +2901,140 @@ mod tests {
             ),
             [19., 8., 60., 0.]
         );
+    }
+
+    #[test]
+    fn svg_geometry_css_projects_the_same_shape_for_dom_and_paint() {
+        let mut dom = Dom::parse_document(
+            r##"<!doctype html>
+            <style>
+              #a { --pos: 50%; x:calc(var(--pos) - 10px); y:5%; width:60px; rx:25%; ry:auto }
+              #b { cx: 2em; cy: 30px; font-size:10px; r:10%; r:-2px }
+              #e { rx:auto; ry:20% }
+              #f { x: 4px; y: 3px; width: 10px; height: 6px }
+            </style>
+            <svg id="root" width="400" height="200" viewBox="0 0 200 100">
+              <rect id="a" x="1" y="1" width="50" height="40" ry="2" fill="#e55303"/>
+              <circle id="b" cx="3" cy="8" r="2"/>
+              <ellipse id="e" cx="60" cy="60" rx="30" ry="15"/>
+              <foreignObject id="f" x="1" y="2" width="3" height="4"/>
+            </svg>"##,
+        );
+        let id = |name| dom.get_by_id(name).unwrap();
+        let (a, b, e, f, root) = (id("a"), id("b"), id("e"), id("f"), id("root"));
+        let outer = (400., 200.);
+        let bounds = |dom: &Dom, node| dom.svg_bbox(node, BoundingBoxOptions::OBJECT, outer);
+        assert_eq!(bounds(&dom, a), [90., 5., 60., 40.]);
+        assert_eq!(bounds(&dom, e), [40., 40., 40., 40.]);
+        assert_eq!(bounds(&dom, f), [4., 3., 10., 6.]);
+        let [x, y, w, h] = bounds(&dom, b);
+        let r = 10. * 2.5_f64.sqrt();
+        for (actual, expected) in [x, y, w, h]
+            .into_iter()
+            .zip([20. - r, 30. - r, 2. * r, 2. * r])
+        {
+            assert!((actual - expected).abs() < 1e-4, "{actual} vs {expected}");
+        }
+        // rx is 25% of the 60-unit rectangle. An auto ry uses the
+        // same absolute value. The perimeter loses four straight
+        // portions and gains four circular quadrants.
+        let length = dom.svg_geometry_path(a, outer).total_length();
+        let expected = 200. - 8. * 15. + 2. * std::f64::consts::PI * 15.;
+        assert!((length - expected).abs() < 0.1, "{length}");
+        let (img, _) = dom.svg_image_data(root, None).expect("shape resource");
+        let bytes = crate::img::decode_data_url(&img).unwrap();
+        let (surface, _) = crate::img::decode(&bytes).expect("geometry paints");
+        let rgba = surface.to_rgba8();
+        let sample = |x: u32, y: u32| {
+            rgba.get_pixel(x * rgba.width() / 200, y * rgba.height() / 100)
+                .0
+        };
+        assert_eq!(sample(110, 25), [229, 83, 3, 255]);
+        assert_eq!(sample(5, 5)[3], 0);
+        let img = String::from_utf8(bytes).unwrap();
+        assert!(img.contains("rx=\"15\""), "{img}");
+        assert_eq!(dom.attr(a, "ry"), Some("2"));
+        assert_eq!(dom.attr(a, "x"), Some("1"));
+        dom.set_attr(a, "style", "x:8px; width:40px; rx:auto; ry:auto");
+        assert_eq!(bounds(&dom, a), [8., 5., 40., 40.]);
+        assert_eq!(dom.svg_geometry_path(a, outer).total_length(), 160.);
+        dom.remove_attr(a, "style");
+        assert_eq!(bounds(&dom, a), [90., 5., 60., 40.]);
+    }
+
+    #[test]
+    fn svg_geometry_missing_invalid_zero_and_recovered_sizes() {
+        let dom = Dom::parse_document(
+            r##"<!doctype html><svg width="200" height="100">
+          <rect id="zero" x="5" y="6" width="0" height="10"/>
+          <rect id="calc" x="5" y="6" style="width:calc(5% - 20px)" height="10"/>
+          <rect id="no" x="5" y="6" height="10"/>
+          <rect id="bad" x="5" y="6" width="-2" height="10"/>
+          <rect id="fixed" x="5" y="6" width="-2" height="10" style="width:8px"/>
+          <circle id="negative" cx="5" cy="6" r="-2"/>
+          <circle id="point" cx="5" cy="6" r="0"/>
+          <ellipse id="nothing" cx="5" cy="6"/>
+          <ellipse id="copy" cx="5" cy="6" rx="-2" ry="4"/>
+          <foreignObject id="foreign" x="5" y="6" width="-2" height="10"/>
+          <image id="absent" x="5" y="6" width="10"/>
+        </svg>"##,
+        );
+        let bounds = |name| {
+            dom.svg_bbox(
+                dom.get_by_id(name).unwrap(),
+                BoundingBoxOptions::OBJECT,
+                (200., 100.),
+            )
+        };
+        for name in ["no", "bad", "negative", "nothing", "foreign", "absent"] {
+            assert_eq!(bounds(name), [0.; 4], "{name}");
+        }
+        for name in ["zero", "calc"] {
+            assert_eq!(bounds(name), [5., 6., 0., 10.], "{name}");
+        }
+        assert_eq!(bounds("fixed"), [5., 6., 8., 10.]);
+        assert_eq!(bounds("point"), [5., 6., 0., 0.]);
+        assert_eq!(bounds("copy"), [1., 2., 8., 8.]);
+    }
+
+    #[test]
+    fn svg_geometry_hints_have_their_own_grammar_and_element_set() {
+        let dom = Dom::parse_document(
+            r##"<!doctype html>
+          <svg>
+            <rect id="q" x="-2" y="4/**/" rx="-.5" ry="auto"/>
+            <circle id="c" cx="7" cy="-2" r="15" style="cx:10;cy:20%;r:-1em"/>
+            <ellipse id="e" cx="6" cy="20" rx="12!important" ry="30%"/>
+            <radialGradient id="g" cx="20%" cy="30%" r="40%"/>
+            <text id="t" x="17" y="12 14">AB</text>
+            <g id="group" x="10" y="22"/>
+          </svg><span id="s" x="45"></span>"##,
+        );
+        let computed = |id, prop| {
+            dom.cssom_resolved_value(dom.get_by_id(id).unwrap(), prop)
+                .unwrap()
+        };
+        for (id, name, want) in [
+            ("q", "x", "-2px"),
+            ("q", "y", "4px"),
+            ("q", "rx", "auto"),
+            ("q", "ry", "auto"),
+            ("c", "cx", "7px"),
+            ("c", "cy", "20%"),
+            ("c", "r", "15px"),
+            ("e", "cx", "6px"),
+            ("e", "rx", "auto"),
+            ("e", "ry", "30%"),
+            ("g", "cx", "0px"),
+            ("g", "cy", "0px"),
+            ("g", "r", "0px"),
+            ("t", "x", "0px"),
+            ("t", "y", "0px"),
+            ("group", "x", "0px"),
+            ("s", "x", "0px"),
+        ] {
+            assert_eq!(computed(id, name), want, "#{id} {name}");
+        }
     }
 
     #[test]

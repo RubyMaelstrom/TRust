@@ -143,6 +143,26 @@
         [...computed.keys()].includes("border-start-end-radius"),"logical corner enumeration");
     for(const key of ["border","writing-mode","direction","border-start-end-radius"])
         map.delete(key);
+    // SVG 2 geometry properties participate in CSS without mutating
+    // the corresponding presentation attributes.
+    const graphic = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    graphic.setAttribute("width","150");
+    graphic.setAttribute("height","100");
+    graphic.innerHTML='<circle cx="12" cy="40" r="9"/>';
+    document.body.appendChild(graphic);
+    const dot=graphic.firstElementChild, liveGeometry=dot.computedStyleMap();
+    dot.attributeStyleMap.set("cx", CSS.percent(40));
+    dot.attributeStyleMap.set("r", CSS.px(15));
+    check(liveGeometry.get("cx").unit==="percent" && liveGeometry.get("r").value===15 &&
+        dot.getBBox().x===45 && dot.cx.baseVal.value===12,"SVG CSS and attribute values");
+    dot.attributeStyleMap.set("r", CSS.percent(-3));
+    check(dot.attributeStyleMap.get("r") instanceof CSSMathSum &&
+        liveGeometry.get("r").value===0 && dot.getBBox().width===0, "SVG radius range");
+    dot.attributeStyleMap.delete("r");
+    check(dot.getBBox().width===18 && dot.getAttribute("r")==="9","SVG hint restored");
+    throws("TypeError",()=>dot.attributeStyleMap.set("x", CSS.number(0)));
+    throws("TypeError",()=>dot.attributeStyleMap.set("r", "auto"));
+    graphic.remove();
     article.style.lineHeight="1.5";
     check(computed.get("line-height").unit==="number", "computed line height");
     map.set("transition-duration",CSS.s(1),"2s");
