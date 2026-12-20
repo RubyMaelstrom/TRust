@@ -1302,14 +1302,15 @@ struct CascadedMaps {
     placeholder: FxHashMap<String, String>,
     backdrop: FxHashMap<String, String>,
     selection: FxHashMap<String, String>,
-    // These pseudo styles are uncommon. Keep them out of the
-    // per-element allocation unless an author rule targets one.
-    parts: Option<Box<ElementPartMaps>>,
+    // Uncommon pseudo styles and body background provenance. Keep
+    // these out of the ordinary per-element allocation.
+    parts: Option<Box<ExtraCascadeData>>,
     declaration_bases: FxHashMap<(Option<PseudoEl>, String), std::sync::Arc<url::Url>>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-struct ElementPartMaps {
+struct ExtraCascadeData {
+    body_background: bool,
     first_line: FxHashMap<String, String>,
     details: FxHashMap<String, String>,
     thumb: FxHashMap<String, String>,
@@ -1318,6 +1319,15 @@ struct ElementPartMaps {
 }
 
 impl CascadedMaps {
+    /// Resource Timing #dom-performanceresourcetiming-initiatortype.
+    /// The declaration origin matters even for two identical URLs.
+    fn set_body_background_origin(&mut self, selected: Option<(CascadeKey, &str)>) {
+        let hint = selected.is_some_and(|(key, _)| !key.1);
+        if hint || self.parts.is_some() {
+            self.parts.get_or_insert_default().body_background = hint;
+        }
+    }
+
     /// Equal winners for every box, and equal declaration bases.
     fn same_declarations(&self, other: &Self) -> bool {
         self.elem == other.elem
@@ -2009,7 +2019,7 @@ impl Dom {
                     }
                     bytes = bytes.saturating_add(std::mem::size_of::<CascadedMaps>());
                     if value.parts.is_some() {
-                        bytes = bytes.saturating_add(std::mem::size_of::<ElementPartMaps>());
+                        bytes = bytes.saturating_add(std::mem::size_of::<ExtraCascadeData>());
                     }
                     for map in [
                         &value.elem,
@@ -5385,6 +5395,10 @@ impl Dom {
             .get(&doc)
             .copied()
             .unwrap_or(encoding_rs::UTF_8)
+    }
+
+    pub(crate) fn uses_body_background_hint(&self, id: NodeId) -> bool {
+        ComputeView(self).uses_body_background_hint(id)
     }
 
     /// The character encoding of `id`'s node document: the query encoding of
@@ -10949,6 +10963,17 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
 }
 
 impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
+    fn uses_body_background_hint(&self, id: NodeId) -> bool {
+        self.tag_name(id) == Some("body")
+            && self
+                .cascaded_maps(id)
+                .parts
+                .as_ref()
+                .is_some_and(|extra| extra.body_background)
+            && self.animation_value(id, "background-image").is_none()
+            && self.transition_value(id, "background-image").is_none()
+    }
+
     /// The element's full cascade winner maps for the current epoch, built
     /// on the first read of ANY of its properties (one pass over its author
     /// sources), then shared by every further read.
@@ -11174,6 +11199,12 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             (Some(PseudoEl::SliderFill), &slider_fill),
         ];
         let mut maps = CascadedMaps::default();
+        if self.tag_name(id) == Some("body")
+            && let Some(winner) = elem.get("background-image")
+        {
+            maps.set_body_background_origin(winner.resolve_with_key(|_| false));
+        }
+
         let mut rollbacks = targets.map(|_| LayerRollbackCandidates::default());
         for ((pseudo, winners), candidates) in targets.into_iter().zip(&mut rollbacks) {
             if !winners.is_empty() {
@@ -11332,6 +11363,12 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 let selected = winner.resolve_with_key(|raw| {
                     self.candidate_reverts_layer(id, pseudo, property, raw)
                 });
+                if pseudo.is_none()
+                    && property == "background-image"
+                    && self.tag_name(id) == Some("body")
+                {
+                    maps.set_body_background_origin(selected);
+                }
                 if property.starts_with("--") || url_property(property) {
                     let source_key = (pseudo, property.clone());
                     let base = selected.and_then(|(key, _)| index.rule_bases.get(&key.6));
@@ -11366,8 +11403,16 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                     std::rc::Rc::new(maps.clone()),
                 );
                 for (property, winner) in winners.filter(|(k, _)| !k.starts_with("--")) {
-                    let value = winner
-                        .resolve(|raw| self.candidate_reverts_layer(id, pseudo, property, raw));
+                    let selected = winner.resolve_with_key(|raw| {
+                        self.candidate_reverts_layer(id, pseudo, property, raw)
+                    });
+                    if pseudo.is_none()
+                        && property == "background-image"
+                        && self.tag_name(id) == Some("body")
+                    {
+                        maps.set_body_background_origin(selected);
+                    }
+                    let value = selected.map_or("revert", |(_, value)| value);
                     let target = maps.target_mut(pseudo);
                     if target.get(property).is_none_or(|old| old != value) {
                         target.insert(property.clone(), value.to_owned());

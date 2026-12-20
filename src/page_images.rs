@@ -45,6 +45,8 @@ const FETCHES_PER_ORIGIN: usize = 8;
 pub(crate) enum ImageInitiator {
     /// An `img` element's own request (HTML #updating-the-image-data).
     Img,
+    /// An HTML body background presentational hint (Resource Timing).
+    Body,
     /// A stylesheet image (CSS Images 4 #fetching-images, CSS Values 4
     /// #fetch-a-style-resource).
     Css,
@@ -63,6 +65,7 @@ impl ImageInitiator {
     pub(crate) fn initiator_type(self) -> Option<&'static str> {
         match self {
             Self::Img => Some("img"),
+            Self::Body => Some("body"),
             Self::Css => Some("css"),
             Self::SvgImage => Some("image"),
             Self::Video => Some("video"),

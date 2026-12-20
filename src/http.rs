@@ -12774,7 +12774,13 @@ fn collect_image_urls_for_boxes(
                 if dom.resource_cookies_restricted(id) {
                     cookie_restricted.insert(url.clone());
                 }
-                attribute(&url, id, crate::page_images::ImageInitiator::Css);
+                let initiator =
+                    if *property == "background-image" && dom.uses_body_background_hint(id) {
+                        crate::page_images::ImageInitiator::Body
+                    } else {
+                        crate::page_images::ImageInitiator::Css
+                    };
+                attribute(&url, id, initiator);
                 if !dom.image_permitted(id, &url) {
                     continue;
                 }
@@ -16899,6 +16905,49 @@ mod tests {
         assert!(dom.image_permitted(img, "https://example.test/a"));
         assert!(!dom.image_permitted(img, "https://other.example/a"));
         assert!(!dom.image_permitted(img, "data:,"));
+    }
+
+    #[test]
+    fn body_background_timing_uses_the_winning_origin_and_html_query_encoding() {
+        let base = Url::parse("https://example.test/dir/").unwrap();
+        let mut dom = crate::dom::Dom::parse_document(
+            "<!doctype html><body id=page background='wall.jpg?café'><p>text</p></body>",
+        );
+        dom.set_doc_url(Some(base.clone()));
+        dom.set_document_encoding(dom.document(), encoding_rs::WINDOWS_1252);
+        let body = dom.get_by_id("page").unwrap();
+        for (style, url, initiator) in [
+            ("", "wall.jpg?caf%E9", "body"),
+            (
+                "background-image:url('wall.jpg?caf%E9')",
+                "wall.jpg?caf%E9",
+                "css",
+            ),
+            ("background:url('css.png')", "css.png", "css"),
+            ("background-image:revert-layer", "wall.jpg?caf%E9", "body"),
+            (
+                "background-image:var(--missing, revert-layer)",
+                "wall.jpg?caf%E9",
+                "body",
+            ),
+        ] {
+            dom.set_attr(body, "style", style);
+            let page = render_arena(
+                &dom,
+                &base,
+                crate::layout2::Viewport::new(400., 240.),
+                1.,
+                None,
+                &Default::default(),
+            );
+            let item = page
+                .image_sources
+                .iter()
+                .find(|image| image.node == body)
+                .unwrap();
+            assert_eq!(item.url, base.join(url).unwrap().as_str(), "{style}");
+            assert_eq!(item.initiator.initiator_type(), Some(initiator), "{style}");
+        }
     }
 
     #[test]

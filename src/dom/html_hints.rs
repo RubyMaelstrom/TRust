@@ -367,10 +367,21 @@ impl StyleView<'_> {
             "body" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"
         ) && let Some(source) = self.attr(id, "background").filter(|s| !s.is_empty())
             && let Some(resolved) = match base(id) {
-                DocumentBase::Url(base) => base
-                    .join(&super::display_text(source))
+                DocumentBase::Url(base) => {
+                    let encoding = self
+                        .state
+                        .document_encodings
+                        .get(&self.nodes.owner_document(id))
+                        .copied()
+                        .unwrap_or(encoding_rs::UTF_8);
+                    crate::form_encoding::encoding_parse_url(
+                        &super::display_text(source),
+                        Some(&base),
+                        encoding,
+                    )
                     .ok()
-                    .map(String::from),
+                    .map(String::from)
+                }
                 DocumentBase::Unknown => Some(source.trim().to_string()),
             }
         {
