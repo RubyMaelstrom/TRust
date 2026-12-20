@@ -3746,7 +3746,7 @@ async fn fetch_redirecting_inner(
     let mut redirect_end = 0.0;
     // Fetch's navigation TAO list contains only the timing allow values, not
     // arbitrary response headers. It is discarded after the final decision.
-    let mut navigation_tao_values: Vec<Vec<String>> = Vec::new();
+    let mut navigation_tao_values = Vec::new();
     let can_use_navigation_tao = request
         .fetch_metadata
         .is_some_and(|metadata| metadata.site == FetchSite::None)
@@ -3930,25 +3930,47 @@ async fn fetch_redirecting_inner(
                     .map_err(|error| TimedFetchError::network(error, navigation_start))?
             }
         };
+        cross_origin_response |= client
+            .as_ref()
+            .is_some_and(|c| !same_origin(c, &request.url));
+        // Fetch #http-fetch and #fetch-finale. Check every network
+        // response before TAO, CORP and redirect processing. A CORS
+        // failure reports only the opaque start and end of the request,
+        // even when this response also sent a wildcard TAO field.
+        if !from_service_worker {
+            validate_cors_response(
+                &request,
+                &response,
+                origin.as_deref(),
+                cross_origin_response,
+            )
+            .map_err(|message| TimedFetchError::network(message, navigation_start))?;
+        }
+        // Fetch #concept-tao-check and #navigation-tao-check. Get the
+        // combined field once, only where explicit permission can matter.
+        // A later permission cannot undo an earlier hop's failure.
+        let check_resource = timing_allowed && cross_origin_response;
+        let check_navigation = mode == "navigate" && can_use_navigation_tao;
+        if check_resource || check_navigation {
+            let values = header_list_get(&response.headers, "timing-allow-origin");
+            if check_resource && let Some(client) = &client {
+                timing_allowed = values.as_ref().is_some_and(|values| {
+                    let opaque = url_list
+                        .windows(2)
+                        .any(|hop| !same_origin(&hop[0], &hop[1]) && !same_origin(client, &hop[0]));
+                    let origin = if opaque {
+                        String::from("null")
+                    } else {
+                        client.origin().ascii_serialization()
+                    };
+                    timing_allows(values, &origin)
+                });
+            }
+            if check_navigation {
+                navigation_tao_values.push(values.unwrap_or_default().into_owned());
+            }
+        }
         if let Some(client) = &client {
-            cross_origin_response |= !same_origin(client, &request.url);
-            let opaque_origin = url_list
-                .windows(2)
-                .any(|hop| !same_origin(&hop[0], &hop[1]) && !same_origin(client, &hop[0]));
-            let origin = if opaque_origin {
-                String::from("null")
-            } else {
-                client.origin().ascii_serialization()
-            };
-            let explicit = response
-                .headers
-                .iter()
-                .filter(|(name, _)| name.eq_ignore_ascii_case("timing-allow-origin"))
-                .flat_map(|(_, value)| value.split(','))
-                .any(|value| value.trim() == "*" || value.trim() == origin);
-            // Fetch #concept-tao-check is independent of the response CORS
-            // check, and a failed hop cannot be cleared by a later redirect.
-            timing_allowed &= explicit || !cross_origin_response;
             // Fetch #http-fetch: run the check on each HTTP response,
             // before redirect processing or giving a body to a consumer.
             if !cross_origin::permits_subresource(
@@ -3982,15 +4004,6 @@ async fn fetch_redirecting_inner(
                 navigation_start,
             ));
         }
-        navigation_tao_values.push(
-            response
-                .headers
-                .iter()
-                .filter(|(name, _)| name.eq_ignore_ascii_case("timing-allow-origin"))
-                .flat_map(|(_, value)| value.split(','))
-                .map(|value| value.trim().to_string())
-                .collect(),
-        );
         // HTML #create-navigation-params-by-fetching checks the union
         // of the snapshot and CSP flags before following *each* redirect.
         if top_level
@@ -4068,16 +4081,18 @@ async fn fetch_redirecting_inner(
                     0.0
                 };
                 timing.redirect_end = redirect_end;
-                let origin = response.url.origin().ascii_serialization();
-                let all_same_origin = url_list.iter().all(|url| same_origin(url, &response.url));
+                let all_same_origin = url_list.len() == 1
+                    || url_list.iter().all(|url| same_origin(url, &response.url));
                 timing.navigation_cross_origin_redirect = url_list.len() > 1 && !all_same_origin;
                 if !opener_redirects.is_empty() {
                     timing.opener_redirects = Some(opener_redirects.into_boxed_slice());
                 }
-                let navigation_tao = can_use_navigation_tao
-                    && navigation_tao_values
+                let navigation_tao = !all_same_origin && check_navigation && {
+                    let origin = response.url.origin().ascii_serialization();
+                    navigation_tao_values
                         .iter()
-                        .all(|values| values.iter().any(|value| value == "*" || value == &origin));
+                        .all(|values| timing_allows(values, &origin))
+                };
                 // HTML #initialise-the-document-object / Fetch #navigation-tao-check.
                 timing.navigation_redirect_count = if all_same_origin || navigation_tao {
                     (url_list.len() - 1) as u16
@@ -4091,7 +4106,6 @@ async fn fetch_redirecting_inner(
             response = filter_fetch_response(
                 &request,
                 response,
-                origin.as_deref(),
                 cross_origin_response,
                 !from_service_worker,
             )?;
@@ -4184,16 +4198,6 @@ async fn fetch_redirecting_inner(
                 "Redirect is not allowed".into(),
                 navigation_start,
             ));
-        }
-        // CORS checks apply to every network response, including a followed
-        // redirect (Fetch #http-fetch), before another origin is contacted.
-        if !from_service_worker {
-            validate_cors_response(
-                &request,
-                &response,
-                origin.as_deref(),
-                cross_origin_response,
-            )?;
         }
         // The previous hop's body is no longer needed. Do not wait for a
         // slow or never-ending redirect body before fetching Location.
@@ -4341,13 +4345,14 @@ fn enforce_fetch_policy_for_redirect_chain(
     serialized_origin: Option<&str>,
     crossed_origin: bool,
 ) -> Result<Response, String> {
-    filter_fetch_response(request, response, serialized_origin, crossed_origin, true)
+    validate_cors_response(request, &response, serialized_origin, crossed_origin)?;
+    filter_fetch_response(request, response, crossed_origin, true)
 }
 
+/// Apply Fetch #main-fetch filtering after the HTTP CORS check.
 fn filter_fetch_response(
     request: &Request,
     mut response: Response,
-    serialized_origin: Option<&str>,
     crossed_origin: bool,
     network_response: bool,
 ) -> Result<Response, String> {
@@ -4388,12 +4393,6 @@ fn filter_fetch_response(
             Ok(response)
         }
         RequestMode::Cors if cross_origin => {
-            // Fetch #concept-cors-check reads each field with "get" (Fetch
-            // #concept-header-list-get), which combines repeated fields: two
-            // `Access-Control-Allow-Origin` fields never match one origin.
-            if network_response {
-                validate_cors_response(request, &response, serialized_origin, crossed_origin)?;
-            }
             // HTML's script/link consumers inspect the unsafe (internal)
             // response after CORS succeeds. Filtering `nosniff` here would
             // incorrectly turn a blocked script MIME type into an allowed
@@ -4438,6 +4437,13 @@ fn filter_fetch_response(
     }
 }
 
+fn timing_allows(combined: &str, origin: &str) -> bool {
+    crate::document_encoding::split_header_value(combined)
+        .any(|value| value == "*" || value == origin)
+}
+
+/// Fetch #concept-cors-check uses the combined field. Two
+/// `Access-Control-Allow-Origin` fields never match one origin.
 fn validate_cors_response(
     request: &Request,
     response: &Response,
@@ -14274,7 +14280,7 @@ mod tests {
         ] {
             let mut response = html_response(&url, Vec::new(), "p{color:red}");
             response.content_type = mime.to_owned();
-            let response = filter_fetch_response(&request, response, None, crossed, true).unwrap();
+            let response = filter_fetch_response(&request, response, crossed, true).unwrap();
             assert_eq!(response.is_opaque(), crossed);
             let stylesheet = response.filter_link_stylesheet(&url, true);
             assert_eq!(stylesheet.is_some(), permitted);
@@ -25765,7 +25771,9 @@ customElements.define('lit-counter', LitCounter);
                 }
                 let request = String::from_utf8_lossy(&request);
                 let path = request.split_whitespace().nth(1).unwrap_or("/");
-                let tao = if path.contains("tao") {
+                let tao = if path.contains("quoted-tao") {
+                    "Timing-Allow-Origin: \"unrelated, *, example\"\r\n"
+                } else if path.contains("tao") {
                     "Timing-Allow-Origin: *\r\n"
                 } else {
                     ""
@@ -25795,6 +25803,7 @@ customElements.define('lit-counter', LitCounter);
             ("same", true, false),
             ("cross", false, false),
             ("tao", true, false),
+            ("quoted-tao", false, false),
             ("no-referrer-tao", false, true),
         ] {
             let url = parse_url(&format!("http://{address}/start/{path}")).unwrap();

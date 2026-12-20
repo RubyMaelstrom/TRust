@@ -821,9 +821,8 @@ fn is_http_quoted_string_token(c: char) -> bool {
 }
 
 /// Fetch #collect-an-http-quoted-string from `input[*position..]`, which
-/// starts with U+0022.
-fn collect_http_quoted_string(input: &str, position: &mut usize, extract_value: bool) -> String {
-    let start = *position;
+/// starts with U+0022. Extract the unescaped value.
+fn collect_http_quoted_string(input: &str, position: &mut usize) -> String {
     let mut value = String::new();
     *position += 1;
     loop {
@@ -846,11 +845,7 @@ fn collect_http_quoted_string(input: &str, position: &mut usize, extract_value: 
             break;
         }
     }
-    if extract_value {
-        value
-    } else {
-        input[start..*position].to_owned()
-    }
+    value
 }
 
 /// MIME Sniffing #parse-a-mime-type: the essence and the `charset`
@@ -895,7 +890,7 @@ pub(crate) fn parse_mime_type(input: &str) -> Option<(String, Option<String>)> {
             break;
         }
         let value = if parameters[position..].starts_with('"') {
-            let value = collect_http_quoted_string(parameters, &mut position, true);
+            let value = collect_http_quoted_string(parameters, &mut position);
             position = parameters[position..]
                 .find(';')
                 .map_or(parameters.len(), |offset| position + offset);
@@ -920,30 +915,26 @@ pub(crate) fn parse_mime_type(input: &str) -> Option<(String, Option<String>)> {
 }
 
 /// Fetch #concept-header-list-get-decode-split for a combined header value.
-fn split_header_value(input: &str) -> Vec<String> {
-    let mut values = Vec::new();
-    let mut position = 0;
-    let mut temporary = String::new();
-    loop {
-        let rest = &input[position..];
-        let run = rest.find(['"', ',']).unwrap_or(rest.len());
-        temporary.push_str(&rest[..run]);
-        position += run;
-        if input[position..].starts_with('"') {
-            temporary.push_str(&collect_http_quoted_string(input, &mut position, false));
-            if position < input.len() {
-                continue;
+/// Keep the original quoted bytes and empty members. Only HTTP tabs
+/// and spaces are trimmed. Borrow each member so checking one field
+/// never allocates a String for each comma in an untrusted list.
+pub(crate) fn split_header_value(input: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    let mut escaped = false;
+    input
+        .split(move |c| {
+            if escaped {
+                escaped = false;
+            } else if quoted && c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = !quoted;
+            } else if c == ',' && !quoted {
+                return true;
             }
-        }
-        values.push(temporary.trim_matches(['\t', ' ']).to_owned());
-        temporary.clear();
-        if position >= input.len() {
-            break;
-        }
-        // Skip the ','.
-        position += 1;
-    }
-    values
+            false
+        })
+        .map(|value| value.trim_matches(['\t', ' ']))
 }
 
 /// The `charset` parameter of the MIME type Fetch's "extract a MIME type"
@@ -959,7 +950,7 @@ pub(crate) fn extract_mime_type(content_type: &str) -> Option<(String, Option<St
     let mut essence: Option<String> = None;
     let mut mime_charset: Option<String> = None;
     for value in split_header_value(content_type) {
-        let Some((temporary_essence, temporary_charset)) = parse_mime_type(&value) else {
+        let Some((temporary_essence, temporary_charset)) = parse_mime_type(value) else {
             continue;
         };
         if temporary_essence == "*/*" {
@@ -1183,6 +1174,21 @@ mod tests {
         assert_eq!(extract("charset="), None);
         assert_eq!(extract("text/html"), None);
         assert_eq!(extract("charset=bogus"), None);
+    }
+
+    #[test]
+    fn split_header_value_preserves_quoted_members_and_empty_values() {
+        let members = |s| split_header_value(s).collect::<Vec<_>>();
+        assert_eq!(members(""), [""]);
+        assert_eq!(
+            members(",\t X, Y \t,\u{a0},,"),
+            ["", "X", "Y", "\u{a0}", "", ""]
+        );
+        assert_eq!(
+            members(r#"x",a\",b", "c\\",,z"#),
+            [r#"x",a\",b""#, r#""c\\""#, "", "z"]
+        );
+        assert_eq!(members(r#"x\,b,"c, *, d"#), [r#"x\"#, "b", r#""c, *, d"#]);
     }
 
     #[test]

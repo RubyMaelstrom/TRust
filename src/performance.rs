@@ -223,11 +223,14 @@ impl FetchTiming {
         };
         let body_size = |value| if self.resource_body_exposed { value } else { 0 };
         // Resource Timing #dom-performanceresourcetiming-transfersize.
-        let transfer_size = if self.resource_timing_allowed && self.resource_body_exposed {
+        // The fixed allowance discloses neither headers nor cookies. TAO
+        // authorizes timing, while CORS separately controls the body sizes.
+        // Apply the allowance to the already filtered encoded size.
+        let transfer_size = if self.resource_timing_allowed {
             match self.http_cache_state {
                 HttpCacheState::Local => 0,
                 HttpCacheState::Validated => 300,
-                HttpCacheState::None => self.encoded_body_size.saturating_add(300),
+                HttpCacheState::None => body_size(self.encoded_body_size).saturating_add(300),
             }
         } else {
             0
@@ -237,7 +240,7 @@ impl FetchTiming {
             "initiatorType": initiator,
             "startTime": coarse(self.start_time),
             "fetchStart": coarse(if self.resource_timing_allowed { self.fetch_start } else { self.start_time }),
-            "workerStart": coarse(self.worker_start),
+            "workerStart": detail(self.worker_start),
             "redirectStart": detail(self.redirect_start),
             "redirectEnd": detail(self.redirect_end),
             "domainLookupStart": connection(self.domain_lookup_start),
@@ -430,6 +433,37 @@ impl FetchTiming {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_timing_uses_only_the_visible_body_for_the_fixed_allowance() {
+        for (allowed, exposed, bytes) in [
+            (false, false, 0),
+            (false, true, 0),
+            (true, false, 300),
+            (true, true, 342),
+        ] {
+            let mut timing = FetchTiming {
+                worker_start: 2.,
+                encoded_body_size: 42,
+                decoded_body_size: 84,
+                resource_timing_allowed: allowed,
+                resource_body_exposed: exposed,
+                ..Default::default()
+            };
+            for (cache, expected) in [
+                (HttpCacheState::None, bytes),
+                (HttpCacheState::Validated, if allowed { 300 } else { 0 }),
+                (HttpCacheState::Local, 0),
+            ] {
+                timing.http_cache_state = cache;
+                let entry = timing.resource_data("https://asset.example/pic", "img");
+                assert_eq!(entry["transferSize"], expected);
+                assert_eq!(entry["encodedBodySize"], if exposed { 42 } else { 0 });
+                assert_eq!(entry["decodedBodySize"], if exposed { 84 } else { 0 });
+                assert_eq!(entry["workerStart"], if allowed { 2. } else { 0. });
+            }
+        }
+    }
 
     #[test]
     fn resource_timing_cache_retains_privacy_not_previous_network_timestamps() {

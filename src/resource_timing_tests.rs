@@ -321,18 +321,59 @@ async fn resource_timing_cors_and_tao_are_independent() {
     let data = timing.resource_data(url.as_str(), "fetch");
     assert!(data["requestStart"].as_f64().unwrap() > 0.0);
     assert_eq!(data["responseStatus"], 0);
+    assert_eq!(data["encodedBodySize"], 0);
     assert_eq!(data["decodedBodySize"], 0);
-    assert_eq!(data["transferSize"], 0);
+    assert_eq!(data["transferSize"], 300);
     request.fetch_policy.as_mut().unwrap().mode = RequestMode::Cors;
     request.fetch_metadata.as_mut().unwrap().mode = "cors";
-    assert!(
-        fetch_script_with_timing(&request)
-            .await
-            .unwrap_err()
-            .timing
-            .is_none()
-    );
+    let failure = fetch_script_with_timing(&request).await.unwrap_err();
+    assert_eq!(failure.message, "CORS check failed");
+    let timing = failure
+        .timing
+        .expect("a denied network response has opaque timing");
+    let data = timing.resource_data(url.as_str(), "fetch");
+    assert_eq!(data["startTime"], data["fetchStart"]);
+    assert!(timing.response_end >= timing.start_time && timing.start_time > 0.0);
+    assert_eq!(data["requestStart"], 0.0);
+    assert_eq!(data["responseStatus"], 0);
+    assert_eq!(data["encodedBodySize"], 0);
+    assert_eq!(data["decodedBodySize"], 0);
+    assert_eq!(data["transferSize"], 0);
+    assert_eq!(data["contentType"], "");
+    assert_eq!(data["nextHopProtocol"], "");
     server.abort();
+}
+
+#[tokio::test]
+async fn resource_timing_combines_tao_fields_before_splitting_quoted_strings() {
+    let client = Url::parse("http://127.0.0.1:1/").unwrap();
+    for (fields, allowed) in [
+        ("Timing-Allow-Origin: \"one, *, two\"\r\n", false),
+        (
+            "Timing-Allow-Origin: \"a\\\", http://127.0.0.1:1, b\"\r\n",
+            false,
+        ),
+        (
+            "Timing-Allow-Origin: \"one\r\ntiming-allow-origin: *, two\"\r\n",
+            false,
+        ),
+        (
+            "Timing-Allow-Origin: \"one, two\"\r\ntiming-allow-origin: http://127.0.0.1:1\r\n",
+            true,
+        ),
+        ("Timing-Allow-Origin: \"no, *, yes\", \t *\r\n", true),
+    ] {
+        let (url, server) = serve(String::from("original"), fields).await;
+        let request = Request::subresource(url.clone(), &client, "image", None);
+        let response = fetch_script_with_timing(&request).await.unwrap();
+        server.abort();
+        let timing = response.timing.unwrap();
+        assert_eq!(timing.resource_timing_allowed, allowed, "{fields}");
+        assert!(!timing.resource_body_exposed);
+        let data = timing.resource_data(url.as_str(), "img");
+        assert_eq!(data["transferSize"], if allowed { 300 } else { 0 });
+        assert_eq!(data["encodedBodySize"], 0);
+    }
 }
 
 #[tokio::test]
@@ -749,7 +790,7 @@ async fn cross_origin_image_timing_keeps_timing_allow_origin_privacy() {
         check(o.responseEnd >= o.startTime && o.fetchStart === o.startTime && o.requestStart === 0 &&
           o.responseStart === 0 && o.transferSize === 0 && o.decodedBodySize === 0 && o.nextHopProtocol === '', 'opaque timing');
         check(a.requestStart > 0 && a.responseStart >= a.requestStart && a.nextHopProtocol !== '' &&
-          a.decodedBodySize === 0 && a.transferSize === 0, 'TAO timing without body sizes');
+          a.encodedBodySize === 0 && a.decodedBodySize === 0 && a.transferSize === 300, 'TAO timing without body sizes');
         document.body.setAttribute('data-tao', 'ok');
       } catch (error) { document.body.setAttribute('data-tao', String(error && error.message || error)); }
     });</script>"#
