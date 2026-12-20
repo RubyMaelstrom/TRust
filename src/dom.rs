@@ -26724,7 +26724,12 @@ impl StyleView<'_> {
         // units as CSS px in the snapshot consumed by flex/grid and CSSOM.
         if self.namespace_uri(id) == Some("http://www.w3.org/2000/svg")
             && (matches!(self.tag_name(id), Some("rect" | "image" | "foreignObject"))
-                || (self.tag_name(id) == Some("svg") && !self.ancestor_is_svg(id)))
+                || (self.tag_name(id) == Some("svg")
+                    && (!self.ancestor_is_svg(id)
+                        || self.nodes.parent(id).is_some_and(|parent| {
+                            self.namespace_uri(parent) != Some(SVG_NAMESPACE)
+                                || self.tag_name(parent) == Some("foreignObject")
+                        }))))
         {
             for property in ["width", "height"] {
                 if !elem.contains_key(property)

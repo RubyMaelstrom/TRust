@@ -401,6 +401,16 @@ impl Dom {
         outermost
     }
 
+    /// SVG 2 #Placement: embedded CSS layout has its own containing
+    /// block, even when the element belongs to the same SVG fragment.
+    pub(crate) fn svg_foreign_container(&self, id: NodeId) -> Option<NodeId> {
+        if self.tag_name(id) != Some("svg") || !self.is_svg_element(id) {
+            return None;
+        }
+        self.svg_parent(id)
+            .filter(|&p| self.tag_name(p) == Some("foreignObject"))
+    }
+
     /// The nearest ancestor `svg` element: the element establishing the SVG
     /// viewport whose user space resolves `id`'s percentage lengths.
     fn svg_nearest_viewport(&self, id: NodeId) -> Option<NodeId> {
@@ -1642,13 +1652,19 @@ fn text_clusters(text: &usvg::Text, fontdb: &usvg::fontdb::Database) -> Vec<Clus
             let scale = font_size / face.units_per_em;
             let advance = measured.map_or(0.0, |(_, advance)| advance) * scale;
             let entry = pending.get_or_insert_with(|| {
-                let inverse = (1.0 / scale) as f32;
-                (
-                    glyph.transform().pre_scale(inverse, inverse),
-                    0.0,
-                    face,
-                    scale,
-                )
+                // SVG 2 #BoundingBoxes: glyph cells use the full advance
+                // and em box. Divide out the exact scale in the glyph's
+                // f32 transform. Multiplying by a rounded reciprocal also
+                // scales untransformed cells (e.g. 30px / 1000 units).
+                let mut origin = glyph.transform();
+                let factor = glyph.font_size() / face.units_per_em as f32;
+                if factor > 0. {
+                    origin.sx /= factor;
+                    origin.sy /= factor;
+                    origin.kx /= factor;
+                    origin.ky /= factor;
+                }
+                (origin, 0., face, scale)
             });
             entry.1 += advance;
             if !glyph.text.is_empty() {

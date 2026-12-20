@@ -199,6 +199,87 @@ impl LayoutFragments {
             .copied()
     }
 
+    /// SVG 2 #Placement and #SizingSVGInCSS. The outer SVG is one
+    /// replaced fragment. An SVG child laid out directly inside a
+    /// foreignObject uses the positioning rectangle as a CSS containing
+    /// block, independently of the bounding box of the graphics it draws.
+    pub(crate) fn embedded_svg_box(
+        &self,
+        dom: &Dom,
+        id: NodeId,
+        container: NodeId,
+        outer: (f64, f64),
+    ) -> Option<[f32; 6]> {
+        self.resize_observer_box(dom.svg_outermost(id)?)?;
+        if matches!(
+            style::display_of(dom, id),
+            style::Disp::None | style::Disp::Contents
+        ) {
+            return None;
+        }
+        let mut cursor = Some(container);
+        while let Some(current) = cursor {
+            if style::display_of(dom, current) == style::Disp::None {
+                return None;
+            }
+            cursor = dom
+                .parent_flat(current)
+                .filter(|&p| dom.namespace_uri(p) == Some("http://www.w3.org/2000/svg"));
+        }
+        let vp = Vp {
+            w: self.viewport.width,
+            h: self.viewport.height,
+        };
+        let [vw, vh, _] = dom.svg_length_context(container, outer);
+        let units = Units::used(dom, container);
+        let axis = |name: &str, basis: f64| {
+            let value = dom.computed_value_resolved(container, name)?;
+            // Stay in SVG user units for percentages. Rounding a
+            // normalized fraction before multiplying by the viewBox
+            // dimension can shift the inner CSS viewport by an ulp.
+            let base = basis * f64::from(units.zoom);
+            if let Some(percent) = value
+                .strip_suffix('%')
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+            {
+                return Some((base * percent / 100.) as f32);
+            }
+            Len::parse(&value, units, vp)?.resolve(Some(base as f32))
+        };
+        let width = axis("width", vw)?;
+        let height = axis("height", vh)?;
+        if width <= 0. || height <= 0. {
+            return None;
+        }
+        let size = replaced::size(
+            dom,
+            id,
+            replaced::ImageInput {
+                density: 1.,
+                dimension_source: id,
+                natural: None,
+                url: None,
+            },
+            Some(width),
+            Some(height),
+            vp,
+        )?;
+        let style = style::BoxStyle::of(dom, id, vp);
+        let padding = style
+            .padding
+            .map(|side| side.resolve(Some(width)).unwrap_or(0.).max(0.));
+        let edge = |index: usize| padding[index] + style.border[index];
+        Some([
+            size.box_w,
+            size.box_h,
+            size.box_w + edge(1) + edge(3),
+            size.box_h + edge(0) + edge(2),
+            padding[3],
+            padding[0],
+        ])
+    }
+
     /// Resize Observer 1 #calculate-box-size and #content-rect.
     /// First principal fragment, physical axes, before transforms:
     /// content width/height, border width/height, left/top padding.

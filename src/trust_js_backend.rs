@@ -17935,6 +17935,32 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn resize_observer_separates_embedded_css_viewports_from_svg_graphics() {
+            let env = PageEnv::bare("https://example.test/svg-box");
+            let html = r##"<!doctype html><button>hold</button><output></output>
+            <svg width="400" height="300" viewBox="0 0 200 150">
+              <foreignObject id="host" width="60%" height="80">
+                <svg width="50%" height="100%" viewBox="0 0 10 10" id="nested"
+                  style="padding:2px;border:1px solid"><rect width="2" height="3"/></svg>
+              </foreignObject>
+            </svg>
+            <script>
+            const log=[];
+            const target=document.querySelector("#nested");
+            new ResizeObserver(([e],ro)=>{
+                log.push([e.contentRect.width,e.contentRect.height,e.borderBoxSize[0].inlineSize].join('/'));
+                if(log.length===1) requestAnimationFrame(()=>target.setAttribute("width","140"));
+                else if(log.length===2) requestAnimationFrame(()=>{target.style.width="75%";document.querySelector("#host").style.width="100px";});
+                else{
+                    ro.disconnect();
+                    document.querySelector('output').textContent='done'+' '+log.join('|');
+                }
+            }).observe(target);
+            </script>"##;
+            assert_eq!(page_result(html, env).await, "60/80/66|140/80/146|75/80/81");
+        }
+
+        #[tokio::test]
         async fn resize_observer_boxes_use_layout_axes_padding_and_device_pixels() {
             let env = PageEnv::bare("https://example.test/observe");
             let html = include_str!("fixtures/resize_observer_boxes.html");
@@ -42340,24 +42366,33 @@ fn host_resize_box<'s>(
     let zoom = dom.effective_zoom(id);
     let dpr = f64::from(dom.device_pixel_ratio());
     let vertical = dom.inline_axis(id).0;
-    let [w, h, bw, bh, left, top] = if let Some(view) = svg_view {
-        // SVG 2 #BoundingBoxes uses the untransformed object bbox in
-        // the graphics element's user space. Padding is zero.
-        let [_, _, w, h] = dom.svg_bbox(
-            id,
-            crate::dom::svg_geometry::BoundingBoxOptions::OBJECT,
-            view,
-        );
-        [w, h, w, h, 0., 0.]
-    } else {
-        cache
-            .borrow()
-            .fragments
-            .as_ref()
-            .and_then(|f| f.resize_observer_box(id))
-            .unwrap_or([0.; 6])
-            .map(|n| f64::from(n) / zoom)
-    };
+    let [w, h, bw, bh, left, top] =
+        if let (Some(view), Some(container)) = (svg_view, dom.svg_foreign_container(id)) {
+            cache
+                .borrow()
+                .fragments
+                .as_ref()
+                .and_then(|f| f.embedded_svg_box(&dom, id, container, view))
+                .unwrap_or([0.; 6])
+                .map(|n| f64::from(n) / zoom)
+        } else if let Some(view) = svg_view {
+            // SVG 2 #BoundingBoxes uses the untransformed object bbox in
+            // the graphics element's user space. Padding is zero.
+            let [_, _, w, h] = dom.svg_bbox(
+                id,
+                crate::dom::svg_geometry::BoundingBoxOptions::OBJECT,
+                view,
+            );
+            [w, h, w, h, 0., 0.]
+        } else {
+            cache
+                .borrow()
+                .fragments
+                .as_ref()
+                .and_then(|f| f.resize_observer_box(id))
+                .unwrap_or([0.; 6])
+                .map(|n| f64::from(n) / zoom)
+        };
     // The UA chooses device-pixel snapping. Round each physical length
     // once, including the local CSS zoom, before logical-axis mapping.
     let device = |n: f64| (n * zoom * dpr).round();
