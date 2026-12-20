@@ -68,11 +68,15 @@ impl Dom {
         // Work still owed to the moved nodes: an image's update of its image
         // data, a scroll container's scroll event, a top-layer element's
         // removing steps.
-        let images = std::mem::take(&mut self.created_images);
-        let (images_moved, images_kept): (Vec<_>, Vec<_>) = images
-            .into_iter()
-            .partition(|(id, _)| departed.contains(id));
-        self.created_images = images_kept;
+        let mut images_moved = Vec::new();
+        self.created_images.retain(|&update| {
+            if departed.contains(&update.0) {
+                images_moved.push(update);
+                false
+            } else {
+                true
+            }
+        });
         if !images_moved.is_empty() {
             into.created_images.extend(images_moved);
             into.created_images_generation = into.created_images_generation.wrapping_add(1);

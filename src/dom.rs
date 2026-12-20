@@ -75,6 +75,7 @@ mod generated;
 mod html_hints;
 pub(crate) mod html_parser;
 mod image_map;
+mod image_updates;
 pub(crate) mod individual;
 mod input;
 mod input_appearance;
@@ -839,7 +840,7 @@ pub struct Dom {
     /// another document (`true`, a relevant mutation), whose page actor has
     /// not yet run "update the image data". Never includes inert template
     /// contents. The actor drains this at each microtask checkpoint.
-    created_images: Vec<(NodeId, bool)>,
+    created_images: image_updates::ImageUpdates,
     /// A live page owns SVG image requests. Its serializer must not
     /// independently fetch a pending, refused or superseded reference.
     live_image_requests: bool,
@@ -1813,9 +1814,11 @@ impl Dom {
         }
         bytes = bytes.saturating_add(
             created_images
+                .order
                 .capacity()
-                .saturating_mul(std::mem::size_of::<(NodeId, bool)>()),
+                .saturating_mul(std::mem::size_of::<Option<(NodeId, bool)>>()),
         );
+        fixed_map!(created_images.positions, (NodeId, usize));
         fixed_map!(shadow_hosts, (NodeId, NodeId));
         fixed_map!(template_hosts, (NodeId, NodeId));
         fixed_map!(shadow_data, (NodeId, shadow::ShadowRootData));
@@ -2252,7 +2255,7 @@ impl Dom {
             media_fallbacks: RefCell::new(media::MediaFallbacks::default()),
             control_selections: FxHashMap::default(),
             canvases: RefCell::new(FxHashMap::default()),
-            created_images: Vec::new(),
+            created_images: Default::default(),
             live_image_requests: false,
             created_images_generation: 0,
             referrer_meta_updates: Vec::new(),
@@ -5245,9 +5248,7 @@ impl Dom {
         if !self.properties.navigation_images.is_empty() {
             self.properties.navigation_images.remove(&id);
         }
-        if self.is_image_element(id) && !self.created_images.iter().any(|&(queued, _)| queued == id)
-        {
-            self.created_images.push((id, true));
+        if self.is_image_element(id) && self.created_images.insert((id, true)) {
             self.created_images_generation = self.created_images_generation.wrapping_add(1);
         }
     }
@@ -16474,8 +16475,7 @@ impl Dom {
         if !self.properties.navigation_images.is_empty() {
             self.properties.navigation_images.remove(&id);
         }
-        if !self.created_images.iter().any(|&(queued, _)| queued == id) {
-            self.created_images.push((id, true));
+        if self.created_images.insert((id, true)) {
             self.created_images_generation = self.created_images_generation.wrapping_add(1);
         }
     }
@@ -16550,7 +16550,7 @@ impl Dom {
     /// HTML #when-to-obtain-images and SVG 2 #ImageElement.
     fn note_created_image(&mut self, id: NodeId) {
         if self.starts_image_request(id) {
-            self.created_images.push((id, false));
+            self.created_images.created(id);
             self.created_images_generation = self.created_images_generation.wrapping_add(1);
         }
     }
@@ -16575,7 +16575,7 @@ impl Dom {
 
     /// Every queued image creation or adoption (see `created_images`).
     pub(crate) fn take_created_images(&mut self) -> Vec<(NodeId, bool)> {
-        std::mem::take(&mut self.created_images)
+        self.created_images.take()
     }
 
     /// Return images whose document is not yet ready to take them.
@@ -16690,16 +16690,14 @@ impl Dom {
     /// image data" that HTML runs synchronously at that point (see
     /// `created_images`): its current request is about to be replaced.
     pub(crate) fn image_update_queued(&self, id: NodeId) -> bool {
-        self.created_images.iter().any(|&(queued, _)| queued == id)
+        self.created_images.contains(id)
     }
 
     /// A later "update the image data" for `id` ran synchronously. HTML ran
     /// the queued one first, and "only the last instance takes effect", so
     /// the queued update is retired rather than run after it.
     pub(crate) fn retire_queued_image_update(&mut self, id: NodeId) {
-        if self.image_update_queued(id) {
-            self.created_images.retain(|&(queued, _)| queued != id);
-        }
+        self.created_images.remove(id);
     }
 
     /// First element (document order) whose id attribute matches.
