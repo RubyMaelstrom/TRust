@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>TRust frame discovery and DOM replacement workload</title>
+<pre></pre>
+<main hidden></main>
+<script>
+const target = document.querySelector('main');
+const block = document.createElement('div');
+const log = [];
+function measure(label, count, change) {
+    let checksum = 0;
+    const start = performance.now();
+    for (let i = 0; i < count; i++) checksum += change(i);
+    const elapsed = Math.round(performance.now() - start);
+    log.push(label + '=' + elapsed + ' check=' + checksum);
+}
+block.innerHTML = '<span><b></b></span>'.repeat(2048);
+measure('moves', 50, () => {
+    target.append(block);
+    block.remove();
+    return block.childElementCount;
+});
+target.append(block);
+const nested = document.createElement('div');
+block.append(nested);
+const shadow = nested.attachShadow({mode:'closed'});
+shadow.innerHTML = '<span></span>'.repeat(2048);
+measure('edits', 60, i => {
+    nested.textContent = String(i);
+    return nested.textContent.length;
+});
+measure('replace', 60, () => {
+    nested.innerHTML = '<em></em><span></span>';
+    return nested.childElementCount;
+});
+target.remove();
+document.querySelector('pre').textContent = log.join('\n');
+</script>
