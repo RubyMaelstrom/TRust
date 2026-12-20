@@ -4153,7 +4153,7 @@ mod desktop {
         // resource envelope, not a browsing deadline or replacement for the
         // resident event loop.
         for _ in 0..100_000 {
-            if let Ok(task) = tasks.receiver.try_recv() {
+            if let Some(task) = page.take_host_task(tasks.receiver) {
                 // An external script can be waiting at a child parser's
                 // insertion point. Keep its completion with that parser,
                 // as the resident event loop does.
@@ -4275,6 +4275,10 @@ mod desktop {
     }
 
     struct TrustJsPage {
+        /// HTML #event-loop-processing-model. This task was taken from
+        /// the channel at a fairness boundary. It remains at the front
+        /// of the agent's queue while a navigation spins the parser.
+        deferred_host_task: Option<TrustJsHostTask>,
         engine: trust_js::Engine,
         dom: Rc<RefCell<Dom>>,
         base: url::Url,
@@ -4470,6 +4474,25 @@ mod desktop {
     }
 
     impl TrustJsPage {
+        // HTML #event-loop-processing-model selects the first runnable
+        // task in the chosen queue. Both the outer loop and every nested
+        // parser wait must consume the same ordered networking source.
+        fn take_host_task(
+            &mut self,
+            receiver: &mut tokio::sync::mpsc::UnboundedReceiver<TrustJsHostTask>,
+        ) -> Option<TrustJsHostTask> {
+            self.deferred_host_task
+                .take()
+                .or_else(|| receiver.try_recv().ok())
+        }
+
+        fn queued_host_tasks(
+            &self,
+            receiver: &tokio::sync::mpsc::UnboundedReceiver<TrustJsHostTask>,
+        ) -> usize {
+            receiver.len() + usize::from(self.deferred_host_task.is_some())
+        }
+
         fn take_render_outcome(&mut self) -> Outcome {
             let mut outcome = std::mem::take(&mut self.outcome);
             outcome.before_dom_content_loaded = self.before_dom_content_loaded;
@@ -5984,7 +6007,6 @@ mod desktop {
         // timers consume every service opportunity before ready networking.
         let mut prefer_timer = false;
         let mut prefer_platform = false;
-        let mut deferred_host_task = None;
         page.last_render_opportunity = Instant::now();
         page.render_not_before = page.last_render_opportunity;
         let mut input_burst_budget = INPUT_BURST_BUDGET;
@@ -6154,19 +6176,16 @@ mod desktop {
                 // A stream of ready networking tasks must leave turns for
                 // other task sources, including a Document's resident parser.
                 immediate = Some(work);
-            } else if let Some(task) = deferred_host_task
-                .take()
-                .or_else(|| host_rx.try_recv().ok())
-            {
+            } else if let Some(task) = page.take_host_task(host_rx) {
                 if task.is_modulepreload()
                     && let Some(index) = load_index
                 {
                     // HTML #link-type-modulepreload does not delay the load event.
                     // Prefer the ready lifecycle task to speculative module parsing.
-                    deferred_host_task = Some(task);
+                    page.deferred_host_task = Some(task);
                     immediate = Some(Wake::Lifecycle(index));
                 } else if timer_due && prefer_timer {
-                    deferred_host_task = Some(task);
+                    page.deferred_host_task = Some(task);
                     immediate = Some(Wake::Timer(timer_index));
                 } else {
                     immediate = Some(Wake::Host(Some(task)));
@@ -6275,7 +6294,10 @@ mod desktop {
                 && page.traversables[0].channels.is_some()
             {
                 select_traversable(page, 0);
-                if page.lifecycle_complete && !page.render_pending && deferred_host_task.is_none() {
+                if page.lifecycle_complete
+                    && !page.render_pending
+                    && page.deferred_host_task.is_none()
+                {
                     retirement_check_due = false;
                     if let Some(event) = retire_if_inert(page) {
                         if let Some(events) = selected_events(page) {
@@ -6470,7 +6492,7 @@ mod desktop {
                         prepare_unbounded_task(interrupt);
                         dispatch_page_host_task(page, task);
                         checkpoint(page, "host task");
-                        next = host_rx.try_recv().ok();
+                        next = page.take_host_task(host_rx);
                         // Fetch #concept-http-network-fetch exposes the body's decoded
                         // pieces as they arrive. A consumer's promise reactions can
                         // spend several frame intervals processing queued pieces; give
@@ -6491,7 +6513,7 @@ mod desktop {
                     // The bounded burst may have already removed one more task from the
                     // channel. Preserve it for the next event-loop turn instead of dropping
                     // the completion at the fairness boundary.
-                    deferred_host_task = next;
+                    page.deferred_host_task = next;
                     // A host task may belong to any traversable.
                     ended = finish_traversables(page, None);
                     finish_others = false;
@@ -7221,6 +7243,7 @@ mod desktop {
 
         let started = Instant::now();
         let page = TrustJsPage {
+            deferred_host_task: None,
             engine,
             dom,
             base,
@@ -8494,7 +8517,10 @@ mod desktop {
                     checkpoint(page, "parser engine job");
                     continue;
                 }
-                let competing_work = timer_due || platform_ready || !self.receiver.is_empty();
+                let competing_work = timer_due
+                    || platform_ready
+                    || page.deferred_host_task.is_some()
+                    || !self.receiver.is_empty();
                 // HTML #spin-the-event-loop and #user-interaction-task-source:
                 // a runnable timer or posted message must not keep the parser
                 // from ever reaching its frontend queues. Give their ordinary
@@ -8534,8 +8560,9 @@ mod desktop {
                     && competing_work
                 {
                     if self.ready_navigation_input.is_none() {
-                        self.ready_navigation_input =
-                            ReadyNavigationInput::receive(input, || self.receiver.len());
+                        self.ready_navigation_input = ReadyNavigationInput::receive(input, || {
+                            page.queued_host_tasks(self.receiver)
+                        });
                     }
                     if self
                         .ready_navigation_input
@@ -8571,7 +8598,7 @@ mod desktop {
                     render_after_page_task = has_render_schedule && !animation_frame;
                     continue;
                 }
-                if let Ok(task) = self.receiver.try_recv() {
+                if let Some(task) = page.take_host_task(self.receiver) {
                     self.selected_host_turn();
                     return Some(Ready::Host(Some(task)));
                 }
@@ -13603,6 +13630,71 @@ mod desktop {
         }
 
         #[test]
+        fn parser_wait_preserves_prefetched_headers_before_body_end_and_navigation_input() {
+            use TrustJsHostTask::{FetchBodyEnd, FetchBodyReady, FetchHead};
+            let (tx, mut host) = tokio::sync::mpsc::unbounded_channel();
+            let mut page = load_page(
+                "<!doctype html><script>0</script><p>opener",
+                PageEnv::bare(DEFAULT_URL),
+                tx.clone(),
+                &mut host,
+                Arc::new(trust_js::RuntimeInterrupt::default()),
+            )
+            .unwrap_or_else(|outcome| panic!("fixture failed: {outcome:?}"));
+            // A ready popup's Load command can run between the main event
+            // loop's read-ahead and its next networking turn. Its parser
+            // must still see these two messages in Fetch #fetch-finale order.
+            page.deferred_host_task = Some(FetchHead {
+                id: 42,
+                result: None,
+                flow: FetchBodyFlowOwner(crate::http::BodyFlow::new()),
+                network_buffer: Default::default(),
+                trace: None,
+            });
+            tx.send(FetchBodyEnd {
+                id: 42,
+                ok: true,
+                timing: None,
+            })
+            .unwrap();
+            let (send, mut input) = tokio::sync::mpsc::channel(2);
+            assert!(send.try_send(NavigationInput::Eof).is_ok());
+            let mut tasks = ParserTasks::new(&mut host, None, &mut page, true);
+            tasks.prefer_navigation_input = true;
+            let next = |tasks: &mut ParserTasks<'_>, page: &mut TrustJsPage, input: &mut _| {
+                tasks.next_or_input(page, Some(input), false)
+            };
+            assert!(
+                matches!(
+                    next(&mut tasks, &mut page, &mut input),
+                    Some(Ready::Host(Some(FetchHead { id: 42, .. })))
+                ),
+                "body or parser overtook headers"
+            );
+            assert!(page.deferred_host_task.is_none());
+            tx.send(FetchBodyReady { id: 99 }).unwrap();
+            assert!(
+                matches!(
+                    next(&mut tasks, &mut page, &mut input),
+                    Some(Ready::Host(Some(FetchBodyEnd { id: 42, .. })))
+                ),
+                "navigation cutoff omitted an older task"
+            );
+            assert!(matches!(
+                next(&mut tasks, &mut page, &mut input),
+                Some(Ready::NavigationInput(Some(NavigationInput::Eof)))
+            ));
+            // Once the parser reaches EOF the outer loop owns the queue
+            // again. The later notification must still be there exactly once.
+            drop(tasks);
+            assert!(matches!(
+                page.take_host_task(&mut host),
+                Some(FetchBodyReady { id: 99 })
+            ));
+            assert!(page.take_host_task(&mut host).is_none());
+        }
+
+        #[test]
         fn parser_ready_input_keeps_earlier_host_completions_ahead() {
             let (send, mut input) = tokio::sync::mpsc::channel(2);
             let (host_sender, mut host) = tokio::sync::mpsc::unbounded_channel();
@@ -13686,7 +13778,7 @@ mod desktop {
             // MessagePort enqueues an ordinary host wake alongside its first
             // task. Let that wake arrive before either input or the first port
             // turn, as if the actor had already been parked on native work.
-            while let Ok(task) = tasks.receiver.try_recv() {
+            while let Some(task) = page.take_host_task(tasks.receiver) {
                 tasks.dispatch_parser_task(&mut page, task);
             }
             let next_input =
