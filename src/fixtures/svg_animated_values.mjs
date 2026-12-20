@@ -217,6 +217,29 @@
     check(xs.length === 2 && xs.getItem(1).unitType === 2 && xs.getItem(1).value === 40, 'length list ' + xs.getItem(1).value);
     xs.insertItemBefore(svg.createSVGLength(), 0);
     check(text.getAttribute('x') === '0 10 20%', 'insertItemBefore ' + text.getAttribute('x'));
+    text.removeAttribute('rotate');
+    text.style.fontSize='10px';
+    text.textContent = 'ABC';
+    const retained = xs[0];
+    text.setAttribute('x', 'calc(5% + 1em), min(90px, 50%) 10\\65 m');
+    text.setAttribute('y', 'calc(10% + 1em)');
+    text.setAttribute('dx', 'calc(5% + 1px) 2 3');
+    text.setAttribute('dy', 'calc(5% + 1px) 4 5');
+    check(xs.length===3 && xs[0]===retained && retained.value===20 && xs[1].value===90 &&
+        xs[2].value===100 && xs[2].unitType===3, 'nested length list ' + xs.length);
+    check(text.dx.baseVal[0].value===11 && text.dy.animVal[0].value===6 && text.y.baseVal[0].value===20,
+        'percentage axes in text lists');
+    const firstCell = text.getExtentOfChar(0);
+    check(Math.abs(firstCell.x-31)<0.01,'resolved text origin ' + firstCell.x);
+    retained.value=34;
+    check(text.getAttribute('x').startsWith('34 ') && xs[1].value===90, 'unmodified components survive reserialization');
+    text.setAttribute('x','1em/**/2em,4%');
+    check(xs.length===3 && xs[0].value===10 && xs[1].value===20 && xs[2].value===8,'comment boundary');
+    for (const bad of ['min(10px, 5%) 7px,', ', 1em', '4em,,6px', '1em2em', '12 calc(1em + 2s)']) {
+        text.setAttribute('x',bad);
+        check(xs.length===0, 'invalid component in length list ' + bad);
+    }
+    check(retained.value===16, 'detached list object uses initial metrics');
     const polygon = make('polygon', svg);
     polygon.setAttribute('points', '0,0 10,10 20');
     const points = polygon.points;

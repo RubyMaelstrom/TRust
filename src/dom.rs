@@ -17443,6 +17443,14 @@ impl Dom {
                         } else {
                             value.to_string()
                         };
+                        if matches!(tag, "text" | "tspan")
+                            && matches!(name, "x" | "y" | "dx" | "dy")
+                            && self.namespace_uri(id) == Some(SVG_NAMESPACE)
+                        {
+                            return Some(
+                                self.svg_text_positions(id, name, &value, None).into_owned(),
+                            );
+                        }
                         // The isolated SVG image has no access to the
                         // embedding Document's CSS viewport or root font.
                         // Leave ordinary SVG numbers and percentages alone.

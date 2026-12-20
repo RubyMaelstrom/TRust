@@ -31305,7 +31305,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         SVG_GEOMETRY_IN_FILL = 5, SVG_GEOMETRY_IN_STROKE = 6, SVG_GEOMETRY_CHARS = 7,
         SVG_GEOMETRY_TEXT_LENGTH = 8, SVG_GEOMETRY_SUBSTRING_LENGTH = 9,
         SVG_GEOMETRY_LENGTH_CONTEXT = 10, SVG_GEOMETRY_CHAR_EXTENT = 11,
-        SVG_GEOMETRY_PARSE_LENGTH = 13, SVG_GEOMETRY_LENGTH_VALUE = 14;
+        SVG_GEOMETRY_PARSE_LENGTH = 13, SVG_GEOMETRY_LENGTH_VALUE = 14,
+        SVG_GEOMETRY_LENGTH_COMPONENTS = 15;
     const svgGetAttribute = Element.prototype.getAttribute;
     const svgSetAttribute = Element.prototype.setAttribute;
     const svgSetAttributeNS = Element.prototype.setAttributeNS;
@@ -32471,10 +32472,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const SVG_LENGTH_LIST_KIND = {
         parse(text) {
             if (text === null || text === undefined) return null;
-            const trimmed = `${text}`.replace(/^[ \t\n\f\r]+|[ \t\n\f\r]+$/g, "");
-            if (trimmed === "") return [];
+            // Fast path for the common case of a single coordinate.
+            if (SVG_DIMENSION.test(text)) {
+                const value = svgParseLength(text);
+                return value ? [value] : null;
+            }
+            const parts = __svg_geometry(null, SVG_GEOMETRY_LENGTH_COMPONENTS, text);
+            if (!parts) return null;
             const lengths = [];
-            for (const part of trimmed.split(/[ \t\n\f\r]*,[ \t\n\f\r]*|[ \t\n\f\r]+/)) {
+            for (const part of parts) {
                 const length = svgParseLength(part);
                 if (!length) return null;
                 lengths.push(length);

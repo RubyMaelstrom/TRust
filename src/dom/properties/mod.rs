@@ -646,6 +646,30 @@ impl Dom {
         Some(scalar)
     }
 
+    /// SVG 2 #TextElementXAttribute and #TextElementDXAttribute use
+    /// [[ <length-percentage> | <number> ]+]#. Consume CSS components
+    /// so neither a function's commas nor an escape terminator splits it.
+    /// The caller validates each component with the single-value grammar.
+    pub(crate) fn svg_length_components(text: &str) -> Option<Vec<&str>> {
+        let mut p = Parser::new(text);
+        let mut parts = Vec::new();
+        while !p.is_exhausted() {
+            p.skip_whitespace();
+            let start = p.position();
+            match p.next().ok()? {
+                Token::Number { .. } | Token::Dimension { .. } | Token::Percentage { .. } => {}
+                // Advances past the entire balanced block without recursing.
+                Token::Function(_) => p.skip_whitespace(),
+                _ => return None,
+            }
+            parts.push(p.slice_from(start));
+            if p.try_parse(|p| p.expect_comma()).is_ok() && p.is_exhausted() {
+                return None;
+            }
+        }
+        Some(parts)
+    }
+
     /// Resolve a CSS unit or a previously parsed math function for
     /// SVGLength.value. A detached value uses the initial font, and the
     /// caller supplies its percentage basis of 100. Keep the viewport

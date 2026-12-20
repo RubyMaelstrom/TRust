@@ -33,6 +33,7 @@ const CHAR_EXTENT: u8 = 11;
 const BASE_PATH_SEGMENTS: u8 = 12;
 const PARSE_LENGTH: u8 = 13;
 const LENGTH_VALUE: u8 = 14;
+const LENGTH_COMPONENTS: u8 = 15;
 
 fn number<'s>(args: &[Value<'s>], index: usize) -> f64 {
     args.get(index)
@@ -168,6 +169,19 @@ pub(super) fn call<'s>(
     };
     // Parsing and initial font metrics need no element, DOM lookup,
     // layout or styling. Only the explicit null sentinel is detached.
+    if operation == LENGTH_COMPONENTS {
+        let Some(text) = args.get(2).and_then(Value::as_text) else {
+            return Ok(Value::Null);
+        };
+        let Some(components) = crate::dom::Dom::svg_length_components(&text) else {
+            return Ok(Value::Null);
+        };
+        let parts = components
+            .into_iter()
+            .map(|part| ctx.string_from_engine_text(part.to_owned()))
+            .collect();
+        return Ok(ctx.make_array(parts));
+    }
     if operation == PARSE_LENGTH {
         let Some(text) = args.get(2).and_then(Value::as_text) else {
             return Ok(Value::Null);

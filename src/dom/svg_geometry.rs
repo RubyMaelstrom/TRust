@@ -1553,6 +1553,65 @@ impl Dom {
         rendered
     }
 
+    /// SVG 2 #TextElementXAttribute. Resolve each unsupported unit
+    /// independently. Keep percentages as percentages for the renderer
+    /// unless a math function needs the current SVG axis at this point.
+    pub(super) fn svg_text_positions<'a>(
+        &self,
+        id: NodeId,
+        name: &str,
+        value: &'a str,
+        outer: Option<(f64, f64)>,
+    ) -> Cow<'a, str> {
+        if let Ok(n) = value.trim().parse::<svgtypes::Length>()
+            && n.unit != svgtypes::LengthUnit::Ex
+        {
+            return Cow::Borrowed(value);
+        }
+        let Some(parts) = Self::svg_length_components(value) else {
+            return Cow::Borrowed("");
+        };
+        let mut basis = None;
+        let mut result = String::new();
+        for part in parts {
+            let Some((factor, unit)) = Self::svg_parse_length(part) else {
+                return Cow::Borrowed("");
+            };
+            if !result.is_empty() {
+                result.push(' ');
+            }
+            let v = if let Some(factor) = factor {
+                if unit == "%" {
+                    result.push_str(&super::cssom::css_number(factor));
+                    result.push('%');
+                    continue;
+                }
+                if unit.is_empty() {
+                    Some(factor)
+                } else {
+                    self.svg_length_value(Some(id), &unit.to_ascii_lowercase(), 0.)
+                        .map(|v| v * factor)
+                }
+            } else {
+                let size = if unit.contains('%') {
+                    *basis.get_or_insert_with(|| {
+                        let outer = outer.unwrap_or_else(|| self.svg_initial_size(id));
+                        let [w, h] = self.svg_length_context(id, outer);
+                        if matches!(name, "x" | "dx") { w } else { h }
+                    })
+                } else {
+                    0.
+                };
+                self.svg_length_value(Some(id), &unit, size)
+            };
+            let Some(v) = v.filter(|v| v.is_finite()) else {
+                return Cow::Borrowed("");
+            };
+            result.push_str(&super::cssom::css_number(v));
+        }
+        Cow::Owned(result)
+    }
+
     /// Keep native SVG lengths except `ex`, for which usvg assumes
     /// half the font size even when the face has metrics. Convert any
     /// other CSS length that needs no viewport percentage (`rem`, `ch`,
@@ -1705,13 +1764,17 @@ impl Dom {
             }
             // `href` is the local name of both `href` and the legacy
             // `xlink:href` (SVG 2 linking.html#XLinkRefAttrs).
-            let value = if SVG_PRESENTATION_PROPERTIES.contains(&local) {
-                self.resolve_vars(id, &attr.value)
-            } else if GEOMETRY_LENGTH_ATTRIBUTES.contains(&local) {
-                self.usvg_length(id, &attr.value).into_owned()
-            } else {
-                attr.value.to_string()
-            };
+            let value =
+                if matches!(tag, "text" | "tspan") && matches!(local, "x" | "y" | "dx" | "dy") {
+                    self.svg_text_positions(id, local, &attr.value, Some(copy.outer))
+                        .into_owned()
+                } else if SVG_PRESENTATION_PROPERTIES.contains(&local) {
+                    self.resolve_vars(id, &attr.value)
+                } else if GEOMETRY_LENGTH_ATTRIBUTES.contains(&local) {
+                    self.usvg_length(id, &attr.value).into_owned()
+                } else {
+                    attr.value.to_string()
+                };
             write_attr(out, local, &value);
         }
         let mut style = String::new();
