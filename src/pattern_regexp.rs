@@ -16,7 +16,7 @@
 use crate::dom::NodeId;
 use rustc_hash::FxHashMap;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Queueing and matching share this budget. An unfinished match is treated as
@@ -121,16 +121,23 @@ impl Verdicts {
     }
 }
 
-fn service() -> Option<&'static SyncSender<Request>> {
-    static SERVICE: OnceLock<Option<SyncSender<Request>>> = OnceLock::new();
+struct Service {
+    queue: SyncSender<Request>,
+    programs: Programs,
+}
+
+fn service() -> Option<&'static Service> {
+    static SERVICE: OnceLock<Option<Service>> = OnceLock::new();
     SERVICE
         .get_or_init(|| {
-            let (sender, receiver) = sync_channel(PENDING_REQUESTS);
+            let (queue, receiver) = sync_channel(PENDING_REQUESTS);
+            let programs = Programs::default();
+            let worker = programs.clone();
             std::thread::Builder::new()
                 .name("trust-pattern-regexp".into())
-                .spawn(move || serve(receiver))
+                .spawn(move || serve(receiver, worker))
                 .ok()
-                .map(|_| sender)
+                .map(|_| Service { queue, programs })
         })
         .as_ref()
 }
@@ -142,14 +149,22 @@ pub(crate) fn pattern_matches(pattern: &str, value: &str) -> Option<bool> {
     evaluate_until(service()?, pattern, value, Instant::now() + MATCH_BUDGET).verdict()
 }
 
-fn evaluate_until(
-    service: &SyncSender<Request>,
-    pattern: &str,
-    value: &str,
-    deadline: Instant,
-) -> Evaluation {
+fn evaluate_until(service: &Service, pattern: &str, value: &str, deadline: Instant) -> Evaluation {
+    // Only short subjects and expressions run directly on a caller.
+    // Compiling and fallback matching stay on the private service. Never
+    // copy the subject into a channel for an existing small program.
+    if pattern.len() <= 128
+        && ascii_subject(value, 1024)
+        && let Some(program) = service.programs.lookup(pattern)
+    {
+        if deadline <= Instant::now() {
+            return Evaluation::Unavailable;
+        }
+        return program.evaluate(value);
+    }
     let (reply, answer) = sync_channel(1);
     if service
+        .queue
         .try_send(Request {
             pattern: pattern.to_owned(),
             value: value.to_owned(),
@@ -169,6 +184,7 @@ fn evaluate_until(
 /// stands for "no compiled pattern regular expression".
 const MATCHER: &str = r#"(() => {
     const compiled = new Map();
+    const clear = /(?:)/;
     return (pattern, value) => {
         let regexp = compiled.get(pattern);
         if (regexp === undefined) {
@@ -190,7 +206,7 @@ const MATCHER: &str = r#"(() => {
         const matched = regexp.test(value);
         // A successful match sets RegExp.input and legacy captures even
         // for .test(). Replace them before returning to the idle service.
-        if (matched) /(?:)/.test("");
+        if (matched) clear.test("");
         return matched;
     };
 })()"#;
@@ -236,25 +252,94 @@ fn common_syntax(pattern: &str) -> bool {
     !in_class
 }
 
-fn linear_pattern(pattern: &str) -> Option<regex::bytes::Regex> {
-    regex::bytes::RegexBuilder::new(&format!(r"\A(?:{pattern})\z"))
-        .unicode(false)
-        .nest_limit(64)
-        .size_limit(128 << 10)
-        .dfa_size_limit(64 << 10)
-        .build()
-        .ok()
+fn ascii_subject(value: &str, limit: usize) -> bool {
+    value.len() <= limit && value.is_ascii() && !value.contains('\r')
+}
+
+/// Only the private JS service publishes programs, after both v-mode
+/// syntax checks. This cache contains rules, never subjects or results.
+#[derive(Clone, Default)]
+struct Programs(Arc<Mutex<FxHashMap<String, Arc<Program>>>>);
+
+impl Programs {
+    fn lookup(&self, pattern: &str) -> Option<Arc<Program>> {
+        self.0.lock().ok()?.get(pattern).cloned()
+    }
+
+    fn publish(&self, pattern: String, compiled: Program) {
+        if let Ok(mut rules) = self.0.lock() {
+            if rules.len() >= 16 {
+                rules.clear();
+            }
+            rules.insert(pattern, Arc::new(compiled));
+        }
+    }
+}
+
+struct Program(Vec<regex::bytes::Regex>);
+
+impl Program {
+    /// ECMA-262 #sec-compileassertion. A sequence of leading positive
+    /// lookaheads with no captures matches at position zero without
+    /// consuming input. Test each as a prefix. A disjunction in the
+    /// remainder could skip the assertions, so leave it to the engine.
+    fn compile(pattern: &str) -> Option<Self> {
+        if pattern.len() > 512 || !pattern.is_ascii() {
+            return None;
+        }
+        let mut tail = pattern;
+        if tail.starts_with("^(?=") {
+            tail = &tail[1..];
+        }
+        let mut tests = Vec::new();
+        while let Some(rest) = tail.strip_prefix("(?=") {
+            let (prefix, next) = rest.split_once(')')?;
+            // No nested groups or escaped closing delimiter. Syntax
+            // still has to pass both ECMAScript constructors.
+            if prefix.contains('(') || !common_syntax(prefix) || tests.len() >= 4 {
+                return None;
+            }
+            tests.push(format!(r"\A(?:{prefix})"));
+            tail = next;
+        }
+        if (!tests.is_empty() && tail.contains('|')) || !common_syntax(tail) {
+            return None;
+        }
+        tests.push(format!(r"\A(?:{tail})\z"));
+        let count = tests.len();
+        tests
+            .into_iter()
+            .map(|pattern| {
+                regex::bytes::RegexBuilder::new(&pattern)
+                    .unicode(false)
+                    .nest_limit(64)
+                    .size_limit((128 << 10) / count)
+                    .dfa_size_limit((64 << 10) / count)
+                    .build()
+                    .ok()
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(Self)
+    }
+
+    fn evaluate(&self, value: &str) -> Evaluation {
+        Evaluation::Complete(Some(
+            self.0
+                .iter()
+                .all(|program| program.is_match(value.as_bytes())),
+        ))
+    }
 }
 
 struct Matcher {
-    linear: FxHashMap<String, regex::bytes::Regex>,
+    linear: Programs,
     engine: trust_js::Engine,
     interrupt: std::sync::Arc<trust_js::RuntimeInterrupt>,
     function: trust_js::embed::Handle,
 }
 
 impl Matcher {
-    fn new() -> Option<Self> {
+    fn new(linear: Programs) -> Option<Self> {
         let interrupt = std::sync::Arc::new(trust_js::RuntimeInterrupt::default());
         let mut engine = trust_js::Engine::new_with_interrupt(interrupt.clone());
         let function = engine.scope(|cx| {
@@ -265,7 +350,7 @@ impl Matcher {
             engine,
             interrupt,
             function,
-            linear: FxHashMap::default(),
+            linear,
         })
     }
 
@@ -281,23 +366,20 @@ impl Matcher {
         // With dotAll off, JS also excludes CR, LS and PS from a dot.
         // Cap both dimensions even for a linear-time matcher. Large
         // subjects stay interruptible in the ordinary JS service.
-        if value.len() <= 8192 && value.is_ascii() && !value.contains('\r') {
-            if let Some(compiled) = self.linear.get(&pattern) {
-                return Evaluation::Complete(Some(compiled.is_match(value.as_bytes())));
+        if pattern.len() <= 512 && ascii_subject(&value, 8192) {
+            if let Some(compiled) = self.linear.lookup(&pattern) {
+                return compiled.evaluate(&value);
             }
-            if common_syntax(&pattern) {
+            // The host compiler accepts some expressions that JavaScript
+            // rejects. It cannot establish the validity of an HTML pattern.
+            if let Some(compiled) = Program::compile(&pattern) {
                 match self.regexp(pattern.clone(), None, deadline) {
                     Evaluation::Complete(Some(true)) => {}
                     other => return other,
                 }
-                if let Some(compiled) = linear_pattern(&pattern) {
-                    let matched = compiled.is_match(value.as_bytes());
-                    if self.linear.len() >= 16 {
-                        self.linear.clear();
-                    }
-                    self.linear.insert(pattern, compiled);
-                    return Evaluation::Complete(Some(matched));
-                }
+                let result = compiled.evaluate(&value);
+                self.linear.publish(pattern, compiled);
+                return result;
             }
         }
         self.regexp(pattern, Some(value), deadline)
@@ -336,14 +418,14 @@ impl Matcher {
     }
 }
 
-fn serve(requests: Receiver<Request>) {
-    let mut matcher = Matcher::new();
+fn serve(requests: Receiver<Request>, programs: Programs) {
+    let mut matcher = Matcher::new(programs.clone());
     for request in requests {
         let verdict = if request.deadline <= Instant::now() {
             Evaluation::Unavailable
         } else {
             if matcher.is_none() {
-                matcher = Matcher::new();
+                matcher = Matcher::new(programs.clone());
             }
             matcher.as_mut().map_or(Evaluation::Unavailable, |matcher| {
                 matcher.evaluate(request.pattern, request.value, Some(request.deadline))
@@ -373,7 +455,7 @@ mod tests {
     fn patterns_are_anchored_v_flag_regexps() {
         // Test ECMAScript semantics independently of the host wall-clock
         // budget: Unicode property compilation can be interrupted under load.
-        let mut matcher = Matcher::new().expect("private pattern matcher");
+        let mut matcher = Matcher::new(Default::default()).expect("private pattern matcher");
         assert_eq!(match_pattern(&mut matcher, "[0-9]+", "123"), Some(true));
         assert_eq!(match_pattern(&mut matcher, "[0-9]+", "12a"), Some(false));
         // Anchored: a partial match does not satisfy the pattern.
@@ -405,7 +487,7 @@ mod tests {
 
     #[test]
     fn invalid_patterns_have_no_compiled_regexp() {
-        let mut matcher = Matcher::new().expect("private pattern matcher");
+        let mut matcher = Matcher::new(Default::default()).expect("private pattern matcher");
         // Invalid under the `v` flag: a lone `{` and an unescaped `(` in a
         // class, and a pattern valid only once wrapped in the anchors.
         assert_eq!(match_pattern(&mut matcher, "a{", "a{"), None);
@@ -416,7 +498,7 @@ mod tests {
     #[test]
     fn interrupted_pattern_evaluation_can_retry_and_cache_a_completed_verdict() {
         let cache = Verdicts::default();
-        let mut matcher = Matcher::new().expect("private pattern matcher");
+        let mut matcher = Matcher::new(Default::default()).expect("private pattern matcher");
         assert_eq!(
             cache.check(1, || {
                 let result = matcher.evaluate(
@@ -451,9 +533,9 @@ mod tests {
 
     #[test]
     fn pattern_matching_releases_legacy_regexp_input_and_captures() {
-        let mut matcher = Matcher::new().unwrap();
+        let mut matcher = Matcher::new(Default::default()).unwrap();
         for value in ["sample1", "no-match"] {
-            let got = match_pattern(&mut matcher, r"(?=sample)([a-z]+)(\d)", value);
+            let got = match_pattern(&mut matcher, r"(?=sample)([a-z]+)(\d)(?=\b)", value);
             assert_eq!(got, Some(value == "sample1"));
             matcher.engine.scope(|cx| {
                 let check = cx.eval_value(
@@ -497,7 +579,7 @@ mod tests {
 
     #[test]
     fn pattern_linear_boolean_matches_agree_with_v_mode() {
-        let mut matcher = Matcher::new().unwrap();
+        let mut matcher = Matcher::new(Default::default()).unwrap();
         for pattern in [
             r"(\d+)*$",
             r"ab|bc",
@@ -528,7 +610,7 @@ mod tests {
                     "{pattern} {value:?}"
                 );
             }
-            assert!(matcher.linear.contains_key(pattern), "{pattern}");
+            assert!(matcher.linear.lookup(pattern).is_some(), "{pattern}");
         }
         for pattern in [
             r"(\d)\1",
@@ -553,7 +635,7 @@ mod tests {
         // the source on its own with v-mode class and escape rules.
         for pattern in ["a)|(b", "[(]", "[A-Z-]", "a{"] {
             assert_eq!(match_pattern(&mut matcher, pattern, "A"), None, "{pattern}");
-            assert!(!matcher.linear.contains_key(pattern));
+            assert!(matcher.linear.lookup(pattern).is_none());
         }
         for (pattern, value, want) in [
             (".", "\r", false),
@@ -571,11 +653,11 @@ mod tests {
     #[test]
     fn pattern_repeated_groups_return_a_definite_mismatch() {
         // A host time limit is not evidence that a value matched.
-        let mut matcher = Matcher::new().unwrap();
+        let mut matcher = Matcher::new(Default::default()).unwrap();
         let digits = "0123456789".repeat(128);
         for pattern in [r"(\d+)*$", r"(?:\d|\d\d)+", r"([0-9]+)+"] {
             assert_eq!(match_pattern(&mut matcher, pattern, &digits), Some(true));
-            assert!(matcher.linear.contains_key(pattern));
+            assert!(matcher.linear.lookup(pattern).is_some());
             assert_eq!(
                 match_pattern(&mut matcher, pattern, &format!("{digits}x")),
                 Some(false)
@@ -585,7 +667,7 @@ mod tests {
 
     #[test]
     fn non_syntax_compile_failure_does_not_poison_the_compiled_pattern_cache() {
-        let mut matcher = Matcher::new().expect("private pattern matcher");
+        let mut matcher = Matcher::new(Default::default()).expect("private pattern matcher");
         // A private-realm fault injection avoids timing-dependent exhaustion.
         // The second constructor call must retry the same valid pattern.
         let installed = matcher.engine.scope(|cx| {
@@ -615,8 +697,64 @@ mod tests {
     }
 
     #[test]
+    fn pattern_short_edits_share_validated_programs_without_sharing_subjects() {
+        let (queue, requests) = sync_channel(1);
+        let service = Service {
+            queue,
+            programs: Programs::default(),
+        };
+        let mut matcher = Matcher::new(service.programs.clone()).unwrap();
+        let deadline = || Instant::now() + MATCH_BUDGET;
+        for pattern in [
+            r"\d{6}",
+            r"(?=.*\d)(?=.*[a-z]).{4,}",
+            r"^(?=ab)(?=.*z$)[a-z]+$",
+            r"(?=a|b)...",
+            r"(?=.{4,})[a-z\d]+",
+        ] {
+            for value in [
+                "", "123456", "123", "a", "abc", "a123", "b1ab", "a12a\n", "abz", "abz0", "abc9z",
+                "abcz", "0zabc",
+            ] {
+                let expected = matcher.regexp(pattern.into(), Some(value.into()), None);
+                assert_eq!(
+                    matcher.evaluate(pattern.into(), value.into(), None),
+                    expected,
+                    "{pattern}: {value:?}"
+                );
+                assert!(service.programs.lookup(pattern).is_some());
+                assert_eq!(
+                    evaluate_until(&service, pattern, value, deadline()),
+                    expected
+                );
+                assert!(requests.try_recv().is_err(), "no copy in the service queue");
+            }
+        }
+        for pattern in [
+            r"(?=abc)xyz|abc",
+            r"(?=(a))\1",
+            r"(?=a\))a",
+            r"(?!b)c",
+            r"(?=a)(?=a)(?=a)(?=a)(?=a)a",
+        ] {
+            assert!(Program::compile(pattern).is_none(), "{pattern}");
+        }
+        assert_eq!(
+            evaluate_until(&service, r"\d{6}", "123456", Instant::now()),
+            Evaluation::Unavailable
+        );
+        assert!(requests.try_recv().is_err());
+        assert_eq!(match_pattern(&mut matcher, "[a-z-]+", "-"), None);
+        assert!(service.programs.lookup("[a-z-]+").is_none());
+    }
+
+    #[test]
     fn pattern_request_queue_and_reply_share_a_bounded_deadline() {
-        let (service, requests) = sync_channel(1);
+        let (queue, requests) = sync_channel(1);
+        let service = Service {
+            queue,
+            programs: Programs::default(),
+        };
         // No receiver is serving requests: an expired deadline cannot wait.
         let deadline = Instant::now() - Duration::from_secs(1);
         assert_eq!(
