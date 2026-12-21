@@ -6047,6 +6047,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #determining-the-origin. about:blank inherits the initiator,
     // which may be a different Window from the embedding parent.
     function frameSameOrigin(url, frame) {
+        // For a pending navigation the URL is subordinate to the
+        // creation flags captured for this response.
+        if (frame && (internalsOf(frame).historyNavigation?.sandbox & SANDBOX_ORIGIN)) return false;
         const own = windowMessageState(g);
         const responseOrigin = frame && frameResponseOrigins.get(frame);
         if (responseOrigin && responseOrigin.url===url && responseOrigin.source)
@@ -6324,6 +6327,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             {__proto__:null,beforeUnload:true,commit,traversal,post:entry.post}]);
         const request=internalsOf(frame).historyNavigation;
         const source=request?.aboutSource;
+        const opaqueBlob = frameBlobOrigins.get(frame)?.source;
         let childWindow;
         try {
             childWindow = __dom_create_window_realm(
@@ -6342,26 +6346,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 frameAboutBaseURLs.get(frame) || null,
                 frameResponsePolicies.get(frame) || "",
                 frameResponseOrigins.get(frame)?.requestsOriginCluster === true,
-                source?.id, source, request?.failure===true
+                source?.id, source, request?.failure===true, opaqueBlob?.id, opaqueBlob
             );
             frameResponsePolicies.delete(frame);
         } catch (e) {
             trust.errors.push("Window Realm: " + ((e && e.message) || e));
         }
         if (!childWindow || !trustOf(childWindow)) return null;
-        const blobOrigin = frameBlobOrigins.get(frame);
-        if (blobOrigin && blobOrigin.url === frameUrl) {
-            const child = windowMessageState(childWindow);
-            if (child) {
-                child.origin = blobOrigin.origin;
-                child.originKey = blobOrigin.originKey;
-                child.domain.origin = blobOrigin.origin;
-                child.domain.host = undefined;
-                // Author script has not run in the child yet: re-derive its
-                // same-origin access to its ancestors from the Blob's origin.
-                trustOf(childWindow).refreshAncestorWindows();
-            }
-        }
+        // HTML #determining-the-origin. The host installed the effective
+        // origin before exposing the Window. In particular, never replace
+        // a sandboxed Document's identity with a Blob creator's origin.
         internalsFor(frame).contentRealmWindow = childWindow;
         internalsFor(frame).contentDoc = childWindow.document;
         rememberFrameViewport(frame, childWindow.innerWidth, childWindow.innerHeight);
@@ -6499,6 +6493,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             input.frame = nodeIds.get(frame); input.url = initialNavigationString(frameUrl); input.check = true;
             input.sandbox = sandbox;
             input.aboutSource = navigation?.aboutSource?.id;
+            input.opaqueBlob = frameBlobOrigins.get(frame)?.source?.id;
             const checked = initialNavigationParse(initialNavigationNative("initialNavigation", initial.settingsContext, initialNavigationStringify(input)));
             reuseInitialWindow = !initialNavigationApply(initialNavigationHasOwn, checked, ["error"]) &&
                 !!(checked.value && checked.value.allowed);
@@ -6558,7 +6553,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // cross-document navigations create a fresh Window and Realm.
         if (reuseInitialWindow) {
             try {
-                if (trustOf(initialWindow).replaceInitialDocument(nodeIds.get(frame), frameUrl, referrer, contentType, navigationTiming, frameAboutBaseURLs.get(frame) || null, frameResponsePolicies.get(frame) || "")) {
+                if (trustOf(initialWindow).replaceInitialDocument(nodeIds.get(frame), frameUrl, referrer, contentType, navigationTiming, frameAboutBaseURLs.get(frame) || null, frameResponsePolicies.get(frame) || "",
+                    frameBlobOrigins.get(frame)?.source)) {
                     frameResponsePolicies.delete(frame);
                     internalsFor(frame).contentRealmWindow = initialWindow;
                     internalsFor(frame).contentDoc = initialWindow.document;
@@ -6900,7 +6896,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const entry = __blobURLParts(blob);
             if (entry) {
                 slot.historyNavigation.blob = {__proto__:null, key:withoutHash(url), entry:blob};
-                frameBlobOrigins.set(frame, { url, origin: entry.origin, originKey: entry.originKey });
+                frameBlobOrigins.set(frame, {__proto__:null, url, originKey:blob.originKey, source:blob.source});
                 loadFrameResource(frame, __latin1ToBytes(entry.bytes), entry.type || "text/plain", url, generation);
             } else {
                 fireFrameLoad(frame, generation);
@@ -7216,7 +7212,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 }
                 if (parsed[1] === "blob:") {
                     const entry = __blobURLParts(blob);
-                    if (entry) frameBlobOrigins.set(element,{url,origin:entry.origin,originKey:entry.originKey});
+                    if (entry) frameBlobOrigins.set(element,{__proto__:null, url, originKey:blob.originKey, source:blob.source});
                     received(entry ? [200,entry.type,"",__latin1ToBytes(entry.bytes)] : null);
                     return;
                 }
@@ -23185,6 +23181,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const child = internalsOf(frame).contentRealmWindow;
         const state = child && windowMessageState(child), own = windowMessageState(g);
         if (state && own) return sameOriginDomain(state, own);
+        // Also guard a Document whose Realm has not materialized.
+        const doc = __dom_frame_document(nodeIds.get(frame));
+        if (__dom_sandbox_flags(doc ?? nodeIds.get(frame)) & SANDBOX_ORIGIN) return false;
         const url = internalsOf(frame).frameUrl;
         return !url || frameSameOrigin(url, frame);
     }
@@ -35332,7 +35331,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             });
         }
     }
-    trust.replaceInitialDocument = function (frameId, url, referrer = "", contentType = "text/html", navigationTiming = null, aboutBaseURL = null, responsePolicy = "") {
+    trust.replaceInitialDocument = function (frameId, url, referrer = "", contentType = "text/html", navigationTiming = null, aboutBaseURL = null, responsePolicy = "", opaqueBlob = null) {
         if (!realmRootFrame || Number(frameId) !== nodeIds.get(realmRootFrame))
             return false;
         // HTML §7.5.1's one Window-to-two-Documents exception: a first
@@ -35344,6 +35343,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         input.sandbox = internalsOf(realmRootFrame).historyNavigation?.sandbox;
         const source=internalsOf(realmRootFrame).historyNavigation?.aboutSource;
         input.aboutSource=source?.id;
+        input.opaqueBlob=opaqueBlob?.id;
         const committed = initialNavigationParse(initialNavigationNative("initialNavigation", storageContextId, initialNavigationStringify(input)));
         if (initialNavigationApply(initialNavigationHasOwn, committed, ["error"]) || !committed.value || !committed.value.updated)
             return false;
@@ -35973,7 +35973,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // child's WindowProxy when its target name matches the
                 // container's name attribute. A child-chosen name alone must
                 // not expose it. See https://github.com/whatwg/html/issues/12663.
-                if (frameSameOrigin(frameURLFor(element), element) ||
+                // HTML #named-access-on-the-window-object tests the
+                // active Document's origin, including its sandbox flags.
+                const child = internalsOf(element).contentRealmWindow;
+                const state = child && windowMessageState(child);
+                if ((state ? state.originKey === messageWindowState.originKey : frameContentSameOrigin(element)) ||
                     contentAttribute(nodeIds.get(element), 'name') === name) namedFrames.set(name, element);
             }
         }
@@ -52644,17 +52648,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
         return __latin1ToBytes(value || "");
     }
-    // URL #concept-url-parser's blob URL entry for this Window: {object, origin,
-    // originKey}, or null (a network error at the call site). The entry passed
-    // the same-partition check, so its creator's origin is this Window's: an
-    // opaque one is this Window's own identity.
+    // URL #concept-url-origin. For an opaque creator, capture its
+    // identity while the URL is still live. A serialized "null" cannot
+    // establish equality. The snapshot survives revocation and reload
+    // without retaining the creator's Window or Document.
     trust.navigationBlob = blobURLEntry;
     function blobURLEntry(u) {
         const entry = blobURLAPI.resolve(u);
         if (entry === null) return null;
         const own = windowMessageState(g);
-        return { object: entry.object, origin: entry.origin,
-            originKey: entry.origin === "null" ? (own ? own.originKey : Symbol()) : entry.origin };
+        const source = entry.origin === "null" && entry.sameOrigin && own?.origin === "null"
+            ? blankSource(own) : null;
+        return {__proto__:null, object:entry.object, origin:entry.origin, source,
+            originKey:entry.origin === "null" ? (source ? source.originKey : Symbol()) : entry.origin};
     }
     function __blobURLParts(entry) {
         if (!entry) return null;
@@ -52662,7 +52668,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // A selected file that can no longer be read is a network error.
         let bytes;
         try { bytes = __blobBytes(obj); } catch (_) { return null; }
-        return { bytes, type: fileAPI.type(obj), origin: entry.origin, originKey: entry.originKey };
+        return {bytes, type:fileAPI.type(obj)};
     }
     // URL Standard: [LegacyWindowAlias=webkitURL] on Window only.
     Object.defineProperty(g, "webkitURL", { value: URL, writable: true, configurable: true });

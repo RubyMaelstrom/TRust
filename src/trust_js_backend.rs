@@ -23579,6 +23579,75 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test]
+        async fn blob_frame_origin_follows_the_committed_sandbox_in_both_directions() {
+            // HTML #determining-the-origin, #determining-the-creation-sandboxing-flags.
+            // A child cannot relax an ancestor's flags. Messages can still
+            // cross this boundary, and must serialize the sender as "null".
+            check_frame_message_at(r##"<!doctype html><output>waiting</output><script>
+            function check(label,flags){
+                const child=document.createElement("iframe");
+                if (flags!==null) child.sandbox=flags;
+                const page='<!doctype html><script>window.marker="ok";let result;'+
+                    'try{result=!!parent.document}catch(e){result=e.name}'+
+                    'parent.postMessage(result,"*");<\/script>';
+                child.src=URL.createObjectURL(new Blob([page],{type:'text/html'}))+'#test';
+                window.onmessage=e=>{
+                    if(e.source!==child.contentWindow)return;
+                    let read;
+                    try{read=child.contentWindow.marker}catch(error){read=error.name}
+                    parent.postMessage([label,!!child.contentDocument,read,e.data,e.origin].join('/'),'*');
+                };
+                document.body.append(child);
+            }
+            const messages=[];
+            window.onmessage=e=>{
+                messages.push(e.data);
+                if(messages.length===4) document.querySelector('output').textContent=
+                    'message:'+messages.sort().join('|');
+            };
+            for(const [label,outer,inner] of [
+                ["a",false,null],["b",false,"allow-scripts"],
+                ["c",false,"allow-scripts allow-same-origin"],
+                ["d",true,"allow-scripts allow-same-origin"]
+            ]){
+                const frame=document.createElement("iframe");
+                if(outer)frame.sandbox="allow-scripts";
+                frame.srcdoc='<body><script>('+check.toString()+')('+
+                    JSON.stringify(label)+','+JSON.stringify(inner)+')<\/script>';
+                document.body.append(frame);
+            }
+            </script>"##,concat!(
+                "a/true/ok/true/https://example.test|b/false/SecurityError/SecurityError/null|",
+                "c/true/ok/true/https://example.test|d/false/SecurityError/SecurityError/null"
+            ),"https://example.test/").await;
+        }
+
+        #[tokio::test]
+        async fn blob_frame_opaque_creator_is_retained_without_a_sandbox_even_on_reload() {
+            // URL #concept-url-origin. The same file-like opaque origin
+            // can access its own child's resource. String equality of two
+            // serializations as "null" would be insufficient.
+            check_frame_message_at(r##"<!doctype html><output>waiting</output><script>
+            const f=document.createElement("iframe"), reads=[];
+            const content=URL.createObjectURL(new Blob(["kept"]));
+            const url=URL.createObjectURL(new Blob(["<!doctype html><body>ready"],{type:"text/html"}));
+            f.onload=async()=>{
+                try {
+                    const w=f.contentWindow;
+                    reads.push(w.origin,await (await w.fetch(content)).text());
+                    if(reads.length===2){
+                        URL.revokeObjectURL(url);
+                        setTimeout(()=>w.location.reload(),0);
+                        return;
+                    }
+                }catch(e){reads.push(e.name)}
+                document.querySelector('output').textContent='message:'+reads.join('|');
+            };
+            f.src=url;document.body.append(f);
+            </script>"##,"null|kept|null|kept","data:text/html,opaque").await;
+        }
+
+        #[tokio::test]
         async fn sandboxed_blob_fetch_and_xhr_retain_authorized_entries_across_revocation() {
             check_frame_message_at(r##"<!doctype html><output>waiting</output><script>
             const f=document.createElement('iframe');
@@ -30542,6 +30611,15 @@ fn host_create_window_realm<'s>(
         .filter(|_| inherits_origin && parsed_url.path() == "blank")
         .and_then(|id| ctx.host::<HostState>()?.domains.source(id as u64));
     let failed = matches!(args.get(16).map(Value::kind), Some(ValueKind::Bool(true)));
+    // URL #concept-url-origin. A blob:null/ URL cannot be reparsed
+    // into its opaque creator's identity. The resolved URL record
+    // retains that identity, independently of a later revocation.
+    let opaque_blob = args
+        .get(17)
+        .and_then(Value::as_num_opt)
+        .filter(|_| parsed_url.scheme() == "blob")
+        .and_then(|id| ctx.host::<HostState>()?.domains.source(id as u64))
+        .filter(|source| !source.origin.is_tuple());
     let client_url = if let Some(source) = &source {
         source.creation.clone()
     } else if inherits_origin && !failed {
@@ -30642,7 +30720,7 @@ fn host_create_window_realm<'s>(
             origin
         } else if cookie_opaque {
             url::Origin::new_opaque()
-        } else if let Some(source) = &source {
+        } else if let Some(source) = source.as_ref().or(opaque_blob.as_ref()) {
             source.origin.clone()
         } else if inherits_origin {
             realm_origin(state, creator_context)
@@ -30836,11 +30914,16 @@ fn host_create_window_realm<'s>(
                 realm_ctx.member_set(&config, name, value)?;
             }
         }
-        if source.is_some()
-            && !cookie_opaque
-            && let Some(inherited) = args.get(15)
-        {
-            realm_ctx.member_set(&config, "aboutSource", *inherited)?;
+        if !cookie_opaque {
+            if source.is_some()
+                && let Some(inherited) = args.get(15)
+            {
+                realm_ctx.member_set(&config, "aboutSource", *inherited)?;
+            } else if opaque_blob.is_some()
+                && let Some(inherited) = args.get(18)
+            {
+                realm_ctx.member_set(&config, "aboutSource", *inherited)?;
+            }
         }
         realm_ctx.member_set(&config, "cookieOpaque", Value::Bool(cookie_opaque))?;
         if matches!(args.get(13).map(Value::kind), Some(ValueKind::Bool(true))) {

@@ -1412,10 +1412,17 @@ fn initial_navigation<'s>(
             |source| source.origin.clone(),
         )
     });
+    let opaque_blob = input["opaqueBlob"]
+        .as_u64()
+        .filter(|_| url.scheme() == "blob")
+        .and_then(|id| state.domains.source(id))
+        .filter(|source| !source.origin.is_tuple());
     let next_origin = reserved
         .as_ref()
         .map(|document| document.client().origin())
-        .unwrap_or_else(|| inherited_origin.unwrap_or_else(|| url.origin()));
+        .or(inherited_origin)
+        .or_else(|| opaque_blob.map(|source| source.origin.clone()))
+        .unwrap_or_else(|| url.origin());
     // HTML #initialise-the-document-object tests same origin-domain.
     // about:blank and srcdoc share the creator's mutable origin, whereas
     // a network response starts with a null domain, even on the same host.
