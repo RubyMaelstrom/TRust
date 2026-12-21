@@ -5324,6 +5324,7 @@ mod desktop {
                     }
                 }
             }
+            bind_blob_image_client(state, context, None);
             context
         }) else {
             return;
@@ -7282,6 +7283,7 @@ mod desktop {
         };
         let engine_clock = clock.clone();
         engine.set_wall_clock(move || engine_clock.now_ms());
+        bind_blob_image_client(&mut state, 0, None);
         state.configure_module_loading(&mut engine);
         state.traversables.default_realm = Some(engine.scope(|cx| {
             let global = cx.global_this();
@@ -30875,6 +30877,7 @@ fn host_create_window_realm<'s>(
                     .insert(frame_id, initial);
             }
         }
+        bind_blob_image_client(state, context, Some(frame_id));
         let environment = ModuleFetchEnvironment {
             blobs: state.blobs.clone(),
             peer_space: Some(environment_peer_space(state, context)),
@@ -31164,6 +31167,14 @@ fn host_create_auxiliary_traversable<'s>(
     host.parser.resident_allowed = true;
     host.opener_policy = opener_policy.clone();
     host.screen_position.set(screen_position);
+    {
+        // A new top-level about:blank inherits its opener's origin, but
+        // is not itself an embedded document.
+        let client = blob_image_client(state, crate::blob_url_store::Access::new(&origin, None));
+        let mut dom = host.dom.borrow_mut();
+        let document = dom.document();
+        dom.set_blob_image_client(document, client);
+    }
     state.traversables.parked.push((id, host));
     state.traversables.contexts.insert(context, id);
     // HTML #determining-the-origin: about:blank with the creator's origin;
@@ -45822,6 +45833,45 @@ fn host_latin1_bytes<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>], index: usize) ->
         .and_then(|value| ctx.coerce_utf16(value).ok())
         .map(|units| units.into_iter().map(|unit| unit as u8).collect())
         .unwrap_or_default()
+}
+
+/// The paint copy does not have access to a JS Realm. Bind each live
+/// document to its immutable image client once its origin and embedding
+/// context are known. Keep no additional ownership of the page cache.
+fn blob_image_client(
+    state: &HostState,
+    access: crate::blob_url_store::Access,
+) -> crate::page_images::BlobClient {
+    crate::page_images::BlobClient {
+        store: Arc::downgrade(&state.blobs),
+        access,
+        images: state
+            .network
+            .as_ref()
+            .map(|net| Arc::downgrade(&net.cache.images()))
+            .unwrap_or_default(),
+    }
+}
+
+fn bind_blob_image_client(state: &mut HostState, context: u64, frame: Option<usize>) {
+    let document = {
+        let dom = state.dom.borrow();
+        match frame {
+            None => dom.document(),
+            Some(id) => {
+                let Some(document) = dom.frame_document(id) else {
+                    return;
+                };
+                document
+            }
+        }
+    };
+    let access = blob_access(state, context);
+    let client = blob_image_client(state, access);
+    state
+        .dom
+        .borrow_mut()
+        .set_blob_image_client(document, client);
 }
 
 /// File API #partitioningOfBlobUrls. Use the client environment's

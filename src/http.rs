@@ -1719,8 +1719,10 @@ pub(crate) async fn presentation_page_image(
 ) -> Result<(bool, std::sync::Arc<[u8]>), String> {
     if let Some(images) = images
         && !source.starts_with("data:")
-        && !source.starts_with("blob:")
     {
+        if images.local_refused(source) {
+            return Err(String::from("the document refused this local image"));
+        }
         match images.presentation(source).await {
             crate::page_images::Presentation::Image(image) => {
                 return Ok((image.ok(), image.body.clone()));
@@ -1755,10 +1757,9 @@ async fn fetch_page_image(
             .ok_or_else(|| String::from("invalid data image URL"));
     }
     if source.starts_with("blob:") {
-        // The page's own image request obtained the entry for its environment
-        // (`image_host`); presenting that image reads the same store.
-        return blobs
-            .and_then(|store| store.resolve(source))
+        // A presentation-only CSS or SVG request still needs a grant
+        // from the document that owns the style or reference.
+        return crate::page_images::presentation_blob(page, source, blobs, images)
             .ok_or_else(|| String::from("blob image is not in the page's blob URL store"))?
             .read()
             .map(|bytes| (true, bytes))
@@ -16615,6 +16616,94 @@ mod tests {
                 .unwrap()
                 .contains("data:image/png;base64,iVBORw0KGgo=")
         );
+    }
+
+    #[tokio::test]
+    async fn blob_image_presentation_uses_authorized_entries_and_completed_document_images() {
+        use crate::blob_url_store::{Access, BlobPart, BlobUrlEntry, Environment};
+        use crate::page_images::{BlobClient, FetchedImage, ImageRequestKey, PageImages};
+        use std::sync::Arc;
+
+        let page = Url::parse("https://top.example.net/").unwrap();
+        let origin = Url::parse("https://images.example.org/").unwrap().origin();
+        let source = "blob:https://images.example.org/one";
+        let mut cookies = CookieContext::subresource(&page);
+        cookies.cross_site_ancestor = true;
+        let access = Access::new(&origin, Some(&cookies));
+        let blobs = crate::js::BlobMap::default();
+        let images = Arc::new(PageImages::default());
+        let data: Arc<[u8]> = Arc::from([1, 2, 3, 4]);
+        blobs.add(
+            source.into(),
+            BlobUrlEntry {
+                origin: origin.ascii_serialization(),
+                storage_key: access.key.clone(),
+                parts: vec![BlobPart::Bytes(data.clone())],
+                content_type: "image/png".into(),
+                environment: Environment { agent: 1, realm: 2 },
+                referrer_policy: Default::default(),
+            },
+        );
+        // Sharing a profile is not permission. Even a first-party page
+        // with the same origin has a different key from this embed.
+        let first = Url::parse("https://images.example.org/").unwrap();
+        for client in [&page, &first] {
+            assert!(
+                fetch_graphical_image(client, source, Some(&blobs))
+                    .await
+                    .is_err()
+            );
+        }
+
+        let mut dom = crate::dom::Dom::parse_document("<body><img id=preview>");
+        let id = dom.get_by_id("preview").unwrap();
+        let doc = dom.document();
+        let client = |access| BlobClient {
+            store: Arc::downgrade(&blobs),
+            access,
+            images: Arc::downgrade(&images),
+        };
+        dom.set_blob_image_client(doc, client(Access::new(&origin, None)));
+        assert!(!dom.image_permitted(id, source));
+        dom.set_blob_image_client(doc, client(access.clone()));
+        assert!(dom.image_permitted(id, source));
+        let fetch = || {
+            fetch_presentation_image(
+                &page,
+                source,
+                Some(&blobs),
+                Some(&images),
+                true,
+                Default::default(),
+            )
+        };
+        assert_eq!(fetch().await.unwrap(), data);
+
+        // HTML #updating-the-image-data. The element already has the
+        // response when its load handler revokes the URL. The frontend
+        // must reuse those exact bytes without issuing another read.
+        let key = ImageRequestKey {
+            document: doc,
+            url: source.to_owned(),
+            cors: None,
+            origin: origin.clone(),
+            cookie_restricted: true,
+        };
+        let response = Arc::new(FetchedImage::new(200, data.clone(), Vec::new(), None));
+        images.embedded(key, 2, response);
+        assert!(!images.has_unfinished());
+        blobs.revoke(source, &access.key);
+        assert!(blobs.resolve(source).is_none());
+        assert!(dom.image_permitted(id, source));
+        let presented = fetch().await.unwrap();
+        assert!(Arc::ptr_eq(&presented, &data));
+        assert!(
+            fetch_graphical_image(&page, source, Some(&blobs))
+                .await
+                .is_err()
+        );
+        images.refuse_local(source);
+        assert!(fetch().await.is_err());
     }
 
     #[tokio::test]

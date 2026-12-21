@@ -11846,7 +11846,6 @@ async fn load_page_image(
     // images. Present its response instead of fetching the URL again.
     if let Some(images) = images
         && !url.starts_with("data:")
-        && !url.starts_with("blob:")
         && !url.starts_with("canvas:")
     {
         match images.presentation(url).await {
@@ -11893,11 +11892,11 @@ async fn load_page_image(
     // page's own JS minted via `URL.createObjectURL` (Steam's login QR).
     // Keyed without a fragment, like the JS-side store; never the wire.
     if url.starts_with("blob:") {
-        let raw: std::sync::Arc<[u8]> = blobs
-            .and_then(|store| store.resolve(url))?
-            .read()
-            .ok()?
-            .into();
+        let raw: std::sync::Arc<[u8]> =
+            crate::page_images::presentation_blob(page, url, blobs, images)?
+                .read()
+                .ok()?
+                .into();
         let (intrinsic, has_alpha) = decoded_intrinsic(raw.clone()).await?;
         return Some(DecodedImage {
             raw,
@@ -18967,6 +18966,25 @@ mod tests {
         let bytes = crate::img::decode_data_url(&after).unwrap();
         let image = crate::img::decode(&bytes).unwrap().0.to_rgba8();
         assert!(image.pixels().all(|pixel| pixel.0 == [255, 0, 0, 255]));
+    }
+
+    #[tokio::test]
+    async fn terminal_blob_image_requires_the_page_or_an_authorized_response() {
+        let blobs = crate::js::BlobMap::default();
+        let url = "blob:https://other.test/example";
+        let page = url::Url::parse("https://document.test/").unwrap();
+        blobs.add_bytes(url, crate::img::red_png(), "image/png");
+        assert!(
+            super::load_one_image(&page, url, Some(&blobs))
+                .await
+                .is_none()
+        );
+        let same = url::Url::parse("https://other.test/").unwrap();
+        assert!(
+            super::load_one_image(&same, url, Some(&blobs))
+                .await
+                .is_some()
+        );
     }
 
     #[tokio::test]

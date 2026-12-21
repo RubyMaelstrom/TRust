@@ -72,6 +72,28 @@ impl Dom {
     /// HTML's URL base can be cross-origin. Match against the document
     /// URL, independently of any base element.
     pub(crate) fn image_permitted(&self, node: NodeId, source: &str) -> bool {
+        if !self.image_policy_permits(node, source) {
+            return false;
+        }
+        if !source.starts_with("blob:") || self.properties.blob_images.is_empty() {
+            return true;
+        }
+        let document = self.owner_document(node).unwrap_or_else(|| self.document());
+        self.properties
+            .blob_images
+            .get(&document)
+            .is_some_and(|client| client.permits(document, source))
+    }
+
+    pub(crate) fn set_blob_image_client(
+        &mut self,
+        document: NodeId,
+        client: crate::page_images::BlobClient,
+    ) {
+        self.properties.blob_images.insert(document, client);
+    }
+
+    fn image_policy_permits(&self, node: NodeId, source: &str) -> bool {
         if self.properties.content_policies.is_empty() {
             return true;
         }

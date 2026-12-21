@@ -12,6 +12,7 @@ pub(in crate::dom) struct State {
     pub javascript: FxHashMap<NodeId, Registry>,
     pub document_names: RefCell<FxHashMap<NodeId, crate::dom::document_names::Names>>,
     pub document_bases: FxHashMap<NodeId, url::Url>,
+    pub blob_images: FxHashMap<NodeId, crate::page_images::BlobClient>,
     pub sandbox: FxHashMap<NodeId, crate::http::sandbox::Sandbox>,
     pub permissions: FxHashMap<NodeId, crate::http::permissions_policy::Policy>,
     pub content_policies: FxHashMap<NodeId, Vec<crate::http::embedding::ContentPolicy>>,
@@ -99,6 +100,7 @@ impl State {
         remove!(
             javascript,
             document_bases,
+            blob_images,
             frozen_bases,
             content_policies,
             sandbox,
@@ -133,6 +135,7 @@ impl State {
         retain!(
             javascript,
             document_bases,
+            blob_images,
             frozen_bases,
             content_policies,
             sandbox,
@@ -279,6 +282,13 @@ impl State {
                 .map(|u| u.as_str().len())
                 .sum::<usize>();
         let names = self.document_names.borrow();
+        bytes +=
+            self.blob_images.capacity() * size_of::<(NodeId, crate::page_images::BlobClient)>();
+        bytes += self
+            .blob_images
+            .values()
+            .map(|c| c.access.key.capacity() + c.access.self_fetch.as_ref().map_or(0, |s| s.len()))
+            .sum::<usize>();
         bytes += names.capacity() * size_of::<(NodeId, crate::dom::document_names::Names)>()
             + names
                 .values()

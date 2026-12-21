@@ -838,6 +838,21 @@ pub(super) fn call<'s>(
         let result = data.and_then(|(image, clean)| {
             let size =
                 image.natural_size(|bytes| crate::img::probe_source_size(&selected.source, bytes));
+            if size.is_some() && selected.source.starts_with("blob:") {
+                let origin = super::realm_origin(state, context);
+                if let Some(network) = &state.network {
+                    let key = ImageRequestKey {
+                        document,
+                        url: selected.source.clone(),
+                        cors: credentials,
+                        origin,
+                        cookie_restricted: state.dom.borrow().resource_cookies_restricted(id),
+                    };
+                    // HTML #updating-the-image-data. The load handler can
+                    // revoke the URL before the first graphical frame.
+                    network.cache.images().embedded(key, context, image.clone());
+                }
+            }
             loaded(image, clean, size)
         });
         let result = result_value(ctx, result);

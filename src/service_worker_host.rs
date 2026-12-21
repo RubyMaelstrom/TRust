@@ -1559,6 +1559,7 @@ fn initial_navigation<'s>(
     }
     let import_map = crate::import_maps::Handle::default();
     state.import_maps.insert(context, import_map.clone());
+    bind_blob_image_client(state, context, Some(node));
     let environment = ModuleFetchEnvironment {
         peer_space: Some(environment_peer_space(state, context)),
         blobs: state.blobs.clone(),

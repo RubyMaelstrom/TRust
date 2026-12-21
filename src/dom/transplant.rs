@@ -136,6 +136,9 @@ impl Dom {
             .document_bases
             .extend(old.properties.document_bases.drain());
         self.properties
+            .blob_images
+            .extend(old.properties.blob_images.drain());
+        self.properties
             .sandbox
             .extend(old.properties.sandbox.drain());
         self.properties

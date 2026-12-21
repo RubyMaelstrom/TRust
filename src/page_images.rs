@@ -32,6 +32,10 @@ use crate::referrer_policy::ReferrerPolicy;
 /// later presentation of their URLs refetches outside the document.
 const RETAINED_BYTES: usize = 256 * 1024 * 1024;
 
+/// Limit presentation-only Blob grants independently of retained bytes.
+/// An active document can reauthorize a live entry on a later render.
+const LOCAL_GRANTS: usize = 4096;
+
 /// Concurrent image fetches per origin. The document starts every image
 /// request when HTML says to (often hundreds at parse time); like other user
 /// agents, queue the network work per host instead of opening a connection
@@ -290,6 +294,69 @@ struct Entry {
     owner: u64,
 }
 
+/// File API #partitioningOfBlobUrls. A live document can paint its
+/// own responses and use a newly resolved entry in its own partition.
+/// These weak links cannot keep a closed page or a selected file alive.
+pub(crate) struct BlobClient {
+    pub(crate) store: std::sync::Weak<crate::blob_url_store::BlobUrlStore>,
+    pub(crate) access: crate::blob_url_store::Access,
+    pub(crate) images: std::sync::Weak<PageImages>,
+}
+
+impl BlobClient {
+    pub(crate) fn permits(&self, document: crate::dom::NodeId, url: &str) -> bool {
+        let images = self.images.upgrade();
+        // The HTML list of available images is per document. A resource
+        // already obtained for that document can outlive URL revocation.
+        if images
+            .as_ref()
+            .is_some_and(|i| i.has_local_response(document, url))
+        {
+            return true;
+        }
+        let Some(entry) = self
+            .store
+            .upgrade()
+            .and_then(|store| store.obtain(url, self.access.fetch_key(url)))
+        else {
+            return false;
+        };
+        if let Some(images) = images {
+            // CSS and SVG may first request their bytes in the frontend.
+            // Only authorize this particular live entry.
+            images.allow_local_blob(url, &entry);
+        }
+        true
+    }
+}
+
+/// The presentation worker has no current JS Realm. Never grant access
+/// just because two environments share a store. Static callers can only
+/// use a first-party entry of the page itself. A live embedded document
+/// can hand off the exact object it obtained for its own environment.
+pub(crate) fn presentation_blob(
+    page: &Url,
+    source: &str,
+    blobs: Option<&crate::js::BlobMap>,
+    images: Option<&PageImages>,
+) -> Option<Arc<crate::blob_url_store::BlobUrlEntry>> {
+    let store = blobs?;
+    let entry = store.resolve(source)?;
+    if let Some(images) = images {
+        let handle = crate::render::ImageHandle::for_source(source);
+        let inner = images.inner.lock().ok()?;
+        if inner
+            .local_blobs
+            .get(&handle)
+            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&entry)))
+        {
+            return Some(entry);
+        }
+    }
+    let origin = page.origin();
+    (origin.is_tuple() && entry.storage_key == origin.ascii_serialization()).then_some(entry)
+}
+
 #[derive(Default)]
 struct Inner {
     /// Local sources are decoded by presentation clients without
@@ -297,6 +364,9 @@ struct Inner {
     /// of a data URL payload.
     local_checks: HashSet<(crate::dom::NodeId, crate::render::ImageHandle)>,
     denied_local: HashSet<crate::render::ImageHandle>,
+    local_blobs:
+        HashMap<crate::render::ImageHandle, std::sync::Weak<crate::blob_url_store::BlobUrlEntry>>,
+    local_grant_order: VecDeque<crate::render::ImageHandle>,
     entries: HashMap<String, Vec<Entry>>,
     waiters: HashMap<String, Vec<tokio::sync::oneshot::Sender<SharedImageFetch>>>,
     /// Completed responses in completion order, with their retained sizes.
@@ -518,7 +588,7 @@ impl PageImages {
         })
     }
 
-    /// Publish a completed object/embed bitmap to presentation consumers.
+    /// Publish an object/embed response or a loaded Blob image to presentation consumers.
     /// Replace stale bytes for a reload and charge the normal retention
     /// budget. No undecoded payload crosses into a script-visible response.
     pub(crate) fn embedded(&self, key: ImageRequestKey, owner: u64, image: Arc<FetchedImage>) {
@@ -528,6 +598,10 @@ impl PageImages {
         }
         let size = image.body.len();
         let fetch = futures::future::ready(Ok(image)).boxed().shared();
+        // This response is already complete. Populate Shared's snapshot
+        // immediately so peeking, idle detection and closing agree even
+        // if presentation has not polled its copy yet.
+        let _ = fetch.clone().now_or_never();
         inner.publish(&key.url, &fetch);
         let entries = inner.entries.entry(key.url.clone()).or_default();
         let replacement = entries.iter().position(|entry| entry.key == key);
@@ -638,6 +712,38 @@ impl PageImages {
             .unwrap()
             .local_checks
             .insert((document, handle))
+    }
+
+    fn allow_local_blob(&self, url: &str, entry: &Arc<crate::blob_url_store::BlobUrlEntry>) {
+        let handle = crate::render::ImageHandle::for_source(url);
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return;
+        }
+        // Bound both the space and the work per reference on long
+        // galleries. Rediscovery replaces one weak grant in place.
+        if let Some(grant) = inner.local_blobs.get_mut(&handle) {
+            if !std::ptr::eq(grant.as_ptr(), Arc::as_ptr(entry)) {
+                *grant = Arc::downgrade(entry);
+            }
+            return;
+        }
+        if inner.local_grant_order.len() >= LOCAL_GRANTS
+            && let Some(old) = inner.local_grant_order.pop_front()
+        {
+            inner.local_blobs.remove(&old);
+        }
+        inner.local_grant_order.push_back(handle);
+        inner.local_blobs.insert(handle, Arc::downgrade(entry));
+    }
+
+    fn has_local_response(&self, document: crate::dom::NodeId, url: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.entries.get(url).is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry.key.document == document && matches!(entry.fetch.peek(), Some(Ok(_)))
+            })
+        })
     }
 
     pub(crate) fn refuse_local(&self, url: &str) {
@@ -834,6 +940,34 @@ impl PageImages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blob_image_presentation_grants_are_bounded_weak_and_tied_to_the_exact_entry() {
+        let blobs = crate::js::BlobMap::default();
+        let images = PageImages::default();
+        let url = "blob:https://images.example/temporary";
+        let page = Url::parse("https://reader.example/").unwrap();
+        blobs.add_bytes(url, vec![1], "image/png");
+        let entry = blobs.resolve(url).unwrap();
+        let weak = Arc::downgrade(&entry);
+        let grant = |source: &str| presentation_blob(&page, source, Some(&blobs), Some(&images));
+        images.allow_local_blob(url, &entry);
+        for i in 1..=LOCAL_GRANTS {
+            let source = format!("{url}#{i}");
+            images.allow_local_blob(&source, &entry);
+            images.allow_local_blob(&source, &entry);
+            assert!(grant(&source).is_some());
+        }
+        assert!(grant(url).is_none());
+        assert_eq!(images.inner.lock().unwrap().local_blobs.len(), LOCAL_GRANTS);
+        images.allow_local_blob(url, &entry);
+        assert!(grant(url).is_some());
+        blobs.revoke(url, &entry.storage_key);
+        drop(entry);
+        assert!(weak.upgrade().is_none());
+        blobs.add_bytes(url, vec![2], "image/png");
+        assert!(grant(url).is_none());
+    }
 
     fn key(url: &str, cors: Option<CredentialsMode>) -> ImageRequestKey {
         let url = Url::parse(url).unwrap();
