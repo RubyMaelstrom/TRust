@@ -224,6 +224,9 @@ struct SvgImageKey {
 /// change of key (or a container-query style re-evaluation) drops the map.
 #[derive(Default)]
 struct SvgImageMemo {
+    /// Per-operation state for fill/stroke reference boxes. A recursive
+    /// query keeps only numeric results until the outermost one returns.
+    references: Option<Box<svg_geometry::ReferenceBoxes>>,
     key: Option<SvgImageKey>,
     entries: FxHashMap<NodeId, Option<(String, String)>>,
 }
@@ -17413,6 +17416,7 @@ impl Dom {
                 // them. The standalone raster resource has no document CSS,
                 // so materialize each direct cascade winner as inline style.
                 let mut paint = self.svg_resource_style(id);
+                self.svg_project_transform(id, None, &mut paint);
                 self.svg_calibrate_stroke(id, &mut paint);
                 // A use instance resolves `currentcolor` from its host `use`
                 // in the renderer, which spells the keyword `currentColor`.

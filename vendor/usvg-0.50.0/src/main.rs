@@ -414,6 +414,8 @@ fn process(args: Args) -> Result<(), String> {
     };
 
     let re_opt = usvg::Options {
+        basic_clip_resolver: None,
+        expand_non_scaling_strokes: false,
         resources_dir,
         dpi: args.dpi as f32,
         font_family: args

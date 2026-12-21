@@ -92,7 +92,7 @@ pub(crate) struct Transform {
 }
 
 impl Transform {
-    pub(super) fn parse(
+    pub(crate) fn parse(
         value: impl Fn(&str) -> Option<String>,
         units: Units,
         viewport: Vp,
@@ -174,7 +174,7 @@ impl Transform {
         )
     }
 
-    pub(super) fn matrix_for_boxes(&self, border: CssRect, content: CssRect) -> Affine2d {
+    pub(crate) fn matrix_for_boxes(&self, border: CssRect, content: CssRect) -> Affine2d {
         let reference = if self.content_box { content } else { border };
         let origin = CssPoint::new(
             reference.x + self.origin[0].resolve(Some(reference.width)).unwrap_or(0.),

@@ -121,7 +121,12 @@ pub(crate) fn resolve_stroke(
         .find_attribute::<Opacity>(AId::StrokeOpacity)
         .unwrap_or(Opacity::ONE);
 
+    // SVG 2 coords.html#VectorEffectProperty is not inherited.
+    let non_scaling = node.attribute::<&str>(AId::VectorEffect)
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("non-scaling-stroke"));
+    cache.has_non_scaling_strokes |= non_scaling;
     let stroke = Stroke {
+        non_scaling,
         paint,
         dasharray: conv_dasharray(node, state),
         dashoffset: node.resolve_length(AId::StrokeDashoffset, state, 0.0),

@@ -280,6 +280,45 @@
     check(document.activeElement===anchor,"XLink anchor is focusable");
     anchor.blur();
 
+    // Transforms 1 #svg-transform, Transforms 2 #ctm and Web Animations
+    // #update-animations-and-send-events. Matrix reads sample even paused
+    // effects synchronously. A CSS declaration overrides its attribute.
+    {
+        const view = make('svg', document.body);
+        view.setAttribute('width', '200'); view.setAttribute('height', '100');
+        const layer = make('g', view), shape = make('rect', layer);
+        shape.setAttribute('x', '30'); shape.setAttribute('y', '40');
+        shape.setAttribute('width', '40'); shape.setAttribute('height', '20');
+        layer.setAttribute('transform', 'translate(5,10)');
+        function matrix(want, why) {
+            const m = shape.getCTM(), got = [m.a, m.b, m.c, m.d, m.e, m.f];
+            check(got.every((v, i) => Math.abs(v - want[i]) < 0.01), why + ': ' + got);
+        }
+        layer.style.scale = '4';
+        matrix([4, 0, 0, 4, 20, 40], 'scale and SVG attribute');
+        layer.style.scale = '2';
+        layer.style.translate = 'calc(25% - 4px) 3px';
+        matrix([2, 0, 0, 2, 56, 23], 'new scale and translate');
+        layer.style.transform = 'none';
+        matrix([2, 0, 0, 2, 46, 3], 'override presentation hint');
+        layer.style.cssText = 'transform:scale(3)';
+        const effect = layer.animate([{transform:'scale(4)'},{transform:'scale(2)'}],
+                                     {duration:1000, fill:'forwards'});
+        effect.pause();
+        effect.currentTime = 0;
+        matrix([4, 0, 0, 4, 0, 0], 'initial sample');
+        effect.currentTime = 1000;
+        matrix([2, 0, 0, 2, 0, 0], 'paused sample');
+        effect.cancel();
+        matrix([3, 0, 0, 3, 0, 0], 'underlying transform');
+        layer.style.transform = 'none';
+        shape.style.cssText = 'transform-box:fill-box;transform-origin:center;rotate:90deg;scale:200%';
+        matrix([0, 2, -2, 0, 150, -50], 'origin of transformed shape');
+        shape.setAttribute('width', '60');
+        matrix([0, 2, -2, 0, 160, -70], 'origin after geometry change');
+        view.remove();
+    }
+
     // SVGStyleElement includes LinkStyle.
     const style = make('style', svg);
     style.textContent = 'rect { fill: red }';

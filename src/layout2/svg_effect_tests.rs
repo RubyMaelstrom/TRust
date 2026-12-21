@@ -206,6 +206,147 @@ fn css_clip_zoom_scales_local_distances_once_including_paths_and_svg_transforms(
 }
 
 #[test]
+fn svg_transforms_map_paint_and_hit_regions_through_the_same_reference_box() {
+    let dom = Dom::parse_document(
+        r##"<!doctype html><style>
+        body{margin:0;background:white}svg{display:block;cursor:crosshair}rect{fill:red}
+        #g{scale:2;translate:calc(25% - 10px) 10px}
+        #r{transform-box:fill-box;transform-origin:center;rotate:90deg;scale:200%}
+        #t{transform:none}
+        </style><svg id="s" width="200" height="100">
+          <g transform="translate(5,0)"><g id="g" transform="translate(5,0)">
+            <rect id="a" x="5" y="5" width="10" height="10"/>
+          </g></g>
+          <rect id="r" x="110" y="40" width="40" height="20"/>
+          <rect id="t" x="5" y="60" width="20" height="20" transform="translate(30,0)"/>
+        </svg>"##,
+    );
+    // a maps to (65,20)..(85,40). r rotates around (130,50), so
+    // its vertical extent is now 10..90. t cancels its attribute.
+    let checks = [
+        (10, 10, "s"),
+        (55, 25, "s"),
+        (70, 25, "a"),
+        (80, 35, "a"),
+        (90, 35, "s"),
+        (125, 15, "r"),
+        (143, 85, "r"),
+        (145, 95, "s"),
+        (152, 50, "s"),
+        (16, 70, "t"),
+        (45, 70, "s"),
+    ]
+    .map(|(x, y, name)| {
+        (
+            x,
+            y,
+            dom.get_by_id(name).unwrap(),
+            if name == "s" { WHITE } else { RED },
+        )
+    });
+    let (scene, frame) = render_page(dom);
+    for (x, y, id, color) in checks {
+        let p = CssPoint::new(x as f32, y as f32);
+        assert_eq!(pixel(&frame, x, y), color, "pixel {p:?}");
+        assert_eq!(
+            scene.page_hit_at(p).map(|hit| hit.node),
+            Some(id),
+            "hit {p:?}"
+        );
+    }
+}
+
+#[test]
+fn svg_non_scaling_strokes_use_host_lengths_for_uniform_and_anisotropic_transforms() {
+    // SVG 2 #non-scaling-stroke. Both sides are 8px thick despite
+    // differing X and Y scales. The second rectangle paints its stroke
+    // behind its fill. The rightmost edge follows ordinary scaling.
+    let dom = Dom::parse_document(
+        r##"<!doctype html><style>
+        body{margin:0;background:white}svg{display:block;cursor:crosshair}
+        rect,path{stroke:red;stroke-width:8;fill:none}
+        #b{vector-effect:non-scaling-stroke;fill:blue;paint-order:stroke fill}
+        </style><svg id="s" width="200" height="100">
+          <rect id="a" x="5" y="5" width="10" height="10" transform="scale(4)" vector-effect="non-scaling-stroke"/>
+          <rect id="b" x="30" y="10" width="10" height="20" transform="scale(3,2)"/>
+          <path id="normal" d="M56 7V20" transform="scale(3)"/>
+          <path id="dashes" d="M5 20H30" transform="scale(4)" vector-effect="non-scaling-stroke" stroke-dasharray="10 10"/>
+          <path id="d2" d="M50 40H90" transform="scale(2 2.2)" vector-effect="non-scaling-stroke" stroke-dasharray="10 10" stroke-dashoffset="5"/>
+        </svg>"##,
+    );
+    let checks = [
+        (14, 40, WHITE, "s"),
+        (17, 40, RED, "a"),
+        (22, 40, RED, "a"),
+        (26, 40, WHITE, "s"),
+        (85, 40, WHITE, "s"),
+        (87, 40, RED, "b"),
+        (91, 40, BLUE, "b"),
+        (105, 15, WHITE, "s"),
+        (105, 17, RED, "b"),
+        (105, 22, BLUE, "b"),
+        (123, 40, RED, "b"),
+        (126, 40, WHITE, "s"),
+        (154, 40, WHITE, "s"),
+        (158, 40, RED, "normal"),
+        (24, 80, RED, "dashes"),
+        (34, 80, WHITE, "s"),
+        (44, 80, RED, "dashes"),
+        (102, 88, RED, "d2"),
+        (111, 88, WHITE, "s"),
+        (120, 88, RED, "d2"),
+    ]
+    .map(|(x, y, color, name)| (x, y, color, dom.get_by_id(name).unwrap()));
+    let (scene, frame) = render_page(dom);
+    for (x, y, color, id) in checks {
+        let p = CssPoint::new(x as f32, y as f32);
+        assert_eq!(pixel(&frame, x, y), color, "pixel {p:?}");
+        assert_eq!(
+            scene.page_hit_at(p).map(|hit| hit.node),
+            Some(id),
+            "hit {p:?}"
+        );
+    }
+}
+
+#[test]
+fn svg_non_scaling_sheared_instances_retain_their_own_vector_effect() {
+    let dom = Dom::parse_document(
+        r##"<!doctype html><style>
+        body{margin:0;background:white}svg{display:block;cursor:crosshair}
+        </style><svg id="s" width="200" height="100">
+          <defs>
+            <path id="edge" d="M10 10V40" stroke-width="8"
+              vector-effect="non-scaling-stroke"/>
+          </defs>
+          <use id="first" href="#edge" stroke="red" transform="matrix(3 0 1 2 0 0)"/>
+          <use id="second" href="#edge" stroke="blue" transform="matrix(-3 0 -1 2 200 0)"/>
+        </svg>"##,
+    );
+    let root = dom.get_by_id("s").unwrap();
+    let first = dom.get_by_id("first").unwrap();
+    let second = dom.get_by_id("second").unwrap();
+    let (scene, frame) = render_page(dom);
+    for (center, owner, color) in [(50, first, RED), (150, second, BLUE)] {
+        for dx in [-7, -3, 0, 3, 7] {
+            let x = (center + dx) as usize;
+            let p = CssPoint::new(x as f32, 40.);
+            let painted = (-4..=4).contains(&dx);
+            assert_eq!(
+                pixel(&frame, x, 40),
+                if painted { color } else { WHITE },
+                "pixel {p:?}"
+            );
+            assert_eq!(
+                scene.page_hit_at(p).map(|hit| hit.node),
+                Some(if painted { owner } else { root }),
+                "hit {p:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn inline_svg_hits_and_pixels_share_local_css_clip_paths() {
     let dom = Dom::parse_document(
         r##"<!doctype html><style>

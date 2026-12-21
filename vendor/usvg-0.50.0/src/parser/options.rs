@@ -26,6 +26,9 @@ pub struct Options<'a> {
     /// Optional host CSS parser for non-URL clipping paths. The arguments are
     /// the CSS, converted group, nearest viewport and computed font size.
     pub basic_clip_resolver: Option<BasicClipResolver>,
+    /// Resolve SVG non-scaling strokes for raster output. Leave disabled
+    /// for geometry queries that require the original path and stroke.
+    pub expand_non_scaling_strokes: bool,
     /// Directory that will be used during relative paths resolving.
     ///
     /// Expected to be the same as the directory that contains the SVG file,
@@ -129,6 +132,7 @@ impl Default for Options<'_> {
         Options {
             resources_dir: None,
             basic_clip_resolver: None,
+            expand_non_scaling_strokes: false,
             dpi: 96.0,
             // Default font is user-agent dependent so we can use whichever we like.
             font_family: "Times New Roman".to_owned(),

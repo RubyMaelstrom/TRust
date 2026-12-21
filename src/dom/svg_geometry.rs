@@ -34,6 +34,8 @@
 //! bounding box and layout output while keeping the layout of the rest.
 
 mod hit;
+mod transforms;
+pub(super) use transforms::ReferenceBoxes;
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -262,6 +264,9 @@ pub(crate) struct GeometryPath {
     path: BezPath,
     even_odd: bool,
     stroke: Option<kurbo::Stroke>,
+    /// Map user coordinates into the coordinate system of the pen.
+    /// This is the identity unless a vector effect changes it.
+    pen_space: Affine,
 }
 
 impl GeometryPath {
@@ -274,6 +279,7 @@ impl GeometryPath {
             path: BezPath::new(),
             even_odd: false,
             stroke: None,
+            pen_space: Affine::IDENTITY,
         }
     }
 
@@ -334,17 +340,37 @@ impl GeometryPath {
         if !x.is_finite() || !y.is_finite() {
             return false;
         }
-        let Some(stroke) = &self.stroke else {
+        let point = self.pen_space * Point::new(x, y);
+        let Some(outline) = self.stroke_outline() else {
             return false;
         };
-        let outline = kurbo::stroke(
-            self.path.iter(),
-            stroke,
-            &kurbo::StrokeOpts::default(),
-            0.01,
-        );
-        let point = Point::new(x, y);
         outline.winding(point) != 0 || crate::render::hit_geometry::on_path(&outline, point)
+    }
+
+    /// SVG 2 #non-scaling-stroke and #StrokeShape. Keep the outline in
+    /// pen space so point tests need no inverse or extra rounding.
+    fn stroke_outline(&self) -> Option<BezPath> {
+        let stroke = self.stroke.as_ref()?;
+        let stroke_path = |path: &BezPath, pen: &kurbo::Stroke| {
+            kurbo::stroke(path.iter(), pen, &kurbo::StrokeOpts::default(), 0.01)
+        };
+        if self.pen_space == Affine::IDENTITY {
+            return Some(stroke_path(&self.path, stroke));
+        }
+        if !self.pen_space.is_finite() || self.pen_space.determinant() == 0. {
+            return None;
+        }
+        let path = self.pen_space * &self.path;
+        if !stroke.dash_pattern.is_empty() {
+            // Bound dash expansion after a potentially large scale.
+            let length = path.segments().map(|segment| segment.arclen(0.01)).sum();
+            if !bounded_dashes(length, &stroke.dash_pattern) {
+                let mut solid = stroke.clone();
+                solid.dash_pattern.clear();
+                return Some(stroke_path(&path, &solid));
+            }
+        }
+        Some(stroke_path(&path, stroke))
     }
 }
 
@@ -836,33 +862,6 @@ impl Dom {
         view_box_transform(view_box, aspect, viewport)
     }
 
-    /// The transform an element's `transform` property applies to its user
-    /// space. A cascaded CSS declaration wins over the presentation attribute
-    /// (SVG 2 coords.html#TransformProperty); CSS `px`/`deg` units are
-    /// accepted in the SVG transform syntax that the paint path also uses.
-    fn svg_element_transform(&self, id: NodeId) -> Affine {
-        if let Some(matrix) = self
-            .svg_motion_transform(id)
-            .as_deref()
-            .and_then(parse_svg_transform)
-        {
-            return matrix;
-        }
-        if let Some(matrix) = self
-            .svg_animated_value(id, "transform")
-            .and_then(parse_svg_transform)
-        {
-            return matrix;
-        }
-        let css = self
-            .cascaded(id, "transform")
-            .map(|value| self.resolve_vars(id, &value))
-            .filter(|value| !value.trim().eq_ignore_ascii_case("none"))
-            .and_then(|value| parse_svg_transform(&value.replace("px", "").replace("deg", "")));
-        css.or_else(|| self.attr(id, "transform").and_then(parse_svg_transform))
-            .unwrap_or(Affine::IDENTITY)
-    }
-
     /// Positioning rectangle of embedded CSS content (SVG 2 #Placement).
     pub(crate) fn svg_foreign_origin(&self, id: NodeId, outer: (f64, f64)) -> (f64, f64) {
         let [w, h] = self.svg_length_context(id, outer);
@@ -889,11 +888,11 @@ impl Dom {
                     }
                     None => Affine::IDENTITY,
                 };
-                self.svg_element_transform(id)
+                self.svg_element_transform(id, outer)
                     * position
                     * self.svg_view_box_transform(id, viewport)
             }
-            _ => self.svg_element_transform(id),
+            _ => self.svg_element_transform(id, outer),
         }
     }
 
@@ -935,7 +934,7 @@ impl Dom {
                         .and_then(parse_svg_transform)
                         .unwrap_or(Affine::IDENTITY)
                 } else {
-                    self.svg_element_transform(node)
+                    self.svg_element_transform(node, outer)
                 };
                 placement * extra * self.svg_view_box_transform(node, size)
             } else {
@@ -1110,7 +1109,22 @@ impl Dom {
             .svg_geometry_tree(id, Purpose::BoundingBox(options), outer)
             .and_then(|tree| match tree.node_by_id(TARGET_ID) {
                 Some(usvg::Node::Group(group)) => {
-                    group_box(group, tree.fontdb(), usvg::Transform::identity(), options)
+                    // Ordinary bounding boxes never walk the ancestors.
+                    // Only a non-scaling pen needs the enclosing viewport.
+                    let host = std::cell::LazyCell::new(|| {
+                        let [a, b, c, d, e, f] = self
+                            .svg_ctm(id, true, outer)
+                            .unwrap_or(Affine::IDENTITY.as_coeffs())
+                            .map(|v| v as f32);
+                        usvg::Transform::from_row(a, b, c, d, e, f)
+                    });
+                    group_box(
+                        group,
+                        tree.fontdb(),
+                        usvg::Transform::identity(),
+                        options,
+                        &|| *host,
+                    )
                 }
                 _ => None,
             });
@@ -1188,7 +1202,13 @@ impl Dom {
         let Some((path, transform)) = first_path(group, usvg::Transform::identity()) else {
             return GeometryPath::empty();
         };
-        self.svg_path_data(id, path, to_affine(transform), include_stroke)
+        let mut shape = self.svg_path_data(id, path, to_affine(transform), include_stroke);
+        if include_stroke && path.stroke().is_some_and(usvg::Stroke::non_scaling) {
+            shape.pen_space = self
+                .svg_ctm(id, true, outer)
+                .map_or(Affine::IDENTITY, Affine::new);
+        }
+        shape
     }
 
     fn svg_path_data(
@@ -1250,6 +1270,7 @@ impl Dom {
             path: bez,
             even_odd,
             stroke,
+            pen_space: Affine::IDENTITY,
         }
     }
 
@@ -1878,6 +1899,12 @@ impl Dom {
                 }
             }
         }
+        if !is_target
+            && (copy.purpose != Purpose::TextCells || !copy.forced.contains(&id))
+            && (!stand_in || hits)
+        {
+            self.svg_project_transform(id, Some(copy.outer), &mut style);
+        }
         if hits
             && !stand_in
             && matches!(
@@ -1942,7 +1969,26 @@ impl Dom {
             }) else {
                 continue;
             };
-            let markup = self.serialize_svg_for_image_with(node, &mut SvgImageRefs::new(None));
+            // CSS Masking 1 #the-clip-path. Text in a clip takes font
+            // metrics from the resource's original ancestors. A use
+            // instance instead inherits through its instance tree.
+            let mut refs = SvgImageRefs::new(None);
+            let markup = if matches!(
+                self.tag_name(node),
+                Some(
+                    "clipPath"
+                        | "mask"
+                        | "marker"
+                        | "pattern"
+                        | "linearGradient"
+                        | "radialGradient"
+                        | "filter"
+                )
+            ) {
+                self.svg_resource_in_context(node, &mut refs)
+            } else {
+                self.serialize_svg_for_image_with(node, &mut refs)
+            };
             if defs.len() + markup.len() > MAX_RESOURCE_BYTES {
                 break;
             }
@@ -2193,10 +2239,11 @@ fn group_box(
     fontdb: &usvg::fontdb::Database,
     transform: usvg::Transform,
     options: BoundingBoxOptions,
+    host: &dyn Fn() -> usvg::Transform,
 ) -> Option<Rect> {
     let mut result = None;
     for child in group.children() {
-        result = union(result, node_box(child, fontdb, transform, options));
+        result = union(result, node_box(child, fontdb, transform, options, host));
     }
     if options.clipped
         && let Some(clip) = group.clip_path()
@@ -2209,6 +2256,7 @@ fn group_box(
                 fontdb,
                 clip_transform,
                 BoundingBoxOptions::OBJECT,
+                host,
             ) {
                 Some(clip_rect) => {
                     let x0 = result_rect.x0.max(clip_rect.x0);
@@ -2232,11 +2280,40 @@ fn group_box(
     result
 }
 
+/// SVG 2 #BoundingBoxes. Ignore the dash pattern. Rotating the
+/// containing rectangle would overestimate a slanted path, so transform
+/// the outline before taking its tight bounds.
+fn stroke_bounds(
+    path: &usvg::Path,
+    stroke: &usvg::Stroke,
+    transform: usvg::Transform,
+    host: &dyn Fn() -> usvg::Transform,
+) -> Option<Rect> {
+    if !stroke.non_scaling() && !transform.has_skew() {
+        return path
+            .stroke_bounding_box()
+            .and_then(|bounds| transformed_rect(bounds, transform));
+    }
+    let mut pen = stroke.to_tiny_skia();
+    pen.dash = None;
+    if stroke.non_scaling() {
+        let to_host = host();
+        let center = path
+            .data()
+            .clone()
+            .transform(to_host.pre_concat(transform))?;
+        path_bounds(&center.stroke(&pen, 1.)?, to_host.invert()?)
+    } else {
+        path_bounds(&path.data().stroke(&pen, 1.)?, transform)
+    }
+}
+
 fn node_box(
     node: &usvg::Node,
     fontdb: &usvg::fontdb::Database,
     transform: usvg::Transform,
     options: BoundingBoxOptions,
+    host: &dyn Fn() -> usvg::Transform,
 ) -> Option<Rect> {
     match node {
         usvg::Node::Group(group) => group_box(
@@ -2244,20 +2321,17 @@ fn node_box(
             fontdb,
             transform.pre_concat(group.transform()),
             options,
+            host,
         ),
         usvg::Node::Path(path) => {
             let mut result = None;
             if options.fill {
                 result = path_bounds(path.data(), transform);
             }
-            // The stroke bounding box assumes no dash pattern (usvg's stroke
-            // bounding box already drops it).
-            if options.stroke && path.stroke().is_some() {
-                result = union(
-                    result,
-                    path.stroke_bounding_box()
-                        .and_then(|bounds| transformed_rect(bounds, transform)),
-                );
+            if options.stroke
+                && let Some(pen) = path.stroke()
+            {
+                result = union(result, stroke_bounds(path, pen, transform, host));
             }
             result
         }
@@ -2718,6 +2792,12 @@ impl Dom {
         resource: NodeId,
         images: &mut SvgImageRefs,
     ) -> (String, String) {
+        let body = self.svg_resource_in_context(resource, images);
+        let defs = self.svg_geometry_resources(resource, &body);
+        (body, defs)
+    }
+
+    fn svg_resource_in_context(&self, resource: NodeId, images: &mut SvgImageRefs) -> String {
         let mut chain = Vec::new();
         let mut current = self.svg_parent(resource);
         while let Some(node) = current {
@@ -2735,8 +2815,7 @@ impl Dom {
         for _ in &chain {
             body.push_str("</g>");
         }
-        let defs = self.svg_geometry_resources(resource, &body);
-        (body, defs)
+        body
     }
 
     /// CSS Masking 1 #the-clip-path `<clip-source>`: `clip` (a `clipPath`
@@ -2967,6 +3046,61 @@ fn rewrite_first_start_tag(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn svg_non_scaling_pen_controls_local_point_queries_and_bounds_across_nested_viewports() {
+        let dom = Dom::parse_document(
+            r##"<svg width="200" height="100" viewBox="0 0 100 50">
+          <svg width="90" height="45"><g id="container"><g id="group" transform="scale(2 1)">
+          <path id="shape" d="M5 10H40" stroke="red" stroke-width="8" stroke-dasharray="8 8"
+            vector-effect="non-scaling-stroke"/>
+          <path id="plain" d="M5 10H40" stroke="red" stroke-width="8" stroke-dasharray="8 8"/>
+          </g></g></svg></svg>"##,
+        );
+        let id = |name| dom.get_by_id(name).unwrap();
+        let outer = (200., 100.);
+        let path = dom.svg_geometry_path(id("shape"), outer);
+        assert_eq!(path.total_length(), 35.);
+        assert!(path.contains_in_stroke(6., 12.));
+        assert!(!path.contains_in_stroke(6., 12.25));
+        assert!(!path.contains_in_stroke(8., 10.));
+        assert!(path.contains_in_stroke(10., 10.));
+        assert!(
+            dom.svg_geometry_path(id("plain"), outer)
+                .contains_in_stroke(8., 13.)
+        );
+        let options = BoundingBoxOptions {
+            fill: false,
+            stroke: true,
+            ..BoundingBoxOptions::OBJECT
+        };
+        assert_eq!(dom.svg_bbox(id("shape"), options, outer), [5., 8., 35., 4.]);
+        assert_eq!(dom.svg_bbox(id("plain"), options, outer), [5., 6., 35., 8.]);
+        assert_eq!(dom.svg_bbox(id("group"), options, outer), [5., 6., 35., 8.]);
+        assert_eq!(
+            dom.svg_bbox(id("container"), options, outer),
+            [10., 6., 70., 8.]
+        );
+    }
+
+    #[test]
+    fn svg_text_clip_retains_the_resources_own_inherited_font() {
+        let dom = Dom::parse_document(
+            r##"<svg width="0" height="0">
+            <defs style="font-family:ClipFamily;font-size:27px">
+            <clipPath id="letters"><text y="28">Ab</text></clipPath></defs></svg>
+            <svg id="canvas" width="100" height="100" font-size="9">
+            <rect width="100" height="100" clip-path="url(#letters)"/>
+            </svg>"##,
+        );
+        let (markup, _) = dom
+            .svg_geometry_document(dom.get_by_id("canvas").unwrap(), Purpose::Hit, (100., 100.))
+            .unwrap();
+        assert!(
+            markup.contains("ClipFamily") && markup.contains("27px"),
+            "{markup}"
+        );
+    }
 
     #[test]
     fn svg_text_transform_preserves_dom_character_counts_and_grouped_glyph_cells() {

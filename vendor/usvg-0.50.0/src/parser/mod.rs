@@ -7,6 +7,7 @@ mod filter;
 mod image;
 mod marker;
 mod mask;
+mod non_scaling;
 mod options;
 mod paint_server;
 mod shapes;
@@ -124,6 +125,7 @@ impl crate::Tree {
     /// for `<image href="..." />` tags.
     pub fn from_data_nested(data: &[u8], opt: &Options) -> Result<Self, Error> {
         let nested_opt = Options {
+            expand_non_scaling_strokes: opt.expand_non_scaling_strokes,
             resources_dir: None,
             dpi: opt.dpi,
             font_size: opt.font_size,

@@ -246,22 +246,20 @@ impl Targets<'_> {
         if !fill && !stroke {
             return;
         }
-        let data = self.dom.svg_path_data(id, path, Affine::IDENTITY, stroke);
+        let mut data = self.dom.svg_path_data(id, path, Affine::IDENTITY, stroke);
         let mut paths = Vec::new();
         if fill {
             paths.push((position * implicitly_closed(&data.path), data.even_odd));
         }
-        if let Some(stroke) = data.stroke {
-            // SVG 2 #non-scaling-stroke. Transform the centerline into
-            // the outer SVG viewport before stroking in that space.
-            let non_scaling = self.dom.computed_value(id, "vector-effect").as_deref()
-                == Some("non-scaling-stroke");
-            let (path, matrix) = if non_scaling {
-                (transform * data.path, self.world)
-            } else {
-                (data.path, position)
-            };
-            let outline = kurbo::stroke(path.iter(), &stroke, &kurbo::StrokeOpts::default(), 0.01);
+        // The instance owns the events but its referenced shape
+        // supplies the vector effect.
+        let matrix = if path.stroke().is_some_and(usvg::Stroke::non_scaling) {
+            data.pen_space = transform;
+            self.world
+        } else {
+            position
+        };
+        if let Some(outline) = data.stroke_outline() {
             paths.push((matrix * outline, false));
         }
         self.add(id, paths, clip);

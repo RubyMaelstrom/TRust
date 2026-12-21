@@ -37,6 +37,7 @@ pub struct State<'a> {
 }
 
 pub struct Cache<'a> {
+    pub(crate) has_non_scaling_strokes: bool,
     #[cfg(feature = "text")]
     pub(crate) fonts: crate::text::cache::FontCache,
 
@@ -65,6 +66,7 @@ impl<'a> Cache<'a> {
         #[cfg(feature = "text")] fontdb: Arc<Database>,
     ) -> Self {
         Self {
+            has_non_scaling_strokes: false,
             #[cfg(feature = "text")]
             fonts: crate::text::cache::FontCache::new(fontdb),
 
@@ -376,6 +378,9 @@ pub(crate) fn convert_doc(svg_doc: &svgtree::Document, opt: &Options) -> Result<
         None,
         &mut cache,
     );
+    if opt.expand_non_scaling_strokes && cache.has_non_scaling_strokes {
+        super::non_scaling::resolve(&mut tree.root);
+    }
     tree.collect_paint_servers();
     tree.root.collect_clip_paths(&mut tree.clip_paths);
     tree.root.collect_masks(&mut tree.masks);

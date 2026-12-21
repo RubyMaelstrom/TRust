@@ -582,6 +582,7 @@ impl Default for LineJoin {
 /// A stroke style.
 #[derive(Clone, Debug)]
 pub struct Stroke {
+    pub(crate) non_scaling: bool,
     pub(crate) paint: Paint,
     pub(crate) dasharray: Option<Vec<f32>>,
     pub(crate) dashoffset: f32,
@@ -596,6 +597,11 @@ pub struct Stroke {
 }
 
 impl Stroke {
+    /// Whether the centerline is to be stroked in the outer SVG viewport.
+    pub fn non_scaling(&self) -> bool {
+        self.non_scaling
+    }
+
     /// Stroke paint.
     pub fn paint(&self) -> &Paint {
         &self.paint

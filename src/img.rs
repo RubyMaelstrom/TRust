@@ -1524,8 +1524,11 @@ fn parse_svg_for_space(
     // SVG Integration #referencing-modes: inline SVG shares its host
     // document's mode; every other SVG image is a separate static image
     // document in secure static mode (see `inline_svg`).
-    let options = inline_svg::DocumentSvgContext::of(text.as_ref())
+    let mut options = inline_svg::DocumentSvgContext::of(text.as_ref())
         .map_or_else(secure_svg_options, inline_svg::DocumentSvgContext::options);
+    // SVG 2 #non-scaling-stroke. Only the raster tree converts strokes
+    // to paint outlines. Geometry queries retain the original path.
+    options.expand_non_scaling_strokes = true;
     let tree =
         resvg::usvg::Tree::from_str(&wrapped, &options).map_err(|e| format!("svg parse: {e}"))?;
     Ok(SvgImage {
