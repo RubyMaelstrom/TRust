@@ -23581,10 +23581,36 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test]
+        async fn frame_scroll_target_keeps_visible_fractional_positions() {
+            check_frame_message_at(r##"<!doctype html><style>
+                body{margin:0}div{height:96.4px}iframe{display:block;border:0}
+                </style><body><div></div>
+                <iframe srcdoc="<!doctype html><style>body{margin:0}div{height:600.25px}</style><div></div><a id=anchor></a><div></div>"></iframe>
+                <output></output><script>
+                window.onload=()=>{
+                    const frame=document.querySelector('iframe').contentWindow;
+                    const anchor=frame.document.getElementById('anchor');
+                    const observed=[];
+                    for(const offset of [96.4,158.3,258.3,260.2]){
+                        document.querySelector('div').style.height=offset+'px';
+                        for(const position of [600.25,900.125]){
+                            frame.scrollTo(0,0);
+                            frame.document.querySelector('div').style.height=position+'px';
+                            anchor.scrollIntoView({behavior:'instant',container:'nearest'});
+                            observed.push(frame.scrollY);
+                        }
+                    }
+                    document.querySelector('output').textContent="message:"+observed.join('|');
+                };
+            </script>"##,"600.25|900.125|600.25|900.125|600.25|900.125|600.25|900.125","https://example.test/").await;
+        }
+
+        #[tokio::test]
         async fn blob_frame_reload_retains_the_original_entry_but_new_fetches_cannot_reopen_it() {
             // HTML #reload reuses the history entry's URL record. A new
             // Request parses the string again and can no longer resolve it.
-            check_frame_message_at(r##"<!doctype html><output>waiting</output><script>
+            check_frame_message_at(r##"<!doctype html><style>body{margin:0}output{height:96.4px;display:block}iframe{display:block;border:0}</style>
+                <output>waiting</output><script>
                 const f=document.createElement("iframe");
                 const markup='<!doctype html><style>body{margin:0}div{height:600px}</style>'+
                     '<body><div></div><a id=dest></a><div></div><script>window.result="ran";<\/script>';
@@ -44170,8 +44196,28 @@ fn host_rect<'s>(
         // by getBoundingClientRect. offset* also needs Document-local geometry.
         if let Some(owner) = dom.frame_owner(id) {
             let viewport = cached.frame_viewports.get(&owner)?;
-            rect.left -= f64::from(viewport.x);
-            rect.top -= f64::from(viewport.y);
+            let scrolling = args.get(1).and_then(Value::as_num_opt) == Some(5.);
+            let relative = |coordinate: f64, origin: f32| {
+                let origin = f64::from(origin);
+                let local = coordinate - origin;
+                if scrolling && origin.fract() != 0. {
+                    // CSSOM View #determine-the-scroll-into-view-position.
+                    // An f32 page edge may have fewer fractional bits than
+                    // the frame origin. Subtract at the edge's resolution
+                    // so translating the frame cannot introduce spurious
+                    // low bits. Preserve any additional scroll displacement
+                    // unless the result reproduces the exact stored edge.
+                    let magnitude = (coordinate as f32).abs();
+                    let unit = f64::from(magnitude.next_up() - magnitude);
+                    let edge = (local / unit).round_ties_even() * unit;
+                    if edge.is_finite() && f64::from((origin + edge) as f32) == coordinate {
+                        return edge;
+                    }
+                }
+                local
+            };
+            rect.left = relative(rect.left, viewport.x);
+            rect.top = relative(rect.top, viewport.y);
         }
         // CSS Position 3 #fixed-cb and CSSOM View #dom-element-getclientrects:
         // viewport-fixed fragments already use viewport coordinates. Keep the
