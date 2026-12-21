@@ -64823,7 +64823,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 341, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 342, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -80269,52 +80269,61 @@ mod tests {
             ),
             DEFAULT_URL,
         );
-        let mut retired = Vec::new();
-        for i in 0..4 {
-            eval(&mut engine, r#"
+        // TRust JS scans the native stack conservatively. Keep temporary
+        // values from creation and the last read out of the stack frame
+        // that will ask the collector to prove the Realm is unreachable.
+        #[inline(never)]
+        fn retire(engine: &mut trust_js::Engine, borrow: bool) -> WeakHandle {
+            eval(engine, r#"
                 var rectFrame = document.createElement('iframe'); rectFrame.srcdoc = '<body>rectangle';
                 document.body.appendChild(rectFrame); __trust.hydrateFrames();
                 rectFrame.contentWindow.eval('var localRectangle = new DOMRect(12); localRectangle.self = localRectangle;');
             "#, "rectangle Realm setup").unwrap();
-            if i == 0 {
+            if borrow {
                 eval(
-                    &mut engine,
+                    engine,
                     "var borrowedRectangle = rectFrame.contentWindow.localRectangle;",
                     "borrow rectangle",
                 )
                 .unwrap();
             }
-            retired.push({
+            let retired = {
                 let state = engine.host_mut::<HostState>().unwrap();
                 let window = state.window_realms.values().next().unwrap();
                 window.downgrade().expect("a live Window Realm")
-            });
-            eval(&mut engine, "rectFrame.remove(); rectFrame = null; while (__trust.hasPlatformTask()) __trust.runPlatformTask(); /parent-match/.test('parent-match');", "retire rectangle Realm").unwrap();
+            };
+            eval(engine, "rectFrame.remove(); rectFrame = null; while (__trust.hasPlatformTask()) __trust.runPlatformTask(); /parent-match/.test('parent-match');", "retire rectangle Realm").unwrap();
+            retired
         }
+        #[inline(never)]
+        fn check_and_release(engine: &mut trust_js::Engine, retired: &[WeakHandle]) {
+            assert!(
+                !retired[0].is_cleared(),
+                "borrowed rectangle must keep its intrinsic prototype/Realm live"
+            );
+            for realm in &retired[1..] {
+                assert!(realm.is_cleared(), "native registry rooted retired Realm");
+            }
+            assert_eq!(
+                string_value(
+                    engine,
+                    "DOMRectReadOnly.prototype.toJSON.call(borrowedRectangle).x"
+                ),
+                "12"
+            );
+            eval(
+                engine,
+                "borrowedRectangle = null; /parent-match/.test('parent-match');",
+                "release borrowed rectangle",
+            )
+            .unwrap();
+        }
+        let retired: Vec<_> = (0..4).map(|i| retire(&mut engine, i == 0)).collect();
         for _ in 0..3 {
             run_microtask_checkpoint(&mut engine);
             engine.collect_garbage_at_idle();
         }
-        assert!(
-            !retired[0].is_cleared(),
-            "borrowed rectangle must keep its intrinsic prototype/Realm live"
-        );
-        for realm in &retired[1..] {
-            assert!(realm.is_cleared(), "native registry rooted retired Realm");
-        }
-        assert_eq!(
-            string_value(
-                &mut engine,
-                "DOMRectReadOnly.prototype.toJSON.call(borrowedRectangle).x"
-            ),
-            "12"
-        );
-        eval(
-            &mut engine,
-            "borrowedRectangle = null; /parent-match/.test('parent-match');",
-            "release borrowed rectangle",
-        )
-        .unwrap();
+        check_and_release(&mut engine, &retired);
         for _ in 0..3 {
             run_microtask_checkpoint(&mut engine);
             engine.collect_garbage_at_idle();

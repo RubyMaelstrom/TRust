@@ -2266,9 +2266,15 @@ fn live_dom_interaction_probe_bench() {
             start.elapsed().as_nanos() / 10
         };
         let mut times = [[0; 9]; 2];
-        for i in 0..9 {
-            for j in [i % 2, 1 - i % 2] {
-                times[j][i] = if j == 0 { elapsed(&old) } else { elapsed(&new) };
+        let [full, probe] = &mut times;
+        for (i, (full, probe)) in full.iter_mut().zip(probe).enumerate() {
+            // Alternate the order to balance cache warmup.
+            if i.is_multiple_of(2) {
+                *full = elapsed(&old);
+                *probe = elapsed(&new);
+            } else {
+                *probe = elapsed(&new);
+                *full = elapsed(&old);
             }
         }
         for row in &mut times {

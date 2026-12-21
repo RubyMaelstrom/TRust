@@ -679,20 +679,27 @@ fn stream_capture_event_order_and_new_tracks_after_a_player_restarts() {
 fn stream_capture_collection_and_taint_do_not_expose_new_pixels() {
     let runtime = runtime();
     let (mut engine, _tasks) = page(&runtime, "https://media.example/page");
-    eval(
-        &mut engine,
-        r#"
-        const c=document.createElement("canvas");
-        const ctx=c.getContext("2d");
-        const sample=c.captureStream(0);
-        const t=sample.getVideoTracks()[0];
-        t.onmute=()=>log.push('muted');
-        t.onunmute=()=>log.push('unmuted');
-        for(let i=0;i<5;i++) c.captureStream(0);
-    "#,
-        "manual tracks",
-    )
-    .unwrap();
+    // The collector treats JS values on the native stack as roots.
+    // Discard the Script's completion value and return from the scope
+    // that allocated the unused tracks before collecting at idle.
+    #[inline(never)]
+    fn start_tracks(engine: &mut trust_js::Engine) {
+        eval(
+            engine,
+            r#"
+            const c=document.createElement("canvas");
+            const ctx=c.getContext("2d");
+            const sample=c.captureStream(0);
+            const t=sample.getVideoTracks()[0];
+            t.onmute=()=>log.push('muted');
+            t.onunmute=()=>log.push('unmuted');
+            for(let i=0;i<5;i++) void c.captureStream(0);
+        "#,
+            "manual tracks",
+        )
+        .unwrap();
+    }
+    start_tracks(&mut engine);
     run_microtask_checkpoint(&mut engine);
     for _ in 0..3 {
         engine.collect_garbage_at_idle();

@@ -110,14 +110,20 @@
     target.removeEventListener('object',objectListener,1);
     target.dispatchEvent(new Event('object'));
     check(reads===1 && objectCalls===1,'late callback lookup and primitive capture option');
-    let afterError=false;
-    target.addEventListener('error-report',()=>{throw {get message(){throw Error('formatting');}};},{once:true});
+    let afterError=false, diagnosticReads=0;
+    const thrown={
+        get message(){diagnosticReads++;throw Error('formatting message');},
+        get stack(){diagnosticReads++;throw Error('formatting stack');}
+    };
+    target.addEventListener('error-report',()=>{throw thrown;},{once:true});
     target.addEventListener('error-report',()=>{afterError=true;},{once:true});
     target.dispatchEvent(new Event('error-report'));
     // HTML #report-an-exception: the exception is reported without running
     // author getters, and later listeners still run.
-    check(afterError && __wkr.takeErrors().includes('Uncaught [object]') &&
-        __wkr.takeConsole().includes('exception could not be formatted'),'listener exceptions remain contained');
+    check(afterError,'later listener still runs');
+    check(__wkr.takeErrors().includes('Uncaught [object]'),'owner receives safe error text');
+    check(__wkr.takeConsole().includes('error-report handler: [object]'),'console reuses the extracted diagnostic');
+    check(diagnosticReads===0,'reporting an arbitrary object does not run its getters');
     const dateNow=Date.now;
     Date.now=()=>-1000000;
     let timed;try{timed=new Event('timed');}finally{Date.now=dateNow;}
