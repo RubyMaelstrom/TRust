@@ -32,9 +32,37 @@ struct Scrolled {
 struct Anchor {
     node: NodeId,
     axis: usize,
-    start: f64,
+    start: AnchorOffset,
     path: u64,
     priority: Option<NodeId>,
+}
+
+/// CSS Scroll Anchoring 1 #scroll-adjustment measures movement in
+/// scrolling content, relative to the scrollport. The fragments are
+/// stored in page coordinates. Translating a frame can round its two
+/// edges differently even when nothing inside the frame moved.
+#[derive(Clone, Copy)]
+struct AnchorOffset {
+    edge: f32,
+    port: f32,
+}
+
+impl AnchorOffset {
+    fn movement_from(self, old: Self) -> f64 {
+        let delta = (f64::from(self.edge) - f64::from(self.port))
+            - (f64::from(old.edge) - f64::from(old.port));
+        // Allow one rounding of each absolute coordinate only when
+        // the port itself moved. Preserve real subpixel scrolls and
+        // adjustments, including tiny ones at a stationary scrollport.
+        if self.port != old.port {
+            let magnitude =
+                self.edge.abs().max(old.edge.abs()) + self.port.abs().max(old.port.abs());
+            if delta.abs() <= f64::from(magnitude) * f64::from(f32::EPSILON) {
+                return 0.;
+            }
+        }
+        delta
+    }
 }
 
 #[derive(Default)]
@@ -391,16 +419,20 @@ fn editable(dom: &Dom, id: NodeId) -> bool {
 }
 
 impl Scope {
-    fn offset(&self, item: &Item) -> f64 {
-        // The scrolling area's unreachable start-side overflow does not
-        // move the start edge. Keep the fractional position until paint.
-        f64::from(if self.axis == 1 {
-            item.padding.y - self.port.y
-        } else if self.reverse {
-            item.padding.x + item.padding.width - (self.port.x + self.port.width)
-        } else {
-            item.padding.x - self.port.x
-        })
+    fn offset(&self, item: &Item) -> AnchorOffset {
+        let start = |rect: CssRect| {
+            if self.axis == 1 {
+                rect.y
+            } else if self.reverse {
+                rect.x + rect.width
+            } else {
+                rect.x
+            }
+        };
+        AnchorOffset {
+            edge: start(item.padding),
+            port: start(self.port),
+        }
     }
 
     fn priority(
@@ -710,7 +742,7 @@ impl Anchoring {
                     .is_some_and(|old| !old.position_changed(&next, scope, dom))
             {
                 let start = scope.offset(item);
-                position[scope.axis] += start - anchor.start;
+                position[scope.axis] += start.movement_from(anchor.start);
                 anchor.start = start;
                 state.anchor = Some(anchor);
             }

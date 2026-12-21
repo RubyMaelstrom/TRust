@@ -23551,6 +23551,34 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test]
+        async fn scroll_anchor_ignores_outer_frame_translation_but_keeps_fractional_inner_motion() {
+            check_frame_message_at(r##"<!doctype html><style>
+                body{margin:0}#outer{height:0}div{height:900px}
+                section,iframe{display:block;border:0;height:90px;width:300px;overflow:auto}
+            </style><body><div id=outer></div><section><div>a</div><div>b</div></section>
+            <iframe srcdoc="<!doctype html><style>div{height:900px}body{margin:0}</style><div>first</div><div>second</div>"></iframe>
+            <output>waiting</output><script>
+                window.onload=()=>{
+                    const sc=document.querySelector("section"), frame=document.querySelector("iframe").contentWindow;
+                    const lead=document.getElementById("outer");
+                    sc.scrollTop=900;
+                    frame.scrollTo(0,900);
+                    let moved=0;
+                    for(let i=0;i<16;i++){
+                        lead.style.height=(i*22.4)+'px';
+                        if(sc.scrollTop!==900 || frame.scrollY!==900)moved++;
+                    }
+                    lead.style.height="0px";
+                    sc.getBoundingClientRect();
+                    sc.firstChild.style.height="900.125px";
+                    frame.document.querySelector("div").style.height="900.125px";
+                    const result=[moved,sc.scrollTop,frame.scrollY];
+                    document.querySelector("output").textContent="message:"+result.join("|");
+                };
+            </script>"##,"0|900.125|900.125","https://example.test/").await;
+        }
+
+        #[tokio::test]
         async fn blob_frame_reload_retains_the_original_entry_but_new_fetches_cannot_reopen_it() {
             // HTML #reload reuses the history entry's URL record. A new
             // Request parses the string again and can no longer resolve it.
