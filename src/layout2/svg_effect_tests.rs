@@ -171,6 +171,41 @@ fn backdrop_filter_stops_at_backdrop_roots_and_contains_fixed_boxes() {
 }
 
 #[test]
+fn css_clip_zoom_scales_local_distances_once_including_paths_and_svg_transforms() {
+    let dom = Dom::parse_document(
+        r##"<!doctype html>
+      <style>body{margin:0;background:white}div{background:red;width:40px;height:45px;zoom:2;position:absolute;cursor:pointer}
+        #triangle{clip-path:path("M0 0L40 0L0 45Z")}
+        #box{left:50px;clip-path:url(#half)}</style>
+      <svg width="0" height="0" style="position:absolute"><clipPath id="half" clipPathUnits="objectBoundingBox" transform="translate(20 0)">
+        <rect width=".5" height="1"/></clipPath></svg>
+      <div id="triangle"></div><div id="box"></div>"##,
+    );
+    let first = dom.get_by_id("triangle").unwrap();
+    let second = dom.get_by_id("box").unwrap();
+    let (scene, frame) = render_page(dom);
+    for (x, y, id) in [
+        (53, 10, Some(first)),
+        (70, 75, None),
+        (115, 60, None),
+        (151, 60, Some(second)),
+        (175, 10, Some(second)),
+    ] {
+        let pt = CssPoint::new(x as f32, y as f32);
+        assert_eq!(
+            pixel(&frame, x, y),
+            if id.is_some() { RED } else { WHITE },
+            "pixels {pt:?}"
+        );
+        let got = scene
+            .page_hit_at(pt)
+            .map(|hit| hit.node)
+            .filter(|n| *n == first || *n == second);
+        assert_eq!(got, id, "hit {pt:?}");
+    }
+}
+
+#[test]
 fn inline_svg_hits_and_pixels_share_local_css_clip_paths() {
     let dom = Dom::parse_document(
         r##"<!doctype html><style>

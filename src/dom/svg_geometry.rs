@@ -2578,10 +2578,18 @@ impl SvgClipSource {
     pub(crate) fn geometry(
         &self,
         bbox: crate::render::CssRect,
+        zoom: f32,
     ) -> Option<crate::render::ClipGeometry> {
+        // CSS Masking 1 #ClipPathElement and CSS Viewport 1 #zoom-property.
+        // Resolve resources in local user units, then map the entire result
+        // to CSS paint coordinates. Object-bounding-box units scale exactly
+        // once while transforms and fixed distances receive the same zoom.
+        if !zoom.is_finite() || zoom <= 0. {
+            return None;
+        }
         let (width, height) = (
-            f64::from(bbox.width).max(0.0),
-            f64::from(bbox.height).max(0.0),
+            f64::from(bbox.width / zoom).max(0.0),
+            f64::from(bbox.height / zoom).max(0.0),
         );
         let (view_width, view_height) = (width.max(1e-3), height.max(1e-3));
         let markup = format!(
@@ -2605,7 +2613,7 @@ impl SvgClipSource {
         };
         Some(clip_geometry(
             clip,
-            usvg::Transform::from_translate(bbox.x, bbox.y),
+            usvg::Transform::from_translate(bbox.x, bbox.y).pre_scale(zoom, zoom),
         ))
     }
 }

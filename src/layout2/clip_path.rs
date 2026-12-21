@@ -45,7 +45,7 @@ enum Source {
     /// An unresolved `<clip-source>`.
     Url(String),
     /// A resolved SVG `clipPath` (#ClipPathElement).
-    Svg(Arc<crate::dom::svg_geometry::SvgClipSource>),
+    Svg(Arc<crate::dom::svg_geometry::SvgClipSource>, f32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -158,7 +158,7 @@ pub(crate) fn svg_basic_clip(
         h: viewport.height(),
     };
     let clip = ClipPath::parse(css, units, vp)?;
-    if matches!(clip.source, Source::Url(_) | Source::Svg(_)) {
+    if matches!(clip.source, Source::Url(_) | Source::Svg(..)) {
         return None;
     }
     let rect = match clip.reference {
@@ -357,7 +357,7 @@ impl ClipPath {
             "path" => {
                 let open = original.find('(')?;
                 let inner = original[open + 1..].strip_suffix(')')?;
-                parse_path_function(inner)?
+                parse_path_function(inner, units.zoom)?
             }
             "shape" => parse_shape_function(inner, units, vp)?,
             _ => return None,
@@ -383,7 +383,10 @@ impl ClipPath {
             let target = dom.svg_resource_target(node, url, document_url);
             dom.note_svg_resource_use(node, target);
             if let Some(target) = target {
-                self.source = Source::Svg(Arc::new(dom.svg_clip_source(target)?));
+                self.source = Source::Svg(
+                    Arc::new(dom.svg_clip_source(target)?),
+                    dom.effective_zoom(node) as f32,
+                );
                 return Some(self);
             }
             // #the-clip-path `<clip-source>` in an external resource document
@@ -410,7 +413,10 @@ impl ClipPath {
                 return None;
             };
             let target = external.target(fragment)?;
-            self.source = Source::Svg(Arc::new(external.dom.svg_clip_source(target)?));
+            self.source = Source::Svg(
+                Arc::new(external.dom.svg_clip_source(target)?),
+                dom.effective_zoom(node) as f32,
+            );
             return Some(self);
         }
         let units = Units::used(dom, node);
@@ -499,8 +505,8 @@ impl ClipPath {
         match &self.source {
             Source::Shape(_) => self.shape(reference),
             Source::Url(_) => None,
-            Source::Svg(source) => {
-                let geometry = source.geometry(border_box)?;
+            Source::Svg(source, zoom) => {
+                let geometry = source.geometry(border_box, *zoom)?;
                 Some(match geometry.single_path() {
                     Some((elements, false)) => PaintShape::Path(elements.to_vec()),
                     _ => PaintShape::Geometry(Arc::new(geometry)),
@@ -859,7 +865,7 @@ fn rounded_polygon(points: &[CssPoint], radius: f32) -> Vec<PathElement> {
 
 /// `path( <'fill-rule'>? , <string> )`: the SVG path data, which must
 /// parse completely and be non-empty (#funcdef-basic-shape-path).
-fn parse_path_function(inner: &str) -> Option<BasicShape> {
+fn parse_path_function(inner: &str, zoom: f32) -> Option<BasicShape> {
     let parts = crate::dom::split_top_level(inner, ',');
     let (rule, data) = match parts.as_slice() {
         [data] => (None, *data),
@@ -882,7 +888,9 @@ fn parse_path_function(inner: &str) -> Option<BasicShape> {
     let mut started = false;
     for segment in svgtypes::SimplifyingPathParser::from(data) {
         use svgtypes::SimplePathSegment as S;
-        let p = |x: f64, y: f64| CssPoint::new(x as f32, y as f32);
+        // CSS Viewport 1 #zoom-property explicitly includes coordinates
+        // in path strings. Keep the original string for CSSOM.
+        let p = |x: f64, y: f64| CssPoint::new(x as f32 * zoom, y as f32 * zoom);
         elements.push(match segment.ok()? {
             S::MoveTo { x, y } => {
                 started = true;
