@@ -28531,6 +28531,133 @@ customElements.define('lit-counter', LitCounter);
     }
 
     #[test]
+    fn native_input_edits_replace_an_overflowing_run_and_keep_caret_coordinates() {
+        use crate::core::{CssPoint, CssSize};
+        use crate::render::{
+            DisplayCommand as Cmd, PaintColor, input_editor_ime_area, input_editor_point,
+        };
+        let base = Url::parse("https://example.test/").unwrap();
+        let original = "0123456789".repeat(4);
+        let edited = "abcdefghij".repeat(3);
+        for (direction, align) in [
+            ("ltr", "start"),
+            ("rtl", "end"),
+            ("ltr", "right"),
+            ("ltr", "center"),
+        ] {
+            let mut dom = crate::dom::Dom::parse_document(&format!(
+                r#"<!doctype html><style>
+                body{{margin:0}}form{{transform:translate(20px, 18px) scale(1.5);transform-origin:0 0}}
+                input{{display:block;width:120px;box-sizing:content-box;padding:7px 9px;
+                    border:2px solid;color:#234;caret-color:#f0f;font:18px monospace;text-align:{align}}}
+                </style><form><input id=q dir={direction} value="{original}"></form>"#
+            ));
+            let node = dom.get_by_id("q").unwrap();
+            dom.set_scroll_pos(node, 0., if direction == "rtl" { -12. } else { 12. }, false);
+            let rendered = render_arena(
+                &dom,
+                &base,
+                crate::layout2::Viewport::new(640., 480.),
+                1.,
+                None,
+                &Default::default(),
+            );
+            let presentation = &rendered.rich_editors[&node];
+            assert!(
+                (presentation.width - 120.).abs() < 0.2,
+                "{direction}/{align} {}",
+                presentation.width
+            );
+            let mut editor = crate::text::TextEditor::new(
+                &edited,
+                &presentation.style,
+                presentation.width,
+                false,
+            );
+            let mut scroll = 0.;
+            for value in [&edited[..], "x"] {
+                editor.set_text(value);
+                editor.select_byte_range(value.len(), value.len());
+                let line = editor.line_layout(false);
+                let mut scene = crate::render::chromeless_scene(
+                    &rendered.layout.paint,
+                    CssSize::new(640., 480.),
+                    CssPoint::default(),
+                );
+                assert!(
+                    scene
+                        .primitives
+                        .iter()
+                        .any(|p| matches!(p,Cmd::BeginInputText{node:n,..} if *n==node))
+                );
+                let hits = |paint: &[Cmd]| {
+                    paint
+                        .iter()
+                        .filter(|p| matches!(p,Cmd::HitRegion(hit) if hit.node==node))
+                        .count()
+                };
+                let before = hits(&scene.primitives);
+                assert!(before > 0);
+                crate::render::paint_native_input(
+                    &mut scene.primitives,
+                    &line,
+                    presentation,
+                    &mut scroll,
+                );
+                let paint = &scene.primitives;
+                assert_eq!(hits(paint), before);
+                let runs = paint
+                    .iter()
+                    .filter_map(|p| match p {
+                        Cmd::GlyphRun {
+                            node: n,
+                            shaped,
+                            origin,
+                            clip,
+                            ..
+                        } if *n == node => Some((shaped, origin, clip.unwrap())),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(runs.len(), 1);
+                let (shaped, origin, clip) = runs[0];
+                assert_eq!(shaped.text, value);
+                assert!((clip.width - 120.).abs() < 0.2);
+                let caret = line.caret.expect("collapsed selection");
+                let local_x = origin.x + caret.x;
+                assert!(
+                    local_x + 0.01 >= clip.x && local_x + caret.width <= clip.x + clip.width + 0.01,
+                    "{local_x} {clip:?}"
+                );
+                assert!(paint.iter().any(|p| matches!(p,Cmd::FillRect{rect,color} if
+                    *color==PaintColor::Rgba(255,0,255,255) && (rect.x-local_x).abs()<0.1)));
+                let window_area = input_editor_ime_area(paint, node, caret).unwrap();
+                assert!(
+                    (window_area.x - (20. + 1.5 * local_x)).abs() < 0.15,
+                    "{direction}/{align} {window_area:?} {local_x}"
+                );
+                let local =
+                    input_editor_point(paint, node, CssPoint::new(window_area.x, window_area.y))
+                        .unwrap();
+                assert!((local.x - caret.x).abs() < 0.15);
+                if value == "x" {
+                    assert!(
+                        scroll.abs() <= caret.width + 0.1,
+                        "offset after deletion {scroll}"
+                    );
+                    if align == "center" {
+                        assert!(
+                            (origin.x - clip.x - (clip.width - shaped.advance) / 2.).abs() < 0.2
+                        );
+                    }
+                } else if direction == "ltr" {
+                    assert!(scroll > 0.);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_input_editing_uses_css_glyphs_and_preserves_the_surface() {
         use crate::render::{DisplayCommand, PaintColor};
         let base = Url::parse("https://example.test/").unwrap();

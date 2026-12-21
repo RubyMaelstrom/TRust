@@ -3198,6 +3198,14 @@ fn paint_fragment_in_scope(
                 // physical axes outside any line-writing rotation.
                 let scroll_clip = input_scroll.then(|| clip.take()).flatten();
                 if let Some(bounds) = scroll_clip {
+                    // Keep the stationary text box and its full scroll
+                    // scope together for native feedback. The glyph's own
+                    // clip is deliberately empty under this transform.
+                    builder.commands.push(DisplayCommand::BeginInputText {
+                        node,
+                        clip: bounds,
+                        origin: runs.first().map_or(content_origin, |(origin, _)| *origin),
+                    });
                     let physical = if let Some(matrix) = writing_transform {
                         builder.commands.push(DisplayCommand::PopTransform);
                         super::transform::bounds(matrix, bounds)
@@ -3362,6 +3370,7 @@ fn paint_fragment_in_scope(
                     if let Some(matrix) = writing_transform {
                         builder.commands.push(DisplayCommand::PushTransform(matrix));
                     }
+                    builder.commands.push(DisplayCommand::EndInputText(node));
                 }
                 if textarea && clip.is_some() {
                     builder.commands.push(DisplayCommand::EndTextareaText(node));
@@ -7564,13 +7573,17 @@ pub(crate) fn control_text_paint(dom: &Dom, node: NodeId) -> (PaintColor, PaintC
 }
 
 pub(super) fn control_indent(dom: &Dom, style_node: NodeId, piece: &Piece, vp: Vp) -> f32 {
+    control_indent_for_width(dom, style_node, piece.paint_width, vp)
+}
+
+pub(super) fn control_indent_for_width(dom: &Dom, style_node: NodeId, width: f32, vp: Vp) -> f32 {
     // CSS Text 3 #text-indent-property: the control's
     // inner line inherits indentation, including
     // negative lengths. Move its text, never its
     // content clip or hit target.
     dom.computed_value_resolved(style_node, "text-indent")
         .and_then(|v| Len::parse(&v, Units::used(dom, style_node), vp))
-        .and_then(|v| v.resolve(Some(piece.paint_width)))
+        .and_then(|v| v.resolve(Some(width)))
         .unwrap_or(0.0)
 }
 
@@ -7583,19 +7596,29 @@ pub(super) fn control_text_inset(
     vp: Vp,
 ) -> f32 {
     let indent = control_indent(dom, style_node, piece, vp);
-    if advance + indent > piece.paint_width
-        && let Some(axis) = super::overflow::input_axis(dom, style_node)
-        && super::overflow::scroll_reverse(dom, style_node)[axis]
-    {
-        // A reversed scroll area starts at the right or bottom edge.
-        return piece.paint_width - advance - indent;
-    }
-    let spare = (piece.paint_width - indent - advance).max(0.0);
+    let reverse = advance + indent > piece.paint_width
+        && super::overflow::input_axis(dom, style_node)
+            .is_some_and(|axis| super::overflow::scroll_reverse(dom, style_node)[axis]);
     let align = if placeholder {
         super::style::placeholder_align(dom, style_node)
     } else {
         super::style::block_align(dom, style_node)
     };
+    line_inset(piece.paint_width, advance, indent, reverse, align)
+}
+
+pub(super) fn line_inset(
+    width: f32,
+    advance: f32,
+    indent: f32,
+    reverse: bool,
+    align: super::style::Align2,
+) -> f32 {
+    if advance + indent > width && reverse {
+        // A reversed scroll area starts at the right or bottom edge.
+        return width - advance - indent;
+    }
+    let spare = (width - indent - advance).max(0.0);
     indent
         + match align {
             super::style::Align2::Center => spare / 2.0,

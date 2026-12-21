@@ -993,6 +993,8 @@ impl DisplayCommand {
             | DisplayCommand::TouchScope(_)
             | DisplayCommand::ControlBorderBox { .. }
             | DisplayCommand::RangeControl { .. }
+            | DisplayCommand::BeginInputText { .. }
+            | DisplayCommand::EndInputText(_)
             | DisplayCommand::BeginTextareaText { .. }
             | DisplayCommand::EndTextareaText(_)
             | DisplayCommand::PushTransform(_)
@@ -1820,6 +1822,14 @@ pub enum DisplayCommand {
         fill: Option<(CssRect, Affine2d)>,
         thumb: Option<(CssRect, Affine2d)>,
     },
+    /// A single-line control whose laid value overflows. Native
+    /// feedback replaces the value and its scroll transform together.
+    BeginInputText {
+        node: usize,
+        origin: CssPoint,
+        clip: CssRect,
+    },
+    EndInputText(usize),
     /// The laid-out value and its placeholder share this textarea paint slot.
     /// Native editor feedback uses the same local coordinates and scopes.
     BeginTextareaText {
@@ -2760,6 +2770,8 @@ fn raster_commands(commands: &[DisplayCommand]) -> Vec<&DisplayCommand> {
                 | DisplayCommand::TouchScope(_)
                 | DisplayCommand::ControlBorderBox { .. }
                 | DisplayCommand::RangeControl { .. }
+                | DisplayCommand::BeginInputText { .. }
+                | DisplayCommand::EndInputText(_)
                 | DisplayCommand::BeginTextareaText { .. }
                 | DisplayCommand::EndTextareaText(_)
         ) {
@@ -3238,6 +3250,8 @@ fn leaf_command_bounds(command: &DisplayCommand) -> Option<CssRect> {
         | DisplayCommand::TouchScope(_)
         | DisplayCommand::ControlBorderBox { .. }
         | DisplayCommand::RangeControl { .. }
+        | DisplayCommand::BeginInputText { .. }
+        | DisplayCommand::EndInputText(_)
         | DisplayCommand::BeginTextareaText { .. }
         | DisplayCommand::EndTextareaText(_)
         | DisplayCommand::PushClip(_)
@@ -5528,7 +5542,34 @@ pub fn paint_native_input(
     else {
         return;
     };
-    let Some(clip) = clip else { return };
+    // HTML #the-input-element-as-a-text-entry-widget and CSS
+    // Overflow 3 #scrolling. For an overflowing value the stationary
+    // clip encloses the scroll transform. Replacing just the run would
+    // scroll the new text twice and leave the caret outside the field.
+    let (clip, mut span) = if let Some(clip) = clip {
+        (clip, index..=index)
+    } else {
+        let Some((begin, clip)) =
+            primitives[..index]
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, p)| match p {
+                    Primitive::BeginInputText {
+                        node: owner, clip, ..
+                    } if *owner == node => Some((i, *clip)),
+                    _ => None,
+                })
+        else {
+            return;
+        };
+        let Some(end) = (index + 1..primitives.len())
+            .find(|&i| matches!(primitives[i], Primitive::EndInputText(owner) if owner==node))
+        else {
+            return;
+        };
+        (clip, begin..=end)
+    };
     // CSS Pseudo 4 #placeholder-pseudo: an empty value presents the
     // control's ::placeholder text in that pseudo-element's style; typed
     // text has the control's own color, whichever text the canonical paint
@@ -5542,9 +5583,9 @@ pub fn paint_native_input(
     // Canonical paint groups a translucent placeholder in its own opacity
     // layer. The editor's caret, selection and typed text are not part of
     // that group: replace the whole group, keeping its hit regions.
-    let mut span = index..=index;
     let mut hits = Vec::new();
-    if input.placeholder_opacity < 1.0
+    if *span.start() == index
+        && input.placeholder_opacity < 1.0
         && let Some(start) = (0..index).rev().find(|&i| {
             !matches!(
                 primitives[i],
@@ -5573,18 +5614,25 @@ pub fn paint_native_input(
     }
     // The label's canonical line is vertically centered in the content box.
     // Preserve that center if editing/preedit supplies different font metrics.
+    let shaped = if placeholder {
+        let mut shaped = crate::text::shape(&input.placeholder, &input.placeholder_style);
+        crate::text::center_in_line(&mut shaped, line.shaped.line_height);
+        shaped
+    } else {
+        line.shaped.clone()
+    };
     origin.y += (old.line_height - line.shaped.line_height) / 2.0;
+    origin.x = clip.x + input.inset(clip.width, shaped.advance, placeholder);
+    // CSSOM View #scroll-an-element. The range shrinks on deletion,
+    // and a reversed inline axis can have negative scroll offsets.
+    let left = (origin.x - clip.x).min(0.);
+    let right = (origin.x + shaped.advance - clip.x - clip.width).max(0.);
+    *scroll_x = scroll_x.max(left).min(right);
     if let Some(caret) = line.caret {
         let left = origin.x + caret.x;
         let right = left + caret.width;
-        if right - *scroll_x > clip.x + clip.width {
-            *scroll_x = right - clip.x - clip.width;
-        }
-        if left - *scroll_x < clip.x {
-            *scroll_x = left - clip.x;
-        }
+        *scroll_x = scroll_x.max(right - clip.x - clip.width).min(left - clip.x);
     }
-    *scroll_x = scroll_x.max(0.0);
     origin.x -= *scroll_x;
     let mut replacement = vec![Primitive::PushClip(PaintShape::Rect(clip))];
     for selection in &line.selection {
@@ -5598,13 +5646,6 @@ pub fn paint_native_input(
             color: PaintColor::Rgba(88, 148, 255, 90),
         });
     }
-    let shaped = if placeholder {
-        let mut shaped = crate::text::shape(&input.placeholder, &input.placeholder_style);
-        crate::text::center_in_line(&mut shaped, line.shaped.line_height);
-        shaped
-    } else {
-        line.shaped.clone()
-    };
     let layer = placeholder && input.placeholder_opacity < 1.0;
     if layer {
         replacement.push(Primitive::PushLayer(CompositingLayer::new(
@@ -5856,6 +5897,58 @@ fn textarea_paint_scope(primitives: &[Primitive], node: usize) -> Option<Textare
         scopes.advance(command)?;
     }
     None
+}
+
+/// CSS Transforms 1 #current-transformation-matrix-computation.
+/// Work from the composed run, including any native preview offset.
+fn input_paint_scope(
+    primitives: &[Primitive],
+    node: usize,
+) -> Option<(CssPoint, Option<CssRect>, EditorPaintScopes)> {
+    let mut scopes = EditorPaintScopes::default();
+    for p in primitives {
+        if let Primitive::GlyphRun {
+            node: owner,
+            origin,
+            clip,
+            ..
+        } = p
+            && *owner == node
+        {
+            return Some((*origin, *clip, scopes));
+        }
+        scopes.advance(p)?;
+    }
+    None
+}
+
+pub fn input_editor_point(
+    primitives: &[Primitive],
+    node: usize,
+    point: CssPoint,
+) -> Option<CssPoint> {
+    let (origin, _, scopes) = input_paint_scope(primitives, node)?;
+    let local = scopes.transform().inverse()?.map_point(point);
+    Some(CssPoint::new(local.x - origin.x, local.y - origin.y))
+}
+
+pub fn input_editor_ime_area(
+    primitives: &[Primitive],
+    node: usize,
+    area: crate::text::EditorRect,
+) -> Option<CssRect> {
+    let (origin, clip, scopes) = input_paint_scope(primitives, node)?;
+    editor_caret_in_window(
+        CssRect::new(
+            origin.x + area.x,
+            origin.y + area.y,
+            area.width,
+            area.height,
+        ),
+        clip,
+        scopes.transform(),
+        &scopes.active_clips(),
+    )
 }
 
 /// Map a window-space pointer to the textarea's unscrolled editor coordinates.

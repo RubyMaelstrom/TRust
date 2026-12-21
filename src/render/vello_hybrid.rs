@@ -1327,6 +1327,8 @@ impl VelloHybridRenderer {
                 | DisplayCommand::TouchScope(_)
                 | DisplayCommand::ControlBorderBox { .. }
                 | DisplayCommand::RangeControl { .. }
+                | DisplayCommand::BeginInputText { .. }
+                | DisplayCommand::EndInputText(_)
                 | DisplayCommand::BeginTextareaText { .. }
                 | DisplayCommand::EndTextareaText(_) => {}
                 Primitive::FillRect { rect, color } => {

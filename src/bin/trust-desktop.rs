@@ -6792,6 +6792,15 @@ impl DesktopWindow {
             let line = editor
                 .line_layout(page.document.forms[form].fields[field].kind == FieldKind::Password);
             let area = line.caret.unwrap_or(line.ime);
+            if let Some(rect) = trust::render::input_editor_ime_area(&scene.primitives, node, area)
+            {
+                window.set_ime_cursor_area(
+                    LogicalPosition::new(f64::from(rect.x), f64::from(rect.y)),
+                    LogicalSize::new(f64::from(rect.width), f64::from(rect.height)),
+                );
+                return;
+            }
+
             window.set_ime_cursor_area(
                 LogicalPosition::new(
                     f64::from(
@@ -8382,6 +8391,12 @@ impl DesktopWindow {
                         *node,
                         self.pointer,
                     );
+                }
+                if presentation.is_some_and(|p| p.native_input.is_some())
+                    && let Some(point) =
+                        trust::render::input_editor_point(&scene.primitives, *node, self.pointer)
+                {
+                    return Some(point);
                 }
                 let bounds = page.layout.boxes.get(node)?;
                 let inset = presentation.map_or(CssPoint::new(6.0, 5.0), |p| p.origin);

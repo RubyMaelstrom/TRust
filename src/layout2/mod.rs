@@ -493,6 +493,10 @@ pub struct NativeTextareaPresentation {
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeInputPresentation {
     pub node: NodeId,
+    indent: f32,
+    reverse: bool,
+    align: style::Align2,
+    placeholder_align: style::Align2,
     pub placeholder: String,
     /// CSS Pseudo 4 #placeholder-pseudo: the text style, fill color and
     /// group opacity of the control's `::placeholder`, shown while the
@@ -502,6 +506,23 @@ pub struct NativeInputPresentation {
     pub placeholder_opacity: f32,
     /// The fill color of the control's own text.
     pub text_color: crate::render::PaintColor,
+}
+
+impl NativeInputPresentation {
+    /// Resolve alignment again when an edit changes the line's advance.
+    pub(crate) fn inset(&self, width: f32, advance: f32, placeholder: bool) -> f32 {
+        graphics::line_inset(
+            width,
+            advance,
+            self.indent,
+            self.reverse,
+            if placeholder {
+                self.placeholder_align
+            } else {
+                self.align
+            },
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -586,6 +607,15 @@ pub(crate) fn rich_editor_presentation(
             .primitives
             .iter()
             .find_map(|command| {
+                if let crate::render::DisplayCommand::BeginInputText {
+                    node: id,
+                    origin,
+                    clip,
+                } = command
+                    && *id == node
+                {
+                    return Some((*origin, Some(*clip)));
+                }
                 if let crate::render::DisplayCommand::GlyphRun {
                     node: id,
                     origin,
@@ -612,6 +642,15 @@ pub(crate) fn rich_editor_presentation(
             .as_deref()
             .and_then(crate::render::PaintColor::parse_css)
             .unwrap_or(crate::render::CANVAS_TEXT);
+        let width = clip.map_or(bounds.width as f32, |clip| clip.width);
+        let viewport = layout.paint_cache.as_ref().map_or(
+            Viewport::new(layout.paint.width, layout.paint.height),
+            |cache| cache.viewport,
+        );
+        let vp = value::Vp {
+            w: viewport.width,
+            h: viewport.height,
+        };
         return Some(RichEditorPresentation {
             style,
             caret_color,
@@ -619,11 +658,16 @@ pub(crate) fn rich_editor_presentation(
                 origin.x - bounds.left as f32,
                 origin.y - bounds.top as f32,
             ),
-            width: clip.map_or(bounds.width as f32, |clip| clip.width),
+            width,
             contents_skipped,
             pending_text: None,
             native_input: Some(NativeInputPresentation {
                 node,
+                indent: graphics::control_indent_for_width(dom, node, width, vp),
+                reverse: overflow::input_axis(dom, node)
+                    .is_some_and(|axis| overflow::scroll_reverse(dom, node)[axis]),
+                align: style::block_align(dom, node),
+                placeholder_align: style::placeholder_align(dom, node),
                 // HTML #attr-input-placeholder: shown with newlines stripped.
                 placeholder: dom
                     .attr(node, "placeholder")
