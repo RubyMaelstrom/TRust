@@ -20685,11 +20685,6 @@ mod tests {
         let response = fetch(&Request::get(url)).await.unwrap();
         let started = std::time::Instant::now();
         let mut response = execute_js(response, (80, 24), (8, 16), Default::default()).await;
-        let elapsed = started.elapsed();
-        let peak = peak.load(Relaxed);
-        eprintln!(
-            "page_fetches_run_concurrently: {N} fetches @ {DELAY_MS}ms, peak in-flight {peak}, took {elapsed:?}"
-        );
         let mut body = String::from_utf8_lossy(&response.body).into_owned();
         if !body.contains(&format!("got {N}")) {
             let live = response
@@ -20711,6 +20706,13 @@ mod tests {
         assert!(
             body.contains(&format!("got {N}")),
             "all fetches resolved: {body}"
+        );
+        // The first paint can precede the request group. Read its
+        // high-water mark once Promise.all has actually settled.
+        let elapsed = started.elapsed();
+        let peak = peak.load(Relaxed);
+        eprintln!(
+            "page_fetches_run_concurrently: {N} fetches @ {DELAY_MS}ms, peak in-flight {peak}, took {elapsed:?}"
         );
         assert!(
             peak >= N / 2,
