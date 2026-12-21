@@ -1234,8 +1234,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         baseURL() { return lp[0]; },
         origin() { return lp[8] || "null"; },
         resolveBlobURL(url) {
-            var entry = blobURLAPI.resolve(url);
-            return entry ? entry.object : null;
+            return blobURLAPI.resolve(url);
         },
         queue(fn) { platformTasks.push(fn); },
         formEntries() { throw new TypeError("FormData constructor: argument 1 is not an HTMLFormElement"); },

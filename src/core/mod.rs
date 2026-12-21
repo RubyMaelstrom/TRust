@@ -4565,7 +4565,7 @@ impl BrowserController {
             blobs: response
                 .blobs
                 .clone()
-                .map(|blobs| (blobs, origin.ascii_serialization())),
+                .map(|blobs| (blobs, crate::blob_url_store::Access::new(&origin, None))),
         };
         let tx = self.tx.clone();
         self.icon_task = Some(IconTask(self.runtime.spawn(async move {

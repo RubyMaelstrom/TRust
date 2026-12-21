@@ -1156,7 +1156,13 @@ impl Profile {
                             .blobs
                             .obtain(
                                 url.as_str(),
-                                Some(&blob_storage_key(&environment.origin.origin())),
+                                Some(
+                                    &crate::blob_url_store::Access::new(
+                                        &environment.origin.origin(),
+                                        Some(&environment.cookies),
+                                    )
+                                    .key,
+                                ),
                             )
                             .ok_or_else(|| Error::type_error("Module Blob URL is unavailable"))?;
                         if entry.size() > 16 * 1024 * 1024 {
@@ -1448,6 +1454,7 @@ fn initial_navigation<'s>(
     cookies
         .top_level_site
         .clone_from(&parent_cookies.top_level_site);
+    cookies.opaque_top_level = parent_cookies.opaque_top_level;
     cookies.cross_site_ancestor = parent_cookies.cross_site_ancestor
         || parent_cookies
             .client
@@ -1548,7 +1555,7 @@ fn initial_navigation<'s>(
     let environment = ModuleFetchEnvironment {
         peer_space: Some(environment_peer_space(state, context)),
         blobs: state.blobs.clone(),
-        storage_key: blob_storage_key(&origin),
+        blob_access: blob_access_for_origin(state, context, &origin),
         referrer_policy: policy,
         service_worker: fetch::for_context(state, context),
         origin: Some(origin_client),
@@ -2258,10 +2265,10 @@ fn import<'s>(ctx: &mut Ctx<'s>, target: &str) -> Result<serde_json::Value, Erro
                     data_url_content_type(url.as_str()),
                 )
             } else {
-                let (_, _, key) = blob_environment(ctx);
+                let (_, _, access) = blob_environment(ctx);
                 let entry = profile
                     .blobs
-                    .obtain(url.as_str(), Some(&key))
+                    .obtain(url.as_str(), access.fetch_key(url.as_str()))
                     .ok_or_else(|| Error::new("NetworkError", "Blob URL is unavailable"))?;
                 (
                     entry

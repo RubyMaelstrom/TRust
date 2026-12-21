@@ -53064,8 +53064,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         baseURL() { return windowAPIBaseURL(); },
         origin() { return messageWindowState.origin; },
         resolveBlobURL(url) {
-            const entry = blobURLAPI.resolve(url);
-            return entry ? entry.object : null;
+            return blobURLAPI.resolve(url);
         },
         queue(fn) { __queue_dom_task(fn); },
         formEntries(form, submitter) { return formDataEntriesFromForm(form, submitter); },
@@ -54117,7 +54116,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         function resolve(url) {
             const entry = __blob_url("resolve", `${url}`, null, null);
             if (entry === null) return null;
-            return { object: fileAPI.fromHostLeaves(entry[2], entry[0]), origin: entry[1] };
+            return { __proto__: null, object: fileAPI.fromHostLeaves(entry[2], entry[0]), origin: entry[1],
+                permits: entry[3], sameOrigin: entry[4] };
         }
         // The resolved Blob's byte sequence, read now: {bytes, type}, or null
         // for a missing entry or an unreadable selected file (network errors).
@@ -55393,7 +55393,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             credentials: "same-origin", cache: "default", redirect: "follow", referrer: "client",
             referrerPolicy: "", integrity: "", keepalive: false, reloadNavigation: false, historyNavigation: false,
             destination: "", priority: "auto", signal: null, useCORSPreflight: false, origin: "client",
-            traversable: "client",
+            traversable: "client", blobURLEntry: undefined,
         };
         for (const key in fields) request[key] = fields[key];
         request.headersList = function () { return request.headerList; };
@@ -55794,6 +55794,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             body: bodyFromBytes(bytes, null, byteCount(bytes))});
     }
     // #scheme-fetch for about:, blob: and data:.
+    // Fetch #main-fetch and URL #concept-url-origin. Opaque origins
+    // cannot be compared by their shared serialization "null". Use the
+    // captured URL entry, including when revokeObjectURL has already run.
+    // Cloning a Request into another Window must recheck its partition.
+    function sameOriginForFetch(request, scheme) {
+        if (scheme !== "blob:") return sameOrigin(request.url, adapter.origin());
+        if (request.blobURLEntry === undefined)
+            request.blobURLEntry = adapter.resolveBlobURL(request.url);
+        const entry = request.blobURLEntry;
+        if (!entry) return false;
+        if (!entry.permits(__blob_url("client", ""))) {
+            request.blobURLEntry = null;
+            return false;
+        }
+        return entry.sameOrigin;
+    }
     function schemeFetch(request) {
         const url = request.url;
         const parsed = parseURL(url, null);
@@ -55807,7 +55823,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // #scheme-fetch "blob": the current URL's blob URL entry, as its
             // parse resolved it (obtained for the request's environment).
             const entry = request.blobURLEntry !== undefined ? request.blobURLEntry : adapter.resolveBlobURL(url);
-            const blob = request.method === "GET" ? entry : null;
+            const blob = request.method === "GET" && entry ? entry.object : null;
             if (blob === null || !fileAPI.isBlob(blob)) return networkError();
             // The response body is the blob's stream: a selected file is
             // read as the body is read.
@@ -56037,7 +56053,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!request.destination && adapter.connectBlocked(request.url)) local = networkError();
         else if (!httpScheme) {
             // Same-origin and data: URLs are basic; other local schemes fail in "cors" mode.
-            local = sameOrigin(request.url, adapter.origin()) || scheme === "data:" ? schemeFetch(request) : null;
+            local = sameOriginForFetch(request, scheme) || scheme === "data:" ? schemeFetch(request) : null;
             if (local === null) local = networkError();
         }
         if (fields.sync) return finish(local !== null ? local : httpFetch(request, fields.body, true));
@@ -56083,7 +56099,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         } else {
             // #main-fetch: same-origin and data: URLs are fetched here; other
             // schemes are a network error in "cors" mode.
-            const local = sameOrigin(url, adapter.origin()) || scheme === "data:" ? schemeFetch(request) : null;
+            const local = sameOriginForFetch(request, scheme) || scheme === "data:" ? schemeFetch(request) : null;
             const response = local === null ? networkError() : local;
             queue(function () { processResponse(response); });
         }
@@ -56224,7 +56240,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // file: is left to the host (Fetch #scheme-fetch "file"), which applies
         // TRust's local-file policy exactly as for its HTTP(S) requests.
         const httpScheme = scheme === "http:" || scheme === "https:" || scheme === "file:";
-        const sameOriginRequest = sameOrigin(request.url, adapter.origin());
+        const sameOriginRequest = sameOriginForFetch(request, scheme);
         let tainting;
         if (sameOriginRequest || scheme === "data:") tainting = "basic";
         else if (request.mode === "same-origin") tainting = null;

@@ -802,11 +802,11 @@ pub(super) fn call<'s>(
         // Fetch #scheme-fetch "blob": the element's environment obtains the
         // entry (File API #blob-url-obtain-object, same partition only), and
         // the request's body is the Blob's byte sequence.
-        let key = super::blob_storage_key(&super::realm_origin(state, context));
+        let access = super::blob_access(state, context);
         Some(
             state
                 .blobs
-                .obtain(&selected.source, Some(&key))
+                .obtain(&selected.source, access.fetch_key(&selected.source))
                 .and_then(|entry| entry.read().ok())
                 .map(local),
         )

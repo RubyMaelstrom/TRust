@@ -1618,8 +1618,8 @@ fn source_bitmap<'s>(
         // creator origin (URL #concept-url-origin) is the canvas's.
         let realm = ctx.host_job_context();
         let state = ctx.host_mut::<HostState>()?;
-        let key = super::blob_storage_key(&super::realm_origin(state, realm));
-        let entry = state.blobs.obtain(&source, Some(&key))?;
+        let access = super::blob_access(state, realm);
+        let entry = state.blobs.obtain(&source, access.fetch_key(&source))?;
         (
             entry.read().ok()?,
             destination_origin != "null" && entry.origin == destination_origin,

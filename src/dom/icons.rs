@@ -290,7 +290,7 @@ pub(crate) struct Client {
     pub policies: Vec<crate::http::embedding::ContentPolicy>,
     pub reporter: Option<crate::http::script_policy::Reporter>,
     pub service_worker: Option<crate::trust_js_backend::service_worker_fetch::Context>,
-    pub blobs: Option<(crate::js::BlobMap, String)>,
+    pub blobs: Option<(crate::js::BlobMap, crate::blob_url_store::Access)>,
 }
 
 #[derive(Default)]
@@ -360,7 +360,7 @@ impl Client {
             }
             "blob" => {
                 let (store, key) = self.blobs.as_ref()?;
-                let entry = store.obtain(c.url.as_str(), Some(key))?;
+                let entry = store.obtain(c.url.as_str(), key.fetch_key(c.url.as_str()))?;
                 tokio::task::spawn_blocking(move || {
                     if entry.size() > crate::img::MAX_ICON_BYTES as u64 {
                         return None;

@@ -1003,9 +1003,10 @@ fn start<'s>(
 
 fn blob_bytes<'s>(ctx: &mut Ctx<'s>, url: &url::Url, context: u64) -> Option<Vec<u8>> {
     let state = ctx.host_mut::<HostState>()?;
-    let origin = super::realm_origin(state, context);
-    let key = super::blob_storage_key(&origin);
-    let entry = state.blobs.obtain(url.as_str(), Some(&key))?;
+    let access = super::blob_access(state, context);
+    let entry = state
+        .blobs
+        .obtain(url.as_str(), access.fetch_key(url.as_str()))?;
     entry.read().ok()
 }
 

@@ -285,7 +285,7 @@ impl Loader {
                 let entry = self
                     .env
                     .blobs
-                    .obtain(url.as_str(), Some(&self.env.storage_key))
+                    .obtain(url.as_str(), self.env.blob_access.fetch_key(url.as_str()))
                     .ok_or(ModuleFailure::Fetch)?;
                 (
                     200,

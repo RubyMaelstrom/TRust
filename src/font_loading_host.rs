@@ -369,7 +369,7 @@ pub(super) fn load<'s>(
             Some(&loading_cache),
             &cookies,
             &environment.blobs,
-            &environment.storage_key,
+            &environment.blob_access,
             policy.as_ref(),
             report.as_ref(),
         )

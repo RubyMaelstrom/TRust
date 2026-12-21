@@ -46,6 +46,71 @@ pub struct Environment {
     pub realm: u64,
 }
 
+/// File API #partitioningOfBlobUrls, Storage #storage-keys and Fetch
+/// #scheme-fetch. Keep the key private and distinct from the serialized
+/// origin of the URL. Fetch alone has a narrowly scoped exception for a
+/// top-level Window reading exactly its own *creation* URL.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Access {
+    pub(crate) key: String,
+    pub(crate) self_fetch: Option<Arc<str>>,
+}
+
+impl From<&str> for Access {
+    fn from(key: &str) -> Self {
+        Self {
+            key: key.to_owned(),
+            self_fetch: None,
+        }
+    }
+}
+
+impl Access {
+    pub(crate) fn new(origin: &url::Origin, client: Option<&crate::http::CookieContext>) -> Self {
+        // No serialization distinguishes opaque origins. As in HTML
+        // #concept-origin, use the individual identity, including for a
+        // sandboxed creator fetching its own Blob.
+        if !origin.is_tuple() {
+            return Self {
+                key: format!("opaque {origin:?}"),
+                self_fetch: None,
+            };
+        }
+        let mut key = origin.ascii_serialization();
+        // The same partition as the other client-side stores, including
+        // the cross-site ancestor bit in an A-B-A frame tree. Storage
+        // itself is disabled below a top-level site without a web key.
+        // For non-storage use, distinguish those top-level environments.
+        if let Some(client) = client {
+            match client.storage_partition() {
+                "" => {}
+                "null" => {
+                    let Some((agent, realm)) = client.opaque_top_level else {
+                        // No stable top-level environment is known.
+                        // A fresh opaque key cannot match a prior entry.
+                        return Self::new(&url::Origin::new_opaque(), None);
+                    };
+                    key.push_str(&format!("^opaque:{agent}:{realm}"));
+                }
+                site => {
+                    key.push('^');
+                    key.push_str(site);
+                }
+            }
+        }
+        Self {
+            key,
+            self_fetch: None,
+        }
+    }
+
+    /// URL #concept-url-equals includes fragments. Only after deciding
+    /// which policy applies can the store resolve a fragment-free key.
+    pub(crate) fn fetch_key(&self, url: &str) -> Option<&str> {
+        (self.self_fetch.as_deref() != Some(url)).then_some(self.key.as_str())
+    }
+}
+
 /// A blob URL entry (#blob-url-entry): the Blob's byte sequence and type, with its
 /// environment and that environment's origin and storage key.
 #[derive(Debug)]
@@ -56,7 +121,7 @@ pub struct BlobUrlEntry {
     /// blob URL while the entry exists).
     pub origin: String,
     /// The environment's storage key for non-storage purposes (Storage #obtain-a-storage-key):
-    /// an origin's serialization, or a unique identity for an opaque origin.
+    /// a partitioned origin, or a unique identity for an opaque origin.
     pub storage_key: String,
     pub environment: Environment,
     /// The referrer policy of the environment's policy container when the URL was created.
@@ -225,9 +290,12 @@ impl BlobUrlStore {
         self.stored(url).map(|entry| entry.blob)
     }
 
-    pub(crate) fn worker_source(&self, url: &str, key: &str) -> Option<Stored> {
-        self.stored(url)
-            .filter(|entry| entry.blob.storage_key == key)
+    pub(crate) fn worker_source(&self, url: &str, access: &Access) -> Option<Stored> {
+        self.stored(url).filter(|entry| {
+            access
+                .fetch_key(url)
+                .is_none_or(|key| entry.blob.storage_key == key)
+        })
     }
 
     fn stored(&self, url: &str) -> Option<Stored> {
@@ -242,7 +310,7 @@ impl BlobUrlStore {
 
     /// #blob-url-resolve followed by #blob-url-obtain-object for an environment with
     /// `storage_key` (#check-for-same-partition-blob-url-usage), or for a top-level
-    /// navigation (`None`), which is not partitioned.
+    /// navigation or top-level self-fetch (`None`).
     pub fn obtain(&self, url: &str, storage_key: Option<&str>) -> Option<Arc<BlobUrlEntry>> {
         self.resolve(url)
             .filter(|entry| storage_key.is_none_or(|key| entry.storage_key == key))
@@ -422,6 +490,63 @@ mod tests {
             environment: Environment { agent, realm },
             referrer_policy: Default::default(),
         }
+    }
+
+    #[test]
+    fn blob_fetch_access_partitions_tuple_origins_and_never_stringifies_opaque_equality() {
+        let origin = url::Url::parse("https://files.example/").unwrap().origin();
+        let client = |top: &str| {
+            let mut client =
+                crate::http::CookieContext::subresource(&url::Url::parse(top).unwrap());
+            client.cross_site_ancestor = true;
+            client
+        };
+        let first = Access::new(&origin, None);
+        let embed = Access::new(&origin, Some(&client("https://news.example.org/a")));
+        let sibling = Access::new(&origin, Some(&client("https://blog.example.org/b")));
+        let other = Access::new(&origin, Some(&client("https://news.example.net")));
+        let nested = Access::new(&origin, Some(&client("https://files.example")));
+        assert_ne!(first.key, embed.key);
+        assert_ne!(first.key, nested.key);
+        assert_ne!(embed.key, other.key);
+        assert_eq!(embed.key, sibling.key);
+        let mut sandbox = client("data:text/plain,hello");
+        sandbox.opaque_top_level = Some((1, 2));
+        let one = Access::new(&origin, Some(&sandbox));
+        assert_eq!(one.key, Access::new(&origin, Some(&sandbox.clone())).key);
+        sandbox.opaque_top_level = Some((1, 3));
+        assert_ne!(one.key, Access::new(&origin, Some(&sandbox)).key);
+        let opaque = url::Origin::new_opaque();
+        let own = Access::new(&opaque, Some(&sandbox));
+        assert_eq!(own.key, Access::new(&opaque, None).key);
+        assert_ne!(
+            own.key,
+            Access::new(&url::Origin::new_opaque(), Some(&sandbox)).key
+        );
+    }
+
+    #[test]
+    fn blob_self_fetch_is_exact_and_cannot_authorize_revocation() {
+        let store = BlobUrlStore::default();
+        let url = "blob:https://files.example/object";
+        let child = Access::from("https://files.example^https://news.example.org");
+        let mut top = Access::from("https://files.example");
+        store.add(url.into(), entry(b"data", &child.key, 1, 2));
+        assert!(store.obtain(url, top.fetch_key(url)).is_none());
+        top.self_fetch = Some(Arc::from(url));
+        assert!(store.obtain(url, top.fetch_key(url)).is_some());
+        assert!(
+            store
+                .obtain(
+                    &format!("{url}#other"),
+                    top.fetch_key(&format!("{url}#other"))
+                )
+                .is_none()
+        );
+        store.revoke(url, &top.key);
+        assert!(store.obtain(url, child.fetch_key(url)).is_some());
+        store.revoke(url, &child.key);
+        assert!(store.obtain(url, top.fetch_key(url)).is_none());
     }
 
     #[test]

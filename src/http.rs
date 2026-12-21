@@ -486,6 +486,9 @@ pub(crate) struct CookieContext {
     /// Schemeful site of the owning top-level document, inherited by frames
     /// and workers. Never derive this from a subresource URL or Referer.
     pub(crate) top_level_site: Option<String>,
+    /// The top-level Window's identity when it has no web site. Only
+    /// for partitioned non-storage operations, never a cookie site.
+    pub(crate) opaque_top_level: Option<(u64, u64)>,
     pub(crate) top_level: bool,
     pub(crate) cross_site_ancestor: bool,
     pub(crate) cross_site_redirect: bool,
@@ -496,6 +499,7 @@ impl CookieContext {
         Self {
             client: Some(client.clone()),
             top_level_site: cookie_site(client),
+            opaque_top_level: None,
             top_level: false,
             cross_site_ancestor: false,
             cross_site_redirect: false,
@@ -9849,7 +9853,7 @@ pub(crate) struct StyleClient {
     policy: Option<std::sync::Arc<ResourcePolicies>>,
     url: Url,
     quirks: bool,
-    blobs: Option<(crate::js::BlobMap, String)>,
+    blobs: Option<(crate::js::BlobMap, crate::blob_url_store::Access)>,
 }
 
 impl StyleClient {
@@ -9904,7 +9908,11 @@ impl StyleClient {
             .guard(url, script_policy::Directive::Style, "")
     }
 
-    pub(crate) fn with_blobs(mut self, store: crate::js::BlobMap, key: String) -> Self {
+    pub(crate) fn with_blobs(
+        mut self,
+        store: crate::js::BlobMap,
+        key: crate::blob_url_store::Access,
+    ) -> Self {
         self.blobs = Some((store, key));
         self
     }
@@ -10075,7 +10083,7 @@ async fn load_import(
     let response = match url.scheme() {
         "data" => data_stylesheet_response(&url),
         "blob" => client.blobs.as_ref().and_then(|(store, key)| {
-            let entry = store.obtain(url.as_str(), Some(key))?;
+            let entry = store.obtain(url.as_str(), key.fetch_key(url.as_str()))?;
             Some(local_navigation_response(
                 &url,
                 entry.content_type.clone(),
@@ -10699,7 +10707,7 @@ pub(crate) async fn fetch_font_bytes(
     request: Request,
     client: &Url,
     cache: Option<&PageCache>,
-    blobs: Option<(&crate::js::BlobMap, &str)>,
+    blobs: Option<(&crate::js::BlobMap, &crate::blob_url_store::Access)>,
     report: Option<&TimingForward>,
 ) -> Option<Vec<u8>> {
     let url = &request.url;
@@ -10711,7 +10719,7 @@ pub(crate) async fn fetch_font_bytes(
         "data" => return crate::img::decode_data_url(url.as_str()),
         "blob" => {
             let (store, key) = blobs?;
-            let entry = store.obtain(url.as_str(), Some(key))?;
+            let entry = store.obtain(url.as_str(), key.fetch_key(url.as_str()))?;
             return tokio::task::spawn_blocking(move || entry.read().ok())
                 .await
                 .ok()
@@ -10777,7 +10785,7 @@ pub(crate) async fn load_font_face(
     cache: Option<&PageCache>,
     cookies: &CookieContext,
     blobs: &crate::js::BlobMap,
-    storage_key: &str,
+    access: &crate::blob_url_store::Access,
     policy: Option<&ResourcePolicies>,
     report: Option<&TimingForward>,
 ) -> Option<(Option<String>, crate::font_system::PageFont)> {
@@ -10812,8 +10820,7 @@ pub(crate) async fn load_font_face(
                 referrer.apply(&mut request);
                 request.cookie_context = Some(cookies.clone());
                 let Some(bytes) =
-                    fetch_font_bytes(request, client, cache, Some((blobs, storage_key)), report)
-                        .await
+                    fetch_font_bytes(request, client, cache, Some((blobs, access)), report).await
                 else {
                     continue;
                 };
@@ -11714,6 +11721,7 @@ pub(crate) fn set_fetch_metadata(
     context.cross_site_ancestor = cross_site_ancestor;
     if let Some(previous) = &request.cookie_context {
         context.top_level_site.clone_from(&previous.top_level_site);
+        context.opaque_top_level = previous.opaque_top_level;
     }
     request.cookie_context = Some(context);
     request.fetch_metadata = Some(FetchMetadata {
@@ -11737,6 +11745,7 @@ pub fn set_navigation_metadata(req: &mut Request, referrer: Option<&Url>) {
     req.cookie_context = Some(CookieContext {
         client: referrer.cloned(),
         top_level_site: cookie_site(&req.url),
+        opaque_top_level: None,
         top_level: true,
         cross_site_ancestor: false,
         cross_site_redirect: false,

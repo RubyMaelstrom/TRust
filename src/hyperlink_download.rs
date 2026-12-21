@@ -83,10 +83,10 @@ pub(super) fn request<'s>(
     let origin = realm_origin(state, context);
     let resource = match url.scheme() {
         "blob" => {
-            let Some(entry) = state
-                .blobs
-                .obtain(url.as_str(), Some(&blob_storage_key(&origin)))
-            else {
+            let Some(entry) = state.blobs.obtain(
+                url.as_str(),
+                blob_access_for_origin(state, context, &origin).fetch_key(url.as_str()),
+            ) else {
                 return Ok(Value::Undefined);
             };
             Resource::Blob(entry)

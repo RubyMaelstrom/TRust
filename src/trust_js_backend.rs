@@ -937,7 +937,7 @@ struct TrustJsDynamicModuleLoader {
 struct ModuleFetchEnvironment {
     peer_space: Option<crate::http::AddressSpace>,
     blobs: crate::js::BlobMap,
-    storage_key: String,
+    blob_access: crate::blob_url_store::Access,
     referrer_policy: crate::referrer_policy::ReferrerPolicy,
     service_worker: Option<service_worker_host::fetch::Context>,
     origin: Option<url::Url>,
@@ -972,7 +972,7 @@ impl ModuleFetchEnvironment {
         let client = request_origin_for_context(state, context, &creation);
         Self {
             blobs: state.blobs.clone(),
-            storage_key: blob_storage_key(&origin),
+            blob_access: blob_access_for_origin(state, context, &origin),
             peer_space: Some(environment_peer_space(state, context)),
             referrer_policy: environment_referrer_policy(state, context),
             service_worker: service_worker_host::fetch::for_context(state, context),
@@ -994,7 +994,9 @@ impl ModuleFetchEnvironment {
         integrity: &str,
         module_type: Option<&str>,
     ) -> Option<(String, String)> {
-        let entry = self.blobs.obtain(url.as_str(), Some(&self.storage_key))?;
+        let entry = self
+            .blobs
+            .obtain(url.as_str(), self.blob_access.fetch_key(url.as_str()))?;
         if !crate::http::module_response_allowed(200, &entry.content_type, module_type) {
             return None;
         }
@@ -1588,6 +1590,9 @@ struct HostState {
     /// Fetch/XHR's client settings belong to the initiating Window, not its
     /// embedding page. about:blank/srcdoc inherit their creator's origin.
     window_request_urls: HashMap<u64, url::Url>,
+    /// Only a top-level Window *created* with a blob URL has Fetch's
+    /// self-fetch exemption. History URL edits cannot move the exception.
+    blob_top_documents: HashMap<u64, Arc<str>>,
     window_cookie_contexts: HashMap<u64, (usize, url::Url, crate::http::CookieContext)>,
     /// HTML #concept-settings-object-origin of each Window Realm, by host settings context.
     /// Opaque origins are created once, so identity (not serialization) decides equality.
@@ -1969,6 +1974,7 @@ impl HostState {
             window_realms: HashMap::new(),
             restored_history: HashMap::new(),
             window_request_urls: HashMap::new(),
+            blob_top_documents: HashMap::new(),
             window_cookie_contexts: HashMap::new(),
             realm_origins: HashMap::new(),
             domains: document_domain::Domains::default(),
@@ -2296,6 +2302,7 @@ impl HostState {
     }
 
     fn forget_realm_origin(&mut self, context: u64) {
+        self.blob_top_documents.remove(&context);
         self.realm_origins.remove(&context);
         self.window_clusters.remove(&context);
         self.domains.forget(context);
@@ -2413,7 +2420,7 @@ impl HostState {
         let environment = ModuleFetchEnvironment {
             blobs: self.blobs.clone(),
             peer_space: Some(environment_peer_space(self, context)),
-            storage_key: blob_storage_key(&origin),
+            blob_access: blob_access_for_origin(self, context, &origin),
             origin: Some(client),
             module_context: Some(context),
             referrer_policy: environment_referrer_policy(self, context),
@@ -2699,6 +2706,7 @@ impl RetainedMemory for HostState {
             window_realms,
             restored_history,
             window_request_urls,
+            blob_top_documents,
             window_cookie_contexts,
             realm_origins,
             domains,
@@ -3322,6 +3330,18 @@ impl RetainedMemory for HostState {
                 "trust.parser-abandoned-scripts",
                 &parser.abandoned as *const _ as usize,
                 parser.abandoned.capacity() * std::mem::size_of::<usize>(),
+            ));
+        }
+        if !blob_top_documents.is_empty() {
+            visitor.opaque_storage();
+            visitor.allocation(RetainedManagedAllocation::new(
+                "trust.blob-top-documents",
+                blob_top_documents as *const _ as usize,
+                blob_top_documents.capacity() * std::mem::size_of::<(u64, Arc<str>)>()
+                    + blob_top_documents
+                        .values()
+                        .map(|url| url.len())
+                        .sum::<usize>(),
             ));
         }
         if !window_request_urls.is_empty() {
@@ -5259,6 +5279,11 @@ mod desktop {
             state
                 .window_request_urls
                 .insert(context, response_url.clone());
+            if response_url.scheme() == "blob" {
+                state
+                    .blob_top_documents
+                    .insert(context, Arc::from(response_url.as_str()));
+            }
             state.referrer_policies.insert(context, referrer_policy);
             if let Some(history) = env.navigation_bootstrap(&response_url) {
                 state.restored_history.insert(context, history);
@@ -7158,6 +7183,11 @@ mod desktop {
         // Windows: otherwise a relative base is applied twice to images,
         // and a remote page's <base href=file:...> could grant file access.
         state.window_request_urls.insert(0, response_url.clone());
+        if response_url.scheme() == "blob" {
+            state
+                .blob_top_documents
+                .insert(0, Arc::from(response_url.as_str()));
+        }
         if let Some(history) = env.navigation_bootstrap(&response_url) {
             state.restored_history.insert(0, history);
         }
@@ -9230,7 +9260,10 @@ mod desktop {
             },
             reporter: resource_reporter(state, context),
             service_worker: service_worker_host::fetch::for_context(state, context),
-            blobs: Some((state.blobs.clone(), blob_storage_key(&origin))),
+            blobs: Some((
+                state.blobs.clone(),
+                blob_access_for_origin(state, context, &origin),
+            )),
         };
         let events = state.task_events.clone().expect("checked");
         let network = state.network.as_ref().expect("checked");
@@ -10287,7 +10320,7 @@ mod desktop {
             cache.spawn(&handle, async move {
                 let blobs = blob_environment
                     .as_ref()
-                    .map(|e| (&e.blobs, e.storage_key.as_str()));
+                    .map(|e| (&e.blobs, &e.blob_access));
                 let bytes = crate::http::fetch_font_bytes(
                     request,
                     &client,
@@ -27714,6 +27747,10 @@ fn cookie_context_for_state(state: &mut HostState, id: u64) -> crate::http::Cook
     // does not make them a top-level Document, including for a blob script.
     if state.worker_self.is_none() && state.is_top_level_context(id) {
         context.top_level_site = crate::http::CookieContext::subresource(&client).top_level_site;
+        context.opaque_top_level = context
+            .top_level_site
+            .is_none()
+            .then_some((state.blob_agent, id));
     }
     context
 }
@@ -30598,6 +30635,7 @@ fn host_create_window_realm<'s>(
         cookie_context
             .top_level_site
             .clone_from(&parent_cookie_context.top_level_site);
+        cookie_context.opaque_top_level = parent_cookie_context.opaque_top_level;
         cookie_context.cross_site_ancestor = parent_cookie_context.cross_site_ancestor
             || parent_cookie_context
                 .client
@@ -30683,7 +30721,7 @@ fn host_create_window_realm<'s>(
         let environment = ModuleFetchEnvironment {
             blobs: state.blobs.clone(),
             peer_space: Some(environment_peer_space(state, context)),
-            storage_key: blob_storage_key(&realm_origin(state, context)),
+            blob_access: blob_access(state, context),
             origin: Some(origin_client),
             module_context: Some(context),
             referrer_policy: policy,
@@ -31416,8 +31454,10 @@ fn blob_resource_result<'s>(ctx: &mut Ctx<'s>, node_id: usize, url: &str) -> Tru
         let dom = dom.borrow();
         node_window_context(state, &dom, node_id).unwrap_or(calling)
     };
-    let key = blob_storage_key(&realm_origin(state, context));
-    let entry = state.blobs.obtain(url.trim(), Some(&key))?;
+    let access = blob_access(state, context);
+    let entry = state
+        .blobs
+        .obtain(url.trim(), access.fetch_key(url.trim()))?;
     let body = entry.read().ok()?;
     Some((
         200,
@@ -32135,10 +32175,7 @@ fn style_client(ctx: &mut Ctx<'_>, node: usize, client: url::Url) -> crate::http
             resource_reporter(state, context),
         )
     };
-    client.with_blobs(
-        state.blobs.clone(),
-        blob_storage_key(realm_origin_ref(state, context)),
-    )
+    client.with_blobs(state.blobs.clone(), blob_access(state, context))
 }
 
 fn spawn_resource_fetch<'s>(
@@ -33789,11 +33826,11 @@ fn host_worker_spawn<'s>(
     // URL #concept-url-parser: parsing the script URL resolved its blob URL entry; the
     // worker's script fetch obtains the Blob for the outside settings (File API
     // #blob-url-obtain-object), so another partition's URL is a network error.
-    let (_, _, storage_key) = blob_environment(ctx);
+    let (_, _, access) = blob_environment(ctx);
     let resolved_blob = (script_url.scheme() == "blob")
         .then(|| {
             ctx.host_mut::<HostState>()
-                .and_then(|state| state.blobs.worker_source(script_url.as_str(), &storage_key))
+                .and_then(|state| state.blobs.worker_source(script_url.as_str(), &access))
         })
         .flatten();
     let Some(state) = ctx
@@ -34244,8 +34281,11 @@ fn host_worker_import_script<'s>(
     // actual fetch and file read until this script's turn.
     let blob = if url.scheme() == "blob" {
         ctx.host::<HostState>().and_then(|state| {
-            let key = blob_storage_key(&state.worker_self.as_ref()?.settings_origin);
-            state.blobs.obtain(url.as_str(), Some(&key))
+            let access =
+                blob_access_for_origin(state, 0, &state.worker_self.as_ref()?.settings_origin);
+            state
+                .blobs
+                .obtain(url.as_str(), access.fetch_key(url.as_str()))
         })
     } else {
         None
@@ -45616,19 +45656,41 @@ fn host_latin1_bytes<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>], index: usize) ->
         .unwrap_or_default()
 }
 
-/// Storage #obtain-a-storage-key-for-non-storage-purposes for an environment of `origin`: the
-/// blob URL store compares these (File API #partitioningOfBlobUrls). An opaque origin is equal
-/// only to itself, so its key is its identity.
-fn blob_storage_key(origin: &url::Origin) -> String {
-    if origin.is_tuple() {
-        origin.ascii_serialization()
-    } else {
-        format!("opaque {origin:?}")
+/// File API #partitioningOfBlobUrls. Use the client environment's
+/// settings, including a worker's inherited partition. Never key this
+/// decision by the current base, a referrer, or the target's URL.
+fn blob_access_for_origin(
+    state: &HostState,
+    context: u64,
+    origin: &url::Origin,
+) -> crate::blob_url_store::Access {
+    let cookies = state
+        .window_cookie_contexts
+        .get(&context)
+        .map(|(_, _, cookies)| cookies);
+    let mut access = crate::blob_url_store::Access::new(origin, cookies);
+    if state.worker_self.is_none() && state.is_top_level_context(context) {
+        access.self_fetch = state.blob_top_documents.get(&context).cloned();
     }
+    access
+}
+
+fn blob_access(state: &mut HostState, context: u64) -> crate::blob_url_store::Access {
+    if let Some(worker) = &state.worker_self {
+        return blob_access_for_origin(state, 0, &worker.settings_origin);
+    }
+    let origin = realm_origin(state, context);
+    blob_access_for_origin(state, context, &origin)
 }
 
 /// The current settings object's environment, origin serialization and storage key.
-fn blob_environment<'s>(ctx: &mut Ctx<'s>) -> (crate::blob_url_store::Environment, String, String) {
+fn blob_environment<'s>(
+    ctx: &mut Ctx<'s>,
+) -> (
+    crate::blob_url_store::Environment,
+    String,
+    crate::blob_url_store::Access,
+) {
     let realm = ctx.host_job_context();
     let state = ctx
         .host_mut::<HostState>()
@@ -45643,7 +45705,7 @@ fn blob_environment<'s>(ctx: &mut Ctx<'s>) -> (crate::blob_url_store::Environmen
             realm,
         },
         origin.ascii_serialization(),
-        blob_storage_key(&origin),
+        blob_access_for_origin(state, realm, &origin),
     )
 }
 
@@ -45660,7 +45722,10 @@ fn host_blob_url<'s>(
 ) -> Result<Value<'s>, Value<'s>> {
     let op = host_arg_string(ctx, args, 0);
     let url = host_arg_usv(ctx, args, 1);
-    let (environment, origin, storage_key) = blob_environment(ctx);
+    if op == "client" {
+        return Ok(Value::Num(ctx.host_job_context() as f64));
+    }
+    let (environment, origin, access) = blob_environment(ctx);
     match op.as_str() {
         "create" => {
             let content_type = host_arg_string(ctx, args, 2);
@@ -45701,7 +45766,7 @@ fn host_blob_url<'s>(
                     parts,
                     content_type,
                     origin,
-                    storage_key,
+                    storage_key: access.key,
                     environment,
                     referrer_policy,
                 },
@@ -45719,7 +45784,7 @@ fn host_blob_url<'s>(
         // Prefix opaque identities to distinguish them from tuple strings;
         // the private token never becomes a script-visible serialization.
         "opaque-key" => Ok(if origin == "null" {
-            ctx.string(format!("\0{storage_key}"))
+            ctx.string(format!("\0{}", access.key))
         } else {
             Value::Null
         }),
@@ -45738,7 +45803,7 @@ fn host_blob_url<'s>(
         "resolve" => {
             let entry = ctx
                 .host_mut::<HostState>()
-                .and_then(|state| state.blobs.obtain(&url, Some(&storage_key)));
+                .and_then(|state| state.blobs.obtain(&url, access.fetch_key(&url)));
             let Some(entry) = entry else {
                 return Ok(Value::Null);
             };
@@ -45767,15 +45832,39 @@ fn host_blob_url<'s>(
                 }
             }
             let leaves = ctx.make_array(leaves);
+            // URL #concept-url-blob-entry. A Request can cross Window
+            // Realms even after revocation. Keep its creator key inside
+            // the host. The receiver can test the captured permission
+            // without exposing either environment's top-level site.
+            let owner = entry.storage_key.clone();
+            let permits = ctx.new_native_fn(
+                "",
+                1,
+                move |ctx, _this, args| {
+                    let Some(context) = args.first().and_then(|arg| arg.as_num_opt()) else {
+                        return Ok(Value::Bool(false));
+                    };
+                    let Some(state) = ctx.host_mut::<HostState>() else {
+                        return Ok(Value::Bool(false));
+                    };
+                    let receiver = blob_access(state, context as u64);
+                    Ok(Value::Bool(
+                        receiver.fetch_key(&url).is_none_or(|key| key == owner),
+                    ))
+                },
+                trust_js::embed::NativeCaptures::None,
+            );
             Ok(ctx.make_array(vec![
                 ctx.string(entry.content_type.clone()),
                 ctx.string(entry.origin.clone()),
                 leaves,
+                permits,
+                Value::Bool(entry.origin != "null" || entry.storage_key == access.key),
             ]))
         }
         "revoke" => {
             if let Some(state) = ctx.host_mut::<HostState>() {
-                state.blobs.revoke(&url, &storage_key);
+                state.blobs.revoke(&url, &access.key);
             }
             Ok(Value::Undefined)
         }
@@ -45783,7 +45872,7 @@ fn host_blob_url<'s>(
         // (#check-for-same-partition-blob-url-usage) with a JavaScript MIME type.
         "module" => Ok(Value::Bool(
             ctx.host_mut::<HostState>()
-                .and_then(|state| state.blobs.obtain(&url, Some(&storage_key)))
+                .and_then(|state| state.blobs.obtain(&url, access.fetch_key(&url)))
                 .is_some_and(|entry| {
                     crate::http::module_script_response_allowed(200, &entry.content_type)
                 }),
@@ -72128,7 +72217,7 @@ mod tests {
                 owner.clone()
             };
             let settings_origin = origin_client.origin();
-            let storage_key = blob_storage_key(&settings_origin);
+            let origin_key = crate::blob_url_store::Access::new(&settings_origin, None).key;
             let (events, _) = tokio::sync::mpsc::unbounded_channel();
             let mut state = HostState::new(
                 Rc::new(RefCell::new(Dom::new())),
@@ -72197,7 +72286,12 @@ mod tests {
             assert_eq!(actual.client.as_ref(), Some(&origin_client));
             assert_eq!(actual.top_level_site, cookies.top_level_site);
             assert!(actual.cross_site_ancestor);
-            assert_eq!(environment.storage_key, storage_key);
+            let expected_key = if script.scheme() == "data" {
+                origin_key
+            } else {
+                format!("{origin_key}^{}", cookies.storage_partition())
+            };
+            assert_eq!(environment.blob_access.key, expected_key);
             assert_eq!(
                 request
                     .headers
@@ -80601,6 +80695,79 @@ mod tests {
     }
 
     #[test]
+    fn blob_url_partition_follows_the_active_window_and_keeps_origins_separate() {
+        // File API #partitioningOfBlobUrls. Test clients in a joined
+        // in-memory profile. No responses or DNS are needed.
+        let store = crate::js::BlobMap::default();
+        let mut realms = Vec::new();
+        for top in [
+            "https://news.example.net/",
+            "https://reader.example.net/",
+            "https://news.example.org/",
+            "https://images.example.com/",
+        ] {
+            let mut state = HostState::new(
+                Rc::new(RefCell::new(Dom::new())),
+                Rc::new(RealmClock::new()),
+            );
+            state.blobs = store.clone();
+            let mut engine = configured_engine(state, top);
+            eval(
+                &mut engine,
+                &format!(
+                    r#"
+                const html=document.createElement('html'),body=document.createElement('body');
+                document.appendChild(html);html.appendChild(body);
+                function child(owner, url){{
+                    const frame=owner.document.createElement('iframe');
+                    (owner.document.body||owner.document.documentElement).appendChild(frame);
+                    owner.__dom_load_frame(frame.__id,'<body></body>',url);
+                    frame.__contentDoc=undefined;
+                    return owner.__dom_create_window_realm(owner.__dom_allocate_job_context(),
+                        frame.__id,url,owner.__trust_cfg,owner,window,frame,0,'');
+                }}
+                const files={top:?}==='https://images.example.com/' ? window :
+                    child(window,'https://images.example.com/frame');
+                files.eval(`globalThis.openURL = function(url) {{
+                    const xhr=new XMLHttpRequest();
+                    xhr.open('GET',url,false);
+                    try {{xhr.send();return xhr.responseText;}}
+                    catch(e) {{return e.name;}}
+                }};`);
+                globalThis.created=files.eval("URL.createObjectURL(new Blob(['example']))");
+            "#
+                ),
+                "prepare temporary file",
+            )
+            .unwrap();
+            realms.push(engine);
+        }
+        let url = string_value(&mut realms[0], "created");
+        assert!(url.starts_with("blob:https://images.example.com/"));
+        for (index, engine) in realms.iter_mut().enumerate() {
+            let got = string_value(engine, &format!("files.openURL({url:?})"));
+            assert_eq!(
+                got,
+                if index < 2 { "example" } else { "NetworkError" },
+                "actor {index}"
+            );
+            assert_eq!(
+                string_value(engine, &format!("new URL({url:?}).origin")),
+                "https://images.example.com"
+            );
+        }
+        for index in [2, 3, 1] {
+            eval(
+                &mut realms[index],
+                &format!("files.URL.revokeObjectURL({url:?});"),
+                "revoke",
+            )
+            .unwrap();
+            assert_eq!(store.resolve(&url).is_some(), index != 1, "actor {index}");
+        }
+    }
+
+    #[test]
     fn embedded_storage_is_partitioned_by_the_top_level_site() {
         // Client-Side Storage Partitioning (Privacy CG work item) with the top-level site of
         // Fetch #determine-the-network-partition-key and HTML's has cross-site ancestor: the
@@ -81924,7 +82091,7 @@ mod tests {
             peer_space: None,
             service_worker: None,
             blobs: store.clone(),
-            storage_key: key.to_string(),
+            blob_access: key.into(),
             referrer_policy: Default::default(),
             origin: None,
             module_context: None,
