@@ -105,8 +105,21 @@ pub(crate) use memo::LayoutCache;
 #[cfg(test)]
 static GLOBAL_LAYOUT_INPUTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// Serialize admission, not the layouts. A pending SVG size publication
+/// (HTML #img-load) must get a turn when the last comparison finishes.
+/// Otherwise a loop of short retained/full comparisons can reacquire the
+/// read lock thousands of times while the publishing page stays blocked.
+#[cfg(test)]
+fn enter_layout_input_queue() -> std::sync::MutexGuard<'static, ()> {
+    static QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    QUEUE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 pub(crate) fn global_layout_input_change() -> std::sync::RwLockWriteGuard<'static, ()> {
+    let _entry = enter_layout_input_queue();
     GLOBAL_LAYOUT_INPUTS
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -114,6 +127,7 @@ pub(crate) fn global_layout_input_change() -> std::sync::RwLockWriteGuard<'stati
 
 #[cfg(test)]
 pub(crate) fn stable_global_layout_inputs() -> std::sync::RwLockReadGuard<'static, ()> {
+    let _entry = enter_layout_input_queue();
     GLOBAL_LAYOUT_INPUTS
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
