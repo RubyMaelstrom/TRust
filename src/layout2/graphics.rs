@@ -3272,23 +3272,18 @@ fn paint_fragment_in_scope(
                     if style_node != NO_NODE {
                         (shaped.underline, shaped.strikethrough) = lines;
                     }
-                    // HTML #the-input-element-as-a-text-entry-widget,
-                    // CSS Overflow 3 #scrolling. The single-line editor
-                    // already has a stationary hit region over its box.
-                    // Only the glyphs move. An extra hit for the whole
-                    // translated value would outgrow the control.
-                    if scroll_clip.is_none() {
-                        push_label_hit_region(
-                            builder,
-                            label_owner,
-                            piece,
-                            piece_rect,
-                            clip,
-                            origin,
-                            &shaped,
-                        );
-                    }
                     if label_hidden {
+                        if scroll_clip.is_none() {
+                            push_label_hit_region(
+                                builder,
+                                label_owner,
+                                piece,
+                                piece_rect,
+                                clip,
+                                origin,
+                                &shaped,
+                            );
+                        }
                         continue;
                     }
                     builder.push_marquee_content(
@@ -3337,6 +3332,22 @@ fn paint_fragment_in_scope(
                         if clip.is_some() {
                             builder.push_marquee_content(label_owner, DisplayCommand::PopClip);
                         }
+                    }
+                    // HTML #the-input-element-as-a-text-entry-widget,
+                    // CSS Overflow 3 #scrolling. The single-line editor
+                    // already has a stationary hit region over its box.
+                    // Only the glyphs move. An extra hit for the whole
+                    // translated value would outgrow the control.
+                    if scroll_clip.is_none() {
+                        push_label_hit_region(
+                            builder,
+                            label_owner,
+                            piece,
+                            piece_rect,
+                            clip,
+                            origin,
+                            &shaped,
+                        );
                     }
                 }
                 if label_layer {
