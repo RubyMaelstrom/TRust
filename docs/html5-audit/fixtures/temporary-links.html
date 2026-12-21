@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Temporary file links across frames</title>
+<style>
+body{font:16px/1.5 system-ui;background:#f4f7f9;color:#19364a;margin:24px;max-width:780px}
+h1{font-size:1.6em}
+h2{margin:0;font-size:1.12em}
+section{border-left:4px solid #247b70;margin-block:16px;padding:16px 20px;background:white}
+strong{color:#00654c}
+output{display:block;font-weight:650}
+.fail{color:#9c3325}
+button{color:white;background:#075b55;padding:10px 18px;border:0;border-radius:5px;font:inherit}
+dt{float:left;clear:left}
+dd{margin-left:68%;text-align:right}
+iframe{width:100%;height:34px;border:0;background:#f4f7f9}
+</style>
+<h1>Temporary file links across frames</h1>
+<p>Each frame generates its own text file. A request already holding the file can finish after the link is revoked. A new request must fail. This page uses no external resources.</p>
+<button type="button" id="repeat">Run again</button>
+<output id="status" aria-live="polite">Waiting for frames</output>
+<main></main>
+<script>
+'use strict';
+const labels=['Read with XMLHttpRequest','Read an existing Request','Reject a new fetch after revocation'];
+const names=['Ordinary frame','Sandboxed frame'];
+const main=document.querySelector('main');
+const statusLine=document.querySelector('#status');
+let rows=[];
+async function check(){
+ const test=URL.createObjectURL(new Blob(['sample'],{type:'text/plain'}));
+ const xhr=new XMLHttpRequest();
+ xhr.open('GET',test+'#first');
+ const request=new Request(test+'#second',{mode:'same-origin'});
+ URL.revokeObjectURL(test);
+ const a=new Promise(resolve=>{
+   xhr.onload=()=>resolve(xhr.status===200&&xhr.responseText==='sample');
+   xhr.onerror=()=>resolve(false);
+   try{xhr.send()}catch(_){resolve(false)}
+ });
+ const b=fetch(request.clone()).then(r=>r.text()).then(t=>t==='sample',()=>false);
+ const c=fetch(test).then(()=>false,e=>e.name==='TypeError');
+ parent.postMessage(['file-check',await a,await b,await c],'*');
+}
+window.onmessage=e=>{
+ const row=rows.find(item=>item.frame.contentWindow===e.source);
+ if (!row||!Array.isArray(e.data)||e.data[0]!=='file-check'||e.data.length!==4)return;
+ row.checks.forEach((out,i)=>{
+   out.textContent=e.data[i+1]===true?'Pass':'Fail';
+   out.className=e.data[i+1]===true?'':'fail';
+ });
+ const checks=rows.flatMap(row=>row.checks);
+ const done=checks.filter(x=>x.textContent!=='Waiting').length;
+ const passed=checks.filter(x=>x.textContent==='Pass').length;
+ statusLine.textContent=done===6?passed+' of 6 checks passed':done+' of 6 checks complete';
+};
+function run(){
+ main.replaceChildren();
+ rows=[];
+ statusLine.textContent='Waiting for frames';
+ for(const name of names){
+   const section=document.createElement('section'),heading=document.createElement('h2');
+   heading.textContent=name;
+   const frame=document.createElement('iframe'),list=document.createElement('dl');
+   frame.title=name+' file status';
+   if(name===names[1])frame.sandbox='allow-scripts';
+   frame.srcdoc='<!doctype html><body style="font:14px system-ui;color:#27475a">Generated file · sample.txt<script>('+check.toString()+')()<\/script>';
+   const checks=labels.map(label=>{
+     const key=document.createElement('dt'),value=document.createElement('dd');
+     key.textContent=label;
+     value.textContent='Waiting';
+     list.append(key,value);return value;
+   });
+   rows.push({frame,checks});section.append(heading,frame,list);main.append(section);
+ }
+}
+document.querySelector('button').addEventListener('click',run);
+run();
+</script>
+</html>

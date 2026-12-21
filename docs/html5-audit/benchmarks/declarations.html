@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TRust stylesheet transition sampling and repeated inspection</title>
+<pre></pre>
+<main></main>
+<script>
+const main = document.querySelector('main'), log = [], boxes = [];
+function measure(name, run) {
+    const start = performance.now(), sum = run();
+    log.push(name+'='+Math.round(performance.now()-start)+' check='+sum);
+}
+for(let i=0; i<50; i++) {
+    const node=main.appendChild(document.createElement('div'));
+    node.style.cssText='margin-left:0px; transition:margin-left 10s linear';
+    boxes.push(node);
+}
+getComputedStyle(boxes[0]).marginLeft;
+for(const box of boxes) box.style.marginLeft='100px';
+const list=main.getAnimations({subtree:true});
+if (list.length!==boxes.length) throw Error('missing transition');
+measure('inspect',()=>{
+    let matches=0;
+    for(let pass=0;pass<40;pass++) {
+        const again=main.getAnimations({subtree:true});
+        for(let i=0;i<again.length;i++) matches += Number(again[i]===list[i]);
+    }
+    return matches;
+});
+measure('seek',()=>{
+    let sum=0;
+    for(let i=1;i<=20;i++) {
+        for(const animation of list) animation.currentTime=i*100;
+        for(const box of boxes) sum+=Math.round(parseFloat(getComputedStyle(box).marginLeft));
+    }
+    return sum;
+});
+measure('repeat',()=>{
+    let sum=0;
+    for(let i=0;i<20;i++) {
+        for(const box of boxes) sum+=Math.round(parseFloat(getComputedStyle(box).marginLeft));
+    }
+    return sum;
+});
+for(const animation of list) animation.cancel();
+document.querySelector('pre').textContent=log.join('\n');
+</script>
+</html>

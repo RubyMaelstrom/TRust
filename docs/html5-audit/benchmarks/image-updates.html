@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Image updates across fragments, clones and document adoption</title>
+<pre>Running</pre>
+<script>
+"use strict";
+const n = 4000;
+const out = [];
+function measure(label, work) {
+  const begin = performance.now();
+  const result = work();
+  const cost = Math.round(performance.now() - begin);
+  const count = result.querySelectorAll("img").length;
+  out.push(label + "=" + cost + " check=" + count);
+  return result;
+}
+const fragment = document.createElement("section");
+const other = document.implementation.createHTMLDocument("");
+measure("parse", () => {
+  fragment.innerHTML = "<picture><img></picture>".repeat(n);
+  return fragment;
+});
+const copy = measure("clone", () => fragment.cloneNode(true));
+measure("adopt", () => other.adoptNode(copy));
+const list = fragment.querySelectorAll("img");
+measure("mutate", () => {
+  for (let i = 0; i < list.length; ++i) list[i].sizes = "200px";
+  return fragment;
+});
+document.querySelector("pre").textContent = out.join("\n");
+</script>
+</html>

@@ -1,0 +1,36 @@
+url,baseline,candidate,repeat,reason_for_repeat,repeat_pass,repeat_fail,repeat_other,lost_matched_assertions,matched_recovered,matched_still_unpassed,matched_missing_on_repeat
+/custom-elements/registries/scoped-registry-effective-global-registry.html,NO_REPORT,NO_REPORT,TIMEOUT,no report or process failure,66,0,0,0,0,0,0
+/custom-elements/throw-on-dynamic-markup-insertion-counter-construct.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/custom-elements/throw-on-dynamic-markup-insertion-counter-reactions.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/domparsing/stream-html-with-trusted-types-report-only.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/domparsing/stream-html-with-trusted-types-reporting.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/html/browsers/browsing-the-web/navigating-across-documents/initial-empty-document/iframe-nosrc.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/html/browsers/browsing-the-web/navigating-across-documents/initial-empty-document/iframe-src-204-fragment.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/html/browsers/browsing-the-web/navigating-across-documents/initial-empty-document/iframe-src-204.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/html/browsers/browsing-the-web/navigating-across-documents/initial-empty-document/iframe-src-aboutblank-navigate-immediately.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/html/browsers/browsing-the-web/navigating-across-documents/initial-empty-document/iframe-src-aboutblank-wait-for-load.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/html/browsers/browsing-the-web/navigating-across-documents/javascript-url-return-value-handling-dynamic.html,PASS,FAIL,PASS,"lost full pass, lost assertion",10,0,0,1,1,0,0
+/html/browsers/history/the-location-interface/no-browsing-context.window.html,NO_REPORT,NO_REPORT,PASS,no report or process failure,46,0,0,0,0,0,0
+/html/dom/access-key-label.html,FAIL,FAIL,FAIL,lost assertion,1,1,0,1,0,1,0
+/html/rendering/pixel-length-attributes.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/html/rendering/unmapped-attributes.html,PASS,TIMEOUT,PASS,lost full pass,62,0,0,0,0,0,0
+/html/rendering/widgets/the-select-element/select-as-listbox-default-styles.tentative.html,FAIL,FAIL,FAIL,lost assertion,177,7,0,2,0,2,0
+/html/semantics/embedded-content/the-img-element/sizes/parse-a-sizes-attribute-display-none.html,FAIL,FAIL,FAIL,lost assertion,176,3,0,1,0,1,0
+/html/semantics/embedded-content/the-img-element/sizes/parse-a-sizes-attribute-quirks-mode.html,FAIL,FAIL,FAIL,lost assertion,176,3,0,1,0,1,0
+/html/semantics/embedded-content/the-img-element/sizes/parse-a-sizes-attribute-standards-mode.html,FAIL,FAIL,FAIL,lost assertion,176,3,0,1,0,1,0
+/html/semantics/embedded-content/the-img-element/sizes/parse-a-sizes-attribute-width-1000px.html,FAIL,FAIL,FAIL,lost assertion,176,3,0,1,0,1,0
+/html/semantics/embedded-content/the-img-element/sizes/sizes-2d.tentative.html,FAIL,FAIL,FAIL,lost assertion,53,55,0,3,0,3,0
+/html/semantics/scripting-1/the-script-element/module/modulepreload-referrerpolicy.html,PASS,FAIL,PASS,"lost full pass, lost assertion",7,0,0,1,1,0,0
+/html/semantics/scripting-1/the-template-element/template-for/template-for-multiple-cases.html,TIMEOUT,NO_REPORT,FAIL,no report or process failure,228,186,0,0,0,0,0
+/html/syntax/charset/without-inheritance.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/html/syntax/parsing-html-fragments/the-input-byte-stream-003.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/html/syntax/parsing-html-fragments/the-input-byte-stream-004.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/html/webappapis/timers/timer-nesting-not-inherited-in-microtask.html,PASS,FAIL,PASS,"lost full pass, lost assertion",2,0,0,1,1,0,0
+/navigation-api/navigation-methods/return-value/navigate-file-url.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/navigation-api/navigation-methods/return-value/reload-unserializable-state.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/sanitizer-api/sethtml-with-trustedtypes-createParserOptions-report-only.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/sanitizer-api/sethtml-xml-document-sanitizer-report-only.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/sanitizer-api/trustedhtml-unvetted-parser-options-default-createHTML.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/sanitizer-api/trustedhtml-unvetted-parser-options-default-createParserOptions.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/sanitizer-api/trustedhtml-unvetted-parser-options-report-only.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0
+/sanitizer-api/trustedhtml-unvetted-parser-options.html,NO_REPORT,NO_REPORT,NO_REPORT,no report or process failure,0,0,0,0,0,0,0

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Point queries on icon grids and charts</title>
+<style>
+body{margin:0} main{width:600px;font-size:0;line-height:0}
+svg{vertical-align:top;width:20px;height:20px;display:inline-block}
+svg#chart{width:600px;height:600px}
+output{display:block;white-space:pre;font:15px/1.5 monospace}
+</style>
+<main></main>
+<output></output>
+<script>
+'use strict';
+const grid=document.querySelector("main");
+const readout=document.querySelector("output");
+const path='<path d="M2,2 h8 L18,6 V18 H2z" fill="#356983"/>';
+function measure(title,make) {
+  const n=900;
+  const start=performance.now();
+  grid.innerHTML=make(n);
+  const made=performance.now();
+  let inside=0,child=0;
+  function target(i) {
+    const x=10+(i%30)*20, y=10+Math.floor(i/30)*20;
+    const hit=document.elementFromPoint(x,y);
+    if (hit.namespaceURI==="http://www.w3.org/2000/svg") inside++;
+    if (hit.localName==="path") child++;
+  }
+  target(0);
+  const layout=performance.now();
+  for(let i=0;i<3000;i++)target((i*23)%n);
+  const steady=performance.now();
+  for(let i=0;i<12;i++){
+    grid.style.backgroundColor=i%2?"#fff":"#eee";
+    target(i);
+  }
+  const changed=performance.now();
+  const data=[made-start,layout-made,steady-layout,changed-steady].map(t=>Math.round(t*10)/10);
+  const line=[title,...data,inside,child].join(' ');
+  console.log(line);readout.textContent+=line+'\n';
+}
+window.onload=()=>{
+  measure('grid',n=>('<svg viewBox="0 0 20 20">'+path+'</svg>').repeat(n));
+  measure('chart',n=>{
+    let shapes='';
+    for(let i=0;i<n;i++)shapes+='<g transform="translate('+(i%30)*20+' '+Math.floor(i/30)*20+')">'+path+'</g>';
+    return '<svg id="chart" viewBox="0 0 600 600">'+shapes+'</svg>';
+  });
+};
+</script>
+</html>

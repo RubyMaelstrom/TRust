@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frame and idle callback registration, cancellation and delivery</title>
+<pre>Waiting for the next frame</pre>
+<script>
+"use strict";
+const n = 2000;
+const totals = [];
+let count = 0;
+function measure(name, start, check) {
+  totals.push(name + "=" + Math.round(performance.now() - start) + " check=" + check);
+}
+function unexpected() { count += 100000; }
+function cancelBatch(request, cancel, name) {
+  const start = performance.now();
+  const handles = [];
+  for (let i = 0; i < n; i++) handles.push(request(unexpected));
+  for (let i = 1; i < n; i += 2) cancel(handles[i]);
+  for (let i = n - 2; i >= 0; i -= 2) cancel(handles[i]);
+  measure(name, start, handles.length);
+}
+cancelBatch(requestAnimationFrame, cancelAnimationFrame, "cancel");
+cancelBatch(requestIdleCallback, cancelIdleCallback, "idle");
+let first;
+const start = performance.now();
+requestAnimationFrame(() => { first = performance.now(); });
+for (let i = 0; i < n; i++) requestAnimationFrame(() => { count++; });
+requestAnimationFrame(() => {
+  measure("deliver", first, count);
+  document.querySelector("pre").textContent = totals.join("\n");
+});
+measure("register", start, n);
+</script>
+</html>

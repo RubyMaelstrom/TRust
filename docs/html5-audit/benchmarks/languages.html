@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Language and direction in a multilingual tree</title>
+<pre></pre>
+<main hidden></main>
+<script>
+"use strict";
+const main = document.querySelector("main"), out = [];
+main.innerHTML = "<article dir=auto><span>123</span><span>Hello</span><span>שלום</span></article>".repeat(1000);
+function test(name,selector) {
+  const start = performance.now();
+  let count = 0;
+  for(let i = 0; i < 24; i++) {
+    main.className = i % 2 ? 'one' : 'two';
+    count += main.querySelectorAll(selector).length;
+  }
+  out.push(name + "=" + Math.round(performance.now() - start) + " check=" + count);
+}
+main.lang = "en-CA";
+test("lang", "span:lang(en)");
+test("auto", "span:dir(ltr)");
+main.lang = "de-Latn-DE-1996";
+test("detail", "span:lang(de)");
+test("combined", "span:lang(de):dir(ltr)");
+document.querySelector("pre").textContent = out.join("\n");
+</script>
+</html>

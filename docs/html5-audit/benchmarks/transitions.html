@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Transition snapshots during unrelated restyles</title>
+<style>
+main { color: rgb(1,2,3); }
+main.alt { color: rgb(25,26,27); }
+</style>
+<pre></pre>
+<button style="transition: all 5s linear">One local transition</button>
+<main></main>
+<script>
+const root = document.querySelector('main');
+root.innerHTML = '<div>Example</div>'.repeat(400);
+const style = getComputedStyle(root.lastChild);
+let sum = 0;
+void style.color;
+const start = performance.now();
+for (let i = 0; i < 10; ++i) {
+    root.className = i % 2 ? '' : 'alt';
+    const color = style.color;
+    if (color !== (i % 2 ? 'rgb(1, 2, 3)' : 'rgb(25, 26, 27)'))
+        throw new Error('Stale color ' + color);
+    sum += color.length;
+}
+const elapsed = Math.round(performance.now() - start);
+document.querySelector('pre').textContent = 'restyle=' + elapsed + ' check=' + sum;
+root.remove();
+</script>
+</html>

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rendered content and long tasks</title>
+<style>
+body {margin:20px;font:18px/1.45 sans-serif;color:#133358;background:#f5f6fa}
+button {color:white;background:#173758;border:0;padding:6px 16px;font:inherit}
+p {padding:6px;background:#c8f1e7;margin:10px 0}
+img {display:block;width:156px;height:72px}
+pre {font:15px/1.5 monospace;white-space:pre-wrap}
+</style>
+<button>Render more</button>
+<p elementtiming="opening" id="first">A measured <span>paragraph</span>.</p>
+<div style="height:56px;width:120px;overflow:hidden">
+<img id="picture" elementtiming="card" alt="Landscape" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='26' height='12' viewBox='0 0 26 12'%3E%3Crect width='26' height='12' fill='%2395cbfc'/%3E%3Ccircle cx='13' cy='5' r='3' fill='%23fff5b0'/%3E%3Cpath d='M0 9L5 3 10 9 20 7 26 9V12H0' fill='%231e845b'/%3E%3C/svg%3E">
+</div>
+<div id="more"></div>
+<pre id="status"></pre>
+<script>
+const log=[];
+const now=performance.mark('first').navigationId;
+const summary=document.getElementById("status");
+const render = () => {summary.textContent=log.join('\n')};
+if (PerformanceObserver.supportedEntryTypes.includes('element')) {
+  new PerformanceObserver(list=>{
+    for(const e of list.getEntries()){
+      const r=e.intersectionRect;
+      log.push([e.entryType,e.identifier,e.name,e.element?.id,e.id,e.naturalWidth+'x'+e.naturalHeight,
+        Math.round(r.width)+'x'+Math.round(r.height),e.toJSON().element===undefined&&e.navigationId===now].join(' '));
+    }
+    render();
+  }).observe({type:"element",buffered:true});
+}
+document.querySelector('button').onclick=()=>{
+  if (PerformanceObserver.supportedEntryTypes.includes('longtask')) {
+    new PerformanceObserver((list,self)=>{
+      const e=list.getEntries().find(x=>x.duration>=76);
+      if(e){log.push(['long',e.name,e.attribution[0].containerType,e.duration,e.navigationId===now].join(' '));render();self.disconnect();}
+    }).observe({type:'longtask'});
+  }
+  document.getElementById("more").innerHTML='<p elementtiming="after" id="added">Added by a click</p>';
+  document.getElementById('first').textContent='This content has changed';
+  queueMicrotask(()=>{const end=performance.now()+85;while(performance.now()<end){}});
+};
+</script>
+</html>

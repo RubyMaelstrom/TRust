@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SVG transforms under CSS and script control</title>
+<style>
+body{margin:24px;background:#f4f7f9;color:#16364f;font:17px/1.5 system-ui}
+svg{display:block;background:white;outline:1px solid #9cafbc}
+button{background:#164a62;color:white;font:inherit;border:0;width:202px;height:50px;margin-bottom:24px}
+text{fill:#143650;font:16px system-ui}
+.trace{stroke:#7a9baa;stroke-dasharray:3 5;fill:none}
+#scale{scale:4}
+#seek{transform:scale(4)}
+#center{transform-box:fill-box;transform-origin:center;scale:200%;rotate:90deg}
+#move{translate:calc(5% - 6px) 20px;scale:2;transform-origin:0 0}
+pre{font:15px/1.4 monospace}
+</style>
+<button id="toggle">Change transforms</button>
+<svg width="600" height="146" viewBox="0 0 600 146" aria-label="Scale, animation, rotation and translation samples">
+<g transform="translate(14,0)">
+<path d="M0 60H106 M60 0V105" class="trace"/>
+<g id="scale"><rect id="one" x="10" y="10" width="10" height="10" fill="none" stroke="#186146" stroke-width="8" vector-effect="non-scaling-stroke"/></g>
+<text x="0" y="129">CSS scale</text></g>
+<g transform="translate(153,0)">
+<path d="M0 60H106 M60 0V105" class="trace"/>
+<g id="seek"><rect id="two" x="10" y="10" width="10" height="10" fill="none" stroke="#bf4219" stroke-width="8" vector-effect="non-scaling-stroke"/></g>
+<text x="0" y="129">Animation</text></g>
+<g transform="translate(300,0)">
+<rect id="center" x="30" y="40" width="40" height="20" fill="#513c8b"/>
+<text x="0" y="129">Fill box</text></g>
+<g transform="translate(455,0)">
+<g id="move" transform="translate(6 0)"><rect id="four" x="5" y="5" width="15" height="17" fill="#225c9e"/></g>
+<text x="0" y="129">Translate</text></g>
+</svg>
+<pre id="values">Waiting for the drawing</pre>
+<script>
+window.onload=()=>{
+ const element=id=>document.getElementById(id);
+ const test=element("seek").animate([{transform:"scale(4)"},{transform:"scale(2)"}],{duration:1000,fill:"forwards"});
+ test.pause();
+ let small=false;
+ function write(){
+  const k=small?2:4,mx=small?1:2;
+  element("scale").style.scale=String(k);
+  element("center").style.scale=String(mx);
+  element("move").style.translate=small?"4px 20px":"calc(5% - 6px) 20px";
+  test.currentTime=small?1000:0;
+  let ok=true;
+  const target=(x,y)=>document.elementFromPoint(24+x,98+y).id;
+  const lines=[];
+  function check(id,wanted,x,y,expected) {
+    const m=element(id).getCTM();
+    const matrix=[m.a,m.b,m.c,m.d,m.e,m.f].map(v=>Math.round(v*100)/100);
+    const found=target(x,y);
+    const match=wanted.every((v,i)=>Math.abs(v-matrix[i])<0.02)&&found===expected;
+    lines.push((match?"OK  ":"FAIL")+" "+id.padEnd(7)+"  ["+matrix.join(", ")+"]  hit "+(found||"none"));
+    ok=ok&&match;
+  }
+  check("one",[k,0,0,k,14,0],14+10*k-3,15*k,"one");
+  check("two",[k,0,0,k,153,0],153+10*k-3,15*k,"two");
+  check("center",[0,mx,-mx,0,350+50*mx,50-50*mx],350,50,"center");
+  const start=455+(small?4:24)+12;
+  check("four",[2,0,0,2,start,20],start+15,40,"four");
+  for(const x of [14,153]) if(target(x+10*k-6,15*k))ok=false;
+  element("values").textContent=(ok?"PASS":"FAIL")+" · "+(small?"changed":"initial")+"\n"+lines.join("\n");
+ }
+ element("toggle").onclick=()=>{small=!small;write()};
+ write();
+};
+</script></html>

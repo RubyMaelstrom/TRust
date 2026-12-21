@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TRust text control and form workload</title>
+<pre></pre>
+<script>
+const log = [];
+function measure(name, work) {
+    const start = performance.now();
+    const check = work();
+    const elapsed = Math.round(performance.now() - start);
+    log.push(name + '=' + elapsed + ' check=' + check);
+}
+const form = document.createElement('form');
+const area = form.appendChild(document.createElement('textarea'));
+area.name = 'message';
+area.dir = 'auto';
+area.setAttribute('dirname', 'direction');
+const plain = ['a', 'b'].map(c => c.repeat(32768));
+const lines = ['א', 'z'].map(c => (c + '🙂abc\r\n').repeat(2048));
+function assign(values) {
+    let sum = 0;
+    for (let i = 0; i < 240; i++) {
+        area.value = values[i % 2];
+        if (i % 12 === 0) sum += area.selectionEnd;
+    }
+    return sum;
+}
+measure('single', () => assign(plain));
+measure('lines', () => assign(lines));
+measure('selection', () => {
+    let sum = 0;
+    for (let i = 0; i < 300; i++) {
+        area.setSelectionRange(i, i + 20);
+        sum += area.selectionEnd;
+    }
+    return sum;
+});
+measure('entries', () => {
+    let sum = 0;
+    for (let i = 0; i < 120; i++) {
+        const data = new FormData(form);
+        sum += data.get('message').length + data.get('direction').length;
+    }
+    return sum;
+});
+document.querySelector('pre').textContent = log.join('\n');
+</script>
+</html>

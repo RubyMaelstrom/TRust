@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pointer targets in inline SVG</title>
+<style>
+body{margin:24px;color:#16364f;background:#f4f7f9;font:17px/1.5 system-ui}
+h1{font:600 23px/40px system-ui;margin:0 0 20px}
+svg{display:block;background:white;border-radius:14px;outline:1px solid #97aebf}
+svg text{fill:#173950;font:16px system-ui;pointer-events:none}
+#tide:hover,#disk:hover,#target:hover{fill:#09564c}
+pre{font:15px/1.5 monospace;color:#16364f}
+</style>
+<h1>Choose a shape or follow the link</h1>
+<svg id="scene" width="600" height="180" viewBox="0 0 600 180" aria-label="Overlapping disks, a clipped square and an arrow link">
+  <defs>
+    <clipPath id="half"><rect x="0" y="0" width="50" height="100"/></clipPath>
+    <path id="arrow" d="M0 30H44V0L102 50L44 100V70H0Z"/>
+  </defs>
+  <rect id="background" width="600" height="180" fill="#fff"/>
+  <circle id="disk" cx="78" cy="66" r="47" fill="#e2af64"/>
+  <circle id="tide" cx="135" cy="66" r="47" fill="#146c64"/>
+  <circle id="overlay" cx="135" cy="66" r="16" fill="#f9d8ad" pointer-events="none"/>
+  <g transform="translate(246,16)">
+    <rect id="whole" width="100" height="100" fill="#e2af64"/>
+    <rect id="half-square" width="100" height="100" fill="#5548a3" clip-path="url(#half)"/>
+  </g>
+  <a href="#arrived" id="link">
+    <use id="target" href="#arrow" x="440" y="16" fill="#146c64"/>
+  </a>
+  <text x="56" y="149">Overlap</text>
+  <text x="252" y="149">Clipping</text>
+  <text x="449" y="149">SVG link</text>
+</svg>
+<pre id="results" aria-live="polite"></pre>
+<span id="arrived"></span>
+<script>
+"use strict";
+const scene = document.getElementById("scene"), output = document.getElementById("results");
+const points = [[78,66],[105,66],[135,66],[260,66],[316,66],[504,66],[445,26]];
+const expected = "disk tide tide half-square whole target background";
+const origin = scene.getBoundingClientRect();
+const targets = points.map(([x,y])=>document.elementFromPoint(origin.x+x,origin.y+y).id).join(" ");
+const events = [];
+function report() {
+  output.textContent = [(targets === expected ? "PASS" : "FAIL")+" point queries",targets,
+    "Clicks   "+(events.join(" ") || "none"),"Location "+(location.hash || "start")].join("\n");
+}
+scene.addEventListener("click", e=>{
+  events.push(e.target.id);
+  report();
+});
+window.addEventListener("hashchange", report);
+report();
+</script>
+</html>

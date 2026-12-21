@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Form validation during field edits</title>
+<style>
+body{margin:24px;font:17px/1.5 system-ui;color:#18384d;background:#f4f7fa}
+input{display:block;font:inherit;color:inherit}
+input:invalid{outline:2px solid #ab3a21}
+output{display:block;white-space:pre;font:16px/1.6 monospace}
+</style>
+<h1>Form validation during edits</h1>
+<p>Each row shows the number of rejected values and the elapsed time in milliseconds. All values in this page are generated.</p>
+<label>Digits only <input type="text" autocomplete="off" id="target"></label>
+<output id="result"></output>
+<script>
+window.onload = () => {
+  'use strict';
+  const field = document.getElementById('target');
+  const output = document.getElementById('result');
+  const write = s => {console.log(s);output.textContent += s+'\n';};
+  field.pattern='[0-9]{6}';
+  field.value='123456';
+  if (field.validity.patternMismatch) throw Error('Ready check');
+  const test=(label,n,step,expected) => {
+    let rejects=0;
+    const before=performance.now();
+    for(let i=0;i<n;i++){
+      if (step)step(i);
+      if(field.validity.patternMismatch)rejects++;
+    }
+    const dt=Math.round((performance.now()-before)*10)/10;
+    write((rejects===expected?'PASS':'FAIL')+' '+label+' '+rejects+' '+dt);
+  };
+  test('stable',5000,null,0);
+  test('updates',1000,i=>{field.value=String(i+100000)+(i%2?'x':'')},500);
+  field.pattern='(?=.*[a-z])(?=.*[0-9]).{4,}';
+  test('lookahead',300,i=>{field.value=String(i+100000)+(i%2?'x':'')},150);
+  field.pattern='(\\d+)*$';
+  test('groups',2,i=>{field.value='12345678901234567890123456789123456789'+(i%2?'z':'')},1);
+};
+</script>
+</html>

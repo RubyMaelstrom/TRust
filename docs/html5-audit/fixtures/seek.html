@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SVG geometry after an animation seek</title>
+<style>
+body{margin:24px;color:#173550;background:#f3f6f8;font:17px/1.5 system-ui}
+button{background:#164a62;color:white;border:0;font:inherit;height:48px;width:180px;margin:0 0 22px}
+svg{display:block;background:#fff;border:1px solid #9cafbc}
+rect{fill:#166548}
+circle{fill:#c0471a}
+ellipse{fill:#5242a0}
+pre{font:16px/1.65 monospace}
+</style>
+<button id="move">Seek halfway</button>
+<svg id="scene" width="600" height="180" viewBox="0 0 600 180" aria-label="A green rectangle, an orange circle and a purple ellipse">
+  <rect id="a" x="12" y="40" width="50" height="100" ry="2"/>
+  <circle id="b" cx="60" cy="40" r="5"/>
+  <ellipse id="c" cx="60" cy="20" rx="20" ry="15"/>
+</svg>
+<pre aria-live="polite" id="output"></pre>
+<script>
+"use strict";
+const box = document.getElementById("a");
+const dot = document.getElementById("b");
+const ring = document.getElementById("c");
+const scene = document.getElementById("scene");
+const output = document.getElementById("output");
+const button = document.getElementById("move");
+function measure(element) {
+  const {x,y,width,height} = element.getBBox();
+  return [x,y,width,height].map(n=>Math.round(100*n)/100).join(" ");
+}
+function observe(changed) {
+  const bounds = [box,dot,ring].map(measure);
+  const want = changed ? ["78 40 150 70","257 35 110 110","420 30 120 120"]
+                       : ["48 36 120 100","260 50 80 80","435 45 90 90"];
+  const base = [box.x.baseVal.value,dot.cx.baseVal.value,ring.rx.baseVal.value].join(" ");
+  const success = bounds.join() === want.join() && base === "12 60 20";
+  const title = (success ? "PASS" : "FAIL") + (changed ? " after update" : " before update");
+  output.textContent = [title, "Rectangle   "+bounds[0],"Circle      "+bounds[1],
+    "Ellipse     "+bounds[2],"Attributes  "+base].join("\n");
+  console.log(title, bounds.join(" | "), base);
+}
+const timing = {duration:1000,fill:"both"};
+const effects = [
+  box.animate([{x:"8%",y:"36px",width:"120px",height:"100px",rx:"25%",ry:"10px"},
+               {x:"18%",y:"44px",width:"180px",height:"40px",rx:"5%",ry:"4px"}],timing),
+  dot.animate([{cx:"40%",cy:"50px",r:"35px"},{cx:"44%",cy:"50px",r:"65px"}],
+              {...timing,composite:"add"}),
+  ring.animate([{cx:"80%",cy:"50%",rx:"45px",ry:"45px"},
+                {cx:"80%",cy:"50%",rx:"75px",ry:"75px"}],timing)
+];
+let halfway = false;
+function seek() {
+  for (const effect of effects) {
+    effect.pause();
+    effect.currentTime = halfway ? 500 : 0;
+  }
+  observe(halfway);
+}
+button.onclick = () => {
+  halfway = !halfway;
+  button.textContent = halfway ? "Rewind" : "Seek halfway";
+  seek();
+};
+seek();
+</script>
+</html>

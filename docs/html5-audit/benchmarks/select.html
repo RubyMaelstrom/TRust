@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Large option lists and sparse pseudo-element styles</title>
+<style>
+main { color: rgb(8, 20, 36); width: 480px }
+main.alt { color: rgb(40, 80, 120) }
+main p { display: inline-block; margin: 1px }
+main p::before { content: "—" }
+main p.special::first-line { font-weight: bold }
+</style>
+<pre></pre>
+<main></main>
+<script>
+const log = [];
+const root = document.querySelector("main");
+function measure(name, work) {
+    const start = performance.now();
+    const check = work();
+    log.push(name + "=" + Math.round(performance.now() - start) + " check=" + check);
+}
+root.innerHTML = ("<p>One</p><p>Two</p><p>Three</p><p class=special>Four</p>").repeat(125);
+measure("cascade", () => {
+    let sum = 0;
+    for (let i = 0; i < 14; i++) {
+        root.className = i % 2 ? "alt" : "";
+        sum += getComputedStyle(root.lastElementChild).color.length;
+        sum += root.clientWidth;
+    }
+    return sum;
+});
+root.innerHTML = "<select>" + Array.from({length: 1500}, (_, i) =>
+    '<option value="' + i + '">Option ' + i + "</option>").join("") + "</select>";
+const select = root.firstElementChild;
+measure("options", () => {
+    let sum = 0;
+    for (let i = 0; i < 40; i++) {
+        select.selectedIndex = i * 31;
+        sum += select.selectedIndex;
+    }
+    return sum;
+});
+measure("labels", () => {
+    let sum = 0;
+    for (const option of select.options) sum += option.label.length;
+    return sum;
+});
+measure("update", () => {
+    let sum = 0;
+    for (let i = 0; i < 24; i++) {
+        const option = select.options[i * 37];
+        option.selected = true;
+        sum += select.clientHeight > 0 ? Number(select.value) : 0;
+    }
+    return sum;
+});
+root.remove();
+document.querySelector("pre").textContent = log.join("\n");
+</script>
+</html>

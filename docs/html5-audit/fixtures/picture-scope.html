@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Who can paint a temporary image?</title>
+<style>
+body{margin:24px;max-width:760px;background:#f2f6f9;color:#18354b;font:16px/1.45 system-ui}
+h1{font-size:1.6em;margin:0 0 8px}h2{font-size:1em;margin:0 0 6px}
+section{padding:12px 18px;background:white;border-left:4px solid #317481;margin:16px 0}
+p{max-width:72ch;margin:0 0 12px}
+iframe{display:block;border:0;width:100%;height:62px}
+output{font-weight:650;color:#005b48}
+</style>
+<h1>Who can paint a temporary image?</h1>
+<p>The page creates a teal circle. Each frame also makes a purple square. A frame draws each image three ways, using HTML, a CSS background and SVG.</p>
+<p>Expect three circles in the first and last rows. The sandbox in the middle should have three empty circles. All nine purple squares should appear. The text checks the image load events. Please check the shapes by eye.</p>
+<output aria-live="polite">Waiting for images</output>
+<main></main>
+<script>
+'use strict';
+function makeImage(content) {
+ const svg='<svg xmlns="http://www.w3.org/2000/svg" width="54" height="54">'+content+'</svg>';
+ return URL.createObjectURL(new Blob([svg],{type:'image/svg+xml'}));
+}
+function draw(shared){
+ function add(url,name){
+   const img=document.createElement('img');
+   img.alt='';
+   img.onload=()=>parent.postMessage(['paint',name,true],'*');
+   img.onerror=()=>parent.postMessage(['paint',name,false],'*');
+   img.src=url;
+   const background=document.createElement('span');
+   background.style.backgroundImage='url("'+url+'")';
+   const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+   svg.setAttribute('width','54');
+   svg.setAttribute('height','54');
+   const pic=document.createElementNS(svg.namespaceURI,'image');
+   pic.setAttribute('width','54');pic.setAttribute('height','54');
+   pic.setAttribute('href',url);svg.appendChild(pic);
+   const group=document.createElement('div');
+   group.className=name;
+   group.append(img,background,svg);
+   document.body.append(group);
+ }
+ add(shared,'shared');
+ add(makeImage('<rect x="4" y="4" width="46" height="46" fill="#423481"/>'),'own');
+}
+const shared=makeImage('<circle cx="27" cy="27" r="25" fill="#157384"/>');
+const rows=[];
+window.addEventListener('message',event=>{
+ const row=rows.find(x=>x.frame.contentWindow===event.source);
+ const data=event.data;
+ if (!row || !Array.isArray(data) || data[0]!=='paint' || !['shared','own'].includes(data[1]))return;
+ row.checks.set(data[1],data[2]===(data[1]==='own'||row.allowed));
+ const all=rows.flatMap(row=>Array.from(row.checks.values()));
+ const good=all.filter(Boolean).length;
+ document.querySelector('output').textContent=all.length===6?good+' of 6 load checks passed':all.length+' of 6 checks complete';
+});
+const style='body{margin:0;white-space:nowrap}div{display:inline-block;margin-right:28px}img,span,svg{display:inline-block;width:54px;height:54px;vertical-align:top;margin-right:10px;background-color:#edf1f4}.shared>*{border-radius:50%}';
+for(const [title,flags] of [
+  ['Ordinary frame',null],
+  ['Sandboxed frame','allow-scripts'],
+  ['Sandboxed frame with same-origin access','allow-scripts allow-same-origin']
+]){
+ const section=document.createElement('section'),heading=document.createElement('h2');
+ const frame=document.createElement('iframe');
+ frame.title=heading.textContent=title;
+ if(flags!==null)frame.sandbox=flags;
+ rows.push({frame,checks:new Map(),allowed:flags!=='allow-scripts'});
+ frame.srcdoc='<!doctype html><style>'+style+'</style><body><script>'+makeImage.toString()+
+    ';('+draw.toString()+')('+JSON.stringify(shared)+')<\/script>';
+ section.append(heading,frame);document.querySelector('main').append(section);
+}
+</script>
+</html>

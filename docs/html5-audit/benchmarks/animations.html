@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<meta charset=utf-8>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TRust Web Animations workload</title>
+<pre></pre><main></main>
+<script>
+const main = document.querySelector('main');
+const boxes = [], controls = [];
+const timing = { duration:1000,fill:'both' };
+const keyframes = { opacity:[0,1], marginLeft:['0px','200px'] };
+const log = [];
+function measure(name,fn) {
+    const start = performance.now();
+    const checksum = fn();
+    const elapsed = Math.round(performance.now() - start);
+    log.push(name+'='+elapsed+' check='+checksum);
+}
+measure('create',()=>{
+    for(let i=0;i<100;i++) {
+        const child=main.appendChild(document.createElement('div'));
+        const animation=child.animate(keyframes,timing);
+        animation.pause();
+        animation.currentTime = 0;
+        controls.push(animation);
+        boxes.push(child);
+    }
+    return main.getAnimations({subtree:true}).length;
+});
+measure('seek',()=>{
+    let total=0;
+    for(let i=1;i<=60;i++) {
+        for(const a of controls) a.currentTime=i*10;
+        total+=parseFloat(getComputedStyle(boxes[i]).marginLeft);
+    }
+    return total;
+});
+measure('read',()=>{
+    let total = 0;
+    for(let i=0;i<20;i++) for(const box of boxes) {
+        total += Math.round(Number(getComputedStyle(box).opacity)*1000);
+    }
+    return total;
+});
+measure('cancel',()=>{
+    for(const a of controls) a.cancel();
+    return document.getAnimations().length;
+});
+document.querySelector('pre').textContent=log.join('\n');
+</script>
+</html>

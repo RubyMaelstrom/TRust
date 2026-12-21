@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<meta charset=utf-8>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Images that outlive their temporary file links</title>
+<style>
+body{margin:24px;color:#1b3a4e;font:18px/1.45 system-ui;background:#eff4f6}
+#strip{display:flex;gap:20px}
+img{display:block;width:128px;height:72px;background:#eeb8b8}
+section{width:128px}
+p{margin:0 0 18px}
+</style>
+<div id="strip"></div>
+<pre id="status">Loading images</pre>
+<p>Both panels should show the same pale circle on a dark green background. Each canvas check reads the center of the corresponding image.</p>
+<script>
+const results=[];
+function report(label,ok) {
+ results.push((ok?'PASS ':'FAIL ')+label);
+ document.querySelector('pre').textContent=results.join('\n');
+}
+for (const [label,revoke] of [['Released',true],['Kept',false]]) {
+ const section=document.createElement('section');
+ const image=new Image();image.alt=label;
+ const url=URL.createObjectURL(new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="128" height="72"><rect width="128" height="72" fill="#156f52"/><circle cx="64" cy="36" r="20" fill="#dcf5d7"/></svg>'],{type:'image/svg+xml'}));
+ image.onload=()=>{
+   if (revoke)URL.revokeObjectURL(url);
+   const p=document.createElement('p');
+   p.textContent=label;
+   section.append(image,p);document.querySelector('#strip').append(section);
+   report(label,image.naturalWidth===128&&image.naturalHeight===72);
+   try {
+     const ctx=document.createElement('canvas').getContext('2d');
+     ctx.drawImage(image,0,0);
+     report(label+' canvas',Array.from(ctx.getImageData(64,36,1,1).data).join(',')==='220,245,215,255');
+   } catch(e) {report(label+' canvas',false);}
+   if (revoke)fetch(url).then(()=>report('fresh access',false),()=>report('fresh access',true));
+ };
+ image.onerror=()=>report(label,false);
+ image.src=url;
+}
+</script>
+</html>

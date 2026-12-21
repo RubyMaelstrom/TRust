@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Script animation sampling, retargeting and hit testing</title>
+<style>
+*{margin:0} body{background:white;font:18px/30px sans-serif}
+#tile{position:absolute;left:20px;top:20px;width:100px;height:60px;background:#f00;cursor:pointer}
+#info{position:absolute;left:20px;top:120px}
+</style>
+<div id=tile></div><p id=info>Waiting</p>
+<script>
+const tile = document.querySelector("#tile");
+const info = document.querySelector("#info");
+const effect = tile.animate([
+  { transform:"translateX(0px)", backgroundColor:"#f00" },
+  { transform:"translateX(320px)", backgroundColor:"#00f" }
+], { duration:1000, fill:"both" });
+effect.pause();
+effect.currentTime = 500;
+function show(message) {
+  const style = getComputedStyle(tile);
+  info.textContent = [message, effect.playState, tile.getBoundingClientRect().x,
+      style.transform,style.backgroundColor, tile.getAnimations().length].join(' ');
+}
+show("initial");
+tile.addEventListener("click", () => {
+  effect.finish();
+  effect.commitStyles();
+  effect.cancel();
+  show("clicked");
+});
+</script>
+</html>

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Typed CSS and canvas</title>
+<style>
+  body { margin: 24px; background: #f4f6fa; color: #18263a; font: 17px/1.5 system-ui }
+  button { width: 160px; height: 46px; background: #183c4c; color: white; border: 0; font: inherit }
+  main { width: 600px; background: #d9dfea; height: 120px; margin: 24px 0 }
+  #card { font-size: 16px; height: 90px; display: grid; place-items: center; background-color: #165940; color: white }
+  pre { font: 16px/1.6 monospace }
+</style>
+<button id="apply">Update style</button>
+<main><div id="card">Original</div></main>
+<canvas id="colors" width="600" height="64"></canvas>
+<pre id="values">Starting</pre>
+<script>
+"use strict";
+const card = document.getElementById("card");
+const output = document.getElementById("values");
+const map = card.attributeStyleMap, live = card.computedStyleMap();
+const rule = document.styleSheets[0].cssRules[3];
+const ctx = document.getElementById("colors").getContext("2d");
+const scale = CSSStyleValue.parse("transform", "translate(1em, 10px)");
+map.set("width", CSS.percent(35));
+map.set("transform", scale);
+function show(label) {
+  const width = live.get("width");
+  const translation = live.get("transform").toMatrix();
+  output.textContent = label + " width " + width.value + width.unit +
+      ", offsets " + translation.e + " " + translation.f + "\n" +
+      "Inline values   " + [...map.keys()].join("  ") + "\n" +
+      "Pixel sample    " + ctx.getImageData(15, 25, 1, 1).data.join();
+}
+const colors = [new CSSRGB(1,.2,0),new CSSHSL(100,1,.5),new CSSHWB(CSS.deg(221),0,0),
+    new CSSOKLCH(.74,.42,315),new CSSColor("srgb",[.5,.2,.6])];
+for (const [i, color] of colors.entries()) {
+  ctx.fillStyle = color;
+  ctx.fillRect(120*i, 0, 111, 64);
+}
+document.getElementById("apply").onclick = () => {
+  rule.styleMap.set("font-size",CSS.px(20));
+  rule.styleMap.set("background-color","#5d3799");
+  map.set("width",CSS.percent(70));
+  map.set("transform",new CSSTransformValue([new CSSTranslate(CSS.em(3),CSS.px(15))]));
+  card.textContent = "Updated";
+  show("Updated");
+};
+show("Original");
+</script>
+</html>

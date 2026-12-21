@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Content filtering and ordinary style computations</title>
+<style id="rules">.story {display: block}</style>
+<pre></pre>
+<main hidden></main>
+<script>
+"use strict";
+const out = [], main = document.querySelector("main"), rules = document.querySelector("#rules");
+const measure = (label, action) => {
+  const before = performance.now();
+  const count = action();
+  out.push(label + "=" + Math.round((performance.now()-before) * 10) + " check=" + count);
+};
+main.innerHTML = '<article class="story" id="feature">Words</article>';
+const first = main.firstElementChild;
+measure("rebuild", () => {
+  let block = 0;
+  for (let i=0; i<100; ++i) {
+    rules.textContent = ".story {display:" + (i%2 ? "block" : "flex") + "}";
+    if (getComputedStyle(first).display==="block") block++;
+  }
+  return block;
+});
+const content=[];
+for (let i=0; i<3000; ++i)
+  content.push('<article class="story row theme-'+(i%20)+'" id="item-'+i+'" data-index="'+i+'"><p class="summary">Article '+i+'</p></article>');
+main.innerHTML=content.join("");
+const rows=main.querySelectorAll("article,p");
+function displays() {
+  let result=0;
+  for (const row of rows) if (getComputedStyle(row).display==="block") result++;
+  return result;
+}
+measure("articles", displays);
+measure("edits", () => {
+  let result=0;
+  for(let i=0;i<rows.length;i+=2) {
+    const row=rows[i];
+    row.className=i%4 ? "updated story" : "story record";
+    if(getComputedStyle(row).display==="block") result++;
+  }
+  return result;
+});
+measure("cached", displays);
+main.remove();
+document.querySelector("pre").textContent=out.join("\n");
+</script>
+</html>

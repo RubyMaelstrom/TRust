@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Input text and its click target</title>
+<style>
+body{margin:30px;color:#16364f;background:#f4f7f9;font:16px/1.55 system-ui}
+input,button{height:48px;border:2px solid #164a62;box-sizing:border-box;vertical-align:top}
+input{width:130px;padding:0 8px;font:16px monospace;color:#16364f}
+button{width:154px;margin-left:12px;background:#164a62;color:#fff;font:inherit}
+pre{font:16px/1.7 monospace}
+</style>
+<input id="text" aria-label="Long text" value="1234567890 ABCDEFGHIJKLMNOPQRSTUVWXYZ"><button id="next">Next</button>
+<pre id="state"></pre>
+<script>
+const field = document.getElementById("text");
+const log = document.getElementById("state");
+const events = [];
+function hits() {
+  return [35,86,150,184].map(x => document.elementFromPoint(x,50).id).join(" ");
+}
+const start = hits();
+field.scrollLeft = field.scrollWidth;
+const finish = hits();
+const moved = field.scrollLeft > 0;
+function report() {
+  const success = start === "text text text next" && start === finish && moved;
+  log.textContent = [success?"PASS":"FAIL","Before  "+start,"After   "+finish,"Clicks  "+events.join(" ")].join("\n");
+}
+document.addEventListener("click",e=>{ events.push(e.target.id); report(); });
+report();
+</script>
+</html>
