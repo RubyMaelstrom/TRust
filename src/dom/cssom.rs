@@ -22,6 +22,7 @@ pub(super) fn may_observe_attribute(value: &str) -> bool {
 pub(super) enum InlineEdit {
     Declarations,
     Colors(NodeId),
+    Background(NodeId),
 }
 
 pub(crate) type Declarations = Vec<(String, String, bool)>;
@@ -209,9 +210,10 @@ impl Dom {
     }
 
     /// CSS Backgrounds 3 #background-color and #border-color
-    /// change an existing surface's color. No style or layout cache is
-    /// retained by this check, only the CSSOM point-query snapshot.
-    fn changes_only_paint_colors(&self, id: NodeId, next: &Declarations) -> bool {
+    /// change an existing surface's color. These changes can retain
+    /// point targets. A background-only edit may also avoid restyling
+    /// children if none explicitly inherits the non-inherited property.
+    fn inline_edit(&self, id: NodeId, next: &Declarations) -> InlineEdit {
         let is_color = |name: &str| {
             matches!(
                 name,
@@ -229,7 +231,7 @@ impl Dom {
         let old = match self.cssom_inline.get(&id) {
             Some(list) => list.as_slice(),
             None if self.inline_style_attr(id).is_none() => &[],
-            None => return false,
+            None => return InlineEdit::Declarations,
         };
         // Compare the other declarations including their order and
         // priority. Keep CSS parsing, mutations, invalidation and paint
@@ -263,17 +265,31 @@ impl Dom {
             || next
                 .iter()
                 .any(|(_, value, _)| may_observe_attribute(value))
+            || !self.color_change_keeps_point_targets(id)
+            || ComputeView(self).hidden_by_user_filter(id)
         {
-            return false;
+            return InlineEdit::Declarations;
         }
-        self.color_change_keeps_point_targets(id) && !ComputeView(self).hidden_by_user_filter(id)
+        if old
+            .iter()
+            .filter(|(name, _, _)| name != "background-color")
+            .eq(next
+                .iter()
+                .filter(|(name, _, _)| name != "background-color"))
+        {
+            InlineEdit::Background(id)
+        } else {
+            InlineEdit::Colors(id)
+        }
     }
 
     /// Only the attribute mutation on the owner node can use the proof,
     /// and only once. Any independent invalidation advances the revision.
     /// The new attribute is already installed. Check user hiding again.
     pub(super) fn consume_inline_paint_edit(&mut self, id: NodeId) -> bool {
-        if self.style_load.setting_inline != Some(InlineEdit::Colors(id)) {
+        if !matches!(self.style_load.setting_inline,
+            Some(InlineEdit::Colors(node) | InlineEdit::Background(node)) if node==id)
+        {
             return false;
         }
         self.style_load.setting_inline = Some(InlineEdit::Declarations);
@@ -303,13 +319,11 @@ impl Dom {
         // Identical text can also gain an authoritative ordered declaration block.
         let first_block_with_same_text = same_text && !self.cssom_inline.contains_key(&id);
         self.note_inline_transition(id, text, Some(&declarations));
-        self.style_load.setting_inline = Some(
-            if !same_text && self.changes_only_paint_colors(id, &declarations) {
-                InlineEdit::Colors(id)
-            } else {
-                InlineEdit::Declarations
-            },
-        );
+        self.style_load.setting_inline = Some(if same_text {
+            InlineEdit::Declarations
+        } else {
+            self.inline_edit(id, &declarations)
+        });
         self.set_attribute_ns(id, None, None, "style", text);
         self.style_load.setting_inline = None;
         self.cssom_inline.insert(id, declarations);

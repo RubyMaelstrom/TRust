@@ -2250,6 +2250,39 @@ impl Dom {
         })
     }
 
+    /// CSS Cascade 5 #inheriting and #inherit, CSS Transitions 1
+    /// #starting. A child without any declaration of background-color
+    /// takes its initial value. Every path by which a later descendant
+    /// might inherit this value goes through one of these children.
+    /// Check the last complete cascade, including expanded shorthands.
+    /// A missing row, pending mutation, shadow distribution, animation or
+    /// even a possible explicit inheritance takes the usual subtree path.
+    fn background_edit_is_local(&self, node: NodeId) -> bool {
+        if self.style_load.setting_inline != Some(cssom::InlineEdit::Background(node))
+            || self.pending_style_invalidations.dirty.get()
+            || self.current_style_index().is_none()
+            || matches!(self.tag_name(node), Some("html" | "body" | "slot"))
+            || self.shadow_root(node).is_some()
+            || self.animations.has_declarations()
+            || self.transitions.affects_computation("background-color")
+            || ComputeView(self).hidden_by_user_filter(node)
+        {
+            return false;
+        }
+        let cache = self.cascaded_cache.borrow();
+        self.child_iter(node).all(|child| {
+            self.tag_name(child).is_none()
+                || (!self.has_script_animation(child)
+                    && !self.has_svg_presentation(child)
+                    && cache
+                        .get(child, self.style_value_epoch)
+                        .is_some_and(|maps| {
+                            !maps.elem.contains_key("background-color")
+                                && !maps.elem.contains_key("all")
+                        }))
+        })
+    }
+
     pub(super) fn invalidate_attribute_style_values(
         &mut self,
         node: NodeId,
@@ -2283,6 +2316,14 @@ impl Dom {
             }
             self.layout_cache.get_mut().clear();
             self.box_tree_cache.get_mut().clear();
+        }
+        if root == node
+            && name == "style"
+            && roots.is_empty()
+            && self.background_edit_is_local(node)
+        {
+            self.apply_style_invalidations([(node, false)], false);
+            return;
         }
         roots.push(root);
         self.invalidate_style_subtrees(&roots, false);
@@ -2341,7 +2382,7 @@ impl Dom {
             }
             pending.dirty.set(!pending.roots.get_mut().is_empty());
         } else {
-            self.apply_style_invalidations(roots.iter().map(|&root| (root, selectors)));
+            self.apply_style_invalidations(roots.iter().map(|&root| (root, selectors)), true);
         }
     }
 
@@ -2376,12 +2417,16 @@ impl Dom {
         let mut roots = std::mem::take(&mut *pending.roots.borrow_mut());
         #[cfg(test)]
         pending.flushes.set(pending.flushes.get() + 1);
-        self.apply_style_invalidations(roots.drain());
+        self.apply_style_invalidations(roots.drain(), true);
         // Reuse bounded queue storage; no node owner or GC root is retained.
         *pending.roots.borrow_mut() = roots;
     }
 
-    fn apply_style_invalidations(&self, roots: impl IntoIterator<Item = (NodeId, bool)>) {
+    fn apply_style_invalidations(
+        &self,
+        roots: impl IntoIterator<Item = (NodeId, bool)>,
+        descend: bool,
+    ) {
         // Even an own-element selector/inline style can change inherited
         // computed values, custom properties, link context or font metrics.
         // Coalesce overlapping subjects before visiting descendants. In
@@ -2411,6 +2456,9 @@ impl Dom {
                     // value-only ancestor; propagate the stronger proof once.
                     *entry.get_mut() = true;
                 }
+            }
+            if !descend {
+                continue;
             }
             pending.extend(self.child_iter(node).map(|child| (child, selectors)));
             // CSS Shadow 1 #flattening: inherited values follow the flat

@@ -2537,6 +2537,132 @@ mod tests {
     }
 
     #[test]
+    fn background_edit_recomputes_only_the_owner_when_inheritance_stops_at_each_child() {
+        let icons = r#"<svg width="12" height="12"><path d="M2,2H9V9H2Z"/></svg>"#.repeat(96);
+        let mut dom = Dom::parse_document(&format!(
+            r#"<!doctype html>
+            <style>main{{width:300px}}#sibling{{transition:color .5s}}</style>
+            <main id=box>{icons}</main><section id=sibling>End</section>"#
+        ));
+        let id = dom.get_by_id("box").unwrap();
+        dom.update_css_transitions(0.);
+        let original = dom.transitions.last_recomputed;
+        assert!(original >= 192);
+        let icon = dom.child_iter(id).next().unwrap();
+        let before = dom.cascaded_maps(icon);
+        for (index, color) in ["red", "blue", "red", "transparent"]
+            .into_iter()
+            .enumerate()
+        {
+            dom.set_cssom_inline(id, vec![("background-color".into(), color.into(), false)]);
+            dom.update_css_transitions((index + 1) as f64);
+            assert_eq!(
+                dom.transitions.last_recomputed, 1,
+                "edit {index} of {original}"
+            );
+            assert!(std::rc::Rc::ptr_eq(&dom.cascaded_maps(icon), &before));
+            assert!(dom.take_css_transition_events().is_empty());
+        }
+        // Changing an inheritable property still visits the entire subtree.
+        dom.set_cssom_inline(id, vec![("color".into(), "purple".into(), false)]);
+        dom.update_css_transitions(6.);
+        assert!(dom.transitions.last_recomputed >= 192);
+        assert_eq!(
+            dom.cssom_resolved_value(icon, "color").as_deref(),
+            Some("rgb(128, 0, 128)")
+        );
+    }
+
+    #[test]
+    fn background_edit_keeps_explicit_inheritance_pseudos_and_transition_endpoints() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            main {background-color:rgb(0,0,0)}
+            main::before {content:"";background-color:inherit}
+            #c {background-color:inherit;transition:background-color 1s linear}
+            #leaf {background:inherit}
+        </style><main id=box><section id=c><span id=leaf>Inside</span></section></main>"#,
+        );
+        let root = dom.get_by_id("box").unwrap();
+        let child = dom.get_by_id("c").unwrap();
+        let leaf = dom.get_by_id("leaf").unwrap();
+        dom.update_css_transitions(0.);
+        let color = |dom: &Dom, id| dom.cssom_resolved_value(id, "background-color");
+        let black = color(&dom, child);
+        assert_eq!(black, color(&dom, root));
+        dom.set_cssom_inline(
+            root,
+            vec![("background-color".into(), "rgb(200, 0, 0)".into(), false)],
+        );
+        dom.update_css_transitions(1.);
+        assert!(dom.transitions.last_recomputed >= 3);
+        assert_eq!(
+            dom.cssom_pseudo_resolved_value(root, PseudoEl::Before, "background-color"),
+            color(&dom, root)
+        );
+        assert_eq!(color(&dom, child), black);
+        assert!(dom.css_transitions_active());
+        dom.update_css_transitions(1.5);
+        assert_eq!(color(&dom, child).as_deref(), Some("rgb(100, 0, 0)"));
+        assert_eq!(color(&dom, leaf), color(&dom, child));
+        dom.update_css_transitions(2.);
+        assert_eq!(color(&dom, leaf), color(&dom, root));
+        assert!(!dom.css_transitions_active());
+    }
+
+    #[test]
+    fn background_edit_matches_full_invalidation_after_dependent_mutations() {
+        let html = r#"<!doctype html><style>
+            main {background-color:black}
+            #middle {transition:background-color .25s linear}
+            #leaf {background-color:inherit}
+        </style><main id=parent><section id=middle><span id=leaf>Text</span></section></main>"#;
+        let mut optimized = Dom::parse_document(html);
+        let mut reference = Dom::parse_document(html);
+        let root = optimized.get_by_id("parent").unwrap();
+        let mid = optimized.get_by_id("middle").unwrap();
+        let leaf = optimized.get_by_id("leaf").unwrap();
+        let mut now = 0.;
+        for dom in [&mut optimized, &mut reference] {
+            dom.update_css_transitions(now);
+        }
+        for (style, bg) in [
+            ("", "red"),
+            ("background:inherit", "blue"),
+            ("background-color:inherit", "green"),
+            ("all:inherit", "teal"),
+            ("background:rgb(3,4,5)", "white"),
+            ("", "brown"),
+            ("background-color:inherit;display:none", "white"),
+            ("background-color:inherit", "green"),
+        ] {
+            for dom in [&mut optimized, &mut reference] {
+                dom.set_attr(mid, "style", style);
+            }
+            let text = optimized
+                .set_cssom_inline(root, vec![("background-color".into(), bg.into(), false)]);
+            reference.set_attr(root, "style", &text);
+            reference.invalidate_all_style_values();
+            for dt in [0.25, 0.125, 0.125] {
+                now += dt;
+                optimized.update_css_transitions(now);
+                reference.update_css_transitions(now);
+                for node in [root, mid, leaf] {
+                    assert_eq!(
+                        optimized.computed_value_resolved(node, "background-color"),
+                        reference.computed_value_resolved(node, "background-color"),
+                        "time {now}, node {node}, {style}, {bg}"
+                    );
+                }
+                assert_eq!(
+                    optimized.take_css_transition_events(),
+                    reference.take_css_transition_events()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn background_transition_repaints_between_visible_samples() {
         let mut dom = Dom::parse_document(
             r#"<!doctype html><style>
