@@ -184,6 +184,7 @@ impl Dom {
         for &id in removed {
             debug_assert_ne!(id, self.document());
             retired_slot |= self.tag_name(id) == Some("slot");
+            self.pattern_verdicts.forget(id);
             svg_consumers.extend(self.svg_dependencies.get_mut().remove_node(id));
             self.child_lists.get_mut().remove(id);
             self.nodes.remove(id);
@@ -416,6 +417,7 @@ impl Dom {
         let mut svg_consumers = Vec::new();
         for &id in &removed {
             self.content_visibility.forget(id);
+            self.pattern_verdicts.forget(id);
             svg_consumers.extend(self.svg_dependencies.get_mut().remove_node(id));
         }
         self.nodes.retain(|id, _| live(id));

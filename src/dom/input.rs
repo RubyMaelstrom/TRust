@@ -951,6 +951,14 @@ impl Dom {
         if self.tag_name(id) != Some("input") {
             return;
         }
+        // Invalidate again after the attribute's selector invalidation.
+        // Type and multiple can now change the sanitized live value too.
+        if ["pattern", "value", "multiple", "type"]
+            .iter()
+            .any(|name| attr.eq_ignore_ascii_case(name))
+        {
+            self.pattern_verdicts.forget(id);
+        }
         if attr.eq_ignore_ascii_case("type") {
             let new_type = self.input_type(id);
             let (old_type, old_value) = before.unwrap_or_else(|| ("text".into(), String::new()));

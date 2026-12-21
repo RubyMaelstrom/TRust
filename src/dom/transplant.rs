@@ -192,6 +192,8 @@ impl Dom {
                 into.svg_animation.register(id, &name.local);
                 self.svg_animation.remove_node(id);
             }
+            self.pattern_verdicts.forget(id);
+            into.pattern_verdicts.forget(id);
             into.nodes.insert_moved(id, node);
             if self.form_reference_inputs.remove(&id) {
                 into.form_reference_inputs.insert(id);
@@ -465,6 +467,30 @@ mod tests {
         assert_eq!(removed.into_iter().collect::<FxHashSet<_>>(), old_ids);
         assert_forgotten(&mut fresh, &old_ids);
         assert_eq!(fresh.get_by_id("current"), Some(current));
+    }
+
+    #[test]
+    fn pattern_verdicts_do_not_survive_adoption_or_collection() {
+        let (mut a, mut b) = group(
+            "<input id=field pattern='[0-9]+' value=abc>",
+            "<main></main>",
+        );
+        let input = a.get_by_id("field").unwrap();
+        let flag = crate::dom::ValidityFlags::PATTERN_MISMATCH;
+        assert_ne!(a.validity_flags(input) & flag, 0);
+        assert!(a.pattern_verdicts.contains(input));
+        let document = b.document();
+        assert!(a.transplant_subtree(input, &mut b, document));
+        assert!(!a.pattern_verdicts.contains(input));
+        assert!(!b.pattern_verdicts.contains(input));
+        b.set_input_value(input, "123", false);
+        assert_eq!(b.validity_flags(input) & flag, 0);
+        let back = a.document();
+        assert!(b.transplant_subtree(input, &mut a, back));
+        assert_eq!(a.validity_flags(input) & flag, 0);
+        assert!(a.pattern_verdicts.contains(input));
+        assert_eq!(a.sweep_gc_nodes(&|id| id != input), [input]);
+        assert!(!a.pattern_verdicts.contains(input));
     }
 
     #[test]

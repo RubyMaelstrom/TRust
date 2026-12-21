@@ -2823,6 +2823,7 @@ impl Dom {
     }
 
     pub(super) fn touch_input_value(&mut self, node: NodeId) {
+        self.pattern_verdicts.forget(node);
         // A dirty input value does not mutate its attribute or child list
         // (HTML #dom-input-value). Keep the state-dependent selector fallback,
         // but do not discard unrelated trees merely to reshape control text.

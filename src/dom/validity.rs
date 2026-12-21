@@ -485,9 +485,7 @@ impl StyleView<'_> {
             {
                 flags.set(
                     ValidityFlags::PATTERN_MISMATCH,
-                    values.iter().any(|value| {
-                        crate::pattern_regexp::pattern_matches(pattern, value) == Some(false)
-                    }),
+                    self.state.pattern_verdicts.mismatch(id, pattern, &values),
                 );
             }
             self.length_validity(id, "input", &value, flags);
@@ -1090,6 +1088,55 @@ impl Dom {
 #[cfg(test)]
 mod tests {
     use crate::dom::{Dom, SelectorList};
+
+    #[test]
+    fn pattern_verdicts_follow_value_modes_sanitization_and_attribute_mutation() {
+        let mut dom = Dom::parse_document(
+            r#"<form><input type=password id=p value=ab pattern="[a-z]+">
+            <input id=e type=email value="a@x.test, b@y.test" pattern="[^,]+"></form>"#,
+        );
+        let p = dom.get_by_id("p").unwrap();
+        let e = dom.get_by_id("e").unwrap();
+        let mismatch = |dom: &Dom, node| {
+            dom.validity_flags(node) & super::ValidityFlags::PATTERN_MISMATCH != 0
+        };
+        assert!(!mismatch(&dom, p));
+        assert!(dom.pattern_verdicts.contains(p));
+        dom.set_attr(p, "value", "01");
+        assert!(mismatch(&dom, p));
+        dom.set_input_value(p, "ab", true);
+        assert!(!mismatch(&dom, p));
+        dom.set_attr(p, "value", "02");
+        assert!(!mismatch(&dom, p), "dirty value wins");
+        dom.reset_input_value(p);
+        assert!(mismatch(&dom, p), "reset follows default");
+        dom.set_attr(p, "pattern", "[");
+        assert!(!mismatch(&dom, p), "invalid pattern");
+        dom.set_attr(p, "pattern", "[a-z]+");
+        assert!(mismatch(&dom, p));
+        dom.remove_attr(p, "pattern");
+        assert!(!mismatch(&dom, p));
+        assert!(!dom.pattern_verdicts.contains(p));
+        dom.set_attr(p, "pattern", "[0-9]+");
+        assert!(!mismatch(&dom, p));
+        dom.set_input_value(p, "", false);
+        assert!(!mismatch(&dom, p));
+        assert!(!dom.pattern_verdicts.contains(p));
+
+        assert!(mismatch(&dom, e));
+        dom.set_attr(e, "multiple", "");
+        assert!(!mismatch(&dom, e), "check each sanitized value");
+        dom.set_attr(e, "pattern", "[a-z]@x\\.test");
+        assert!(mismatch(&dom, e), "second address");
+        dom.set_input_value(e, "a@x.test, b@x.test", false);
+        assert!(!mismatch(&dom, e));
+        dom.set_attr(e, "type", "text");
+        assert!(mismatch(&dom, e), "multiple no longer applies");
+        dom.set_attr(e, "type", "email");
+        assert!(!mismatch(&dom, e));
+        dom.remove_attr(e, "multiple");
+        assert!(mismatch(&dom, e));
+    }
 
     #[test]
     fn radio_group_exactly_includes_the_checked_external_reference() {

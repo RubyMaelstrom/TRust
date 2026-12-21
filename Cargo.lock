@@ -59,6 +59,7 @@ dependencies = [
  "ratatui-image",
  "rav1d",
  "rcgen",
+ "regex",
  "resvg",
  "rfd 0.16.1",
  "rfd 0.18.0",

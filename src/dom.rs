@@ -831,6 +831,7 @@ pub struct Dom {
     /// obtained them (`svg_external`), for the page actor to fetch.
     svg_resource_requests: RefCell<svg_external::Requests>,
     input_values: FxHashMap<NodeId, input::InputValue>,
+    pattern_verdicts: crate::pattern_regexp::Verdicts,
     /// Inputs with a possible explicit form owner. Membership follows element
     /// data, so it also covers a later type change or adoption into a tree.
     form_reference_inputs: FxHashSet<NodeId>,
@@ -1556,6 +1557,7 @@ impl Dom {
             import_requests,
             svg_resource_requests,
             input_values,
+            pattern_verdicts,
             form_reference_inputs,
             parser_form_owners,
             element_timing_targets,
@@ -1821,6 +1823,7 @@ impl Dom {
             opaque |= hashed;
         }
         fixed_map!(input_values, (NodeId, input::InputValue));
+        fixed_map!(pattern_verdicts, (NodeId, Option<bool>));
         fixed_map!(form_reference_inputs, NodeId);
         fixed_map!(element_timing_targets, NodeId);
         fixed_map!(painted_text, (NodeId, NodeId));
@@ -2302,6 +2305,7 @@ impl Dom {
             import_requests: RefCell::default(),
             svg_resource_requests: RefCell::default(),
             input_values: FxHashMap::default(),
+            pattern_verdicts: Default::default(),
             form_reference_inputs: FxHashSet::default(),
             element_timing_targets: FxHashSet::default(),
             painted_text: Default::default(),
@@ -3787,6 +3791,9 @@ impl Dom {
         old_class: Option<&str>,
         custom_data_value_only: bool,
     ) {
+        if matches!(name, "pattern" | "value" | "type" | "multiple") {
+            self.pattern_verdicts.forget(id);
+        }
         if name == "elementtiming" {
             if self.get_attribute_ns(id, None, name).is_some() {
                 self.element_timing_targets.insert(id);
