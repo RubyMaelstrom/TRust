@@ -256,6 +256,30 @@
     group.setAttribute('requiredExtensions', 'http://a.example/ http://b.example/');
     check(group.requiredExtensions.length === 2 && group.requiredExtensions instanceof SVGStringList, 'requiredExtensions');
 
+    const svgScript = make("script");
+    check(svgScript.async && !svgScript.hasAttribute("async") && !svgScript.defer, "new script has force async");
+    svgScript.async = false;
+    check(!svgScript.async && !svgScript.hasAttribute("async"),"clear force async");
+    svgScript.setAttribute("async","false");
+    check(svgScript.async,"boolean async");
+    svgScript.removeAttribute("async");
+    check(!svgScript.async,"async attribute clears force flag");
+    svgScript.defer = true;
+    check(svgScript.getAttribute("defer")==="" && !svgScript.async, "independent defer flag");
+    check(thrown(()=>Object.getOwnPropertyDescriptor(SVGScriptElement.prototype,"async").get.call(circle))==="TypeError","async receiver");
+    const defs=make("defs",svg), hiddenShape=make("circle",defs);
+    const liveShape=make("rect",svg);
+    for (const target of [defs,hiddenShape,liveShape]) target.setAttribute("tabindex","0");
+    liveShape.focus();
+    check(document.activeElement === liveShape,"focus live SVG shape");
+    defs.focus(); hiddenShape.focus();
+    check(document.activeElement === liveShape,"never-rendered SVG cannot take focus");
+    const anchor=make("a",svg);
+    anchor.setAttributeNS(XLINK,"xlink:href","#shape");
+    anchor.focus();
+    check(document.activeElement===anchor,"XLink anchor is focusable");
+    anchor.blur();
+
     // SVGStyleElement includes LinkStyle.
     const style = make('style', svg);
     style.textContent = 'rect { fill: red }';

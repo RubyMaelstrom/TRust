@@ -41,6 +41,22 @@ impl Dom {
 
     fn default_focusable(&self, node: NodeId, tag: &str) -> bool {
         match tag {
+            "a" if self.is_svg_element(node) => {
+                self.svg_href(node).is_some()
+                    && !std::iter::successors(self.nodes[node].parent, |&p| self.nodes[p].parent)
+                        .take_while(|&p| self.tag_name(p).is_some())
+                        .any(|p| {
+                            self.tag_name(p) == Some("a")
+                                && matches!(
+                                    self.namespace_uri(p),
+                                    Some(
+                                        HTML_NAMESPACE
+                                            | SVG_NAMESPACE
+                                            | "http://www.w3.org/1998/Math/MathML"
+                                    )
+                                )
+                        })
+            }
             "a" | "area" => self.attr(node, "href").is_some(),
             "button" | "select" | "textarea" | "iframe" | "frame" | "object" => true,
             "audio" | "video" => self.attr(node, "controls").is_some(),
@@ -441,7 +457,7 @@ impl Dom {
                 && !self.visibility_hidden(node)
                 && !self.is_hidden(node)
                 && !self.inside_hidden_contents(node)
-                && (boxes.contains_key(&node)
+                && ((boxes.contains_key(&node) && !self.is_svg_element(node))
                     || crate::layout2::rendered_text::in_rendered_tree(self, node, true));
             if focusable || scope {
                 scopes

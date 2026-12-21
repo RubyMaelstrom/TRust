@@ -144,6 +144,7 @@ pub(crate) fn in_rendered_tree(dom: &Dom, root: NodeId, for_focus: bool) -> bool
     while let Some(tag) = dom.tag_name(node) {
         if dom.is_hidden(node)
             || dom.effective_display(node).as_deref() == Some("none")
+            || dom.svg_non_rendering_element(node)
             || unassigned(dom, node)
             || (node != root && replaced(dom, node, tag) && !(for_focus && tag == "canvas"))
         {

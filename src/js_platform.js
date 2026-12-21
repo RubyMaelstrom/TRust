@@ -33252,6 +33252,28 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // SVG 2 #InterfaceSVGScriptElement. The URL is reflected as an
     // SVGAnimatedString above. Script metadata uses HTML reflection.
     svgMembers(g.SVGScriptElement, {
+        // SVG 2 #ScriptElement uses HTML script preparation. The WG
+        // resolved to support async/defer. Share the force-async flag
+        // with that algorithm, including across wrappers and adoption.
+        get async() {
+            const id = svgElementId(this, svgNamesFor(g.SVGScriptElement));
+            return reflectedValue(this,"async") !== null || __dom_script_force_async(id);
+        },
+        set async(value) {
+            const id = svgElementId(this, svgNamesFor(g.SVGScriptElement));
+            __dom_script_force_async(id,false);
+            if (value) setReflectedValue(this,"async","");
+            else removeReflectedValue(this,"async");
+        },
+        get defer() {
+            svgElementId(this, svgNamesFor(g.SVGScriptElement));
+            return reflectedValue(this,"defer") !== null;
+        },
+        set defer(value) {
+            svgElementId(this, svgNamesFor(g.SVGScriptElement));
+            if (value) setReflectedValue(this,"defer","");
+            else removeReflectedValue(this,"defer");
+        },
         get type() {
             svgElementId(this, svgNamesFor(g.SVGScriptElement));
             return reflectedValue(this, "type") ?? "";

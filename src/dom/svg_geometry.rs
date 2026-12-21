@@ -560,6 +560,37 @@ impl Dom {
         self.namespace_uri(id) == Some(SVG_NS)
     }
 
+    /// SVG 2 #TermNeverRenderedElement, #RenderingTree and #Focus.
+    /// The original definition tree has no direct interaction. A rendered
+    /// instance is a separate use-element shadow tree.
+    pub(crate) fn svg_non_rendering_element(&self, id: NodeId) -> bool {
+        matches!(
+            self.tag_name(id),
+            Some(
+                "defs"
+                    | "desc"
+                    | "title"
+                    | "metadata"
+                    | "clipPath"
+                    | "mask"
+                    | "marker"
+                    | "pattern"
+                    | "linearGradient"
+                    | "radialGradient"
+                    | "script"
+                    | "style"
+                    | "symbol"
+                    | "filter"
+                    | "view"
+                    | "set"
+                    | "animate"
+                    | "animateMotion"
+                    | "animateTransform"
+                    | "mpath"
+            )
+        ) && self.is_svg_element(id)
+    }
+
     fn svg_parent(&self, id: NodeId) -> Option<NodeId> {
         self.nodes[id]
             .parent
@@ -1228,6 +1259,7 @@ impl Dom {
     fn svg_is_rendered(&self, id: NodeId) -> bool {
         let hidden = |node: NodeId| {
             self.is_hidden(node)
+                || self.svg_non_rendering_element(node)
                 || (self.is_svg_element(node)
                     && self.cascaded(node, "display").is_none()
                     && self
@@ -1699,22 +1731,7 @@ impl Dom {
         let hits = copy.purpose == Purpose::Hit;
         // SVG 2 #RenderingTree. Resource definitions are pulled into
         // the private defs in svg_geometry_resources, never hit directly.
-        if hits
-            && (matches!(
-                tag,
-                "defs"
-                    | "symbol"
-                    | "marker"
-                    | "clipPath"
-                    | "mask"
-                    | "pattern"
-                    | "linearGradient"
-                    | "radialGradient"
-                    | "filter"
-                    | "view"
-                    | "metadata"
-            ) || self.inside_skipped_contents(id))
-        {
+        if hits && (self.svg_non_rendering_element(id) || self.inside_skipped_contents(id)) {
             return;
         }
         // The queried element and the ancestors copied with it answer as if
