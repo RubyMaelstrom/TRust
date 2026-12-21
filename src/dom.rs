@@ -15345,7 +15345,11 @@ impl Dom {
         let svg =
             self.tag_name(root) == Some("svg") && self.namespace_uri(root) == Some(SVG_NAMESPACE);
         out.push_str(if svg { "<svg" } else { "<div" });
-        out.push_str(" data-trust-frame-root=\"\"");
+        // In a presentation-only copy each nested Document becomes an
+        // ordinary box. Keep its original identity for image access.
+        // write_attrs drops all author-supplied data-trust-* attributes.
+        let document = self.nodes[root].owner_document;
+        out.push_str(&format!(" data-trust-frame-root=\"{document}\""));
         self.write_top_layer_markers(root, out);
         // Its baked url() values still resolve against the child Document's
         // base (`style_resource_base`), which the flattened copy would lose.
@@ -20505,12 +20509,23 @@ fn append_style(style: &mut String, declarations: &str) {
 /// an image-size or viewport change rebuilds the static layout.
 /// `None` means this page never had an element loader.
 #[derive(Clone, Default)]
-pub struct FrozenSvgImages(Option<Arc<FxHashMap<NodeId, Arc<crate::page_images::FetchedImage>>>>);
+pub struct FrozenSvgImages(Option<Arc<FrozenImageState>>);
+
+/// HTML #the-list-of-available-images, File API #partitioningOfBlobUrls.
+/// When a static relayout flattens frame roots into a single tree, each
+/// resource still belongs to the Document that selected it. A snapshot
+/// retains no live DOM, Window, or additional strong reference to a Blob.
+struct FrozenImageState {
+    svg: FxHashMap<NodeId, Arc<crate::page_images::FetchedImage>>,
+    top: NodeId,
+    clients: FxHashMap<NodeId, crate::page_images::BlobClient>,
+    policies: FxHashMap<NodeId, (url::Origin, Vec<crate::http::embedding::ContentPolicy>)>,
+}
 
 impl std::fmt::Debug for FrozenSvgImages {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("FrozenSvgImages")
-            .field(&self.0.as_ref().map(|m| m.len()))
+            .field(&self.0.as_ref().map(|m| m.svg.len()))
             .finish()
     }
 }
@@ -20539,12 +20554,36 @@ impl Dom {
                 self.is_connected(id).then(|| (id, image.clone()))
             })
             .collect();
-        FrozenSvgImages(Some(Arc::new(images)))
+        let mut policies = FxHashMap::default();
+        for (&doc, list) in &self.properties.content_policies {
+            let enforced: Vec<_> = list
+                .iter()
+                .filter(|p| !p.report_only && p.controls_images())
+                .cloned()
+                .collect();
+            if !enforced.is_empty() {
+                let origin = self
+                    .properties
+                    .document_bases
+                    .get(&doc)
+                    .or(self.doc_url.as_ref())
+                    .map_or_else(url::Origin::new_opaque, url::Url::origin);
+                policies.insert(doc, (origin, enforced));
+            }
+        }
+        FrozenSvgImages(Some(Arc::new(FrozenImageState {
+            svg: images,
+            top: self.document(),
+            clients: self.properties.blob_images.clone(),
+            policies,
+        })))
     }
 
     pub(crate) fn restore_svg_images(&mut self, images: &FrozenSvgImages) {
-        let Some(images) = &images.0 else { return };
+        let Some(state) = &images.0 else { return };
         self.enable_live_image_requests();
+        self.properties.frozen_images = images.clone();
+        let images = &state.svg;
         if images.is_empty() {
             return;
         }

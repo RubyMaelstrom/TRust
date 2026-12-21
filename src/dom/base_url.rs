@@ -72,6 +72,35 @@ impl Dom {
     /// HTML's URL base can be cross-origin. Match against the document
     /// URL, independently of any base element.
     pub(crate) fn image_permitted(&self, node: NodeId, source: &str) -> bool {
+        if source.starts_with("blob:")
+            && let Some(state) = self.properties.frozen_images.0.as_deref()
+            && !state.clients.is_empty()
+        {
+            // Reading a previously fetched image or resolving a URL for
+            // the first time must use the owning frame's original client.
+            // The top-level Document cannot lend its grant to a child.
+            let mut current = Some(node);
+            let mut document = state.top;
+            while let Some(id) = current {
+                if let Some(value) = self.internal_marker(id, "data-trust-frame-root") {
+                    let Ok(original) = value.parse::<NodeId>() else {
+                        return false;
+                    };
+                    document = original;
+                    break;
+                }
+                current = self.parent_composed(id);
+            }
+            if let Some((origin, policies)) = state.policies.get(&document)
+                && !Self::matches_image_source(policies.iter(), source, origin)
+            {
+                return false;
+            }
+            return state
+                .clients
+                .get(&document)
+                .is_some_and(|c| c.permits(document, source));
+        }
         if !self.image_policy_permits(node, source) {
             return false;
         }
@@ -114,6 +143,14 @@ impl Dom {
             .get(&document)
             .or(self.doc_url.as_ref())
             .map_or_else(url::Origin::new_opaque, Url::origin);
+        Self::matches_image_source(applicable, source, &origin)
+    }
+
+    fn matches_image_source<'a>(
+        mut applicable: impl Iterator<Item = &'a ContentPolicy>,
+        source: &str,
+        origin: &url::Origin,
+    ) -> bool {
         // The data: payload cannot affect source-expression matching.
         // Avoid reparsing or copying a large base64 string on every paint.
         let source = if source.starts_with("data:") {
@@ -128,7 +165,7 @@ impl Dom {
             p.permits_resource(
                 crate::http::script_policy::Directive::Image,
                 &url,
-                &origin,
+                origin,
                 false,
             )
         })
@@ -407,6 +444,60 @@ impl Dom {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frozen_blob_images_retain_each_document_access_and_policy_after_flattening() {
+        use crate::blob_url_store::Access;
+        use crate::page_images::{BlobClient, PageImages};
+        use std::sync::Arc;
+        let mut dom = Dom::parse_document(
+            "<body><i id=top></i><iframe id=one></iframe><iframe id=two></iframe><iframe id=three></iframe>",
+        );
+        dom.enable_live_image_requests();
+        let store = crate::js::BlobMap::default();
+        let images = Arc::new(PageImages::default());
+        let source = "blob:https://images.example/token";
+        store.add_bytes(source, vec![1, 2, 3], "image/png");
+        let owner = Url::parse("https://images.example/").unwrap().origin();
+        let client = |origin: &url::Origin| BlobClient {
+            store: Arc::downgrade(&store),
+            images: Arc::downgrade(&images),
+            access: Access::new(origin, None),
+        };
+        let root = dom.document();
+        dom.set_blob_image_client(root, client(&owner));
+        for (id, origin) in [
+            ("one", owner.clone()),
+            ("two", url::Origin::new_opaque()),
+            ("three", owner.clone()),
+        ] {
+            let frame = dom.get_by_id(id).unwrap();
+            dom.install_frame_document(frame,&format!(
+                "<body><div data-trust-frame-root='{root}'><span id='in-{id}'>example</span></div></body>"
+            ),"about:srcdoc").unwrap();
+            let doc = dom.frame_document(frame).unwrap();
+            dom.set_blob_image_client(doc, client(&origin));
+            if id == "three" {
+                dom.add_content_policies(
+                    doc,
+                    vec![crate::http::embedding::ContentPolicy::meta("img-src 'none'").unwrap()],
+                );
+            }
+        }
+        let saved = dom.freeze_svg_images();
+        let plain = dom.serialize(root);
+        let live = dom.serialize_live(root, &Default::default());
+        drop(dom);
+        for markup in [plain, live] {
+            let mut copy = Dom::parse_document(&markup);
+            copy.restore_svg_images(&saved);
+            let allowed = |name: &str| copy.image_permitted(copy.get_by_id(name).unwrap(), source);
+            assert!(allowed("top"));
+            assert!(allowed("in-one"), "{markup}");
+            assert!(!allowed("in-two"), "{markup}");
+            assert!(!allowed("in-three"), "{markup}");
+        }
+    }
 
     #[test]
     fn parsed_base_urls_percent_encode_the_referenced_scalars_once() {

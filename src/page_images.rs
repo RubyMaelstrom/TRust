@@ -297,6 +297,7 @@ struct Entry {
 /// File API #partitioningOfBlobUrls. A live document can paint its
 /// own responses and use a newly resolved entry in its own partition.
 /// These weak links cannot keep a closed page or a selected file alive.
+#[derive(Clone)]
 pub(crate) struct BlobClient {
     pub(crate) store: std::sync::Weak<crate::blob_url_store::BlobUrlStore>,
     pub(crate) access: crate::blob_url_store::Access,

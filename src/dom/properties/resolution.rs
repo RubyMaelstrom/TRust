@@ -13,6 +13,9 @@ pub(in crate::dom) struct State {
     pub document_names: RefCell<FxHashMap<NodeId, crate::dom::document_names::Names>>,
     pub document_bases: FxHashMap<NodeId, url::Url>,
     pub blob_images: FxHashMap<NodeId, crate::page_images::BlobClient>,
+    /// A static relayout lives in a different arena from its source.
+    /// Its private document identifiers must never index this arena.
+    pub frozen_images: crate::dom::FrozenSvgImages,
     pub sandbox: FxHashMap<NodeId, crate::http::sandbox::Sandbox>,
     pub permissions: FxHashMap<NodeId, crate::http::permissions_policy::Policy>,
     pub content_policies: FxHashMap<NodeId, Vec<crate::http::embedding::ContentPolicy>>,
