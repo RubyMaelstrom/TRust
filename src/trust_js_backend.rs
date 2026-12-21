@@ -935,6 +935,7 @@ struct TrustJsDynamicModuleLoader {
 /// policy container's referrer policy for HTTP(S) requests (Fetch #main-fetch step 7).
 #[derive(Clone, Default)]
 struct ModuleFetchEnvironment {
+    peer_space: Option<crate::http::AddressSpace>,
     blobs: crate::js::BlobMap,
     storage_key: String,
     referrer_policy: crate::referrer_policy::ReferrerPolicy,
@@ -972,6 +973,7 @@ impl ModuleFetchEnvironment {
         Self {
             blobs: state.blobs.clone(),
             storage_key: blob_storage_key(&origin),
+            peer_space: Some(environment_peer_space(state, context)),
             referrer_policy: environment_referrer_policy(state, context),
             service_worker: service_worker_host::fetch::for_context(state, context),
             origin: Some(client),
@@ -1033,6 +1035,7 @@ impl ModuleFetchEnvironment {
         );
         request.cookie_context = Some(cookie_context.clone());
         request.service_worker = self.service_worker.clone();
+        request.web.client_space = self.peer_space;
         let source = url::Url::parse(referrer)
             .ok()
             .filter(|source| source.origin().is_tuple())
@@ -1231,6 +1234,7 @@ struct TrustJsPageWorkers {
 }
 
 struct TrustJsWorkerSelf {
+    peer_space: crate::http::AddressSpace,
     // HTML #initialize-worker-policy-container: even a data: worker
     // with an opaque origin and no service worker client owns a policy.
     embedder_policy: EmbedderPolicy,
@@ -1262,6 +1266,7 @@ enum TrustJsWorkerKind {
 type PermissionStore = Arc<std::sync::Mutex<HashMap<String, &'static str>>>;
 
 struct TrustJsWorkerLaunch {
+    local_space: crate::http::AddressSpace,
     id: usize,
     owner_page: url::Url,
     cookie_context: crate::http::CookieContext,
@@ -2407,6 +2412,7 @@ impl HostState {
         let cookies = cookie_context_for_state(self, context);
         let environment = ModuleFetchEnvironment {
             blobs: self.blobs.clone(),
+            peer_space: Some(environment_peer_space(self, context)),
             storage_key: blob_storage_key(&origin),
             origin: Some(client),
             module_context: Some(context),
@@ -2423,9 +2429,11 @@ impl HostState {
         self.base = script.url.clone();
         if let Some(worker) = &mut self.worker_self {
             worker.embedder_policy = script.embedder_policy;
+            worker.peer_space = script.peer_space;
         }
         if let Some(client) = service_worker_host::client_for_context(self, self.top_context) {
             client.install_reporting(script.embedder_policy, script.reporting.clone());
+            client.set_peer_space(script.peer_space);
         }
         if !script.content_policies.is_empty() {
             let mut dom = self.dom.borrow_mut();
@@ -27776,6 +27784,7 @@ fn prepare_uncounted_client_request(
     // Fetch #populate-request-from-client uses the settings ORIGIN, not the
     // scheme/host of the API base URL (notably blob: dedicated workers).
     let origin = request_origin_for_context(state, context, page);
+    let space = environment_peer_space(state, context);
     if !matches!(resolved.scheme(), "http" | "https" | "file")
         || !crate::http::client_subresource_allowed(
             &origin,
@@ -27784,10 +27793,7 @@ fn prepare_uncounted_client_request(
                 .get(&context)
                 .unwrap_or(&state.base),
             &resolved,
-            || {
-                service_worker_host::client_for_context(state, context)
-                    .is_some_and(|client| client.loopback_peer())
-            },
+            || space,
         )
     {
         return None;
@@ -27819,6 +27825,7 @@ fn prepare_uncounted_client_request(
     };
     let mode = fetch_policy.map_or(crate::http::RequestMode::NoCors, |(mode, _)| mode);
     crate::http::set_fetch_metadata(&mut request, &origin, "empty", mode.as_str());
+    request.web.client_space = Some(space);
     request.cookie_context = Some(cookie_context_for_state(state, context));
     match state
         .worker_self
@@ -28028,6 +28035,26 @@ fn resource_initiator<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> &'static str
     }
 }
 
+/// HTML #determine-navigation-params-policy-container and
+/// #initialize-worker-policy-container. For a client without a network
+/// response the fallback is its creation URL, never a script's base URL.
+fn environment_peer_space(state: &HostState, context: u64) -> crate::http::AddressSpace {
+    if let Some(worker) = &state.worker_self {
+        return worker.peer_space;
+    }
+    service_worker_host::client_for_context(state, context).map_or_else(
+        || {
+            crate::http::AddressSpace::from_source(
+                state
+                    .window_request_urls
+                    .get(&context)
+                    .unwrap_or(&state.base),
+            )
+        },
+        |client| client.peer_space(),
+    )
+}
+
 fn environment_embedder_policy(state: &HostState, context: u64) -> EmbedderPolicy {
     if let Some(worker) = &state.worker_self {
         return worker.embedder_policy;
@@ -28202,7 +28229,10 @@ fn host_http_fetch<'s>(
             state, context, &client, &target, method, body, headers, policy,
         );
         prepared.map(|(handle, cache, mut request)| {
-            request.web = web;
+            request.web = crate::http::WebRequestOptions {
+                client_space: request.web.client_space,
+                ..web
+            };
             request.service_worker =
                 service_worker_host::fetch::for_network_request(state, context);
             request.cookie_context = Some(cookie_context);
@@ -29080,7 +29110,10 @@ fn host_http_fetch_async<'s>(
                 state, context, &client, &target, method, body, headers, policy,
             )
             .map(|(_, _, mut request)| {
-                request.web = web;
+                request.web = crate::http::WebRequestOptions {
+                    client_space: request.web.client_space,
+                    ..web
+                };
                 if initiator == "track"
                     && let Some(metadata) = &mut request.fetch_metadata
                 {
@@ -30649,6 +30682,7 @@ fn host_create_window_realm<'s>(
         }
         let environment = ModuleFetchEnvironment {
             blobs: state.blobs.clone(),
+            peer_space: Some(environment_peer_space(state, context)),
             storage_key: blob_storage_key(&realm_origin(state, context)),
             origin: Some(origin_client),
             module_context: Some(context),
@@ -33566,9 +33600,9 @@ fn host_ws_open<'s>(
                 "http"
             })
             .ok()?;
+        let source_space = environment_peer_space(state, context);
         if !crate::http::client_subresource_allowed(&origin, &client, &http_equivalent, || {
-            service_worker_host::client_for_context(state, context)
-                .is_some_and(|client| client.loopback_peer())
+            source_space
         }) || crate::http::content_filter::websocket(&resolved, &origin)
         {
             return None;
@@ -33578,6 +33612,7 @@ fn host_ws_open<'s>(
         sockets.next_id += 1;
         let origin = origin.origin().ascii_serialization();
         let mut cookie_request = crate::http::Request::get(http_equivalent);
+        cookie_request.web.client_space = Some(source_space);
         cookie_request.cookie_context = Some(cookie_context);
         let (sender, task) = crate::ws::connect(
             resolved,
@@ -33773,6 +33808,10 @@ fn host_worker_spawn<'s>(
     let owner_embedder = environment_embedder_policy(state, context);
     let owner_reporter = service_worker_host::client_for_context(state, context)
         .and_then(|client| client.reporting().1);
+    let local_space = resolved_blob.as_ref().map_or_else(
+        || environment_peer_space(state, context),
+        |entry| entry.peer_space,
+    );
     let (script_blob, local_policies, local_embedder, local_reporting) = match resolved_blob {
         Some(entry) => (
             Some(entry.blob),
@@ -33838,6 +33877,7 @@ fn host_worker_spawn<'s>(
     }
     let (ctl, ctl_rx) = TrustJsWorkerInbox::new();
     let launch = TrustJsWorkerLaunch {
+        local_space,
         id,
         owner_page,
         cookie_context,
@@ -34521,6 +34561,7 @@ fn trust_js_same_origin(left: &url::Url, right: &url::Url) -> bool {
 }
 
 struct TrustJsWorkerScript {
+    peer_space: crate::http::AddressSpace,
     reporting: Option<Arc<crate::http::reporting::Source>>,
     embedder_policy: EmbedderPolicy,
     content_policies: Vec<crate::http::embedding::ContentPolicy>,
@@ -34560,6 +34601,7 @@ fn fetch_trust_js_worker_script(
         let body = entry.read().ok()?;
         return Some(TrustJsWorkerScript {
             url: launch.script_url.clone(),
+            peer_space: launch.local_space,
             content_policies: launch.local_policies.clone(),
             embedder_policy: launch.local_embedder,
             reporting: crate::http::reporting::Source::local(
@@ -34583,6 +34625,7 @@ fn fetch_trust_js_worker_script(
         let body = crate::img::decode_data_url(launch.script_url.as_str())?;
         return Some(TrustJsWorkerScript {
             url: launch.script_url.clone(),
+            peer_space: launch.local_space,
             content_policies: launch.local_policies.clone(),
             embedder_policy: launch.local_embedder,
             reporting: crate::http::reporting::Source::local(
@@ -34610,6 +34653,7 @@ fn fetch_trust_js_worker_script(
     let credentials = crate::http::CredentialsMode::SameOrigin;
     let mut request = crate::http::Request::get(launch.script_url.clone());
     crate::http::set_fetch_metadata(&mut request, &launch.owner_page, destination, "same-origin");
+    request.web.client_space = Some(launch.local_space);
     request.cookie_context = Some(launch.cookie_context.clone());
     request.service_worker = launch.client.clone();
     // HTML #fetch-a-classic-worker-script: the request's client is the outside settings, so
@@ -34653,6 +34697,10 @@ fn fetch_trust_js_worker_script(
         let embedder_policy = EmbedderPolicy::obtain(&response.headers, launch.secure_context);
         return Some(TrustJsWorkerScript {
             url: url.clone(),
+            peer_space: response
+                .timing
+                .as_ref()
+                .map_or(Default::default(), |t| t.peer_space),
             content_policies: crate::http::embedding::ContentPolicy::headers(&response.headers),
             embedder_policy,
             reporting: crate::http::reporting::Source::from_response(
@@ -34685,6 +34733,10 @@ fn fetch_trust_js_worker_script(
                 response.content_type,
                 response.body,
                 crate::http::embedding::ContentPolicy::headers(&response.headers),
+                response
+                    .timing
+                    .as_ref()
+                    .map_or(Default::default(), |t| t.peer_space),
                 crate::referrer_policy::ReferrerPolicy::from_headers(&response.headers),
                 embedder_policy,
                 reporting,
@@ -34698,6 +34750,7 @@ fn fetch_trust_js_worker_script(
         content_type,
         body,
         content_policies,
+        peer_space,
         policy,
         embedder_policy,
         reporting,
@@ -34709,6 +34762,7 @@ fn fetch_trust_js_worker_script(
     }
     Some(TrustJsWorkerScript {
         url: response_url,
+        peer_space,
         content_policies,
         embedder_policy,
         reporting,
@@ -35222,6 +35276,7 @@ fn run_trust_js_worker(
         shared: HashMap::new(),
     });
     state.worker_self = Some(TrustJsWorkerSelf {
+        peer_space: launch.local_space,
         embedder_policy: Default::default(),
         id: launch.id,
         events: events.clone(),
@@ -35302,6 +35357,7 @@ fn run_trust_js_worker(
         .service
         .as_ref()
         .map(|service| TrustJsWorkerScript {
+            peer_space: service.version.root.peer_space,
             url: service.worker.script.clone(),
             source: service.version.root.source.to_string(),
             content_policies: service.version.root.content_policies(),
@@ -35855,10 +35911,7 @@ fn fetch_resolved_module(
     let client = environment.client(page);
     if !matches!(resolved.scheme(), "http" | "https")
         || !crate::http::client_subresource_allowed(client, page, &resolved, || {
-            environment
-                .service_worker
-                .as_ref()
-                .is_some_and(|c| c.loopback_peer())
+            environment.peer_space.unwrap_or_default()
         })
     {
         return None;
@@ -45654,6 +45707,7 @@ fn host_blob_url<'s>(
                 },
                 policies,
                 environment_embedder_policy(state, environment.realm),
+                environment_peer_space(state, environment.realm),
                 service_worker_host::client_for_context(state, environment.realm)
                     .and_then(|client| client.reporting().1)
                     .map(|reporter| reporter.source),
@@ -57274,6 +57328,7 @@ mod tests {
         state.test_hooks.internals = test_internals;
         let (events, _) = tokio::sync::mpsc::unbounded_channel();
         state.worker_self = Some(TrustJsWorkerSelf {
+            peer_space: Default::default(),
             embedder_policy: Default::default(),
             id: 1,
             events: TrustJsTaskSender::Page(events),
@@ -71878,6 +71933,10 @@ mod tests {
         };
         let (_, _, request) = prepare(&mut state, "/child", RequestMode::Cors).unwrap();
         assert_eq!(
+            request.peer_limit(),
+            crate::http::PeerAccess::PublicOr(crate::http::AddressSpace::Loopback)
+        );
+        assert_eq!(
             request
                 .fetch_policy
                 .unwrap()
@@ -72082,6 +72141,7 @@ mod tests {
                 events.clone(),
             );
             state.worker_self = Some(TrustJsWorkerSelf {
+                peer_space: Default::default(),
                 embedder_policy: Default::default(),
                 id: 1,
                 events: TrustJsTaskSender::Page(events),
@@ -72100,6 +72160,7 @@ mod tests {
             let mut engine = trust_js::Engine::new();
             state.configure_module_loading(&mut engine);
             state.commit_worker_script_settings(&TrustJsWorkerScript {
+                peer_space: crate::http::AddressSpace::Local,
                 reporting: None,
                 embedder_policy: EmbedderPolicy::RequireCorp,
                 url: response_url.clone(),
@@ -72118,6 +72179,10 @@ mod tests {
                 assert_eq!(loader.cookie_context.top_level_site, cookies.top_level_site);
                 assert_eq!(loader.environment.origin.as_ref(), Some(&origin_client));
                 assert_eq!(loader.environment.referrer_policy, expected_policy);
+                assert_eq!(
+                    loader.environment.peer_space,
+                    Some(crate::http::AddressSpace::Local)
+                );
             }
             let (base, module_cookies, environment) = state.initial_module_fetch_settings();
             assert_eq!(base, response_url);
@@ -76155,7 +76220,7 @@ mod tests {
         });
 
         let page = url::Url::parse(&if forwarded {
-            "http://creation-ws.test/page".to_owned()
+            "http://creation-ws.localhost/page".to_owned()
         } else {
             format!("http://127.0.0.1:{port}/page")
         })
@@ -76169,6 +76234,7 @@ mod tests {
             state.base = script.clone();
             let (events, _) = tokio::sync::mpsc::unbounded_channel();
             state.worker_self = Some(TrustJsWorkerSelf {
+                peer_space: Default::default(),
                 embedder_policy: Default::default(),
                 id: 1,
                 events: TrustJsTaskSender::Page(events),
@@ -76272,7 +76338,10 @@ mod tests {
             dispatch_host_task(&mut engine, task).unwrap();
             run_microtask_checkpoint(&mut engine);
         }
-        runtime.block_on(server).unwrap();
+        runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), server).await })
+            .expect("WebSocket handshake and close complete")
+            .unwrap();
 
         let log = string_value(&mut engine, "wsLog.join('|')");
         assert!(log.contains("bad-url:SyntaxError"), "{log}");
@@ -80977,6 +81046,7 @@ mod tests {
         state.test_hooks.internals = true;
         let (events, _) = tokio::sync::mpsc::unbounded_channel();
         state.worker_self = Some(TrustJsWorkerSelf {
+            peer_space: Default::default(),
             embedder_policy: Default::default(),
             id: 1,
             events: TrustJsTaskSender::Page(events),
@@ -81851,6 +81921,7 @@ mod tests {
         store.add_bytes("blob:https://a.test/1", source.clone(), "text/javascript");
         store.add_bytes("blob:https://a.test/2", source.clone(), "text/plain");
         let environment = |key: &str| ModuleFetchEnvironment {
+            peer_space: None,
             service_worker: None,
             blobs: store.clone(),
             storage_key: key.to_string(),

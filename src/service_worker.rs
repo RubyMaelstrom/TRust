@@ -520,7 +520,7 @@ struct ClientState {
     local_file_access: bool,
     // The original response's local network classification is independent
     // of URL mutations, controller changes and origin sandboxing.
-    loopback_peer: bool,
+    peer_space: crate::http::AddressSpace,
     // The native top-level navigation supplied its actual Fetch client.
     // Initial/reserved frame and worker contexts have no HTTP cache tier.
     http_cache_reload: Option<bool>,
@@ -962,7 +962,7 @@ impl Client {
                         .unwrap_or_else(|| source.initial_key.clone()),
                     source_state.secure,
                     source_state.local_file_access,
-                    source_state.loopback_peer,
+                    source_state.peer_space,
                     source_state.http_cache_reload,
                     source_state.embedder_policy,
                     source_state.reporting.clone(),
@@ -979,7 +979,7 @@ impl Client {
                     key,
                     secure,
                     local_file_access,
-                    loopback_peer,
+                    peer_space,
                     cache_reload,
                     embedder_policy,
                     reporting,
@@ -990,7 +990,7 @@ impl Client {
                     state.storage_key = Some(key);
                     state.secure = secure;
                     state.local_file_access = local_file_access;
-                    state.loopback_peer = loopback_peer;
+                    state.peer_space = peer_space;
                     state.http_cache_reload = cache_reload;
                     state.embedder_policy = embedder_policy;
                     state.reporting = reporting;
@@ -1421,15 +1421,19 @@ impl Client {
         self.state.lock().unwrap().http_cache_reload = Some(reload);
     }
 
-    pub(crate) fn loopback_peer(&self) -> bool {
+    pub(crate) fn peer_space(&self) -> crate::http::AddressSpace {
         let state = self.state.lock().unwrap();
-        state.loopback_peer && !state.discarded
+        if state.discarded {
+            Default::default()
+        } else {
+            state.peer_space
+        }
     }
 
-    pub(crate) fn set_loopback_peer(&self, local: bool) {
+    pub(crate) fn set_peer_space(&self, space: crate::http::AddressSpace) {
         let mut state = self.state.lock().unwrap();
         if !state.discarded {
-            state.loopback_peer = local;
+            state.peer_space = space;
         }
     }
 
@@ -1814,6 +1818,7 @@ impl Registry {
                 })
         });
         let secure = crate::http::potentially_trustworthy(&url);
+        let peer_space = crate::http::AddressSpace::from_source(&url);
         let client = Arc::new(Client {
             id,
             initial_key: key,
@@ -1836,7 +1841,7 @@ impl Registry {
                 execution_ready: false,
                 secure,
                 local_file_access: false,
-                loopback_peer: false,
+                peer_space,
                 http_cache_reload: None,
                 kind: ClientKind::Window,
                 window: WindowState::default(),

@@ -143,7 +143,7 @@ struct Origin {
 }
 
 struct Session {
-    loopback_peer: bool,
+    peer_space: crate::http::AddressSpace,
     // Serialize only stream creation, NOT response processing. Keeping the
     // same SendRequest preserves its bounded pending-open queue and readiness.
     sender: AsyncMutex<client::SendRequest<Bytes>>,
@@ -253,7 +253,7 @@ impl Drop for DriverClosed {
     }
 }
 
-async fn handshake<T>(io: T, loopback_peer: bool) -> Result<Arc<Session>, String>
+async fn handshake<T>(io: T, peer_space: crate::http::AddressSpace) -> Result<Arc<Session>, String>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -287,16 +287,20 @@ where
         let _ = connection.await;
     });
     Ok(Arc::new(Session {
-        loopback_peer,
+        peer_space,
         sender: AsyncMutex::new(sender),
         closed,
         clock,
     }))
 }
 
-pub(super) async fn acquire(key: &PoolKey, timing: &mut FetchTiming) -> Result<Transport, String> {
+pub(super) async fn acquire(
+    key: &PoolKey,
+    timing: &mut FetchTiming,
+    limit: super::PeerAccess,
+) -> Result<Transport, String> {
     if key.scheme != "https" {
-        return super::dial_with_timing(&key.scheme, &key.host, key.port, Some(timing))
+        return super::dial_with_timing(&key.scheme, &key.host, key.port, limit, Some(timing))
             .await
             .map(Transport::Http1);
     }
@@ -317,6 +321,7 @@ pub(super) async fn acquire(key: &PoolKey, timing: &mut FetchTiming) -> Result<T
             &key.host,
             key.port,
             &tokio_rustls::TlsConnector::from(Arc::new(config)),
+            limit,
             Some(timing),
         )
         .await
@@ -326,8 +331,9 @@ pub(super) async fn acquire(key: &PoolKey, timing: &mut FetchTiming) -> Result<T
         .as_ref()
         .filter(|session| !session.closed.load(Ordering::Acquire))
     {
+        limit.check(session.peer_space)?;
         timing.reused_connection(true);
-        timing.loopback_peer = session.loopback_peer;
+        timing.peer_space = session.peer_space;
         timing.next_hop_protocol = "h2";
         return Ok(Transport::Http2(Lease {
             origin: origin.clone(),
@@ -339,6 +345,7 @@ pub(super) async fn acquire(key: &PoolKey, timing: &mut FetchTiming) -> Result<T
         &key.host,
         key.port,
         &origin.connector,
+        limit,
         Some(timing),
     )
     .await?;
@@ -348,7 +355,7 @@ pub(super) async fn acquire(key: &PoolKey, timing: &mut FetchTiming) -> Result<T
         origin.http1_required.store(true, Ordering::Release);
         return Ok(Transport::Http1(io));
     }
-    let session = handshake(io, timing.loopback_peer).await?;
+    let session = handshake(io, timing.peer_space).await?;
     *current = Some(session.clone());
     Ok(Transport::Http2(Lease {
         origin: origin.clone(),
@@ -1201,7 +1208,7 @@ mod tests {
             assert_eq!(response.body, payload);
             let timing = response.timing.unwrap();
             assert_eq!(timing.connection_reused, reused);
-            assert!(timing.loopback_peer);
+            assert_eq!(timing.peer_space, crate::http::AddressSpace::Loopback);
             assert_eq!(timing.next_hop_protocol, "h2");
             assert_eq!(timing.encoded_body_size, payload.len());
         }
@@ -2067,6 +2074,7 @@ mod tests {
             "127.0.0.1",
             port,
             &crate::tls::http_connector(),
+            crate::http::PeerAccess::Any,
             None,
         )
         .await

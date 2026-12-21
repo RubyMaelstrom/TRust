@@ -221,7 +221,7 @@ impl Site {
             let connected = origin.connected.notified();
             tokio::pin!(connected);
             connected.as_mut().enable();
-            if let Some(lease) = acquire(&key, timing).await {
+            if let Some(lease) = acquire(&key, timing, crate::http::PeerAccess::Any).await {
                 return lease;
             }
             let session = {
@@ -350,7 +350,7 @@ async fn http3_discovers_from_http2_authenticates_origin_and_reuses_session() {
     let first = site.fetch(&site.request).await.unwrap();
     assert_eq!(first.body, b"quic");
     let timing = first.timing.unwrap();
-    assert!(timing.loopback_peer);
+    assert_eq!(timing.peer_space, crate::http::AddressSpace::Loopback);
     assert_eq!(timing.next_hop_protocol, "h3");
     assert!(!cold.connection_reused);
     assert_eq!(cold.connect_start, cold.secure_connection_start);
@@ -820,12 +820,16 @@ async fn http3_udp_blackhole_uses_tcp_promptly_and_single_flights_handshake() {
             blackhole.local_addr().unwrap().port();
         entry.origin.clone()
     };
-    let first = acquire(&key, &mut FetchTiming::new()).await;
+    let first = acquire(&key, &mut FetchTiming::new(), crate::http::PeerAccess::Any).await;
     assert!(first.is_none());
     assert!(matches!(*origin.state.lock().unwrap(), State::Connecting));
     // Followers do not spend another 250 ms awaiting the in-flight probe.
     tokio::time::timeout(Duration::from_millis(100), async {
-        assert!(acquire(&key, &mut FetchTiming::new()).await.is_none());
+        assert!(
+            acquire(&key, &mut FetchTiming::new(), crate::http::PeerAccess::Any)
+                .await
+                .is_none()
+        );
     })
     .await
     .unwrap();
@@ -848,7 +852,11 @@ async fn http3_cache_honors_expiry_clear_partition_credentials_and_backoff() {
     *origin.state.lock().unwrap() = State::Failed(Instant::now() + RETRY_DELAY);
     remember(&request, 200, &headers, &timing);
     assert!(Arc::ptr_eq(&origin, &POOL.lock().unwrap()[&key].origin));
-    assert!(acquire(&key, &mut FetchTiming::new()).await.is_none());
+    assert!(
+        acquire(&key, &mut FetchTiming::new(), crate::http::PeerAccess::Any)
+            .await
+            .is_none()
+    );
     let mut third_party = request.clone();
     third_party.cookie_context = Some(CookieContext::subresource(
         &url::Url::parse("https://elsewhere.invalid/").unwrap(),
@@ -887,7 +895,11 @@ async fn http3_cache_honors_expiry_clear_partition_credentials_and_backoff() {
     assert!(!POOL.lock().unwrap().contains_key(&key));
     remember(&request, 200, &headers, &timing);
     POOL.lock().unwrap().get_mut(&key).unwrap().expires = Instant::now();
-    assert!(acquire(&key, &mut FetchTiming::new()).await.is_none());
+    assert!(
+        acquire(&key, &mut FetchTiming::new(), crate::http::PeerAccess::Any)
+            .await
+            .is_none()
+    );
     remember(&request, 200, &headers, &timing);
     forget_site("h3-test.invalid");
     assert!(!POOL.lock().unwrap().contains_key(&key));

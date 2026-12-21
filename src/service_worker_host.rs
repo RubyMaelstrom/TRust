@@ -319,7 +319,7 @@ pub(super) fn child_document(
     }
     client.set_local_file_access(local_file_access_for_context(state, context));
     if inherit_address_space {
-        client.set_loopback_peer(owner.client().loopback_peer());
+        client.set_peer_space(owner.client().peer_space());
     }
     if !navigation && client.origin().is_tuple() && client.origin() == owner.client().origin() {
         // SW #control-and-use-window-client: an initial local blank/srcdoc
@@ -781,6 +781,7 @@ impl Profile {
         });
         let events = TrustJsTaskSender::Worker(Weak::new());
         let launch = TrustJsWorkerLaunch {
+            local_space: version.root.peer_space,
             id: worker.id as usize,
             owner_page: worker.script.clone(),
             cookie_context: version.environment.cookies.clone(),
@@ -1545,6 +1546,7 @@ fn initial_navigation<'s>(
     let import_map = crate::import_maps::Handle::default();
     state.import_maps.insert(context, import_map.clone());
     let environment = ModuleFetchEnvironment {
+        peer_space: Some(environment_peer_space(state, context)),
         blobs: state.blobs.clone(),
         storage_key: blob_storage_key(&origin),
         referrer_policy: policy,
@@ -1653,6 +1655,9 @@ fn operation_inner<'s>(
                     .registry
                     .reserve_client_with_origin(key, url, origin, false)?,
             };
+            if let Some(worker) = state.worker_self.as_ref() {
+                client.set_peer_space(worker.peer_space);
+            }
             client.set_secure_context(input["secure"].as_bool().unwrap_or(false));
             client.set_local_file_access(local_file_access_for_context(state, context));
             let kind = serde_json::from_value(input["kind"].clone()).unwrap_or_default();
@@ -2072,6 +2077,7 @@ fn operation_inner<'s>(
             };
             let environment = scripts::Environment {
                 client: environment_referrer_source(state, context).unwrap_or_else(|| client.url()),
+                peer_space: environment_peer_space(state, context),
                 origin: url::Url::parse(&client.origin().ascii_serialization())
                     .map_err(|_| Error::security("Invalid client origin"))?,
                 cookies,
@@ -2279,6 +2285,7 @@ fn import<'s>(ctx: &mut Ctx<'s>, target: &str) -> Result<serde_json::Value, Erro
         } else {
             let environment = scripts::Environment {
                 client: scope.worker.script.clone(),
+                peer_space: scope.version.root.peer_space,
                 origin: scope.worker.script.clone(),
                 cookies: scope.version.environment.cookies.clone(),
                 referrer_policy: scope.version.root.referrer_policy().unwrap_or_default(),

@@ -484,7 +484,8 @@ mod tests {
             )
         })
         .await;
-        let origin = url("https://other.test/");
+        // Isolate CORP from the earlier cross-network check.
+        let origin = url("https://other.localhost/");
         let mut request = Request::get(url(&format!("{}/protected", server.base)));
         let own = request.url.clone();
         set_fetch_metadata(&mut request, &own, "script", "no-cors");

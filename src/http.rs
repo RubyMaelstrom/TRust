@@ -27,6 +27,8 @@ use crate::doc::{Doc, DocLine, Field, FieldKind, Form, FormMethod, Kind, Link};
 pub use crate::performance::{FetchTiming, NavigationType};
 use crate::tls;
 
+mod address_space;
+pub(crate) use address_space::{AddressSpace, PeerAccess};
 mod alt_svc;
 mod body_stream;
 mod content_coding;
@@ -377,6 +379,9 @@ pub struct Request {
 #[derive(Clone, Debug)]
 pub(crate) struct WebRequestOptions {
     pub cache: &'static str,
+    /// A classified source is a property of the initiating environment,
+    /// independent of its current origin and of any referrer header.
+    pub(crate) client_space: Option<AddressSpace>,
     pub(crate) cache_access: response_cache::Access,
     pub integrity: String,
     pub(crate) request_policy: Option<std::sync::Arc<script_policy::RequestPolicy>>,
@@ -445,6 +450,7 @@ impl Default for WebRequestOptions {
         Self {
             cache: "default",
             cache_access: Default::default(),
+            client_space: None,
             integrity: String::new(),
             request_policy: None,
             keepalive: false,
@@ -942,6 +948,7 @@ pub(crate) fn settle_no_content_navigation(
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct InternalResponse {
+    pub(crate) peer_space: AddressSpace,
     pub kind: &'static str,
     pub status: u16,
     pub status_text: String,
@@ -974,6 +981,10 @@ impl Response {
         debug_assert!(self.internal.is_none());
         let opaque = matches!(kind, "opaque" | "opaqueredirect");
         self.internal = Some(Box::new(InternalResponse {
+            peer_space: self
+                .timing
+                .as_ref()
+                .map_or(Default::default(), |t| t.peer_space),
             kind,
             status: self.status,
             status_text: self.status_text.clone(),
@@ -3271,6 +3282,7 @@ async fn fetch_cors_with_preflight(
             // the same serialized origin and never regain cookies.
             web: WebRequestOptions {
                 redirect_tainted: request.web.redirect_tainted,
+                client_space: request.web.client_space,
                 ..Default::default()
             },
             fetch_policy: Some(FetchPolicy {
@@ -4168,11 +4180,11 @@ async fn fetch_redirecting_inner(
                     let environment = client.client();
                     // Local Network Access #integration-with-html. Only
                     // the final response establishes this document's scope.
-                    environment.set_loopback_peer(
+                    environment.set_peer_space(
                         response
                             .timing
                             .as_ref()
-                            .is_some_and(|timing| timing.loopback_peer),
+                            .map_or(Default::default(), |timing| timing.peer_space),
                     );
                     environment.configure_reporting(
                         &response.url,
@@ -4541,19 +4553,31 @@ pub(crate) type WsTransport = BufReader<Conn>;
 /// Dial + (for `wss`) TLS-connect for a WebSocket upgrade, reusing the HTTP
 /// dial. WebPKI validation, exactly like `https` (a `wss` is an `https` that
 /// upgrades).
-pub(crate) async fn ws_dial(secure: bool, host: &str, port: u16) -> Result<WsTransport, String> {
-    dial(if secure { "https" } else { "http" }, host, port).await
+pub(crate) async fn ws_dial(
+    secure: bool,
+    host: &str,
+    port: u16,
+    limit: PeerAccess,
+) -> Result<WsTransport, String> {
+    dial_with_timing(
+        if secure { "https" } else { "http" },
+        host,
+        port,
+        limit,
+        None,
+    )
+    .await
 }
 
 impl Conn {
-    fn loopback_peer(&self) -> bool {
+    fn peer_space(&self) -> crate::http::AddressSpace {
         let stream = match self {
             Self::Plain(stream) => stream,
             Self::Tls(stream) => stream.get_ref().0,
         };
         stream
             .peer_addr()
-            .is_ok_and(|addr| addr.ip().to_canonical().is_loopback())
+            .map_or(AddressSpace::Public, |addr| AddressSpace::of(addr.ip()))
     }
 }
 
@@ -6249,17 +6273,14 @@ fn cookie_string_partitioned(
         .join("; ")
 }
 
-async fn dial(scheme: &str, host: &str, port: u16) -> Result<BufReader<Conn>, String> {
-    dial_with_timing(scheme, host, port, None).await
-}
-
 async fn dial_with_timing(
     scheme: &str,
     host: &str,
     port: u16,
+    limit: PeerAccess,
     timing: Option<&mut crate::performance::FetchTiming>,
 ) -> Result<BufReader<Conn>, String> {
-    dial_with_connector(scheme, host, port, &tls::webpki_connector(), timing).await
+    dial_with_connector(scheme, host, port, &tls::webpki_connector(), limit, timing).await
 }
 
 async fn dial_with_connector(
@@ -6267,6 +6288,7 @@ async fn dial_with_connector(
     host: &str,
     port: u16,
     connector: &tokio_rustls::TlsConnector,
+    limit: PeerAccess,
     mut timing: Option<&mut crate::performance::FetchTiming>,
 ) -> Result<BufReader<Conn>, String> {
     // Fetch #create-a-connection / #record-connection-timing-info: the first
@@ -6277,12 +6299,18 @@ async fn dial_with_connector(
         timing.connection_reused = false;
         timing.domain_lookup_start = crate::performance::now_ms();
     }
-    let stream = crate::net::connect_with_dns_callback(host, port, deadline, || {
-        if let Some(timing) = timing.as_deref_mut() {
-            timing.domain_lookup_end = crate::performance::now_ms();
-            timing.connect_start = timing.domain_lookup_end;
-        }
-    })
+    let stream = crate::net::connect_with_dns_callback(
+        host,
+        port,
+        deadline,
+        || {
+            if let Some(timing) = timing.as_deref_mut() {
+                timing.domain_lookup_end = crate::performance::now_ms();
+                timing.connect_start = timing.domain_lookup_end;
+            }
+        },
+        |address| limit.check_ip(address),
+    )
     .await
     .map_err(|e| e.to_string())?;
     let _ = stream.set_nodelay(true);
@@ -6301,7 +6329,7 @@ async fn dial_with_connector(
     };
     if let Some(timing) = timing {
         timing.connect_end = crate::performance::now_ms();
-        timing.loopback_peer = conn.loopback_peer();
+        timing.peer_space = conn.peer_space();
         timing.next_hop_protocol = match &conn {
             Conn::Tls(stream) if stream.get_ref().1.alpn_protocol() == Some(b"h2") => "h2",
             _ => "http/1.1",
@@ -6324,7 +6352,8 @@ pub(crate) async fn download_connection(
 ) -> Result<DownloadConnection, String> {
     let key = PoolKey::for_request(request)?;
     let mut timing = FetchTiming::new();
-    if let Some(lease) = http3::acquire(&key, &mut timing).await {
+    let network_limit = request.peer_limit();
+    if let Some(lease) = http3::acquire(&key, &mut timing, network_limit).await {
         match http3::download(&lease, request, limit, &mut timing).await {
             Ok(response) if response.status != 421 => {
                 return Ok(DownloadConnection::Http3(response));
@@ -6343,7 +6372,7 @@ pub(crate) async fn download_connection(
         timing = FetchTiming::new();
     }
     for attempt in 0..2 {
-        match http2::acquire(&key, &mut timing).await? {
+        match http2::acquire(&key, &mut timing, network_limit).await? {
             http2::Transport::Http1(io) => return Ok(DownloadConnection::Http1(io)),
             http2::Transport::Http2(lease) => {
                 match http2::download(&lease, request, limit, &mut timing).await {
@@ -6466,7 +6495,8 @@ async fn fetch_once_into(
     let port = url.port_or_known_default().unwrap_or(80);
     let key = PoolKey::for_request(request)?;
 
-    if let Some(lease) = http3::acquire(&key, &mut timing).await {
+    let network_limit = request.peer_limit();
+    if let Some(lease) = http3::acquire(&key, &mut timing, network_limit).await {
         let exchanged = if sink.is_some() {
             http3::exchange_streaming(&lease, request, origin, &mut timing).await
         } else {
@@ -6527,7 +6557,8 @@ async fn fetch_once_into(
         {
             tried += 1;
             timing.reused_connection(url.scheme() == "https");
-            timing.loopback_peer = io.get_ref().loopback_peer();
+            timing.peer_space = io.get_ref().peer_space();
+            network_limit.check(timing.peer_space)?;
             timing.first_interim_response_start = 0.0;
             timing.final_response_start = 0.0;
             if sink.is_some() {
@@ -6553,7 +6584,7 @@ async fn fetch_once_into(
             timing.encoded_body_size = 0;
             timing.decoded_body_size = 0;
         }
-        match http2::acquire(&key, &mut timing).await? {
+        match http2::acquire(&key, &mut timing, network_limit).await? {
             http2::Transport::Http1(mut io) => {
                 if sink.is_some() {
                     let exchanged =
@@ -11517,21 +11548,24 @@ pub(crate) fn client_subresource_allowed(
     origin: &Url,
     creation: &Url,
     target: &Url,
-    loopback_peer: impl FnOnce() -> bool,
+    peer_space: impl FnOnce() -> AddressSpace,
 ) -> bool {
     if subresource_allowed(origin, target) {
         return true;
     }
-    // Run the extra check only for loopback destinations rejected by
-    // the URL-only policy. The connection belongs to this document, so
-    // another document served later at the same hostname gains nothing.
-    if !matches!(target.scheme(), "http" | "https") || !loopback_url(target) {
+    // Only a known HTTP(S) address can widen the URL-only decision.
+    // The document's response can retain its address space even when
+    // its origin was sandboxed or its URL changed.
+    if !matches!(target.scheme(), "http" | "https") || content_filter::blocked_host(target) {
+        return false;
+    }
+    if !AddressSpace::loopback_endpoint(target) {
         return false;
     }
     let reserved = origin.scheme() == "about"
         && matches!(creation.scheme(), "http" | "https")
-        && loopback_url(creation);
-    (reserved || loopback_peer()) && !content_filter::blocked_host(target)
+        && AddressSpace::loopback_endpoint(creation);
+    reserved || peer_space() == AddressSpace::Loopback
 }
 
 /// A public page must not pivot us into fetching subresources (scripts,
@@ -11562,17 +11596,10 @@ pub(crate) fn subresource_allowed(page: &Url, script: &Url) -> bool {
     if page.host() == script.host() {
         return true;
     }
-    match script.host() {
-        // Fetch #resolve-an-origin fixes every localhost subdomain to
-        // loopback. Treat the root label and subdomains alike, including
-        // forms with the final DNS dot (Local Network Access #local-network-request-section).
-        Some(url::Host::Domain(d)) => !crate::net::localhost_name(d) || loopback_url(page),
-        Some(url::Host::Ipv4(ip)) => {
-            !(ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified())
-        }
-        Some(url::Host::Ipv6(ip)) => !(ip.is_loopback() || ip.is_unspecified()),
-        None => false,
-    }
+    // No name resolution here. Apply the same comparison to each
+    // connection candidate, including DNS names, in the transport.
+    AddressSpace::public_destination(script)
+        || (AddressSpace::loopback_endpoint(page) && AddressSpace::loopback_endpoint(script))
 }
 
 /// Two URLs share an origin (scheme + host + port, default ports folded).
@@ -21678,7 +21705,7 @@ mod tests {
                       localStorage.setItem('seen', 'page1');\
                       fetch('/api.json').then(function (r) { return r.json(); })\
                         .then(function (d) { document.getElementById('out').textContent = 'fetched ' + d.name; });\
-                      fetch('http://10.255.255.1/x')\
+                      fetch('http://0.0.0.0:' + location.port + '/guard')\
                         .catch(function () { document.getElementById('guard').textContent = 'blocked'; });\
                       </script></body>"
                         .to_vec()
@@ -21710,7 +21737,9 @@ mod tests {
 
         let storage: crate::js::WebStorage = Default::default();
 
-        // Page 1: fetch + JSON render; the private-space probe rejects.
+        // Use the test listener's port and only the unspecified address.
+        // Non-loopback private destinations are checked without a network
+        // operation in local_network_loopback_access_does_not_include_unrelated_devices.
         let url = parse_url(&format!("http://127.0.0.1:{port}/page1")).unwrap();
         let response = fetch(&Request::get(url)).await.unwrap();
         let mut response = execute_js(response, (80, 24), (8, 16), storage.clone()).await;
@@ -24755,7 +24784,7 @@ customElements.define('lit-counter', LitCounter);
     }
 
     #[tokio::test]
-    async fn loopback_peer_stays_with_the_document_and_does_not_appear_in_timing() {
+    async fn network_peer_space_stays_with_the_document_and_does_not_appear_in_timing() {
         let site = referer_server::Server::start(|_| {
             (
                 "text/html".into(),
@@ -24769,20 +24798,24 @@ customElements.define('lit-counter', LitCounter);
             .await
             .unwrap();
         let response = result.timing.unwrap();
-        assert!(response.loopback_peer);
+        assert_eq!(response.peer_space, crate::http::AddressSpace::Loopback);
         let document = result.service_client.unwrap();
         let client = document.client();
-        assert!(client.loopback_peer());
+        assert_eq!(client.peer_space(), crate::http::AddressSpace::Loopback);
         client.set_document_origin(url::Origin::new_opaque());
-        assert!(
-            client.loopback_peer(),
+        assert_eq!(
+            client.peer_space(),
+            crate::http::AddressSpace::Loopback,
             "sandbox origin changes leave address space alone"
         );
         let resource = response.resource_data("a", "iframe");
         let navigation = response.navigation_data("a");
         for data in [resource, navigation] {
             let mut keys = data.as_object().unwrap().keys();
-            assert!(!keys.any(|k| k.contains("peer") || k.contains("loopback")));
+            assert!(!keys.any(|k| k.contains("peer")
+                || k.contains("loopback")
+                || k.contains("Space")
+                || k.contains("space")));
         }
         // No resolver or global hostname cache. Simulate two responses
         // from the same URL served by different endpoints.
@@ -24794,29 +24827,29 @@ customElements.define('lit-counter', LitCounter);
                 source,
                 &creation,
                 &local,
-                || client.loopback_peer()
+                || client.peer_space()
             ));
             assert!(!client_subresource_allowed(
                 source,
                 &creation,
                 &local,
-                || false
+                || AddressSpace::Public
             ));
             assert!(!client_subresource_allowed(
                 source,
                 &creation,
                 &Url::parse("file:///local").unwrap(),
-                || true
+                || AddressSpace::Loopback
             ));
             assert!(!client_subresource_allowed(
                 source,
                 &creation,
                 &Url::parse("https://ad.doubleclick.net/offer").unwrap(),
-                || true
+                || AddressSpace::Loopback
             ));
         }
-        client.set_loopback_peer(false);
-        assert!(!client.loopback_peer());
+        client.set_peer_space(AddressSpace::Public);
+        assert_eq!(client.peer_space(), AddressSpace::Public);
     }
 
     #[test]

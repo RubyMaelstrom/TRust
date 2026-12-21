@@ -190,6 +190,20 @@ impl Drop for Lease {
     }
 }
 impl Lease {
+    fn for_client(
+        origin: Arc<Origin>,
+        session: Arc<Session>,
+        timing: &mut FetchTiming,
+        limit: super::PeerAccess,
+    ) -> Option<Self> {
+        let space = super::AddressSpace::of(session.connection.remote_address().ip());
+        if !limit.permits(space) {
+            return None;
+        }
+        timing.peer_space = space;
+        Some(Self::new(origin, session, timing))
+    }
+
     fn new(origin: Arc<Origin>, session: Arc<Session>, timing: &mut FetchTiming) -> Self {
         session.activity.count.fetch_add(1, Ordering::AcqRel);
         session.activity.changed.notify_one();
@@ -205,12 +219,6 @@ impl Lease {
             timing.secure_connection_start = session.timing.secure_connection_start;
             timing.connect_end = session.timing.connect_end;
         }
-        timing.loopback_peer = session
-            .connection
-            .remote_address()
-            .ip()
-            .to_canonical()
-            .is_loopback();
         timing.next_hop_protocol = "h3";
         Self { origin, session }
     }
@@ -235,7 +243,11 @@ impl Lease {
 /// Only connection establishment races TCP, NEVER a request. The first
 /// caller gives QUIC a short head start. Concurrent callers use existing
 /// TCP immediately; a successful background handshake serves later work.
-pub(super) async fn acquire(key: &PoolKey, timing: &mut FetchTiming) -> Option<Lease> {
+pub(super) async fn acquire(
+    key: &PoolKey,
+    timing: &mut FetchTiming,
+    limit: super::PeerAccess,
+) -> Option<Lease> {
     if key.scheme != "https" {
         return None;
     }
@@ -254,7 +266,7 @@ pub(super) async fn acquire(key: &PoolKey, timing: &mut FetchTiming) -> Option<L
                 if !session.closed.load(Ordering::Acquire)
                     && session.connection.close_reason().is_none() =>
             {
-                return Some(Lease::new(origin.clone(), session.clone(), timing));
+                return Lease::for_client(origin.clone(), session.clone(), timing, limit);
             }
             State::Connecting => return None,
             State::Failed(until) if *until > now => return None,
@@ -267,7 +279,7 @@ pub(super) async fn acquire(key: &PoolKey, timing: &mut FetchTiming) -> Option<L
         let key = key.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let result = tokio::time::timeout(CONNECT_BUDGET, connect(&key, &origin)).await;
+            let result = tokio::time::timeout(CONNECT_BUDGET, connect(&key, &origin, limit)).await;
             if std::env::var_os("TRUST_NET_TRACE").is_some() {
                 match &result {
                     Ok(Ok(_)) => eprintln!("net: h3-ready origin={}:{}", key.host, key.port),
@@ -296,7 +308,7 @@ pub(super) async fn acquire(key: &PoolKey, timing: &mut FetchTiming) -> Option<L
     let state = origin.state.lock().unwrap();
     match &*state {
         State::Ready(session) if !session.closed.load(Ordering::Acquire) => {
-            Some(Lease::new(origin.clone(), session.clone(), timing))
+            Lease::for_client(origin.clone(), session.clone(), timing, limit)
         }
         _ => None,
     }
@@ -312,7 +324,11 @@ impl Drop for EndpointGuard {
     }
 }
 
-async fn connect(key: &PoolKey, origin: &Origin) -> Result<Arc<Session>, String> {
+async fn connect(
+    key: &PoolKey,
+    origin: &Origin,
+    limit: super::PeerAccess,
+) -> Result<Arc<Session>, String> {
     let mut timing = FetchTiming::new();
     timing.domain_lookup_start = crate::performance::now_ms();
     // RFC 8305 §§3–7 applies to the QUIC handshake too. Keep RFC 9114
@@ -326,6 +342,7 @@ async fn connect(key: &PoolKey, origin: &Origin) -> Result<Arc<Session>, String>
         || {
             timing.domain_lookup_end = crate::performance::now_ms();
         },
+        |ip| limit.check_ip(ip),
         |address| {
             let config = origin.config.clone();
             let host = key.host.trim_matches(['[', ']']).to_owned();

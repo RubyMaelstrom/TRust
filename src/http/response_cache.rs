@@ -184,7 +184,7 @@ impl Entry {
 
 struct Payload {
     headers: Headers,
-    loopback_peer: bool,
+    peer_space: crate::http::AddressSpace,
     body: Arc<[u8]>,
     encoded_body_size: usize,
     freshness: Duration,
@@ -212,7 +212,7 @@ impl Payload {
     }
 
     fn response(&self, url: &Url, age: Duration, mut timing: FetchTiming) -> Response {
-        timing.loopback_peer = self.loopback_peer;
+        timing.peer_space = self.peer_space;
         timing.encoded_body_size = self.encoded_body_size;
         timing.decoded_body_size = self.body.len();
         let mut headers = self.headers.clone();
@@ -280,11 +280,18 @@ pub(super) fn select(
         trace("decline", destination, "request", 0, 0);
         return None;
     };
+    let limit = request.peer_limit();
     let access = &mut request.web.cache_access;
     let mut state = access.owner.as_ref()?.0.lock().unwrap();
     let requested = Instant::now();
     let mut conditional = None;
     let reason = if let Some(index) = state.entries.iter().position(|entry| entry.key == key) {
+        // LNA #integration-with-fetch. Neither a previously fetched
+        // body nor its validators can cross this client's boundary.
+        if !limit.permits(state.entries[index].payload.peer_space) {
+            trace("decline", destination, "network-scope", 0, 0);
+            return None;
+        }
         let age = state.entries[index].payload.age(requested);
         if !reload && age < state.entries[index].payload.freshness {
             let entry = state.entries.remove(index).unwrap();
@@ -564,7 +571,7 @@ fn payload(headers: &Headers, body: &[u8], timing: &FetchTiming) -> Result<Paylo
     }
     ensure_date(&mut stored, date);
     Ok(Payload {
-        loopback_peer: timing.loopback_peer,
+        peer_space: timing.peer_space,
         headers: stored,
         body: Arc::from(body),
         encoded_body_size: timing.encoded_body_size,
@@ -673,6 +680,41 @@ mod tests {
         );
         request.web.cache_access = Access::from_owner(cache.clone());
         request
+    }
+
+    #[test]
+    fn local_network_cached_bodies_and_validators_respect_the_new_client() {
+        use crate::http::AddressSpace::*;
+        let base = Url::parse("http://paper.example/").unwrap();
+        for age in [0, 3600] {
+            let cache = Arc::new(Cache::default());
+            let mut request = Request::subresource(
+                base.join("screen.css").unwrap(),
+                &base,
+                "style",
+                Some(CredentialsMode::Omit),
+            );
+            request.web.cache_access = Access::from_owner(cache);
+            request.web.client_space = Some(Loopback);
+            let mut fields = headers(&format!("public, max-age={age}"));
+            fields.insert("etag".into(), r#""abc""#.into());
+            let timing = FetchTiming {
+                peer_space: Local,
+                ..timing()
+            };
+            admit(&mut request);
+            store(&request, 200, &fields, b"{}", &[], &timing);
+            request.web.cache_access.clear_admission();
+            // Rebinding that hostname does not give the new, public
+            // initiator access to an entry stored by a private peer.
+            request.web.client_space = Some(Public);
+            assert!(select(&mut request, None, Some(false)).is_none());
+            assert!(conditional_request(&request).is_none());
+            request.web.client_space = Some(Local);
+            let hit = select(&mut request, None, Some(false));
+            assert_eq!(hit.is_some(), age > 0);
+            assert_eq!(conditional_request(&request).is_some(), age == 0);
+        }
     }
 
     fn public_response() -> Headers {
@@ -1051,7 +1093,10 @@ mod tests {
             .await
             .unwrap();
             let client = document_response.service_client.unwrap();
-            assert!(client.client().loopback_peer());
+            assert_eq!(
+                client.client().peer_space(),
+                crate::http::AddressSpace::Loopback
+            );
             let mut request = Request::subresource(
                 base.join("asset.css").unwrap(),
                 &base,
@@ -1072,8 +1117,9 @@ mod tests {
             assert_eq!(response.body, expected.as_bytes());
             let timing = response.timing.unwrap();
             assert_eq!(timing.http_cache_state == HttpCacheState::Local, hit);
-            assert!(
-                timing.loopback_peer,
+            assert_eq!(
+                timing.peer_space,
+                crate::http::AddressSpace::Loopback,
                 "the cached resource came from a local endpoint"
             );
             let data = timing.resource_data(request.url.as_str(), "link");

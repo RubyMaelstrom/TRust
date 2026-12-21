@@ -50,6 +50,7 @@ impl Budget {
 }
 
 pub(crate) struct Script {
+    pub(crate) peer_space: crate::http::AddressSpace,
     pub url: Url,
     pub bytes: Arc<[u8]>,
     pub source: Arc<str>,
@@ -105,6 +106,7 @@ impl Script {
             bytes: Arc::from(bytes),
             headers,
             _reservation: reservation,
+            peer_space: Default::default(),
             muted_errors: false,
         }))
     }
@@ -112,6 +114,7 @@ impl Script {
 
 #[derive(Clone)]
 pub(crate) struct Environment {
+    pub(crate) peer_space: crate::http::AddressSpace,
     pub client: Url,
     /// The settings origin, independently of an inherited local creation URL.
     pub origin: Url,
@@ -168,7 +171,12 @@ async fn fetch_inner(
     module_type: Option<&str>,
 ) -> Result<Arc<Script>, Error> {
     if !matches!(url.scheme(), "http" | "https")
-        || !crate::http::subresource_allowed(&environment.origin, &url)
+        || !crate::http::client_subresource_allowed(
+            &environment.origin,
+            &environment.client,
+            &url,
+            || environment.peer_space,
+        )
     {
         return Err(Error::new(
             "NetworkError",
@@ -186,6 +194,7 @@ async fn fetch_inner(
         None,
     );
     request.cookie_context = Some(environment.cookies.clone());
+    request.web.client_space = Some(environment.peer_space);
     crate::http::set_request_referrer(
         &mut request,
         Some(&environment.client),
@@ -277,9 +286,14 @@ async fn fetch_inner(
         }
     }
     let mut script = Script::new(response.url, response.body, response.headers, budget)?;
-    Arc::get_mut(&mut script)
-        .expect("new script is not shared yet")
-        .muted_errors = muted_errors;
+    let loaded = Arc::get_mut(&mut script).expect("new script is not shared yet");
+    loaded.muted_errors = muted_errors;
+    // Service Workers #update and #run-service-worker. Keep the
+    // response's policy with this version through agent restarts.
+    loaded.peer_space = response
+        .timing
+        .as_ref()
+        .map_or(Default::default(), |t| t.peer_space);
     Ok(script)
 }
 
@@ -479,6 +493,7 @@ mod tests {
         });
         let environment = Environment {
             client: base.clone(),
+            peer_space: crate::http::AddressSpace::from_source(&base),
             origin: base.clone(),
             cookies: CookieContext::subresource(&base),
             referrer_policy: ReferrerPolicy::default(),

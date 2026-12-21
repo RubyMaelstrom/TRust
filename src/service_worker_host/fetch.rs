@@ -120,6 +120,10 @@ impl Context {
     pub(crate) fn apply_client_origin(&self, request: &mut Request) {
         if let Some(client) = self.client.as_ref() {
             (request.web.embedder_policy, request.web.reporter) = client.reporting();
+            request
+                .web
+                .client_space
+                .get_or_insert_with(|| client.peer_space());
         }
         let creation = request
             .timing_client
@@ -161,11 +165,6 @@ impl Context {
         self.client.as_ref().map_or_else(String::new, |c| {
             format!("{}:{}", c.id, c.controller().map_or(0, |w| w.id))
         })
-    }
-    pub(crate) fn loopback_peer(&self) -> bool {
-        self.client
-            .as_ref()
-            .is_some_and(|client| client.loopback_peer())
     }
     pub(crate) fn document(&self) -> Option<sw::DocumentClient> {
         self.reserved.clone()
@@ -702,8 +701,14 @@ fn response_head<'s>(
     if body.is_none() {
         exchange.ended.store(true, Ordering::Release);
     }
+    // Fetch's internal response carries the actual network source
+    // through a service worker. No script-visible header grants access.
+    let peer_space = private
+        .as_ref()
+        .map_or(Default::default(), |p| p.internal.peer_space);
     let internal = match kind {
         "cors" | "opaque" | "opaqueredirect" => Some(Box::new(crate::http::InternalResponse {
+            peer_space,
             kind: match kind {
                 "cors" => "cors",
                 "opaque" => "opaque",
@@ -742,6 +747,7 @@ fn response_head<'s>(
     let now = crate::performance::now_ms();
     let timing = crate::http::FetchTiming {
         start_time: exchange.started,
+        peer_space,
         fetch_start: exchange.started,
         worker_start: exchange.started,
         final_response_start: now,

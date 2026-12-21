@@ -114,6 +114,7 @@ pub(crate) struct Stored {
     pub(crate) blob: Arc<BlobUrlEntry>,
     pub(crate) policies: Arc<[crate::http::embedding::ContentPolicy]>,
     pub(crate) embedder_policy: crate::http::cross_origin::EmbedderPolicy,
+    pub(crate) peer_space: crate::http::AddressSpace,
     pub(crate) reporting: Option<Arc<crate::http::reporting::Source>>,
 }
 
@@ -148,7 +149,14 @@ impl BlobUrlStore {
 
     /// #add-an-entry: `url` is a freshly generated blob URL (#unicodeBlobURL).
     pub fn add(&self, url: String, entry: BlobUrlEntry) {
-        self.add_with_policies(url, entry, Vec::new(), Default::default(), None);
+        self.add_with_policies(
+            url,
+            entry,
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+            None,
+        );
     }
 
     pub(crate) fn add_with_policies(
@@ -157,6 +165,7 @@ impl BlobUrlStore {
         entry: BlobUrlEntry,
         policies: Vec<crate::http::embedding::ContentPolicy>,
         embedder_policy: crate::http::cross_origin::EmbedderPolicy,
+        peer_space: crate::http::AddressSpace,
         reporting: Option<Arc<crate::http::reporting::Source>>,
     ) {
         self.lock().insert(
@@ -165,6 +174,7 @@ impl BlobUrlStore {
                 blob: Arc::new(entry),
                 policies: policies.into(),
                 embedder_policy,
+                peer_space,
                 reporting,
             },
         );

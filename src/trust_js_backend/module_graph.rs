@@ -315,12 +315,7 @@ impl Loader {
                     self.env.client(&self.page),
                     &self.page,
                     url,
-                    || {
-                        self.env
-                            .service_worker
-                            .as_ref()
-                            .is_some_and(|c| c.loopback_peer())
-                    },
+                    || self.env.peer_space.unwrap_or_default(),
                 )
             {
                 return Err(ModuleFailure::Fetch);

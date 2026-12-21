@@ -465,7 +465,13 @@ async fn handshake(
     let host = url.host_str().ok_or("no host")?.to_string();
     let secure = url.scheme() == "wss";
     let port = url.port().unwrap_or(if secure { 443 } else { 80 });
-    let mut io = crate::http::ws_dial(secure, &host, port).await?;
+    // WebSockets #opening-handshake applies the initiating client's
+    // network policy to the HTTP(S) equivalent of the handshake URL.
+    let limit = cookie.map_or(
+        crate::http::PeerAccess::Any,
+        crate::http::Request::peer_limit,
+    );
+    let mut io = crate::http::ws_dial(secure, &host, port, limit).await?;
 
     let path = {
         let p = url.path();

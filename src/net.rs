@@ -90,7 +90,7 @@ impl Target {
 
 pub(crate) async fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
-    connect_with_dns_callback(host, port, deadline, || {}).await
+    connect_with_dns_callback(host, port, deadline, || {}, |_| Ok(())).await
 }
 
 /// Fetch's DNS interval ends when an address is ready for the first TCP
@@ -100,8 +100,29 @@ pub(crate) async fn connect_with_dns_callback(
     port: u16,
     deadline: Instant,
     dns_ready: impl FnOnce(),
+    check: impl Fn(IpAddr) -> io::Result<()> + Copy,
 ) -> io::Result<TcpStream> {
-    establish_with(host, port, deadline, dns_ready, TcpStream::connect).await
+    establish_with(host, port, deadline, dns_ready, check, TcpStream::connect).await
+}
+
+fn filter_addresses(
+    addresses: &mut Vec<SocketAddr>,
+    check: impl Fn(IpAddr) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut denied = None;
+    addresses.retain(|address| match check(address.ip()) {
+        Ok(()) => true,
+        Err(error) => {
+            denied = Some(error);
+            false
+        }
+    });
+    if addresses.is_empty()
+        && let Some(error) = denied
+    {
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Shared address scheduling for transports with their own handshake, such
@@ -112,7 +133,8 @@ pub(crate) async fn establish_with<T, C, CF>(
     port: u16,
     deadline: Instant,
     dns_ready: impl FnOnce(),
-    connect: C,
+    check: impl Fn(IpAddr) -> io::Result<()> + Copy,
+    mut connect: C,
 ) -> io::Result<T>
 where
     C: FnMut(SocketAddr) -> CF,
@@ -125,13 +147,18 @@ where
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
     let target = Target::for_host(host);
+    // Fetch #resolve-an-origin and RFC 8305 §7.1. Check an address
+    // literal before a possible PREF64 lookup or local synthesis.
+    if let Target::Address(address) = target {
+        check(address)?;
+    }
     establish(
         target,
         port,
         deadline,
         !target.loopback() && destination::ipv6_only(),
-        |query| {
-            resolver::lookup(
+        |query| async move {
+            let mut resolved = resolver::lookup(
                 if query == Query::Pref64 {
                     "ipv4only.arpa."
                 } else {
@@ -140,8 +167,20 @@ where
                 port,
                 query,
             )
+            .await?;
+            // Keep usable alternatives and never synthesize a new
+            // destination from a denied A record (RFC 6052 §5.3).
+            if query != Query::Pref64 {
+                filter_addresses(&mut resolved, check)?;
+            }
+            Ok(resolved)
         },
-        connect,
+        |address| {
+            // Also covers reserved localhost and synthesized destinations.
+            // Do this before even constructing the transport's future.
+            let attempt = check(address.ip()).map(|()| connect(address));
+            async move { attempt?.await }
+        },
         dns_ready,
         destination::sort,
     )
@@ -895,6 +934,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stream.peer_addr().unwrap(), address);
+    }
+
+    #[test]
+    fn local_network_filter_keeps_allowed_addresses_in_resolver_order() {
+        let check =
+            |ip| crate::http::PeerAccess::PublicOr(crate::http::AddressSpace::Public).check_ip(ip);
+        let address = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let a = address("192.0.2.1:443");
+        let b = address("192.0.2.2:443");
+        let mut resolved = vec![
+            address("[fdff::1]:443"),
+            a,
+            address("10.0.0.1:443"),
+            b,
+            address("[::ffff:127.0.0.1]:443"),
+        ];
+        filter_addresses(&mut resolved, check).unwrap();
+        assert_eq!(resolved, [a, b]);
+        let mut blocked = vec![address("192.168.1.1:443"), address("[fe80::1]:443")];
+        assert_eq!(
+            filter_addresses(&mut blocked, check).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(blocked.is_empty());
+        filter_addresses(&mut blocked, check).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_network_denied_addresses_never_launch_a_transport() {
+        for host in ["127.0.0.1", "[::ffff:127.0.0.1]", "www.localhost."] {
+            let outcome = establish_with(
+                host,
+                443,
+                Instant::now() + CONNECT_TIMEOUT,
+                || {},
+                |ip| {
+                    crate::http::PeerAccess::PublicOr(crate::http::AddressSpace::Public)
+                        .check_ip(ip)
+                },
+                |_| -> std::future::Ready<io::Result<()>> { panic!("unwanted attempt to {host}") },
+            )
+            .await;
+            assert_eq!(outcome.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
     }
 
     #[test]

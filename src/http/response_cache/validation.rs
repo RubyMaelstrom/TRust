@@ -182,7 +182,7 @@ fn updated_payload(
             headers,
             // RFC 9111 §4.3.4 updates headers. The reused representation
             // retains its own response address space.
-            loopback_peer: original.loopback_peer,
+            peer_space: original.peer_space,
             body: original.body.clone(),
             encoded_body_size: original.encoded_body_size,
             freshness: freshness.unwrap_or_default(),
@@ -304,7 +304,7 @@ mod tests {
         }
         admit(&mut request);
         let original_timing = FetchTiming {
-            loopback_peer: true,
+            peer_space: crate::http::AddressSpace::Loopback,
             encoded_body_size: 41,
             ..timing()
         };
@@ -363,7 +363,10 @@ mod tests {
             assert!(validated_response(&conditional, &invalid, &network).is_none());
         }
         let response = validated_response(&conditional, &valid, &network).unwrap();
-        assert!(response.timing.as_ref().unwrap().loopback_peer);
+        assert_eq!(
+            response.timing.as_ref().unwrap().peer_space,
+            crate::http::AddressSpace::Loopback
+        );
         assert_eq!(response.status, 200);
         assert_eq!(response.body, b"body");
         assert_eq!(response.content_type, "text/css");
