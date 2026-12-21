@@ -945,7 +945,9 @@ pub struct Dom {
     /// Advanced by every change that can reach the top-level Document's own
     /// boxes, paint order or clips: a geometry invalidation outside nested
     /// Documents (HTML §7.3.1.3) or an unattributed one. Changes confined to a
-    /// child navigable's Document leave it unchanged.
+    /// child navigable's Document leave it unchanged. A CSSOM color write
+    /// with no point-target dependencies preserves this key too. Actual
+    /// painting and visibility checks still use the full mutation epoch.
     top_document_revision: u64,
     /// Monotonic STYLE epoch: advances only when the SHEET SET can have
     /// changed — exactly the triggers the standards define for sheet
@@ -3730,6 +3732,7 @@ impl Dom {
             if self.frame_owner(id).is_none()
                 && !(kind == DirtyKind::Content
                     && matches!(self.tag_name(id), Some("iframe" | "frame")))
+                && !(kind == DirtyKind::Attr && self.consume_inline_paint_edit(id))
             {
                 self.top_document_revision = self.top_document_revision.wrapping_add(1);
             }
@@ -6873,7 +6876,7 @@ impl Dom {
         // Renderer-side effects observe attributes by qualified name.
         let qualified = target.qualified_name();
         let name = qualified.as_ref();
-        if !self.style_load.setting_inline && name.eq_ignore_ascii_case("style") {
+        if self.style_load.setting_inline.is_none() && name.eq_ignore_ascii_case("style") {
             self.note_inline_transition(id, value, None);
         }
         if name.eq_ignore_ascii_case("onwheel")
@@ -13820,6 +13823,7 @@ impl Dom {
         }) {
             return StyleIndex {
                 scopes: index.scopes,
+                observes_style_text: std::sync::OnceLock::new(),
                 hiding: index.hiding,
                 media_documents: index.media_documents,
                 font_sets: index.font_sets,
@@ -17176,15 +17180,27 @@ impl Dom {
     /// root does not declare itself, with `currentColor` resolved as for its
     /// descendants. Values no ancestor sets keep the renderer's initial ones.
     fn svg_inherited_paint_style(&self, id: NodeId, color: &str) -> String {
-        let mut out = String::new();
-        for &property in SVG_INHERITED_PRESENTATION_PROPERTIES {
-            if self.cascaded(id, property).is_some() {
+        // The root's inherited paint may come from its HTML ancestors.
+        // Walk them once, sharing each map across the property set.
+        let own = self.cascaded_maps(id);
+        let mut inherited = [false; SVG_INHERITED_PRESENTATION_PROPERTIES.len()];
+        for ancestor in
+            std::iter::successors(self.style_parent(id), |&node| self.style_parent(node))
+        {
+            let values = self.cascaded_maps(ancestor);
+            if values.elem.is_empty() {
                 continue;
             }
-            let set_by_ancestor =
-                std::iter::successors(self.style_parent(id), |&node| self.style_parent(node))
-                    .any(|node| self.cascaded(node, property).is_some());
-            if !set_by_ancestor {
+            for (found, &name) in inherited
+                .iter_mut()
+                .zip(SVG_INHERITED_PRESENTATION_PROPERTIES)
+            {
+                *found = *found || values.elem.contains_key(name);
+            }
+        }
+        let mut out = String::new();
+        for (&property, found) in SVG_INHERITED_PRESENTATION_PROPERTIES.iter().zip(inherited) {
+            if !found || own.elem.contains_key(property) {
                 continue;
             }
             let Some(value) = self.computed_value_resolved(id, property) else {
@@ -17506,7 +17522,12 @@ impl Dom {
     /// they were declared, so the SVG renderer reconstructs inheritance.
     fn svg_resource_style(&self, id: NodeId) -> String {
         let mut out = String::new();
+        let maps = self.cascaded_maps(id);
+        let animated = self.has_svg_presentation(id);
         for &property in SVG_PRESENTATION_PROPERTIES {
+            if !animated && !maps.elem.contains_key(property) {
+                continue;
+            }
             let Some(raw) = self
                 .svg_animation_style(id, property)
                 .or_else(|| self.cascaded(id, property))
@@ -18675,9 +18696,28 @@ impl Dom {
     /// parent-document HTML reparse; normal elements retain inheritance through
     /// their serialized ancestors and therefore bake only direct winners.
     fn baked_element_style(&self, id: NodeId, materialize_inherited: bool) -> String {
-        let mut bake = String::new();
         let animated = self.has_svg_presentation(id);
-        for definition in PROPS.iter().filter(|definition| definition.baked) {
+        let maps = self.cascaded_maps(id);
+        if !animated && !materialize_inherited && maps.elem.is_empty() {
+            return String::new();
+        }
+        self.bake_properties(
+            id,
+            materialize_inherited,
+            animated,
+            baked_properties(&maps, animated || materialize_inherited),
+        )
+    }
+
+    fn bake_properties(
+        &self,
+        id: NodeId,
+        materialize_inherited: bool,
+        animated: bool,
+        properties: impl Iterator<Item = &'static PropDef>,
+    ) -> String {
+        let mut bake = String::new();
+        for definition in properties {
             let prop = definition.name;
             let value = if (materialize_inherited && definition.inherited)
                 || (animated && self.svg_animated_value(id, prop).is_some())
@@ -23825,6 +23865,37 @@ fn resolved_wide_keyword(value: &str) -> Option<WideKeyword> {
     }
 }
 
+/// Serialization keeps the registry order, including after a shorthand
+/// expands. Ordinary elements usually have only a few winners. Visit each
+/// of those in order instead of probing every registered property again.
+/// Inherited and animated snapshots may also need properties absent from
+/// the author map. Keep those on the full path.
+fn baked_properties(maps: &CascadedMaps, full: bool) -> impl Iterator<Item = &'static PropDef> {
+    let mut bits = [0u64; PROPS.len().div_ceil(64)];
+    if full {
+        bits.fill(u64::MAX);
+    } else {
+        for name in maps.elem.keys() {
+            if let Some(i) = prop_index(name) {
+                bits[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+    }
+    bits.into_iter()
+        .enumerate()
+        .flat_map(|(word, mut mask)| {
+            std::iter::from_fn(move || {
+                if mask == 0 {
+                    return None;
+                }
+                let index = word * 64 + mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                PROPS.get(index)
+            })
+        })
+        .filter(|definition| definition.baked)
+}
+
 /// `PROPS` index for a property name, via a one-time name→index map. Replaces a
 /// per-call `PROPS.iter().position()` linear scan — `computed_value` runs this
 /// ~100k times in one heavy-page layout, so the scan was pure waste.
@@ -28015,6 +28086,9 @@ struct SlotAssignments {
 #[derive(Default)]
 struct StyleIndex {
     has_focus_rules: bool,
+    /// An attr() value (including generated content) can observe the
+    /// full style attribute independently of any attribute selector.
+    observes_style_text: std::sync::OnceLock<bool>,
     hiding: user_hiding::Hiding,
     font_sets: FxHashMap<NodeId, std::sync::Arc<crate::text::FontSet>>,
     /// Parsed CSS @font-face descriptors, before script registrations or
@@ -28347,6 +28421,7 @@ impl StyleIndex {
     fn retained_memory(&self) -> (usize, bool) {
         let StyleIndex {
             has_focus_rules: _,
+            observes_style_text: _,
             hiding,
             font_sets,
             font_faces,
@@ -34960,6 +35035,68 @@ mod tests {
             rgba.pixels()
                 .any(|p| p[0] == 0x12 && p[1] == 0x34 && p[2] == 0x56)
         );
+    }
+
+    #[test]
+    fn sparse_baked_styles_match_full_projection_in_registry_order() {
+        let mut all = CascadedMaps::default();
+        let mut unique = FxHashSet::default();
+        for definition in PROPS {
+            assert!(
+                unique.insert(definition.name),
+                "duplicate property {}",
+                definition.name
+            );
+            all.elem.insert(definition.name.into(), "initial".into());
+        }
+        let names = |full: bool| {
+            baked_properties(&all, full)
+                .map(|p| p.name)
+                .collect::<Vec<_>>()
+        };
+        let expected = PROPS
+            .iter()
+            .filter(|p| p.baked)
+            .map(|p| p.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names(false), expected);
+        assert_eq!(names(true), expected);
+        let mut dom = Dom::parse_document(
+            r##"<!doctype html>
+          <style>main{--gap:5px 10px;color:red;stroke:blue}
+          path{stroke-width:2px; fill:currentColor;transform:translate(1px, 3px)}
+          p{padding:var(--gap);opacity:.3;border:2px solid; text-decoration:underline}
+          select{appearance:none}</style>
+          <main><p id=p>Body</p><select></select><div></div>
+          <svg viewBox="0 0 10 10"><path d="M1 2H7L4 4Z"/><circle cx="2" cy="7" r="1"/></svg>
+          <ol start="5"><li value="8"></li></ol></main>"##,
+        );
+        let p = dom.get_by_id("p").unwrap();
+        for edit in [
+            "",
+            "opacity:0;display:none;--gap:initial",
+            "padding:1px;color:green;display:grid",
+        ] {
+            dom.set_attr(p, "style", edit);
+            for node in dom
+                .descendants(dom.document())
+                .filter(|&node| dom.tag_name(node).is_some())
+            {
+                for inherited in [false, true] {
+                    let original = dom.bake_properties(
+                        node,
+                        inherited,
+                        dom.has_svg_presentation(node),
+                        PROPS.iter().filter(|definition| definition.baked),
+                    );
+                    assert_eq!(
+                        dom.baked_element_style(node, inherited),
+                        original,
+                        "node {node}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

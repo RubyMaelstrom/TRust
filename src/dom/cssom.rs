@@ -8,6 +8,22 @@ use serde_json::{Value, json};
 
 mod typed;
 
+pub(super) fn may_observe_attribute(value: &str) -> bool {
+    value.contains('\\')
+        || value
+            .as_bytes()
+            .windows(5)
+            .any(|name| name.eq_ignore_ascii_case(b"attr("))
+}
+
+/// CSSOM #update-style-attribute-for. While the updating flag is set,
+/// remember whether this one write can preserve the point-query index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InlineEdit {
+    Declarations,
+    Colors(NodeId),
+}
+
 pub(crate) type Declarations = Vec<(String, String, bool)>;
 
 pub(crate) struct Sheet {
@@ -192,6 +208,78 @@ impl Dom {
         text
     }
 
+    /// CSS Backgrounds 3 #background-color and #border-color
+    /// change an existing surface's color. No style or layout cache is
+    /// retained by this check, only the CSSOM point-query snapshot.
+    fn changes_only_paint_colors(&self, id: NodeId, next: &Declarations) -> bool {
+        let is_color = |name: &str| {
+            matches!(
+                name,
+                "background-color"
+                    | "outline-color"
+                    | "border-top-color"
+                    | "border-left-color"
+                    | "border-right-color"
+                    | "border-bottom-color"
+                    | "text-decoration-color"
+                    | "caret-color"
+                    | "column-rule-color"
+            )
+        };
+        let old = match self.cssom_inline.get(&id) {
+            Some(list) => list.as_slice(),
+            None if self.inline_style_attr(id).is_none() => &[],
+            None => return false,
+        };
+        // Compare the other declarations including their order and
+        // priority. Keep CSS parsing, mutations, invalidation and paint
+        // exactly as for all other edits.
+        // CSS UI 4 #appearance-disabling-properties. A color on a
+        // widget can also change its native appearance.
+        if self.namespace_uri(id) != Some(HTML_NAMESPACE)
+            || matches!(
+                self.tag_name(id),
+                Some(
+                    "button"
+                        | "input"
+                        | "select"
+                        | "option"
+                        | "optgroup"
+                        | "textarea"
+                        | "meter"
+                        | "progress"
+                        | "audio"
+                        | "video"
+                        | "summary"
+                        | "details"
+                )
+            )
+            || !self.is_connected(id)
+            || self.frame_owner(id).is_some()
+            || !old
+                .iter()
+                .filter(|(name, _, _)| !is_color(name))
+                .eq(next.iter().filter(|(name, _, _)| !is_color(name)))
+            || next
+                .iter()
+                .any(|(_, value, _)| may_observe_attribute(value))
+        {
+            return false;
+        }
+        self.color_change_keeps_point_targets(id) && !ComputeView(self).hidden_by_user_filter(id)
+    }
+
+    /// Only the attribute mutation on the owner node can use the proof,
+    /// and only once. Any independent invalidation advances the revision.
+    /// The new attribute is already installed. Check user hiding again.
+    pub(super) fn consume_inline_paint_edit(&mut self, id: NodeId) -> bool {
+        if self.style_load.setting_inline != Some(InlineEdit::Colors(id)) {
+            return false;
+        }
+        self.style_load.setting_inline = Some(InlineEdit::Declarations);
+        self.current_style_index().is_some() && !ComputeView(self).hidden_by_user_filter(id)
+    }
+
     /// Install the public serialization and its ordered longhand declarations
     /// in one DOM mutation (CSSOM #update-style-attribute-for).
     pub(crate) fn set_cssom_inline_serialized(
@@ -215,9 +303,15 @@ impl Dom {
         // Identical text can also gain an authoritative ordered declaration block.
         let first_block_with_same_text = same_text && !self.cssom_inline.contains_key(&id);
         self.note_inline_transition(id, text, Some(&declarations));
-        self.style_load.setting_inline = true;
+        self.style_load.setting_inline = Some(
+            if !same_text && self.changes_only_paint_colors(id, &declarations) {
+                InlineEdit::Colors(id)
+            } else {
+                InlineEdit::Declarations
+            },
+        );
         self.set_attribute_ns(id, None, None, "style", text);
-        self.style_load.setting_inline = false;
+        self.style_load.setting_inline = None;
         self.cssom_inline.insert(id, declarations);
         if first_block_with_same_text {
             self.touch_attr(id, "style");

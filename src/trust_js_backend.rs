@@ -50762,6 +50762,98 @@ mod tests {
     }
 
     #[test]
+    fn color_write_retains_point_targets_until_a_geometry_input_changes() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            r##"<!doctype html>
+            <style>body{margin:0} main{width:150px;height:90px}svg{display:block}</style>
+            <main id="box"><svg width="80" height="60"><rect id="shape" x="5" y="5" width="40" height="30"/></svg></main>"##,
+        )));
+        let mut engine = configured_engine(
+            HostState::new(dom.clone(), Rc::new(RealmClock::new())),
+            DEFAULT_URL,
+        );
+        assert_eq!(
+            string_value(&mut engine, "document.elementFromPoint(12,15).id"),
+            "shape"
+        );
+        let rev = dom.borrow().top_document_revision();
+        let passes = crate::layout2::layout_pass_count();
+        let initial = dom.borrow().epoch();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(()=>{
+            const panel=document.getElementById('box'), out=[];
+            for(const color of ['red','green','blue']){
+                panel.style.backgroundColor=color;
+                out.push(panel.style.backgroundColor,document.elementFromPoint(12,15).id);
+            }
+            return out.join('/')
+        })()"#
+            ),
+            "red/shape/green/shape/blue/shape"
+        );
+        assert!(dom.borrow().epoch() > initial);
+        assert_eq!(dom.borrow().top_document_revision(), rev);
+        assert_eq!(crate::layout2::layout_pass_count(), passes);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "getComputedStyle(document.querySelector('main')).backgroundColor"
+            ),
+            "rgb(0, 0, 255)"
+        );
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            document.querySelector('main').style.pointerEvents='none';
+            document.elementFromPoint(12,15).localName"#
+            ),
+            "body"
+        );
+        assert_ne!(dom.borrow().top_document_revision(), rev);
+    }
+
+    #[test]
+    fn color_write_preserves_selector_and_generated_content_dependencies() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            r##"<!doctype html><style id=sheet>
+        body {margin:0}
+        [style*="red"] + div { pointer-events:none }
+        #target { width:100px;height:60px; }
+        </style><section></section><div id=target></div>"##,
+        )));
+        let mut engine = configured_engine(
+            HostState::new(dom.clone(), Rc::new(RealmClock::new())),
+            DEFAULT_URL,
+        );
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(()=>{
+            const hit=()=>document.elementFromPoint(12,15).id, panel=document.querySelector('section');
+            const out=[hit()];
+            panel.style.backgroundColor="red";
+            out.push(hit());
+            panel.style.backgroundColor="blue";
+            out.push(hit());
+            return out.join('/');
+        })()"#
+            ),
+            "target//target"
+        );
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>p::before{content:attr(style)}</style><p id="p">Label</p>"#,
+        );
+        let p = dom.get_by_id("p").unwrap();
+        let _ = dom.computed_value_resolved(p, "display");
+        let before = dom.top_document_revision();
+        dom.set_cssom_inline(p, vec![("background-color".into(), "green".into(), false)]);
+        assert_ne!(dom.top_document_revision(), before);
+    }
+
+    #[test]
     fn retained_layout_scroll_updates_hit_testing_without_reflow() {
         // CSSOM View §5: hit testing applies the current scroll transforms;
         // scrolling itself does not change the underlying flow geometry.

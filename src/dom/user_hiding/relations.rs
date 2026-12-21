@@ -12,6 +12,38 @@ pub(super) struct Relations {
 }
 
 impl Relations {
+    pub(super) fn observes_other_style(&self) -> bool {
+        fn observes(c: &Compound) -> bool {
+            c.attrs
+                .iter()
+                .any(|attr| attr.name.eq_ignore_ascii_case("style"))
+                || c.nots
+                    .iter()
+                    .flatten()
+                    .any(|arg| arg.0.iter().any(|(_, c)| observes(c)))
+                || c.has
+                    .iter()
+                    .flatten()
+                    .any(|arg| arg.complex.0.iter().any(|(_, c)| observes(c)))
+        }
+        self.rules.iter().any(|rule| {
+            let Some(((_, subject), before)) = rule.selector.0.split_last() else {
+                return false;
+            };
+            before.iter().any(|(_, c)| observes(c))
+                || subject
+                    .nots
+                    .iter()
+                    .flatten()
+                    .any(|arg| arg.0.iter().any(|(_, c)| observes(c)))
+                || subject
+                    .has
+                    .iter()
+                    .flatten()
+                    .any(|arg| arg.complex.0.iter().any(|(_, c)| observes(c)))
+        })
+    }
+
     pub(super) fn add(&mut self, text: &str) {
         if let Some(rule) = compile(text) {
             self.rules.push(rule);

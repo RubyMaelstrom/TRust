@@ -2220,6 +2220,36 @@ impl Dom {
         self.invalidate_layout_paths([node]);
     }
 
+    /// CSSOM View #dom-document-elementsfrompoint reuses the same
+    /// target set across changes to paint colors. An attribute selector,
+    /// attr(), style query or dynamic rule could change much more than
+    /// the edited property. Require a current document-wide proof.
+    pub(super) fn color_change_keeps_point_targets(&self, node: NodeId) -> bool {
+        let Some(index) = self.current_style_index() else {
+            return false;
+        };
+        if index.has_container_queries
+            || index.has_scoped_rules
+            || !index.keyframes.is_empty()
+            || index.hiding.style_can_hide_other_nodes()
+            || !index
+                .selector_dependencies
+                .for_node(self, node)
+                .attributes
+                .subjects(self, node, "style", None)
+                .is_some_and(|subjects| subjects.is_empty())
+        {
+            return false;
+        }
+        !*index.observes_style_text.get_or_init(|| {
+            index.scopes.values().flatten().any(|rule| {
+                rule.decls
+                    .iter()
+                    .any(|(_, (_, value))| super::cssom::may_observe_attribute(value))
+            })
+        })
+    }
+
     pub(super) fn invalidate_attribute_style_values(
         &mut self,
         node: NodeId,

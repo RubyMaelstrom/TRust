@@ -31,7 +31,7 @@ pub(crate) struct InlineViolation {
 
 #[derive(Default)]
 pub(crate) struct State {
-    pub(super) setting_inline: bool,
+    pub(super) setting_inline: Option<cssom::InlineEdit>,
     denied: FxHashSet<NodeId>,
     violations: Vec<InlineViolation>,
     /// Whether style block updates are recorded (a page Realm takes them).
@@ -162,7 +162,7 @@ impl Dom {
     /// denied declarations. CSSOM's updating flag skips reparsing writes
     /// that came from the declaration block itself.
     pub(super) fn check_style_attribute(&mut self, id: NodeId) {
-        if !self.style_load.setting_inline && self.inline_violates_policy(id, true) {
+        if self.style_load.setting_inline.is_none() && self.inline_violates_policy(id, true) {
             self.cssom_inline.insert(id, Vec::new());
         }
     }

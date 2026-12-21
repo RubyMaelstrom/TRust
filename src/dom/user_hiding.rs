@@ -87,6 +87,15 @@ impl Hiding {
                 .all(|(id, site)| other.children.get(id).is_some_and(|s| Arc::ptr_eq(s, site)))
     }
 
+    /// An image rule may test its parent's style attribute. Structural
+    /// selectors also have to account for a style condition to the left
+    /// of the subject. Conditions on the edited node are checked directly.
+    pub(super) fn style_can_hide_other_nodes(&self) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|site| site.rules.indirect_style)
+    }
+
     pub(super) fn dependencies(&self, root: NodeId) -> impl Iterator<Item = (NodeId, &StyleRule)> {
         self.root
             .iter()
@@ -123,6 +132,7 @@ impl Hiding {
 #[derive(Default)]
 struct Rules {
     generic: bool,
+    indirect_style: bool,
     exceptions: HashSet<String>,
     classes: FxHashSet<String>,
     ids: FxHashSet<String>,
@@ -195,6 +205,8 @@ impl Rules {
         rules.slots.finish();
         rules.image_parents.finish();
         rules.relations.finish(rules.generic, &rules.exceptions);
+        rules.indirect_style =
+            rules.image_parents.observes_style() || rules.relations.observes_other_style();
         rules
     }
 
@@ -419,6 +431,20 @@ mod tests {
         assert!(hidden(&dom, p));
         dom.remove_attr(p, "id");
         assert!(!hidden(&dom, p));
+    }
+
+    #[test]
+    fn content_filter_style_condition_prevents_reusing_a_point_target() {
+        let mut dom = site(
+            "publisher.example",
+            r#"<!doctype html><div id="crt-example">Item</div>"#,
+        );
+        let id = dom.get_by_id("crt-example").unwrap();
+        assert!(!dom.is_hidden(id));
+        let before = dom.top_document_revision();
+        dom.set_cssom_inline(id, cssom::parse_in("background-color:green", false));
+        assert_ne!(dom.top_document_revision(), before);
+        assert!(dom.is_hidden(id));
     }
 
     #[test]

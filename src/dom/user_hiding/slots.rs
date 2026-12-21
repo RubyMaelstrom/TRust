@@ -108,6 +108,16 @@ fn parse(text: &str) -> Option<(Option<String>, Vec<Condition>)> {
 }
 
 impl Slots {
+    pub(super) fn observes_style(&self) -> bool {
+        self.0.contains_key("style")
+            || self.0.values().flatten().any(|group| {
+                group
+                    .other
+                    .iter()
+                    .any(|fields| fields.iter().any(|test| test.name() == "style"))
+            })
+    }
+
     pub(super) fn add(&mut self, text: &str) -> bool {
         let Some((tag, mut fields)) = parse(text) else {
             return false;
