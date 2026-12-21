@@ -47,7 +47,7 @@ pub(crate) struct LayoutFragments {
     image_widths: OnceLock<rustc_hash::FxHashMap<NodeId, f32>>,
     image_sizes: OnceLock<measure::ImageSizes>,
     resize_sizes: OnceLock<rustc_hash::FxHashMap<NodeId, [f32; 6]>>,
-    client_rects: OnceLock<rustc_hash::FxHashMap<NodeId, Vec<crate::render::CssRect>>>,
+    client_rects: OnceLock<measure::ClientRects>,
     range_text: OnceLock<range_text::Index>,
     layout_boxes: OnceLock<HashMap<NodeId, PxRect>>,
     client_metrics: OnceLock<rustc_hash::FxHashMap<NodeId, [f32; 4]>>,
@@ -144,10 +144,29 @@ impl LayoutFragments {
         {
             return None;
         }
-        self.client_rects
-            .get_or_init(|| measure::client_rects(&self.root, &self.fixed, &self.top_layer))
+        self.client_geometry()
+            .multiple
             .get(&node)
             .map(Vec::as_slice)
+    }
+
+    fn client_geometry(&self) -> &measure::ClientRects {
+        self.client_rects
+            .get_or_init(|| measure::client_rects(&self.root, &self.fixed, &self.top_layer))
+    }
+
+    /// HTML #scroll-to-the-fragment-identifier. The zero-height flow
+    /// position of a phantom inline is independent of its absent ink.
+    pub(crate) fn phantom_anchor(&self, id: NodeId) -> Option<PxRect> {
+        let point = self.client_geometry().anchors.get(&id)?;
+        Some(PxRect {
+            left: f64::from(point.x),
+            top: f64::from(point.y),
+            width: 0.,
+            height: 0.,
+            css_width: None,
+            css_height: None,
+        })
     }
 
     fn text_displacement(
@@ -801,6 +820,9 @@ impl LayoutFragments {
                 }
                 _ => {}
             }
+            if let Some(points) = &frag.paint.phantom_anchors {
+                bytes += points.capacity() * std::mem::size_of::<(NodeId, [f32; 2])>();
+            }
             if let Some(collapsed) = &frag.paint.collapsed_borders {
                 bytes += collapsed.retained_bytes();
             }
@@ -813,6 +835,17 @@ impl LayoutFragments {
         }
         let mut contexts = rustc_hash::FxHashSet::default();
         std::mem::size_of::<Self>()
+            + self.client_rects.get().map_or(0, |rects| {
+                rects.multiple.capacity()
+                    * std::mem::size_of::<(NodeId, Vec<crate::render::CssRect>)>()
+                    + rects
+                        .multiple
+                        .values()
+                        .map(|v| v.capacity() * std::mem::size_of::<crate::render::CssRect>())
+                        .sum::<usize>()
+                    + rects.anchors.capacity()
+                        * std::mem::size_of::<(NodeId, crate::core::CssPoint)>()
+            })
             + self
                 .scroll_tree
                 .get()

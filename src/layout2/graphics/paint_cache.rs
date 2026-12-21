@@ -1293,6 +1293,8 @@ fn kind_eq(a: &FragKind, b: &FragKind) -> bool {
 
 fn paint_flags_eq(a: &super::super::flow::PaintFlags, b: &super::super::flow::PaintFlags) -> bool {
     let super::super::flow::PaintFlags {
+        // Absolute scrolling destinations have no paint or hit regions.
+        phantom_anchors: _,
         position,
         overflow,
         outside_marker,

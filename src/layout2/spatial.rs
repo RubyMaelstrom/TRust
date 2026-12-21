@@ -584,6 +584,17 @@ impl ScrollTree {
         for fragment in fragment.scroll_children() {
             self.walk(dom, fragment, child, constraints);
         }
+        // CSS Inline 3 #invisible-line-boxes. A phantom anchor has no
+        // piece to visit above, but its position moves with the content
+        // of the containing block. Real fragments keep precedence.
+        if let Some(anchors) = &fragment.paint.phantom_anchors {
+            for &(node, _) in anchors.iter() {
+                self.nodes.entry(node).or_insert(NodeSpaces {
+                    border: child.normal,
+                    content: child.normal,
+                });
+            }
+        }
     }
 
     pub fn has_space(&self, node: NodeId) -> bool {

@@ -23550,6 +23550,57 @@ document.body.appendChild(injected);
             check_frame_message_at(html, expected, DEFAULT_URL).await;
         }
 
+        #[tokio::test]
+        async fn blob_frame_reload_retains_the_original_entry_but_new_fetches_cannot_reopen_it() {
+            // HTML #reload reuses the history entry's URL record. A new
+            // Request parses the string again and can no longer resolve it.
+            check_frame_message_at(r##"<!doctype html><output>waiting</output><script>
+                const f=document.createElement("iframe");
+                const markup='<!doctype html><style>body{margin:0}div{height:600px}</style>'+
+                    '<body><div></div><a id=dest></a><div></div><script>window.result="ran";<\/script>';
+                const url=URL.createObjectURL(new Blob([markup],{type:'text/html'}));
+                const log=[];
+                let loads=0;
+                f.onload=()=>{
+                    const w=f.contentWindow;
+                    log.push(w.result,w.scrollY);
+                    if (++loads===1) {
+                        URL.revokeObjectURL(url);
+                        w.result='stale';
+                        setTimeout(()=>w.location.reload(),0);
+                    } else {
+                        fetch(url).then(()=>log.push('unexpected'),e=>log.push(e.name)).then(()=>{
+                            document.querySelector('output').textContent='message:'+log.join('|');
+                        });
+                    }
+                };
+                f.src=url+'#dest';document.body.append(f);
+            </script>"##,"ran|600|ran|600|TypeError","https://example.test/").await;
+        }
+
+        #[tokio::test]
+        async fn sandboxed_blob_fetch_and_xhr_retain_authorized_entries_across_revocation() {
+            check_frame_message_at(r##"<!doctype html><output>waiting</output><script>
+            const f=document.createElement('iframe');
+            f.sandbox='allow-scripts';
+            window.onmessage=event=>document.querySelector('output').textContent='message:'+event.data;
+            f.srcdoc='<script>('+function(){
+                const url=URL.createObjectURL(new Blob(['sample']));
+                const xhr=new XMLHttpRequest();
+                xhr.open('GET',url+'#xhr');
+                const request=new Request(url+'#request',{mode:'same-origin'});
+                URL.revokeObjectURL(url);
+                const viaXHR=new Promise(resolve=>{
+                    xhr.onload=()=>resolve(xhr.responseText);xhr.onerror=()=>resolve('error');xhr.send();
+                });
+                Promise.all([viaXHR,fetch(request.clone()).then(r=>r.text(),e=>e.name),
+                    fetch(url).then(()=> 'unexpected',e=>e.name)])
+                    .then(values=>parent.postMessage(values.join('|'),'*'));
+            }.toString()+')()<\/script>';
+            document.body.append(f);
+            </script>"##,"sample|sample|TypeError","https://example.test/").await;
+        }
+
         async fn check_frame_message_at(html: &str, expected: &str, url: &str) {
             let mut env = PageEnv::bare(url);
             env.net = Some(tokio::runtime::Handle::current());
@@ -43955,8 +44006,14 @@ fn host_rect<'s>(
                 .fragments
                 .as_ref()?
                 .layout_border_box(&dom_handle.borrow(), id)?
+        } else if let Some(rect) = cached.boxes.get(&id) {
+            *rect
+        } else if args.get(1).and_then(Value::as_num_opt) == Some(5.) {
+            // Scroll to a zero-height phantom line's inline mark without
+            // inserting an artificial line into layout or CSSOM geometry.
+            cached.fragments.as_ref()?.phantom_anchor(id)?
         } else {
-            *cached.boxes.get(&id)?
+            return None;
         };
         let dom = dom_handle.borrow();
         let document_zoom = dom.document_zoom(id);
@@ -50050,6 +50107,39 @@ mod tests {
         assert_eq!(
             string_value(&mut engine, "offsets.join('|')"),
             "true,250|true,250"
+        );
+    }
+
+    #[test]
+    fn scroll_into_view_finds_phantom_inlines_without_giving_them_height_or_ink() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            r#"<!doctype html><style>
+            body{margin:0;height:3000px}section{overflow:scroll;height:100px;width:200px;margin:900px 0 0}
+            article{width:640px;text-align:center;transform:translate(16px,11px)}
+            div{height:500px}
+            #nested{position:relative;left:5px;top:19px;scroll-margin-top:7px}
+            </style>
+            <section><article><div></div><a id=mark></a><span><span id=nested></span></span><div></div></article></section>"#,
+        )));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        eval(&mut engine,r#"
+            const port=document.querySelector("section"),mark=document.getElementById("mark");
+            const nested=document.getElementById("nested"), last=document.querySelector("div:last-child");
+            const readout=[];
+            function move(target) {
+                target.scrollIntoView({block:'start',inline:'start',container:'nearest',behavior:'instant'});
+                readout.push(port.scrollLeft,port.scrollTop,scrollY);
+            }
+            readout.push(mark.getClientRects().length,last.offsetTop-mark.parentElement.firstElementChild.offsetTop);
+            move(mark);move(nested);
+            mark.parentElement.firstElementChild.style.height="360px";
+            move(mark);
+            globalThis.positions=readout.join('|');
+        "#,"phantom line position").unwrap();
+        assert_eq!(
+            string_value(&mut engine, "positions"),
+            "0|500|336|511|0|341|523|0|336|371|0"
         );
     }
 

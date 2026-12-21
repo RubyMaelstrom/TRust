@@ -6891,9 +6891,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!locationNavigation) internalsFor(frame).loadedSrc = url;
             if (!commitFrameTraversal(frame)) return;
             const generation = beginFrameLoad(frame, locationNavigation ? null : url);
-            const entry = capturedURL
-                ? __blobURLParts(capturedURL.blob) : __resolveBlobURL(url);
+            // HTML #reload and #populate-a-session-history-entry retain the
+            // URL record. URL #concept-url-blob-entry keeps the object
+            // resolved at parse time. Revocation affects only new parses.
+            const prior = restored?.document?.blob;
+            const blob = prior && prior.key === withoutHash(url) ? prior.entry :
+                capturedURL ? capturedURL.blob : blobURLEntry(url);
+            const entry = __blobURLParts(blob);
             if (entry) {
+                slot.historyNavigation.blob = {__proto__:null, key:withoutHash(url), entry:blob};
                 frameBlobOrigins.set(frame, { url, origin: entry.origin, originKey: entry.originKey });
                 loadFrameResource(frame, __latin1ToBytes(entry.bytes), entry.type || "text/plain", url, generation);
             } else {
@@ -12833,10 +12839,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         try { return __dom_rect(nodeIds.get(element), 2, view.scrollX || 0, view.scrollY || 0); }
         catch (_) { return null; }
     }
-    function clientBoxRect(element) {
+    function clientBoxRect(element, scrolling = false) {
         let rect;
         const view = element.ownerDocument && element.ownerDocument.defaultView || g;
-        try { rect = __dom_rect(nodeIds.get(element), false, view.scrollX || 0, view.scrollY || 0); } catch (_) { return null; }
+        try { rect = __dom_rect(nodeIds.get(element), scrolling === true ? 5 : false, view.scrollX || 0, view.scrollY || 0); } catch (_) { return null; }
         if (!rect) return null;
         const sx = rect[4] ? 0 : (view.scrollX || 0), sy = rect[4] ? 0 : (view.scrollY || 0);
         return createDOMRect(rect[0] - sx, rect[1] - sy,
@@ -13078,7 +13084,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         } else if (arg != null && !arg) options.block = "end";
         if (!element.isConnected || __dom_in_skipped_contents(id, false))
             return resolvedPromise(scrollResult());
-        const rect = clientBoxRect(element);
+        const rect = clientBoxRect(element, true);
         if (!rect) return resolvedPromise(scrollResult());
         const area = {__proto__:null,
             left:rect.left - scrollLength(id, "scroll-margin-left", 0),
@@ -37781,6 +37787,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return;
         }
         const document = initialNavigationCreate(null);
+        if (request?.blob) document.blob=request.blob;
         const entry = {__proto__:null, document, url:locState.href, mode:"auto", serialized:null,
             origin:windowMessageState(g).originKey,navState:request?.data?.navState,post:request?.data?.post,
             srcdoc:!request?.failure && locState.href === "about:srcdoc" ? slot.loadedSrcdoc : undefined,
@@ -52649,8 +52656,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return { object: entry.object, origin: entry.origin,
             originKey: entry.origin === "null" ? (own ? own.originKey : Symbol()) : entry.origin };
     }
-    // Resolve a `blob:` URL to { bytes (latin1), type, origin, originKey } or null.
-    function __resolveBlobURL(u) { return __blobURLParts(blobURLEntry(u)); }
     function __blobURLParts(entry) {
         if (!entry) return null;
         const obj = entry.object;

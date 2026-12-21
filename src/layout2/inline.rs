@@ -560,6 +560,16 @@ pub(crate) struct EmptyInlineBox {
     pub edges: [bool; 2],
 }
 
+/// Element entry in a line formatting context. A phantom line has
+/// no painted fragment but still positions descendant content (CSS
+/// Inline 3 #invisible-line-boxes). Keep its actual pen position.
+pub(crate) struct EntryMark {
+    pub node: NodeId,
+    pub line: usize,
+    pub dy: f32,
+    pub empty_x: Option<f32>,
+}
+
 /// One line fragment of an inline box: its border-box horizontal extent from
 /// the line box origin, including its relative offset, and whether it has
 /// the box's left and right margin, border and padding (CSS Backgrounds 3
@@ -1070,7 +1080,7 @@ pub(crate) struct Ifc<'a, 'f, 't> {
     /// though it paints nothing). Content-bearing elements are covered by
     /// their pieces' nodes too; the mark is just their upper bound.
     /// Each mark also carries the element's vertical relative offset.
-    marks: Vec<(NodeId, usize, f32)>,
+    marks: Vec<EntryMark>,
     /// Out-of-flow boxes met (static-position marks for the positioned
     /// post-pass) — they emit no pieces.
     oofs: Vec<OofMark<'t>>,
@@ -1927,7 +1937,12 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 });
                 if *node != crate::layout2::NO_NODE {
                     let dy = tracked.map_or(0.0, |entry| entry.offset[1]);
-                    self.marks.push((*node, self.lines.len(), dy));
+                    self.marks.push(EntryMark {
+                        node: *node,
+                        line: self.lines.len(),
+                        dy,
+                        empty_x: None,
+                    });
                 }
                 let positioned_index = tracked.filter(|_| positioned).map(|entry| {
                     let padding = |side: usize| {
@@ -4436,7 +4451,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         mut self,
     ) -> (
         Vec<LineOut>,
-        Vec<(NodeId, usize, f32)>,
+        Vec<EntryMark>,
         Vec<OofMark<'t>>,
         Vec<FloatPlace>,
         Vec<AtomBoxPlace>,
@@ -4513,6 +4528,20 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         }
         if !self.positioned.is_empty() {
             self.resolve_inline_containing_blocks();
+        }
+        if !self.unlined_empty.is_empty() {
+            let mut origins = rustc_hash::FxHashMap::default();
+            for (line, empty) in self.unlined_empty {
+                let (node, pseudo) = empty.entry.key;
+                if pseudo.is_none() {
+                    origins
+                        .entry((node, line))
+                        .or_insert(empty.x0 + empty.entry.offset[0]);
+                }
+            }
+            for mark in &mut self.marks {
+                mark.empty_x = origins.get(&(mark.node, mark.line)).copied();
+            }
         }
         (
             self.lines,

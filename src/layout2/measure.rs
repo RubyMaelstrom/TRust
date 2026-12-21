@@ -807,14 +807,17 @@ fn inline_fragment_rect(
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct ClientRects {
+    pub multiple: FxHashMap<NodeId, Vec<CssRect>>,
+    pub anchors: FxHashMap<NodeId, crate::core::CssPoint>,
+}
+
 /// CSSOM View #dom-element-getclientrects. Project fragment border areas in
 /// content order only on demand. The common single-rectangle case already
 /// has a box in the geometry snapshot, so retain only fragmented elements.
-pub(super) fn client_rects(
-    root: &Frag,
-    fixed: &[Frag],
-    top: &[TopFrag],
-) -> FxHashMap<NodeId, Vec<CssRect>> {
+pub(super) fn client_rects(root: &Frag, fixed: &[Frag], top: &[TopFrag]) -> ClientRects {
+    let mut anchors = FxHashMap::default();
     let mut first = FxHashMap::default();
     let mut multiple = FxHashMap::<NodeId, Vec<CssRect>>::default();
     let mut record = |id: NodeId, rect: CssRect| {
@@ -841,6 +844,12 @@ pub(super) fn client_rects(
                 continue;
             };
             let transform = parent.then(super::transform::matrix(f));
+            if let Some(points) = &f.paint.phantom_anchors {
+                for &(node, [x, y]) in points.iter() {
+                    let p = transform.map_point(crate::core::CssPoint::new(f.x + x, f.y + y));
+                    anchors.entry(node).or_insert(p);
+                }
+            }
             if let FragKind::Line(line) = &f.kind {
                 for (node, rect) in inline_box_fragments(f, line) {
                     let r = rect.transformed(transform);
@@ -866,7 +875,7 @@ pub(super) fn client_rects(
             }
         }
     }
-    multiple
+    ClientRects { multiple, anchors }
 }
 
 /// CSS 2 #anonymous-block-level: an in-flow block-level box inside an inline

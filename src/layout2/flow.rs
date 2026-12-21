@@ -258,10 +258,15 @@ pub(super) fn positioned_complete(fragment: &Frag) -> bool {
     !matches!(fragment.kind, FragKind::Oof(..)) && fragment.children.iter().all(positioned_complete)
 }
 
+type PhantomPositions = std::sync::Arc<Vec<(NodeId, [f32; 2])>>;
+
 /// The painter-facing summary of a box's stacking/positioning style
 /// (§9.9/Appendix E, css-position-3 §2.2, css-transforms-1 §3).
 #[derive(Clone, Debug)]
 pub(crate) struct PaintFlags {
+    /// Positions of inline descendants on phantom lines, relative to
+    /// this box. A scroll destination only. No line, hit area or ink.
+    pub phantom_anchors: Option<PhantomPositions>,
     pub legend_gap: Option<Box<fieldset::LegendGap>>,
     pub position: Pos,
     pub overflow: [super::overflow::Overflow; 2],
@@ -328,6 +333,7 @@ pub(crate) struct PaintFlags {
 impl Default for PaintFlags {
     fn default() -> Self {
         Self {
+            phantom_anchors: None,
             outside_marker: false,
             position: Pos::Static,
             overflow: [super::overflow::Overflow::Visible; 2],
@@ -368,6 +374,7 @@ fn collapsed_table(b: &BoxNode) -> bool {
 /// position:static — css-flexbox §4.3).
 pub(super) fn paint_flags(s: &BoxStyle, item: bool) -> PaintFlags {
     PaintFlags {
+        phantom_anchors: None,
         outside_marker: false,
         position: s.position,
         overflow: s.overflow,
@@ -568,6 +575,31 @@ struct Cursor {
     /// Flow positions of inline ELEMENTS (from the IFCs' entry marks) — the
     /// anchor positions of boxes that paint nothing (`<a name>`, empty ids).
     anchors: Vec<(NodeId, f32)>,
+}
+
+/// Pair horizontal positions from the IFC with the ordinary anchor
+/// marks. Use the latter's final Y after alignment and positioning.
+#[derive(Default)]
+struct PhantomAnchors(Vec<(usize, f32)>);
+
+impl PhantomAnchors {
+    fn record(&mut self, cur: &mut Cursor, mark: super::inline::EntryMark, line_top: f32) {
+        if let Some(x) = mark.empty_x {
+            self.0.push((cur.anchors.len(), x));
+        }
+        cur.anchors.push((mark.node, line_top + mark.dy));
+    }
+
+    fn attach(self, frag: &mut Frag, anchors: &[(NodeId, f32)]) {
+        if !self.0.is_empty() {
+            let mut positions = Vec::with_capacity(self.0.len());
+            for (index, x) in self.0 {
+                let (node, y) = anchors[index];
+                positions.push((node, [frag.content_offset[0] + x, y - frag.y]));
+            }
+            frag.paint.phantom_anchors = Some(std::sync::Arc::new(positions));
+        }
+    }
 }
 
 impl Cursor {
@@ -1126,6 +1158,7 @@ impl Flow<'_> {
         // this box establishes a BFC (its floats stay contained), else the
         // ancestor's (so a float wraps content ACROSS sibling blocks — §9.5).
         let mut children: Vec<Frag> = Vec::new();
+        let mut phantoms = PhantomAnchors::default();
         // The outside marker's line box joins the first line of an in-flow
         // block container's content, combined with an enclosing item's
         // still-pending one. Other content (flex, grid, tables, multicol,
@@ -1414,8 +1447,9 @@ impl Flow<'_> {
                                     end_y
                                 }
                             };
-                            for (node, idx, dy) in marks {
-                                cur.anchors.push((node, line_y(idx, &children) + dy));
+                            for mark in marks {
+                                let y = line_y(mark.line, &children);
+                                phantoms.record(cur, mark, y);
                             }
                             for m in oofs {
                                 let y = line_y(m.line, &children);
@@ -1424,10 +1458,10 @@ impl Flow<'_> {
                         } else {
                             // No line boxes: the elements still sit at this flow
                             // position (where the box self-collapses to).
-                            for (node, _, dy) in marks {
-                                cur.anchors.push((node, cur.preview() + dy));
-                            }
                             let y = cur.preview();
+                            for mark in marks {
+                                phantoms.record(cur, mark, y);
+                            }
                             for m in oofs {
                                 children.push(oof_placeholder(m, content_x, y));
                             }
@@ -1877,6 +1911,7 @@ impl Flow<'_> {
         );
         frag.flow.baseline = math_baseline;
         frag.paint.column_rules = column_rules;
+        phantoms.attach(&mut frag, &cur.anchors);
         if let Some(legend) = legend {
             frag.content_offset[1] += spill;
             frag.content_size = Some([h.content_w, (frag_h - bt - bb).max(0.)]);
@@ -4609,6 +4644,7 @@ impl Flow<'_> {
         // and cannot intrude from the ancestor context (§9.4.1).
         let mut own_fc = FloatCtx::new();
         let mut children: Vec<Frag> = Vec::new();
+        let mut phantoms = PhantomAnchors::default();
         // CSS Lists 3 #list-style-position-outside: a list item that is a
         // flex or grid item (CSS Display 3 #blockify keeps `list-item`) or
         // out of flow still has its outside marker, which joins its first
@@ -4724,8 +4760,9 @@ impl Flow<'_> {
                         end_y
                     }
                 };
-                for (node, i2, dy) in marks {
-                    cur.anchors.push((node, line_y(i2, &children) + dy));
+                for mark in marks {
+                    let y = line_y(mark.line, &children);
+                    phantoms.record(&mut cur, mark, y);
                 }
                 for m in oofs {
                     let y = line_y(m.line, &children);
@@ -4985,6 +5022,7 @@ impl Flow<'_> {
             kind: FragKind::Block,
             children,
         };
+        phantoms.attach(&mut frag, &anchors);
         if let Some(legend) = legend {
             legend.attach(&mut frag, &mut anchors);
         }
@@ -7637,7 +7675,7 @@ fn adopt_inline_cb(fragment: &mut Frag, cb: [f32; 4]) {
 /// positioned in the content frame).
 struct InlineLaid<'t> {
     lines: Vec<LineOut>,
-    marks: Vec<(NodeId, usize, f32)>,
+    marks: Vec<super::inline::EntryMark>,
     oofs: Vec<OofMark<'t>>,
     float_frags: Vec<Frag>,
     float_anchors: Vec<(NodeId, f32)>,
