@@ -1568,34 +1568,14 @@ impl Flow<'_> {
                             cur.y = content_top_of(yb).max(cur.y);
                             // §17.5.2: a definite width fills the band; an auto (or
                             // min/max-content) width shrinks to fit and repositions
-                            // by §17.4 auto margins / align context. The table's width
-                            // is its CSS `width` (already resolved into `h.content_w`),
-                            // else the HTML `width` attribute (HTML §15.3.13 — not a
-                            // CSS property, so `BoxStyle` never saw it), else auto.
-                            // HTML Rendering #tables-2 makes a table `box-sizing:
-                            // border-box`, so the attribute width includes the
-                            // table's own border and padding, as a CSS width does.
-                            let content = |width: f32| {
-                                if s.border_box {
-                                    (width - h.bp_l - h.bp_r).max(1.0)
-                                } else {
-                                    width.max(1.0)
-                                }
-                            };
-                            let (avail_w, width) = if s.width.resolve(Some(cb_w)).is_some() {
-                                (h.content_w, TableWidth::Specified)
+                            // by §17.4 auto margins / align context.
+                            // HTML width hints already participate in the cascade.
+                            let width = if s.width.resolve(Some(cb_w)).is_some() {
+                                TableWidth::Specified
                             } else {
-                                match super::tree::declared_track_width(self.dom, b.node) {
-                                    Some(super::tree::ColSpec::Px(px)) => {
-                                        (content(px), TableWidth::Specified)
-                                    }
-                                    Some(super::tree::ColSpec::Pct(p)) => {
-                                        (content(p * cb_w), TableWidth::Specified)
-                                    }
-                                    None => (h.content_w, TableWidth::Auto),
-                                }
+                                TableWidth::Auto
                             };
-                            let cols = self.table_columns(tb, b, avail_w, width, &inl);
+                            let cols = self.table_columns(tb, b, h.content_w, width, &inl);
                             // Position a table narrower than its band (§17.4 auto
                             // margins / align). A CSS-definite width already centered
                             // via §10.3.3 auto margins in `horizontal` (its band ==
@@ -4881,9 +4861,7 @@ impl Flow<'_> {
                 // assigned used inline size applies to the grid as well as
                 // the wrapper. CSS Tables 3 #table-layout-property still
                 // selects automatic column layout for a declared width:auto.
-                let width = if s.width.resolve(Some(pct_basis)).is_some()
-                    || super::tree::declared_track_width(self.dom, b.node).is_some()
-                {
+                let width = if s.width.resolve(Some(pct_basis)).is_some() {
                     TableWidth::Specified
                 } else if table_size != TableItemSize::Band {
                     TableWidth::Imposed

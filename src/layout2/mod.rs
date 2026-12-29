@@ -5573,6 +5573,33 @@ mod tests {
     }
 
     #[test]
+    fn aligned_table_floats_preserve_width_and_leave_room_for_centered_table() {
+        for doctype in ["", "<!doctype html>"] {
+            let html = format!(
+                r#"{doctype}<body style="margin:0">
+                <table id=r align=Right width=8 height=1000 cellspacing=0 cellpadding=0><tr><td></td></tr></table>
+                <table id=l align=LEFT width=8 height=1000 cellspacing=0 cellpadding=0><tr><td></td></tr></table>
+                <table id=c align=center width=95%><tr><td>Content</td></tr></table>
+                <table id=o align=left width=8 style="float:none;width:100px"><tr><td></td></tr></table>"#
+            );
+            let dom = Dom::parse_document(&html);
+            let layout = lay_graphical(&html, 800.0, &HashMap::new());
+            let rect = |id: &str| &layout.boxes[&dom.get_by_id(id).unwrap()];
+            for (id, left, width) in [("r", 792., 8.), ("l", 0., 8.), ("c", 20., 760.)] {
+                assert_eq!(rect(id).top, 0., "{doctype} {id}");
+                assert_eq!(rect(id).left, left, "{doctype} {id}");
+                assert_eq!(rect(id).width, width, "{doctype} {id}");
+            }
+            assert_eq!(rect("o").width, 100.);
+            assert_eq!(
+                dom.computed_style(dom.get_by_id("o").unwrap(), "float")
+                    .as_deref(),
+                Some("none")
+            );
+        }
+    }
+
+    #[test]
     fn quirks_mode_trims_cell_margins_and_resets_table_fonts() {
         // HTML Rendering #margin-collapsing-quirks and #tables-2, in quirks
         // mode only: a paragraph filling a cell loses its UA margins, the

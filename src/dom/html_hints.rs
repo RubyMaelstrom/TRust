@@ -208,6 +208,21 @@ impl StyleView<'_> {
         // `bordercolor` (Gecko's `table[bordercolor] td { border-color:
         // inherit }`).
         if tag == "table" {
+            // HTML Rendering #tables-2. Apply width before float sizing, and
+            // let author CSS override both the dimension and alignment hints.
+            if let Some(width) = self.attr(id, "width").and_then(nonzero_dimension_value) {
+                hint("width", width);
+            }
+            if let Some(align) = self.attr(id, "align") {
+                match align.to_ascii_lowercase().as_str() {
+                    side @ ("left" | "right") => hint("float", side.into()),
+                    "center" => {
+                        hint("margin-inline-start", "auto".into());
+                        hint("margin-inline-end", "auto".into());
+                    }
+                    _ => {}
+                }
+            }
             if let Some(spacing) = self.attr(id, "cellspacing").and_then(non_negative_integer) {
                 hint("border-spacing", format!("{spacing}px"));
             }
