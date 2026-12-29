@@ -21,6 +21,7 @@ pub(in crate::trust_js_backend) struct Cache {
 
 struct CachedContext {
     object: WeakHandle,
+    webgl2: bool,
     id: usize,
     epoch: f64,
 }
@@ -71,7 +72,11 @@ enum Method {
     },
 }
 
-pub(super) fn wrap<'s>(ctx: &mut Ctx<'s>, fallback: Value<'s>) -> Result<Value<'s>, Value<'s>> {
+pub(super) fn wrap<'s>(
+    ctx: &mut Ctx<'s>,
+    fallback: Value<'s>,
+    webgl2: bool,
+) -> Result<Value<'s>, Value<'s>> {
     let name = ctx.member_get(&fallback, "name")?;
     let ValueKind::Str(name) = name.kind() else {
         return Ok(fallback);
@@ -129,7 +134,7 @@ pub(super) fn wrap<'s>(ctx: &mut Ctx<'s>, fallback: Value<'s>) -> Result<Value<'
         arity,
         move |ctx, this, args| {
             if args.len() >= arity
-                && let Some(result) = run(ctx, &this, args, method)?
+                && let Some(result) = run(ctx, &this, args, method, webgl2)?
             {
                 return Ok(result);
             }
@@ -260,6 +265,7 @@ fn run<'s>(
     this: &Value<'s>,
     args: &[Value<'s>],
     method: Method,
+    webgl2: bool,
 ) -> Result<Option<Value<'s>>, Value<'s>> {
     let slots = ctx
         .host_mut::<HostState>()
@@ -272,7 +278,7 @@ fn run<'s>(
         let record = ctx.weak_map_get(&slots, this)?;
         return bind_vertex_array(ctx, &slots, &record, &args[0]);
     }
-    let Some((id, epoch)) = context(ctx, &slots, this)? else {
+    let Some((id, epoch)) = context(ctx, &slots, this, webgl2)? else {
         return Ok(None);
     };
     match method {
@@ -422,6 +428,7 @@ fn context<'s>(
     ctx: &mut Ctx<'s>,
     slots: &Value<'s>,
     this: &Value<'s>,
+    webgl2: bool,
 ) -> Result<Option<(usize, f64)>, Value<'s>> {
     let Some(address) = ctx.object_addr(this) else {
         return Ok(None);
@@ -430,13 +437,14 @@ fn context<'s>(
     if let Some(cached) = cache.contexts.get(&address)
         && !cached.object.is_cleared()
     {
-        return Ok(Some((cached.id, cached.epoch)));
+        return Ok((cached.webgl2 == webgl2).then_some((cached.id, cached.epoch)));
     }
     let record = ctx.weak_map_get(slots, this)?;
     if !matches!(record.kind(), ValueKind::Obj(_)) {
         return Ok(None);
     }
     if !matches!(ctx.member_get(&record, "kind")?.kind(), ValueKind::Str(s) if s.as_engine_text() == "Context")
+        || !matches!(ctx.member_get(&record,"webgl2")?.kind(), ValueKind::Bool(v) if v == webgl2)
         || !matches!(
             ctx.member_get(&record, "lost")?.kind(),
             ValueKind::Bool(false)
@@ -457,9 +465,15 @@ fn context<'s>(
         if cache.contexts.len() >= MAX_CACHED_CONTEXTS {
             cache.contexts.clear();
         }
-        cache
-            .contexts
-            .insert(address, CachedContext { object, id, epoch });
+        cache.contexts.insert(
+            address,
+            CachedContext {
+                object,
+                id,
+                epoch,
+                webgl2,
+            },
+        );
     }
     Ok(Some((id, epoch)))
 }

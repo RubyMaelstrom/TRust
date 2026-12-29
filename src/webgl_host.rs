@@ -138,9 +138,6 @@ pub(super) fn call<'s>(
 ) -> Result<Value<'s>, Value<'s>> {
     let mut op = host_arg_string(ctx, args, 1);
     let payload = args.get(3).cloned().unwrap_or(Value::Undefined);
-    if op == "fastMethod" {
-        return fast::wrap(ctx, payload);
-    }
     if op == "slotGetter" {
         return Ok(Value::Obj(ctx.make_native(
             "WebGL private slots",
@@ -179,6 +176,9 @@ pub(super) fn call<'s>(
                 n.push(ctx.coerce_number(&v)?);
             }
         }
+    }
+    if op == "fastMethod" {
+        return fast::wrap(ctx, payload, n.first() == Some(&1.));
     }
     if op == "uniformTyped" {
         // WebGL Float32List/Int32List + Web IDL #js-to-union: the JS binding
@@ -322,6 +322,7 @@ fn attributes(n: &[f64]) -> Attributes {
         premultiplied: b(3, true),
         preserve: b(4, false),
         fail_caveat: b(5, false),
+        webgl2: b(6, false),
     }
 }
 

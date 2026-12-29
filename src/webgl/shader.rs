@@ -1,4 +1,4 @@
-//! GLSL ES 1.00 preparation in Rust. The system GLES compiler performs GLSL
+//! GLSL ES 1.00 and 3.00 preparation in Rust. The system GLES compiler performs GLSL
 //! type checking and code generation; this pass enforces WebGL-specific language
 //! restrictions before the driver sees the source, and initializes variables.
 //! WebGL §§4.3, 4.5, 6.14–6.18, 6.31; GLSL ES 1.00 Appendix A §§4–5.
@@ -104,13 +104,22 @@ pub(super) fn prepare(
     source: &str,
     vertex: bool,
     derivatives: bool,
+    webgl2: bool,
     highp: bool,
 ) -> Result<String, String> {
     if source.len() > MAX_SOURCE {
         return Err("Shader source exceeds the resource limit".into());
     }
+    // GLSL ES 3.00 §3.4. No directive still means ES 1.00, including on
+    // WebGL 2. Require the ES profile on the first line before preprocessing.
+    let es300 = webgl2
+        && source.split_once(['\r', '\n']).is_some_and(|(line, _)| {
+            line.trim_start()
+                .strip_prefix('#')
+                .is_some_and(|s| s.split_ascii_whitespace().eq(["version", "300", "es"]))
+        });
     let options = ParseOptions {
-        default_version: 100,
+        default_version: if es300 { 300 } else { 100 },
         ..Default::default()
     };
     use glsl_lang::lexer::full::fs::PreprocessorExt;
@@ -166,6 +175,8 @@ pub(super) fn prepare(
         error: None,
         nodes: 0,
         derivatives,
+        es300,
+        webgl2,
     };
     unit.visit(&mut validator);
     if let Some(error) = validator.error {
@@ -282,6 +293,8 @@ struct Validator {
     error: Option<String>,
     nodes: usize,
     derivatives: bool,
+    es300: bool,
+    webgl2: bool,
 }
 impl Validator {
     fn reject(&mut self, message: &str) {
@@ -293,21 +306,32 @@ impl Validator {
 impl Visitor for Validator {
     fn visit_identifier(&mut self, id: &ast::Identifier) -> Visit {
         let id = id.as_str();
-        if id.len() > 256 {
-            self.reject("GLSL tokens may not exceed 256 characters");
+        if id.len() > if self.webgl2 { 1024 } else { 256 } {
+            self.reject("GLSL identifier exceeds the WebGL token length limit");
         }
         if id.starts_with("webgl_") || id.starts_with("_webgl_") {
             self.reject("Reserved WebGL identifier");
         }
-        if !self.derivatives && matches!(id, "dFdx" | "dFdy" | "fwidth") {
+        if !self.es300 && !self.derivatives && matches!(id, "dFdx" | "dFdy" | "fwidth") {
             self.reject("OES_standard_derivatives is not enabled");
         }
         Visit::Children
     }
     fn visit_preprocessor(&mut self, p: &ast::Preprocessor) -> Visit {
         match &p.content {
-            ast::PreprocessorData::Version(v) if v.version != 100 || v.profile.is_some() => {
-                self.reject("WebGL 1 requires GLSL ES 1.00")
+            ast::PreprocessorData::Version(v) => {
+                let valid = if self.es300 {
+                    v.version == 300
+                        && matches!(
+                            v.profile.as_deref(),
+                            Some(ast::PreprocessorVersionProfileData::Es)
+                        )
+                } else {
+                    v.version == 100 && v.profile.is_none()
+                };
+                if !valid {
+                    self.reject("Unsupported GLSL ES version or profile");
+                }
             }
             ast::PreprocessorData::Extension(e) => {
                 if let ast::PreprocessorExtensionNameData::Specific(name) = &e.name.content
@@ -324,8 +348,22 @@ impl Visitor for Validator {
         }
         Visit::Children
     }
+    fn visit_block(&mut self, _: &ast::Block) -> Visit {
+        self.reject("Uniform blocks are not supported");
+        Visit::Parent
+    }
     fn visit_type_specifier_non_array(&mut self, ty: &ast::TypeSpecifierNonArray) -> Visit {
         use ast::TypeSpecifierNonArrayData::*;
+        // Accept only types handled by initialization, attribute bounds and
+        // sampler validation, even when the native compiler supports more.
+        if self.es300
+            && matches!(
+                ty.content,
+                UInt | UVec2 | UVec3 | UVec4 | Mat22 | Mat33 | Mat44
+            )
+        {
+            return Visit::Children;
+        }
         if !matches!(
             ty.content,
             Void | Bool
@@ -348,7 +386,7 @@ impl Visitor for Validator {
                 | Struct(_)
                 | TypeName(_)
         ) {
-            self.reject("Type is not part of GLSL ES 1.00");
+            self.reject("Unsupported GLSL ES type");
         }
         Visit::Children
     }
@@ -367,11 +405,10 @@ impl Visitor for Validator {
             self.reject("Shader expression budget exceeded");
             return Visit::Parent;
         }
-        if matches!(
-            expr.content,
-            ast::ExprData::UIntConst(_) | ast::ExprData::DoubleConst(_)
-        ) {
-            self.reject("Literal is not part of GLSL ES 1.00");
+        if matches!(expr.content, ast::ExprData::DoubleConst(_))
+            || (!self.es300 && matches!(expr.content, ast::ExprData::UIntConst(_)))
+        {
+            self.reject("Unsupported GLSL ES literal");
         }
         Visit::Children
     }
@@ -467,7 +504,9 @@ impl ScopeCheck {
         let uniform = storage(&list.head.ty, ast::StorageQualifierData::Uniform);
         let attribute = storage(&list.head.ty, ast::StorageQualifierData::Attribute);
         let varying = storage(&list.head.ty, ast::StorageQualifierData::Varying);
-        let initialize = !constant && !uniform && !attribute && !(varying && !self.vertex);
+        let input = storage(&list.head.ty, ast::StorageQualifierData::In);
+        let initialize =
+            !input && !constant && !uniform && !attribute && !(varying && !self.vertex);
         let ty = list.head.ty.ty.clone();
         let mut prefix = vec![];
         let mut vars = Vec::new();
@@ -587,9 +626,13 @@ impl ScopeCheck {
                 BVec2 => "bvec2(false)",
                 BVec3 => "bvec3(false)",
                 BVec4 => "bvec4(false)",
-                Mat2 => "mat2(0.0)",
-                Mat3 => "mat3(0.0)",
-                Mat4 => "mat4(0.0)",
+                UInt => "0u",
+                UVec2 => "uvec2(0u)",
+                UVec3 => "uvec3(0u)",
+                UVec4 => "uvec4(0u)",
+                Mat2 | Mat22 => "mat2(0.0)",
+                Mat3 | Mat33 => "mat3(0.0)",
+                Mat4 | Mat44 => "mat4(0.0)",
                 _ => return Ok(()),
             };
             output.push(format!("{name}={value};"));
@@ -948,7 +991,32 @@ fn statements(source: &str) -> Result<Vec<ast::Statement>, String> {
 #[cfg(test)]
 mod tests {
     fn prepare(source: &str, vertex: bool, derivatives: bool) -> Result<String, String> {
-        super::prepare(source, vertex, derivatives, true)
+        super::prepare(source, vertex, derivatives, false, true)
+    }
+    #[test]
+    fn webgl2_shader_version_and_inputs() {
+        let shader = "#version 300 es\nlayout(location=0) in vec2 p; out vec2 uv; void main(){uv=p;gl_Position=vec4(p,0.,1.);}";
+        let prepared = super::prepare(shader, true, false, true, true).unwrap();
+        assert!(prepared.starts_with("#version 300 es"), "{prepared}");
+        assert!(
+            !prepared.contains("p = vec2") && prepared.contains("uv = vec2"),
+            "{prepared}"
+        );
+        assert!(prepare(shader, true, false).is_err());
+        for version in ["300", "310 es", "330 core"] {
+            let source = format!("#version {version}\nvoid main(){{}}");
+            assert!(super::prepare(&source, true, false, true, true).is_err());
+        }
+        assert!(
+            super::prepare(
+                "void main(){gl_FragColor=vec4(fwidth(1.));}",
+                false,
+                false,
+                true,
+                true
+            )
+            .is_err()
+        );
     }
     #[test]
     fn webgl_shader_macro_expansion_is_bounded_before_tokenization() {
@@ -1008,7 +1076,7 @@ mod tests {
             .unwrap_err()
             .contains("resource")
         );
-        assert!(super::prepare("#ifdef GL_FRAGMENT_PRECISION_HIGH\n#error highp is unavailable\n#endif\nvoid main(){}",false,false,false).is_ok());
+        assert!(super::prepare("#ifdef GL_FRAGMENT_PRECISION_HIGH\n#error highp is unavailable\n#endif\nvoid main(){}",false,false,false,false).is_ok());
     }
     #[test]
     fn webgl_shader_rules_apply_after_macro_expansion() {

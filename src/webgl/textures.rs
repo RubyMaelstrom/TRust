@@ -13,7 +13,7 @@ fn texture_target(target: u32) -> Option<(u32, usize)> {
 }
 fn pixel_size(format: u32, kind: u32) -> Option<usize> {
     match (format, kind) {
-        (gl::ALPHA | gl::LUMINANCE, gl::UNSIGNED_BYTE) => Some(1),
+        (gl::RED | gl::ALPHA | gl::LUMINANCE, gl::UNSIGNED_BYTE) => Some(1),
         (gl::LUMINANCE_ALPHA, gl::UNSIGNED_BYTE) => Some(2),
         (gl::RGB, gl::UNSIGNED_BYTE) => Some(3),
         (gl::RGBA, gl::UNSIGNED_BYTE) => Some(4),
@@ -63,22 +63,25 @@ impl Texture {
             })
             .then_some(base)
     }
-    pub(super) fn complete(&self) -> bool {
+    pub(super) fn complete(&self, webgl2: bool) -> bool {
         if let Some(complete) = self.completeness.get() {
             return complete;
         }
-        let complete = self.compute_complete();
+        let complete = self.compute_complete(webgl2);
         self.completeness.set(Some(complete));
         complete
     }
 
-    fn compute_complete(&self) -> bool {
+    fn compute_complete(&self, webgl2: bool) -> bool {
         let Some(base) = self.base() else {
             return false;
         };
         let mip = !matches!(self.min_filter, gl::NEAREST | gl::LINEAR);
         let pot = (base.width as u32).is_power_of_two() && (base.height as u32).is_power_of_two();
-        if !pot && (mip || self.wrap_s != gl::CLAMP_TO_EDGE || self.wrap_t != gl::CLAMP_TO_EDGE) {
+        if !webgl2
+            && !pot
+            && (mip || self.wrap_s != gl::CLAMP_TO_EDGE || self.wrap_t != gl::CLAMP_TO_EDGE)
+        {
             return false;
         }
         if mip {
@@ -226,8 +229,9 @@ impl Context {
                         let Some(base) = t.base() else {
                             return Some(self.error(gl::INVALID_OPERATION));
                         };
-                        if !(base.width as u32).is_power_of_two()
-                            || !(base.height as u32).is_power_of_two()
+                        if !self.attrs.webgl2
+                            && (!(base.width as u32).is_power_of_two()
+                                || !(base.height as u32).is_power_of_two())
                         {
                             return Some(self.error(gl::INVALID_OPERATION));
                         }
@@ -663,16 +667,20 @@ impl Context {
         } else {
             (i(3), i(4), u(6), u(7))
         };
-        if !matches!(
-            format,
-            gl::ALPHA | gl::LUMINANCE | gl::LUMINANCE_ALPHA | gl::RGB | gl::RGBA
-        ) || !matches!(
-            kind,
-            gl::UNSIGNED_BYTE
-                | gl::UNSIGNED_SHORT_5_6_5
-                | gl::UNSIGNED_SHORT_4_4_4_4
-                | gl::UNSIGNED_SHORT_5_5_5_1
-        ) {
+        let red = self.attrs.webgl2 && format == gl::RED;
+        if !red
+            && !matches!(
+                format,
+                gl::ALPHA | gl::LUMINANCE | gl::LUMINANCE_ALPHA | gl::RGB | gl::RGBA
+            )
+            || !matches!(
+                kind,
+                gl::UNSIGNED_BYTE
+                    | gl::UNSIGNED_SHORT_5_6_5
+                    | gl::UNSIGNED_SHORT_4_4_4_4
+                    | gl::UNSIGNED_SHORT_5_5_5_1
+            )
+        {
             return self.error(gl::INVALID_ENUM);
         }
         let Some(size) = pixel_size(format, kind) else {
@@ -681,7 +689,10 @@ impl Context {
         if w < 0 || h < 0 || i(1) < 0 || i(1) > 15 || (!sub && i(5) != 0) {
             return self.error(gl::INVALID_VALUE);
         }
-        if !sub && u(2) != format {
+        // WebGL 2 texImage2D: sized internal formats are distinct from the
+        // incoming pixel layout. Do not accept arbitrary driver enums.
+        let internal = if red { gl::R8 } else { format };
+        if !sub && u(2) != internal {
             return self.error(gl::INVALID_OPERATION);
         }
         let id = self.texture_units[self.active_texture][unit];
@@ -701,6 +712,7 @@ impl Context {
             return self.error(gl::INVALID_VALUE);
         }
         if !sub
+            && !self.attrs.webgl2
             && i(1) != 0
             && ((!w.is_positive() || !(w as u32).is_power_of_two())
                 || (!h.is_positive() || !(h as u32).is_power_of_two()))
@@ -777,7 +789,7 @@ impl Context {
                                 data[offset..offset + 3].copy_from_slice(&p[..3])
                             }
                             (gl::ALPHA, _) => data[offset] = p[3],
-                            (gl::LUMINANCE, _) => data[offset] = p[0],
+                            (gl::RED | gl::LUMINANCE, _) => data[offset] = p[0],
                             (gl::LUMINANCE_ALPHA, _) => {
                                 data[offset..offset + 2].copy_from_slice(&[p[0], p[3]])
                             }
@@ -879,7 +891,7 @@ impl Context {
                 g.tex_image_2d(
                     u(0),
                     i(1),
-                    format as i32,
+                    internal as i32,
                     w,
                     h,
                     0,
@@ -923,7 +935,9 @@ impl Context {
                     else {
                         return gl::FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
                     };
-                    if *point != gl::COLOR_ATTACHMENT0 || !matches!(i.format, gl::RGB | gl::RGBA) {
+                    if *point != gl::COLOR_ATTACHMENT0
+                        || !matches!(i.format, gl::RED | gl::RGB | gl::RGBA)
+                    {
                         return gl::FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
                     }
                     (i.width, i.height, i.format)

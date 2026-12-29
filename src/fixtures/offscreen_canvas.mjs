@@ -36,7 +36,7 @@ globalThis.offscreenResult = "pending";
     // getContext(): an OffscreenRenderingContextId and the context mode table.
     throws(() => canvas.getContext("experimental-webgl"), "TypeError");
     throws(() => canvas.getContext(), "TypeError");
-    check(canvas.getContext("webgl2") === null && canvas.getContext("webgpu") === null, "unprovided contexts");
+    check(canvas.getContext("webgpu") === null, "unprovided context");
     throws(() => canvas.getContext("2d", {colorType: "bogus"}), "TypeError");
     throws(() => canvas.getContext("2d", {toneMapping: {mode: "bogus"}}), "TypeError");
     throws(() => canvas.getContext("2d", {toneMapping: 1}), "TypeError");
@@ -63,7 +63,7 @@ globalThis.offscreenResult = "pending";
     const ctx = canvas.getContext("2d", {willReadFrequently: true});
     check(ctx instanceof OffscreenCanvasRenderingContext2D && ctx.canvas === canvas, "2d context");
     check(canvas.getContext("2d") === ctx && canvas.getContext("bitmaprenderer") === null
-        && canvas.getContext("webgl") === null, "context mode");
+        && canvas.getContext("webgl") === null && canvas.getContext("webgl2") === null, "context mode");
     check(ctx.getContextAttributes().willReadFrequently === true && ctx.getContextAttributes().alpha === true, "settings");
     check(ctx.getContextAttributes().toneMapping.mode === "standard", "default tone mapping");
     check(!("drawFocusIfNeeded" in ctx) && !("scrollPathIntoView" in ctx), "no user interface features");

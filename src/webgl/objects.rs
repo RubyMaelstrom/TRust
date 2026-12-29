@@ -187,6 +187,7 @@ impl Context {
                         &s.source,
                         s.kind == gl::VERTEX_SHADER,
                         self.derivatives,
+                        self.attrs.webgl2,
                         self.driver
                             .gl
                             .get_shader_precision_format(gl::FRAGMENT_SHADER, gl::HIGH_FLOAT)
@@ -435,7 +436,8 @@ impl Context {
                     }
                 }
                 "bindAttribLocation" | "getAttribLocation" | "getUniformLocation" => {
-                    if text.len() > 256 || !text.is_ascii() || text.contains('\0') {
+                    let max_length = if self.attrs.webgl2 { 1024 } else { 256 };
+                    if text.len() > max_length || !text.is_ascii() || text.contains('\0') {
                         return Some(self.error(gl::INVALID_VALUE));
                     }
                     if text.starts_with("webgl_") || text.starts_with("_webgl_") {
@@ -786,7 +788,7 @@ impl Context {
             return Reply::Null;
         }
         let max = if arrays {
-            a(1) as usize + count as usize - 1
+            Some(a(1) as usize + count as usize - 1)
         } else {
             let kind = a(2) as u32;
             let width = match kind {
@@ -818,6 +820,8 @@ impl Context {
             if let Some(&max) = b.index_ranges.get(&key) {
                 max
             } else {
+                // Fixed restart markers split primitives and never fetch attributes.
+                let restart = (1_u64 << (width * 8)) - 1;
                 let max = b.bytes[offset..end]
                     .chunks_exact(width)
                     .map(|v| match width {
@@ -825,8 +829,8 @@ impl Context {
                         2 => u16::from_ne_bytes([v[0], v[1]]) as usize,
                         _ => u32::from_ne_bytes([v[0], v[1], v[2], v[3]]) as usize,
                     })
-                    .max()
-                    .unwrap_or(0);
+                    .filter(|&index| !self.attrs.webgl2 || index as u64 != restart)
+                    .max();
                 if b.index_ranges.len() >= MAX_INDEX_RANGES {
                     b.index_ranges.clear();
                 }
@@ -838,6 +842,7 @@ impl Context {
             return self.error(gl::INVALID_OPERATION);
         };
         if instanced
+            && !self.attrs.webgl2
             && !p.active.iter().any(|i| {
                 self.attribs
                     .get(*i as usize)
@@ -869,6 +874,9 @@ impl Context {
                 element
             } else {
                 a.stride as usize
+            };
+            let Some(max) = max else {
+                continue;
             };
             let max = if a.divisor == 0 {
                 max
@@ -928,7 +936,7 @@ impl Context {
                     return self.error(gl::INVALID_OPERATION);
                 }
                 if let Some(t) = self.textures.get(&id)
-                    && !t.complete()
+                    && !t.complete(self.attrs.webgl2)
                 {
                     restore.push((unit, t.target, t.handle));
                 }

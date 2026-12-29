@@ -68751,6 +68751,23 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an installed EGL/GLES 3 driver"]
+    fn webgl2_native_pixels_and_api_conformance() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = platform_engine();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            let value = eval_test_value(
+                &mut engine,
+                include_str!("fixtures/webgl2_pixels.mjs"),
+                "WebGL 2 pixels",
+            )
+            .unwrap();
+            assert_eq!(value.as_engine_text(), Some("webgl2-pixels-ok"), "{tier:?}");
+        }
+    }
+
+    #[test]
     #[ignore = "requires an installed EGL/GLES driver"]
     fn webgl_draw_validation_follows_cached_state() {
         // WebGL 1.0 §6.6 (index ranges), §6.10 (one texture unit per sampler

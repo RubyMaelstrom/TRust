@@ -20555,7 +20555,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (options === undefined || (typeof options !== "object" && typeof options !== "function")) options = null;
             if (state.mode === "detached") throw error("InvalidStateError", "The OffscreenCanvas is detached");
             if (state.mode !== "none")
-                return state.mode === contextId || (state.mode === "webgl" && state.contextId === contextId) ? state.context : null;
+                return state.mode === contextId ? state.context : null;
             if (contextId === "2d") {
                 const settings = settings2D(options);
                 if (!native(state.id, "init2d", settings.backing)) return null;
@@ -20570,13 +20570,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 state.context = newBitmapContext(this, offscreenCall(state));
                 return state.context;
             }
-            if (contextId === "webgl" && webglAPI) {
-                const context = webglAPI.create(this, options);
+            if ((contextId === "webgl" || contextId === "webgl2") && webglAPI) {
+                const context = webglAPI.create(this, options, contextId);
                 if (!context) return null;
-                state.mode = "webgl"; state.contextId = "webgl"; state.context = context;
+                state.mode = contextId; state.context = context;
                 return context;
             }
-            // WebGL 2 and WebGPU contexts are not provided: "If context is
+            // WebGPU contexts are not provided: "If context is
             // null, then return null".
             return null;
         }
@@ -20855,7 +20855,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if(kind==="experimental-webgl")kind="webgl";
             const old = canvasApply(canvasGet,canvasContexts,[this]);
             if (old) {
-                const mode = webglAPI.is(old) ? "webgl" : canvasAPI.isBitmapContext(old) ? "bitmaprenderer" : "2d";
+                const mode = webglAPI.mode(old) || (canvasAPI.isBitmapContext(old) ? "bitmaprenderer" : "2d");
                 return mode === kind ? old : null;
             }
             if (kind === "2d") {
@@ -20872,7 +20872,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 canvasApply(canvasSet, canvasContexts, [this, context]);
                 return context;
             }
-            if (kind === "webgl") return webglAPI.create(this, options);
+            if (kind === "webgl" || kind === "webgl2") return webglAPI.create(this, options, kind);
             return null;
         }
         // HTML #dom-canvas-todataurl: PNG, JPEG or WebP (other types are PNG),
@@ -33360,13 +33360,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         set disabled(value) { svgElementId(this, svgNamesFor(g.SVGStyleElement)); const sheet = elementSheet(this); if (sheet) sheet.disabled = value; },
     });
 
-    // The WebGL 2 interface remains non-constructible; unsupported context kinds
-    // return null so content can select the implemented WebGL 1 API.
-    for (const __n of ["WebGL2RenderingContext"]) {
-        const __C = function () { throw new TypeError("Illegal constructor"); };
-        try { Object.defineProperty(__C, "name", { value: __n }); } catch (e) {}
-        g[__n] = __C;
-    }
     // HTML #dom-image, #dom-audio and #dom-option are [LegacyFactoryFunction]s:
     // Web IDL #legacy-factory-functions gives each length 0 and a fixed
     // `prototype` property naming the interface prototype object, and a call

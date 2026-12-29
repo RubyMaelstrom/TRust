@@ -7,6 +7,10 @@
 //! GLSL ES 1.00.17; EGL 1.5 §§3.5 and 3.7. Contexts belong to the page actor,
 //! while the canonical DOM owns the presentation bitmap consumed by both UIs.
 
+//! WebGL 2.0 (Khronos 39443210, 2026-11-19), context creation, vertex arrays,
+//! GLSL ES 3.00 and differences from WebGL 1.0. This is a subset of the
+//! GLES 3 API: e.g. 3D textures and transform feedback aren't exposed.
+
 mod color_space;
 mod context;
 mod driver;

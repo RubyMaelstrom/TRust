@@ -87,7 +87,7 @@ pub(super) struct Driver {
 }
 
 impl Driver {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(webgl2: bool) -> Result<Self, String> {
         let display = display()?;
         let api = &display.api;
         let dpy = display.handle();
@@ -100,7 +100,11 @@ impl Driver {
                     egl::SURFACE_TYPE,
                     egl::PBUFFER_BIT,
                     egl::RENDERABLE_TYPE,
-                    egl::OPENGL_ES2_BIT,
+                    if webgl2 {
+                        egl::OPENGL_ES3_BIT
+                    } else {
+                        egl::OPENGL_ES2_BIT
+                    },
                     egl::RED_SIZE,
                     8,
                     egl::GREEN_SIZE,
@@ -123,7 +127,7 @@ impl Driver {
                 None,
                 &[
                     egl::CONTEXT_MAJOR_VERSION,
-                    2,
+                    if webgl2 { 3 } else { 2 },
                     egl::CONTEXT_OPENGL_ROBUST_ACCESS,
                     egl::TRUE as i32,
                     egl::CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY,
@@ -216,7 +220,7 @@ mod tests {
     #[test]
     #[ignore = "requires an installed EGL/GLES driver"]
     fn system_gles_context_is_robust_and_can_read_pixels() {
-        let driver = Driver::new().expect("system EGL/GLES context");
+        let driver = Driver::new(false).expect("system EGL/GLES context");
         driver.make_current().unwrap();
         unsafe {
             eprintln!(
@@ -240,7 +244,7 @@ mod tests {
             assert_eq!(pixel, [255, 0, 0, 255]);
             assert_eq!(driver.gl.get_error(), glow::NO_ERROR);
         }
-        let other = Driver::new().expect("second independent context");
+        let other = Driver::new(false).expect("second independent context");
         // Switching back must reach EGL, and repeated commands may reuse it.
         driver.make_current().unwrap();
         driver.make_current().unwrap();
@@ -255,7 +259,7 @@ mod tests {
         drop(other);
         assert!(display().unwrap().api.get_current_context().is_none());
         assert_eq!(CURRENT_CONTEXT.get(), 0);
-        let replacement = Driver::new().expect("context after dropping the current one");
+        let replacement = Driver::new(false).expect("context after dropping the current one");
         replacement.make_current().unwrap();
         assert_eq!(
             replacement.display.api.get_current_context(),

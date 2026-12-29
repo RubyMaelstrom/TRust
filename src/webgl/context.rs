@@ -10,6 +10,7 @@ pub(super) const MAX_OBJECTS: usize = 16384;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Attributes {
+    pub webgl2: bool,
     pub alpha: bool,
     pub depth: bool,
     pub stencil: bool,
@@ -20,6 +21,7 @@ pub(crate) struct Attributes {
 impl Default for Attributes {
     fn default() -> Self {
         Self {
+            webgl2: false,
             alpha: true,
             depth: true,
             stencil: false,
@@ -64,7 +66,8 @@ pub(super) struct Buffer {
     pub bytes: Vec<u8>,
     /// The largest index of each validated `drawElements` range, keyed by
     /// (type, byte offset, count), until the bytes change.
-    pub index_ranges: HashMap<(u32, usize, usize), usize>,
+    /// None means every index was a primitive restart marker.
+    pub index_ranges: HashMap<(u32, usize, usize), Option<usize>>,
 }
 pub(super) struct Shader {
     pub handle: gl::Shader,
@@ -224,11 +227,15 @@ impl Context {
         generation: u64,
         budget: usize,
     ) -> Result<Self, String> {
-        let driver = Driver::new()?;
+        let driver = Driver::new(attrs.webgl2)?;
         // SAFETY: Driver owns the current context on this thread. All following
         // handles are created by it and never passed to another context.
         unsafe {
             let g = &driver.gl;
+            // WebGL 2.0 #NO_PRIMITIVE_RESTART_FIXED_INDEX: always enabled.
+            if attrs.webgl2 {
+                g.enable(gl::PRIMITIVE_RESTART_FIXED_INDEX);
+            }
             if attrs.fail_caveat {
                 let renderer = g.get_parameter_string(gl::RENDERER).to_ascii_lowercase();
                 if ["llvmpipe", "softpipe", "software"]
@@ -288,7 +295,7 @@ impl Context {
                     },
                 )]),
                 vertex_array: 0,
-                vertex_array_extension: false,
+                vertex_array_extension: attrs.webgl2,
                 retired_buffers: vec![],
                 array_buffer: 0,
                 element_buffer: 0,
@@ -305,8 +312,8 @@ impl Context {
                 drawing_buffer_color_space: Default::default(),
                 unpack_color_space: Default::default(),
                 derivatives: false,
-                uint_indices: false,
-                instancing: false,
+                uint_indices: attrs.webgl2,
+                instancing: attrs.webgl2,
                 resources: 0,
                 budget,
                 validation_serial: 0,
@@ -868,7 +875,8 @@ impl Context {
                 "stencilOpSeparate" => g.stencil_op_separate(u(0), u(1), u(2), u(3)),
                 "hint" => {
                     if u(0) != gl::GENERATE_MIPMAP_HINT
-                        && !(self.derivatives && u(0) == gl::FRAGMENT_SHADER_DERIVATIVE_HINT)
+                        && !((self.derivatives || self.attrs.webgl2)
+                            && u(0) == gl::FRAGMENT_SHADER_DERIVATIVE_HINT)
                     {
                         return self.error(gl::INVALID_ENUM);
                     }
@@ -939,6 +947,9 @@ impl Context {
         let g = &self.driver.gl;
         let es3 = g.version().major >= 3;
         let mut names = vec!["WEBGL_debug_renderer_info", "WEBGL_lose_context"];
+        if self.attrs.webgl2 {
+            return names;
+        }
         if es3
             || g.supported_extensions()
                 .contains("GL_OES_standard_derivatives")
@@ -964,6 +975,10 @@ impl Context {
             match p {
                 gl::VENDOR => Reply::Text("TRust".into()),
                 gl::RENDERER => Reply::Text("WebGL".into()),
+                gl::VERSION if self.attrs.webgl2 => Reply::Text("WebGL 2.0 (OpenGL ES 3.0)".into()),
+                gl::SHADING_LANGUAGE_VERSION if self.attrs.webgl2 => {
+                    Reply::Text("WebGL GLSL ES 3.00".into())
+                }
                 gl::VERSION => Reply::Text("WebGL 1.0 (OpenGL ES 2.0)".into()),
                 gl::SHADING_LANGUAGE_VERSION => {
                     Reply::Text("WebGL GLSL ES 1.0 (GLSL ES 1.00)".into())
@@ -981,7 +996,7 @@ impl Context {
                 0x9240 => Reply::Bool(self.flip),
                 0x9241 => Reply::Bool(self.premultiply),
                 0x9243 => self.colorspace.into(),
-                gl::FRAGMENT_SHADER_DERIVATIVE_HINT if self.derivatives => {
+                gl::FRAGMENT_SHADER_DERIVATIVE_HINT if self.derivatives || self.attrs.webgl2 => {
                     g.get_parameter_i32(p).into()
                 }
                 gl::IMPLEMENTATION_COLOR_READ_FORMAT => gl::RGBA.into(),
