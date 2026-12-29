@@ -6922,7 +6922,7 @@ mod desktop {
     /// set, layout, scroll position, viewport or presentation changes.
     #[derive(Default)]
     struct AnimationSchedule {
-        key: Option<(u64, u64, u64, u64, u64, u64, usize)>,
+        key: Option<([u64; 8], usize)>,
         frames: bool,
         last_frame: Option<Instant>,
     }
@@ -6942,12 +6942,21 @@ mod desktop {
         }
         let targets = page.dom.borrow().css_animation_frame_targets();
         let mut wake = None;
-        if !targets.is_empty() {
+        let inner_svg = !page.terminal_presentation && page.dom.borrow().has_inner_svg_animations();
+        let canvases = if page.terminal_presentation {
+            0
+        } else {
+            page.dom.borrow().canvases.borrow().len()
+        };
+        if inner_svg || canvases != 0 || !targets.is_empty() {
             // The terminal's cell compositor paints no CSS colors, shadows
             // or backgrounds: a paint-only animation can never change a cell
             // there, so it is sampled only with other rendering updates.
             let visible_paint = !page.terminal_presentation && !page.hidden;
-            let scroll = if visible_paint && targets.iter().any(|target| target.paint_only) {
+            let scroll = if inner_svg
+                || canvases != 0
+                || (visible_paint && targets.iter().any(|target| target.paint_only))
+            {
                 (
                     trust_number(page, "windowScrollX").unwrap_or(0.0),
                     trust_number(page, "windowScrollY").unwrap_or(0.0),
@@ -6959,18 +6968,23 @@ mod desktop {
                 .engine
                 .host_mut::<HostState>()
                 .map_or(DEFAULT_VIEWPORT, |state| state.viewport.get());
-            let dom = page.dom.borrow();
+            let mut dom = page.dom.borrow_mut();
             let render = page
                 .last_render
                 .as_ref()
                 .map_or(0, |render| std::sync::Arc::as_ptr(&render.layout) as usize);
             let key = (
-                dom.css_animation_generation() ^ (u64::from(visible_paint) << 63),
-                dom.epoch(),
-                dom.layout_presentation_epoch(),
-                scroll.0.to_bits(),
-                scroll.1.to_bits(),
-                (u64::from(viewport.width.to_bits()) << 32) | u64::from(viewport.height.to_bits()),
+                [
+                    dom.css_animation_generation() ^ (u64::from(visible_paint) << 63),
+                    dom.epoch(),
+                    dom.layout_presentation_epoch(),
+                    dom.scroll_epoch(),
+                    canvases as u64,
+                    scroll.0.to_bits(),
+                    scroll.1.to_bits(),
+                    (u64::from(viewport.width.to_bits()) << 32)
+                        | u64::from(viewport.height.to_bits()),
+                ],
                 render,
             );
             if schedule.key != Some(key) {
@@ -6985,9 +6999,17 @@ mod desktop {
                     f64::from(viewport.width),
                     f64::from(viewport.height),
                 );
+                if inner_svg && dom.update_svg_animation_visibility(view, &rect) {
+                    page.render_pending = true;
+                }
+                if canvases != 0 && dom.update_canvas_visibility(view, &rect) {
+                    page.render_pending = true;
+                }
                 schedule.frames = targets.iter().any(|target| {
-                    !target.paint_only
-                        || (visible_paint && !dom.css_animation_invisible(target.node, view, &rect))
+                    !(inner_svg && dom.svg_animation_offscreen(target.node))
+                        && (!target.paint_only
+                            || (visible_paint
+                                && !dom.css_animation_invisible(target.node, view, &rect)))
                 });
                 schedule.key = Some(key);
             }
@@ -16229,6 +16251,34 @@ mod desktop {
             })
             .await
             .expect("timed out sampling the composited animation");
+        }
+
+        #[tokio::test]
+        async fn offscreen_svg_animation_sleeps_and_resumes_on_scroll() {
+            let html = r#"<!doctype html><style>body{margin:0}
+                path{animation:dash 1s linear infinite}
+                @keyframes dash{from{stroke-dashoffset:32px}to{stroke-dashoffset:0px}}
+                circle{animation:pulse 2s linear infinite alternate}
+                @keyframes pulse{from{opacity:1;r:20px}to{opacity:.2;r:40px}}</style>
+                <div style="height:4000px"></div>
+                <svg width="200" height="100"><g>
+                <path d="M0 20H200" stroke="red" stroke-dasharray="16 16"/>
+                <circle cx="50" cy="50" r="20"/></g></svg>
+                <div style="height:4000px"></div>"#;
+            let window = Duration::from_millis(750);
+            let (frames, _) = css_animation_frames(html, false, window, vec![]).await;
+            assert_eq!(frames, 0, "offscreen SVG requested presentation");
+            let scroll = PageCmd::Scroll { x: 0., y: 3900. };
+            let (frames, _) = css_animation_frames(html, false, window, vec![scroll]).await;
+            assert!(frames >= 8, "visible SVG did not animate: {frames}");
+
+            // Other rendering opportunities must still sample the timeline
+            // without rebuilding the invisible image for every callback.
+            let raf = format!(
+                "{html}<script>function tick(){{requestAnimationFrame(tick)}}tick()</script>"
+            );
+            let (frames, _) = css_animation_frames(&raf, false, window, vec![]).await;
+            assert_eq!(frames, 0, "rAF kept repainting an offscreen SVG");
         }
 
         #[tokio::test]
@@ -51107,6 +51157,49 @@ mod tests {
         assert!(cache.borrow().complete_geometry);
         assert_eq!(lazy, complete);
         assert_eq!(crate::layout2::layout_pass_count(), start + 1);
+    }
+
+    #[test]
+    fn offscreen_canvas_animation_preserves_readback_and_repaints_on_return() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            "<canvas id=c width=12 height=10></canvas>",
+        )));
+        let mut engine = configured_engine(
+            HostState::new(dom.clone(), Rc::new(RealmClock::new())),
+            DEFAULT_URL,
+        );
+        let id = dom.borrow().get_by_id("c").unwrap();
+        eval(
+            &mut engine,
+            "const ctx=document.getElementById('c').getContext('2d');",
+            "canvas",
+        )
+        .unwrap();
+        let rect = |node| (node == id).then_some((0., 2000., 12., 10.));
+        dom.borrow_mut().take_dirty();
+        dom.borrow_mut()
+            .update_canvas_visibility((0., 0., 800., 600.), &rect);
+        eval(&mut engine, "ctx.fillStyle='red';ctx.fillRect(0,0,12,10);ctx.fillStyle='blue';ctx.fillRect(0,0,12,10)", "paint").unwrap();
+        assert!(!dom.borrow_mut().take_presentation_dirty());
+        assert_eq!(
+            string_value(&mut engine, "String(ctx.getImageData(0,0,1,1).data)"),
+            "0,0,255,255"
+        );
+        assert!(
+            dom.borrow_mut()
+                .update_canvas_visibility((0., 1300., 800., 600.), &rect)
+        );
+        assert!(dom.borrow_mut().take_presentation_dirty());
+        assert_eq!(
+            &dom.borrow().canvas_image(id).unwrap().image.rgba[..4],
+            &[0, 0, 255, 255]
+        );
+        assert!(
+            !dom.borrow_mut()
+                .update_canvas_visibility((0., 1900., 800., 600.), &rect)
+        );
+        eval(&mut engine, "ctx.clearRect(0,0,12,10)", "clear").unwrap();
+        assert!(dom.borrow_mut().take_presentation_dirty());
     }
 
     #[test]

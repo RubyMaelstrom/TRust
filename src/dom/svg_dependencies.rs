@@ -341,6 +341,45 @@ impl Dom {
         }
     }
 
+    /// SVG 2 #processingURL-target and #UseShadowTree. The document-wide
+    /// fallback for an unresolved paint reference in another image must not
+    /// keep an unrelated anonymous shape animating. An instance elsewhere
+    /// would have to name the shape or a containing SVG subtree. Always
+    /// honor recorded source edges, including the ones created by use.
+    pub(super) fn svg_animation_is_local(&self, node: NodeId, root: NodeId) -> bool {
+        let state = self.svg_dependencies.borrow();
+        if state.global_conservative || !state.consumers.contains_key(&root) {
+            return false;
+        }
+        let uncertain = state
+            .conservative
+            .get(&self.nodes[node].owner_document)
+            .is_some_and(|users| users.iter().any(|&user| user != root));
+        if uncertain && self.child_iter(node).next().is_some() {
+            return false;
+        }
+        let mut current = node;
+        loop {
+            if state
+                .sources
+                .get(&current)
+                .is_some_and(|users| users.iter().any(|&user| user != root))
+                || (uncertain
+                    && (self.attr(current, "id").is_some()
+                        || self.shadow_roots.contains_key(&current)))
+            {
+                return false;
+            }
+            if current == root {
+                return true;
+            }
+            let Some(parent) = self.nodes[current].parent else {
+                return false;
+            };
+            current = parent;
+        }
+    }
+
     /// Find direct and indirect users of changed canonical source subtrees.
     /// `binding_change` includes insertion/removal/reorder and ID mutations:
     /// successful lookups as well as unresolved ones must be reconsidered.

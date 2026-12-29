@@ -118,6 +118,31 @@ fn svg_dependent(property: &str) -> bool {
     matches!(property, "color" | "caret-color")
 }
 
+/// Properties confined to the contents of a clipped SVG image. The
+/// outermost svg itself can resize or move the CSS box. Mixed tracks
+/// such as display or font changes still need ordinary invalidation.
+fn svg_image_property(name: &str) -> bool {
+    matches!(
+        name,
+        "opacity"
+            | "fill-opacity"
+            | "stroke-opacity"
+            | "stroke-dashoffset"
+            | "stroke-dasharray"
+            | "stroke-width"
+            | "transform"
+            | "color"
+            | "cx"
+            | "cy"
+            | "r"
+            | "rx"
+            | "ry"
+            | "d"
+            | "x"
+            | "y"
+    )
+}
+
 /// (element, animationName, type, elapsedTime, pseudoElement).
 pub(crate) type AnimationEvent = (NodeId, String, &'static str, f64, &'static str);
 
@@ -456,6 +481,11 @@ struct Element {
     /// The DOM revision `svg` describes; insertions below the element do not
     /// restyle it.
     svg_epoch: u64,
+    /// Inner graphics are serialized into this replaced element. Its
+    /// viewport, unlike the shapes inside it, has a retained CSS box.
+    svg_viewport: Option<NodeId>,
+    offscreen: bool,
+    deferred: bool,
 }
 
 /// Web Animations #effect-composition / #the-effect-value-of-a-keyframe-animation-effect.
@@ -1058,6 +1088,14 @@ impl State {
     }
 }
 
+fn outside_animation_view(
+    (x, y, w, h): (f64, f64, f64, f64),
+    (bx, by, bw, bh): (f64, f64, f64, f64),
+) -> bool {
+    const MARGIN: f64 = 128.0;
+    bx + bw < x - MARGIN || bx > x + w + MARGIN || by + bh < y - MARGIN || by > y + h + MARGIN
+}
+
 /// What a frame requires of the presentation for one animated element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FrameTarget {
@@ -1625,6 +1663,91 @@ impl Dom {
         })
     }
 
+    /// HTML #the-canvas-element, #update-the-rendering. A 2D context's
+    /// drawing and readback continue normally. Coalesce pixel-only damage
+    /// while the replaced box is outside the viewport. WebGL and transferred
+    /// frames have their own presentation semantics.
+    pub(crate) fn update_canvas_visibility(
+        &mut self,
+        view: (f64, f64, f64, f64),
+        rect: &dyn Fn(NodeId) -> Option<(f64, f64, f64, f64)>,
+    ) -> bool {
+        let mut resume = Vec::new();
+        for (&node, canvas) in self.canvases.borrow_mut().iter_mut() {
+            if canvas.webgl || canvas.sizing != crate::canvas::Sizing::Attributes {
+                continue;
+            }
+            let outside = rect(node).is_some_and(|bounds| outside_animation_view(view, bounds))
+                && self.animation_box_invisible(node, view, rect, true);
+            if canvas.set_outside_view(outside) {
+                resume.push(node);
+            }
+        }
+        for &node in &resume {
+            self.replaced_pixels_changed(node);
+        }
+        !resume.is_empty()
+    }
+
+    pub(crate) fn has_inner_svg_animations(&self) -> bool {
+        self.animations
+            .elements
+            .values()
+            .any(|el| el.svg_viewport.is_some())
+    }
+
+    pub(crate) fn svg_animation_offscreen(&self, node: NodeId) -> bool {
+        self.animations
+            .elements
+            .get(&(node, None))
+            .is_some_and(|el| el.offscreen)
+    }
+
+    /// SVG 2 #TermOutermostSVGElement, #OverflowAndClipProperties and
+    /// #UseShadowTree. Only cull an inner animation when the entire clipped
+    /// image misses the viewport and no other image consumes the source.
+    /// Script-observed CSS animations have their own clock, but can defer
+    /// presentation on exactly the same terms.
+    pub(crate) fn update_svg_animation_visibility(
+        &mut self,
+        view: (f64, f64, f64, f64),
+        rect: &dyn Fn(NodeId) -> Option<(f64, f64, f64, f64)>,
+    ) -> bool {
+        let mut roots = FxHashMap::default();
+        let mut changes = Vec::new();
+        for (&(node, _), element) in &self.animations.elements {
+            let Some(root) = element.svg_viewport else {
+                continue;
+            };
+            // Reject visible roots before allocating, reading styles or
+            // walking ancestors. The margin lets scrolling start paint early.
+            let distant = rect(root).is_some_and(|bounds| outside_animation_view(view, bounds))
+                && *roots.entry(root).or_insert_with(|| {
+                    ["overflow-x", "overflow-y"].iter().all(|axis| {
+                        self.cascaded(root, axis).is_none_or(|value| {
+                            matches!(value.trim(), "hidden" | "scroll" | "clip" | "auto")
+                        })
+                    }) && self.animation_box_invisible(root, view, rect, true)
+                });
+            let offscreen = distant && self.svg_animation_is_local(node, root);
+            if offscreen != element.offscreen || (!offscreen && element.deferred) {
+                changes.push((node, offscreen));
+            }
+        }
+        let mut resume = Vec::new();
+        for (node, offscreen) in changes {
+            let element = self.animations.elements.get_mut(&(node, None)).unwrap();
+            element.offscreen = offscreen;
+            if !offscreen && std::mem::take(&mut element.deferred) {
+                resume.push(node);
+            }
+        }
+        // A paused or filled effect can have the same value at the next
+        // sample. Release its pending image even without another change.
+        self.invalidate_animation_layout(&resume);
+        !resume.is_empty()
+    }
+
     /// Gecko `KeyframeEffect::CanThrottleIfNotVisible` for a paint-only
     /// animated element: nothing it paints can currently be seen, because
     /// it is in a `visibility: hidden` subtree without visible descendants,
@@ -1640,8 +1763,17 @@ impl Dom {
         view: (f64, f64, f64, f64),
         rect: &dyn Fn(NodeId) -> Option<(f64, f64, f64, f64)>,
     ) -> bool {
+        self.animation_box_invisible(node, view, rect, false)
+    }
+
+    fn animation_box_invisible(
+        &self,
+        node: NodeId,
+        view: (f64, f64, f64, f64),
+        rect: &dyn Fn(NodeId) -> Option<(f64, f64, f64, f64)>,
+        replaced: bool,
+    ) -> bool {
         const LIMIT: usize = 512;
-        const MARGIN: f64 = 128.0;
         let hidden = |id: NodeId| {
             self.computed_value_resolved(id, "visibility")
                 .is_some_and(|value| matches!(value.trim(), "hidden" | "collapse"))
@@ -1694,6 +1826,13 @@ impl Dom {
                     || self
                         .computed_value_resolved(id, "transform")
                         .is_some_and(|value| value.trim() != "none")
+                    || (replaced
+                        && ["translate", "scale", "rotate", "filter"]
+                            .iter()
+                            .any(|name| {
+                                self.computed_value_resolved(id, name)
+                                    .is_some_and(|value| value.trim() != "none")
+                            }))
                     || compositor()
                     || (id != node
                         && (self.scroll_metric(id, 0).unwrap_or(0.0) != 0.0
@@ -1704,18 +1843,21 @@ impl Dom {
         if moving {
             return false;
         }
+        // The caller already checked the replaced box. Its clipped contents
+        // need no descendant walk or separate CSS boxes.
+        if replaced {
+            return true;
+        }
         // nsIFrame::IsScrolledOutOfView, with border boxes standing in for
         // ink overflow rectangles.
         let Some(nodes) = subtree(node) else {
             return false;
         };
-        let (x, y, w, h) = view;
-        let (left, top, right, bottom) = (x - MARGIN, y - MARGIN, x + w + MARGIN, y + h + MARGIN);
         let mut boxes = nodes.into_iter().filter_map(rect).peekable();
         if boxes.peek().is_none() {
             return false;
         }
-        boxes.all(|(bx, by, bw, bh)| bx + bw < left || bx > right || by + bh < top || by > bottom)
+        boxes.all(|bounds| outside_animation_view(view, bounds))
     }
 
     /// Web Animations 1 #document-timelines: the time origin of this
@@ -1918,6 +2060,17 @@ impl Dom {
         for (&(id, pseudo), element) in elements.iter_mut() {
             if pseudo.is_none() && element.svg_epoch != self.epoch {
                 element.svg = self.subtree_has_svg(id);
+                element.svg_viewport = self.svg_outermost(id).filter(|&root| {
+                    root != id
+                        && element
+                            .animations
+                            .iter()
+                            .flat_map(|a| &a.tracks)
+                            .all(|track| {
+                                svg_image_property(PROPS[usize::from(track.property)].name)
+                            })
+                });
+                element.offscreen = false;
                 element.svg_epoch = self.epoch;
             }
         }
@@ -2226,6 +2379,9 @@ impl Dom {
                 tree_order: order,
                 svg: false,
                 svg_epoch: u64::MAX,
+                svg_viewport: None,
+                offscreen: false,
+                deferred: false,
             },
         );
     }
@@ -2506,12 +2662,16 @@ impl Dom {
                 pseudo_layout.push(id);
                 continue;
             }
-            let svg = self
-                .animations
-                .elements
-                .get(&target)
-                .is_some_and(|element| element.svg)
-                || self.has_script_animation(id) && self.subtree_has_svg(id);
+            let scripted = self.has_script_animation(id);
+            let (svg, defer) = match self.animations.elements.get_mut(&target) {
+                Some(element) => {
+                    let defer = !scripted && element.offscreen && element.svg_epoch == self.epoch;
+                    element.deferred |= defer;
+                    (element.svg, defer)
+                }
+                None => (false, false),
+            };
+            let svg = svg || scripted && self.subtree_has_svg(id);
             fn lookup(values: Option<&Vec<(u16, String)>>, property: u16) -> Option<&str> {
                 values?
                     .iter()
@@ -2533,6 +2693,13 @@ impl Dom {
                     continue;
                 }
                 let name = PROPS[usize::from(property)].name;
+                // Other rAF callbacks and Web Animations can still sample
+                // an offscreen effect. Publish computed values immediately,
+                // deferring only the rebuild of the isolated SVG image.
+                if defer {
+                    self.forget_animated_value(id, usize::from(property));
+                    continue;
+                }
                 if self.defer_css_compositor_change(id, name) {
                     continue;
                 }

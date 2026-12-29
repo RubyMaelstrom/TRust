@@ -644,10 +644,24 @@ pub(crate) struct Canvas {
     webgl_front: Option<crate::render::CanvasImage>,
     image_handle: crate::render::ImageHandle,
     bitmap_revision: u64,
+    /// Only presentation is deferred. Script reads the current bitmap.
+    outside_view: bool,
+    paint_pending: bool,
     pub generation: u64,
 }
 
 impl Canvas {
+    pub(crate) fn defer_offscreen_paint(&mut self) -> bool {
+        self.paint_pending = self.outside_view;
+        self.outside_view
+    }
+
+    /// Request one catch-up paint even if drawing stopped while offscreen.
+    pub(crate) fn set_outside_view(&mut self, outside: bool) -> bool {
+        self.outside_view = outside;
+        !outside && std::mem::take(&mut self.paint_pending)
+    }
+
     pub fn new(width: u32, height: u32, alpha: bool) -> Option<Self> {
         let mut out = Self {
             width,
@@ -671,6 +685,8 @@ impl Canvas {
             webgl_front: None,
             image_handle: crate::render::ImageHandle::for_canvas(),
             bitmap_revision: 0,
+            outside_view: false,
+            paint_pending: false,
             generation: 0,
         };
         out.resize(width, height)?;

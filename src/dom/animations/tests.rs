@@ -657,6 +657,96 @@ fn invisible_paint_only_animations_can_be_throttled() {
 }
 
 #[test]
+fn offscreen_svg_animation_preserves_timing_geometry_and_the_return_frame() {
+    let mut dom = setup(
+        "circle{animation:grow 4s linear forwards}
+         @keyframes grow{from{r:10px}to{r:30px}}",
+        "<svg id=root width=100 height=100><circle id=dot cx=50 cy=50 r=10 /></svg>",
+    );
+    let root = dom.get_by_id("root").unwrap();
+    let dot = dom.get_by_id("dot").unwrap();
+    let rect = |id| (id == root).then_some((0., 2000., 100., 100.));
+    dom.update_css_animations(0.);
+    let initial = dom.svg_image_data(root, None).unwrap();
+    dom.take_css_animation_updates();
+    dom.take_css_animation_events();
+    let epoch = dom.layout_presentation_epoch();
+    dom.update_svg_animation_visibility((0., 0., 800., 600.), &rect);
+    assert!(dom.svg_animation_offscreen(dot));
+    assert_eq!(dom.css_animation_next_change(), Some(4.));
+    dom.update_css_animations(2.);
+    assert_eq!(dom.layout_presentation_epoch(), epoch);
+    assert_eq!(dom.take_css_animation_updates(), (false, false));
+    assert_eq!(value(&dom, "dot", "r").as_deref(), Some("20px"));
+    // SVG 2 #BoundingBoxes: script sees the current geometry even when
+    // the image in the retained presentation hasn't been rebuilt.
+    let bounds = dom.svg_bbox(dot, svg_geometry::BoundingBoxOptions::OBJECT, (100., 100.));
+    assert!((bounds[2] - 40.).abs() < 0.01, "{bounds:?}");
+    dom.update_css_animations(4.);
+    assert_eq!(dom.take_css_animation_events()[0].2, "animationend");
+    assert_eq!(dom.layout_presentation_epoch(), epoch);
+    // Resume inside the prepaint margin even though the effect is now
+    // filling and won't generate any more frames of its own.
+    assert!(dom.update_svg_animation_visibility((0., 1300., 800., 600.), &rect));
+    assert!(!dom.svg_animation_offscreen(dot));
+    assert_eq!(dom.take_css_animation_updates(), (false, true));
+    assert_ne!(dom.svg_image_data(root, None).unwrap(), initial);
+    assert_eq!(value(&dom, "dot", "r").as_deref(), Some("30px"));
+}
+
+#[test]
+fn offscreen_svg_animation_ignores_unrelated_paint_server_references() {
+    let mut dom = setup(
+        "circle{animation:pulse 1s linear infinite}@keyframes pulse{to{opacity:.2}}",
+        r##"<svg id="other"><defs><linearGradient id="gradient"/></defs>
+            <rect width="40" height="40" fill="url(#gradient)"/></svg>
+            <svg><circle class="dot" r="20"/></svg>"##,
+    );
+    let dot = dom
+        .descendants(dom.document())
+        .find(|&id| dom.tag_name(id) == Some("circle"))
+        .unwrap();
+    let root = dom.svg_outermost(dot).unwrap();
+    let other = dom.get_by_id("other").unwrap();
+    dom.update_css_animations(0.);
+    dom.svg_image_data(other, None).unwrap();
+    dom.svg_image_data(root, None).unwrap();
+    assert!(dom.svg_dirty_consumers(&[dot], false).contains(&other));
+    dom.update_svg_animation_visibility((0., 0., 800., 600.), &|id| {
+        (id == root).then_some((0., 2000., 100., 100.))
+    });
+    assert!(dom.svg_animation_offscreen(dot));
+}
+
+#[test]
+fn offscreen_svg_animation_keeps_shared_and_moving_graphics_live() {
+    for (style, other) in [
+        ("position:fixed", ""),
+        ("transform:translateY(-2000px)", ""),
+        ("overflow:visible", ""),
+        ("", "<svg id=other><use href='#shared'/></svg>"),
+    ] {
+        let mut dom = setup(
+            "circle{animation:grow 4s linear infinite}@keyframes grow{from{r:10px}to{r:30px}}",
+            &format!(
+                "<svg id=root style='{style}'><g id=shared><circle id=dot r=10 /></g></svg>{other}"
+            ),
+        );
+        let root = dom.get_by_id("root").unwrap();
+        let dot = dom.get_by_id("dot").unwrap();
+        dom.update_css_animations(0.);
+        dom.svg_image_data(root, None).unwrap();
+        if let Some(user) = dom.get_by_id("other") {
+            dom.svg_image_data(user, None).unwrap();
+        }
+        dom.update_svg_animation_visibility((0., 0., 800., 600.), &|id| {
+            (id == root).then_some((0., 2000., 100., 100.))
+        });
+        assert!(!dom.svg_animation_offscreen(dot), "{style} {other}");
+    }
+}
+
+#[test]
 fn unanimated_documents_do_no_animation_work() {
     let mut dom = setup("p{color:red}", "<p id=a>a</p>");
     dom.update_css_animations(0.);

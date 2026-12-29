@@ -7314,6 +7314,14 @@ impl Dom {
     }
 
     pub(crate) fn canvas_changed(&mut self, id: NodeId) {
+        if self
+            .canvases
+            .get_mut()
+            .get_mut(&id)
+            .is_some_and(crate::canvas::Canvas::defer_offscreen_paint)
+        {
+            return;
+        }
         self.replaced_pixels_changed(id);
     }
 
