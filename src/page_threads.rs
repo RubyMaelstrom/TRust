@@ -84,6 +84,34 @@ impl PageThreads {
             .any(|entry| !entry.thread.is_finished())
     }
 
+    /// A live-site test can finish while the page is still destroying
+    /// WebGL contexts on its own thread. Wait for that one actor without
+    /// stopping the registry or interrupting other tests.
+    #[cfg(test)]
+    fn join_test_page(&self, interrupt: &Arc<trust_js::RuntimeInterrupt>) {
+        let entry = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(index) = state
+                .threads
+                .iter()
+                .position(|entry| Arc::ptr_eq(&entry.interrupt, interrupt))
+            else {
+                // A later spawn can already have joined the finished actor.
+                return;
+            };
+            state.threads.swap_remove(index)
+        };
+        entry.interrupt.cancel();
+        if let Some(cache) = entry.cache.upgrade() {
+            cache.cancel();
+        }
+        if let Err(panic) = entry.thread.join()
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     fn shutdown(&self) {
         let threads = {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -131,6 +159,16 @@ pub(crate) fn shutdown() {
 
 pub(crate) fn running() -> bool {
     THREADS.running()
+}
+
+#[cfg(test)]
+pub(crate) struct TestPageCleanup(pub(crate) Arc<trust_js::RuntimeInterrupt>);
+
+#[cfg(test)]
+impl Drop for TestPageCleanup {
+    fn drop(&mut self) {
+        THREADS.join_test_page(&self.0);
+    }
 }
 
 #[cfg(test)]
@@ -184,6 +222,38 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::Interrupted
         );
+        threads.shutdown();
+    }
+
+    #[test]
+    fn test_page_cleanup_joins_only_the_requested_actor() {
+        let threads = PageThreads::default();
+        let other = Arc::new(trust_js::RuntimeInterrupt::default());
+        let (release, wait) = mpsc::channel::<()>();
+        threads
+            .spawn(Builder::new(), other.clone(), None, move || {
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+            })
+            .unwrap();
+        let page = Arc::new(trust_js::RuntimeInterrupt::default());
+        let actor = page.clone();
+        let (done, finished) = mpsc::channel();
+        threads
+            .spawn(Builder::new(), page.clone(), None, move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while actor.current_reason().is_none() {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                done.send(()).unwrap();
+            })
+            .unwrap();
+        threads.join_test_page(&page);
+        finished.try_recv().expect("the page finished its cleanup");
+        assert_eq!(other.current_reason(), None);
+        assert!(threads.running());
+        threads.spawn(Builder::new(), page, None, || {}).unwrap();
+        drop(release);
         threads.shutdown();
     }
 

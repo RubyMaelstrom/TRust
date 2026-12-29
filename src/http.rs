@@ -23023,6 +23023,13 @@ mod tests {
         let mut had_live_actor = false;
         let mut scheduler_responded = true;
         let started = std::time::Instant::now();
+        // HTML #discard-a-document. Drop the handle and receiver before
+        // joining the owning agent, even on a failed assertion. Otherwise
+        // libtest can exit and unload EGL during WebGL context cleanup.
+        let _cleanup = response
+            .live
+            .as_ref()
+            .map(|page| crate::page_threads::TestPageCleanup(page.handle.link().interrupt()));
         if let Some(mut live) = response.live.take() {
             had_live_actor = true;
             scheduler_responded = false;
