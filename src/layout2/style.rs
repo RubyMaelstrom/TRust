@@ -701,12 +701,7 @@ impl BoxStyle {
                 side("padding-bottom"),
                 side("padding-left"),
             ],
-            border: [
-                border_side(dom, id, "top", u),
-                border_side(dom, id, "right", u),
-                border_side(dom, id, "bottom", u),
-                border_side(dom, id, "left", u),
-            ],
+            border: std::array::from_fn(|side| border_side(dom, id, side, u)),
             outline: outline_of(dom, id, u),
             width: size("width"),
             min_width: minimum("min-width"),
@@ -765,12 +760,9 @@ impl BoxStyle {
         let cv = |prop: &str| dom.pseudo_layout_value(id, which, prop);
         let u = used_pseudo_units(dom, id, which);
         let len = |prop: &str, default: Len| Len::parse_or(cv(prop).as_deref(), u, vp, default);
-        let border = |side: &str| match cv(&format!("border-{side}-style"))
-            .as_deref()
-            .map(str::trim)
-        {
+        let border = |side: usize| match cv(BORDER_STYLES[side]).as_deref().map(str::trim) {
             None | Some("none" | "hidden") => 0.0,
-            _ => line_width(dom, cv(&format!("border-{side}-width")).as_deref(), u),
+            _ => line_width(dom, cv(BORDER_WIDTHS[side]).as_deref(), u),
         };
         let position = match cv("position").as_deref().map(str::trim) {
             Some("relative") => Pos::Relative,
@@ -870,12 +862,7 @@ impl BoxStyle {
                 len("padding-bottom", Len::px(0.0)),
                 len("padding-left", Len::px(0.0)),
             ],
-            border: [
-                border("top"),
-                border("right"),
-                border("bottom"),
-                border("left"),
-            ],
+            border: std::array::from_fn(border),
             outline: Outline::NONE,
             width: len("width", Len::Auto),
             min_width: len("min-width", Len::Auto),
@@ -1265,33 +1252,55 @@ fn zero_alpha_color(t: &str) -> bool {
     color_args_alpha(args).is_some_and(|v| v == 0.0)
 }
 
+// Physical sides in fragment order. Layout and paint use the same
+// longhands without allocating property names for each box.
+pub(super) const BORDER_STYLES: [&str; 4] = [
+    "border-top-style",
+    "border-right-style",
+    "border-bottom-style",
+    "border-left-style",
+];
+const BORDER_WIDTHS: [&str; 4] = [
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+];
+
 /// One side's used border width in px: 0 when the side's `border-style` is
 /// absent/`none`/`hidden` (CSS 2.1 §8.5.3), else the declared width
 /// (`thin`/`medium`/`thick` = 1/3/5px per the usual UA mapping; `medium` is
 /// the initial width).
-fn border_side<D: StyleSource + ?Sized>(dom: &D, id: NodeId, side: &str, u: Units) -> f32 {
-    match dom
-        .computed_value_resolved(id, &format!("border-{side}-style"))
-        .as_deref()
-    {
-        Some("none") | Some("hidden") | None => return 0.0,
-        _ => {}
+fn border_side<D: StyleSource + ?Sized>(dom: &D, id: NodeId, side: usize, u: Units) -> f32 {
+    let style = dom.computed_value_resolved(id, BORDER_STYLES[side]);
+    border_width(dom, id, side, u, style.as_deref())
+}
+
+fn border_width<D: StyleSource + ?Sized>(
+    dom: &D,
+    id: NodeId,
+    side: usize,
+    u: Units,
+    style: Option<&str>,
+) -> f32 {
+    match style {
+        Some("none" | "hidden") | None => 0.0,
+        _ => line_width(
+            dom,
+            dom.computed_value_resolved(id, BORDER_WIDTHS[side])
+                .as_deref(),
+            u,
+        ),
     }
-    line_width(
-        dom,
-        dom.computed_value_resolved(id, &format!("border-{side}-width"))
-            .as_deref(),
-        u,
-    )
 }
 
 /// One side's computed `border-*-style` keyword and used width (px, 0 for
 /// `none`/`hidden`) — what CSS 2.2 §17.6.2.1 border conflict resolution
 /// compares for every table box meeting at a collapsed edge.
 pub(super) fn border_edge(dom: &Dom, id: NodeId, side: usize) -> (Option<String>, f32) {
-    let name = ["top", "right", "bottom", "left"][side];
-    let style = dom.computed_value_resolved(id, &format!("border-{name}-style"));
-    (style, border_side(dom, id, name, Units::used(dom, id)))
+    let style = dom.computed_value_resolved(id, BORDER_STYLES[side]);
+    let width = border_width(dom, id, side, Units::used(dom, id), style.as_deref());
+    (style, width)
 }
 
 /// A computed `<line-width>` in CSS px, snapped as a line width (CSS

@@ -23948,15 +23948,52 @@ fn baked_properties(maps: &CascadedMaps, full: bool) -> impl Iterator<Item = &'s
         .filter(|definition| definition.baked)
 }
 
-/// `PROPS` index for a property name, via a one-time name→index map. Replaces a
-/// per-call `PROPS.iter().position()` linear scan — `computed_value` runs this
-/// ~100k times in one heavy-page layout, so the scan was pure waste.
+/// Map canonical names to the original PROPS indices. CSS Cascade 5
+/// #computed and #inheriting rely on those entries even without a declaration.
+/// Name normalization and custom property handling remain with the caller.
+const PROP_SLOTS: usize = 2048;
+
+/// The length and three bytes usually distinguish these names. They only
+/// choose a starting slot. Even an unregistered name must match in full.
+const fn prop_slot(name: &str) -> usize {
+    let bytes = name.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return 0;
+    }
+    let key = u32::from_le_bytes([bytes[0], bytes[len / 2], bytes[len - 1], len as u8]);
+    // Fibonacci hashing, using the high bits for a power-of-two table.
+    (key.wrapping_mul(0x9e37_79b9) >> (u32::BITS - PROP_SLOTS.ilog2())) as usize
+}
+
 fn prop_index(name: &str) -> Option<usize> {
-    static INDEX: std::sync::OnceLock<FxHashMap<&'static str, usize>> = std::sync::OnceLock::new();
-    INDEX
-        .get_or_init(|| PROPS.iter().enumerate().map(|(i, p)| (p.name, i)).collect())
-        .get(name)
-        .copied()
+    // Four KiB, immutable across pages and style workers. At least one
+    // empty slot terminates a miss. No page-provided keys are inserted.
+    static SLOTS: [u16; PROP_SLOTS] = {
+        assert!(PROP_SLOTS.is_power_of_two() && PROPS.len() < PROP_SLOTS);
+        let mut slots = [u16::MAX; PROP_SLOTS];
+        let mut i = 0;
+        while i < PROPS.len() {
+            let mut slot = prop_slot(PROPS[i].name);
+            while slots[slot] != u16::MAX {
+                slot = (slot + 1) % PROP_SLOTS;
+            }
+            slots[slot] = i as u16;
+            i += 1;
+        }
+        slots
+    };
+    let mut slot = prop_slot(name);
+    loop {
+        let index = usize::from(SLOTS[slot]);
+        let canonical = PROPS.get(index)?.name;
+        // Layout often supplies the same static literal. Names from the
+        // parser or script still compare by their full contents.
+        if std::ptr::eq(canonical, name) || canonical == name {
+            return Some(index);
+        }
+        slot = (slot + 1) % PROP_SLOTS;
+    }
 }
 
 #[rustfmt::skip]
@@ -37224,6 +37261,34 @@ mod tests {
             Some("bold"),
             "`.card & .title` applies to the descendant"
         );
+    }
+
+    #[test]
+    fn property_slots_resolve_collisions_without_aliasing_untracked_names() {
+        for (index, property) in PROPS.iter().enumerate() {
+            assert_eq!(prop_index(property.name), Some(index), "{}", property.name);
+            let owned = String::from(property.name);
+            assert_eq!(prop_index(&owned), Some(index));
+            // A different byte between the sampled positions forces the
+            // same starting slot, including for inherited properties.
+            if property.name.len() >= 4 {
+                let mut miss = property.name.to_owned();
+                miss.replace_range(1..2, "!");
+                assert_eq!(prop_slot(&miss), prop_slot(property.name));
+                assert_eq!(prop_index(&miss), None);
+            }
+        }
+        for name in [
+            "",
+            "--color",
+            "Color",
+            "é",
+            "color\0",
+            "🚲",
+            &"a".repeat(4096),
+        ] {
+            assert_eq!(prop_index(name), None);
+        }
     }
 
     #[test]

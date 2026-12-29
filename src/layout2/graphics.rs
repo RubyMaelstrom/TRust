@@ -28,7 +28,7 @@ use super::Units;
 use super::flow::{Clip, Frag, FragKind, TopFrag};
 use super::inline::{EmptyInlineBox, InlineBoxKey, InlineOpacity, Piece};
 use super::overflow::{ScrollAreas, overflow_axes, viewport_overflow_disabled};
-use super::style::{Outline, OutlineStyle, outline_of};
+use super::style::{BORDER_STYLES, Outline, OutlineStyle, outline_of};
 use super::value::{Len, Vp};
 
 mod gauge;
@@ -3866,11 +3866,9 @@ fn paint_native_control_surface(fragment: &Frag, radii: CornerRadii, builder: &m
     // An authored color or width alone restyles the UA border, as in Gecko
     // and Blink: `border-color: transparent` hides a button's border, and a
     // colored field keeps a border in that color.
-    let border_declared = ["top", "right", "bottom", "left"].into_iter().any(|side| {
-        builder
-            .dom
-            .author_cascades(node, &format!("border-{side}-style"))
-    });
+    let border_declared = BORDER_STYLES
+        .into_iter()
+        .any(|property| builder.dom.author_cascades(node, property));
     let edge_width = builder
         .dom
         .computed_value_resolved(node, "border-top-width")
@@ -3889,7 +3887,7 @@ fn paint_native_control_surface(fragment: &Frag, radii: CornerRadii, builder: &m
             "field"
         },
     );
-    let edge = border_color(builder.dom, PaintStyle::Element(node), "top")
+    let edge = border_color(builder.dom, PaintStyle::Element(node), 0)
         .unwrap_or_else(|| scheme_color(scheme, "buttonborder"));
     let rect = CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h);
     if !background_declared {
@@ -6797,23 +6795,36 @@ fn paint_border_strokes(
     if fragment.border.iter().all(|v| *v <= 0.0) {
         return;
     }
-    const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
-    let styles = SIDES.map(|side| {
-        style
-            .value(builder.dom, &format!("border-{side}-style"))
-            .unwrap_or_else(|| "none".into())
+    // CSS Backgrounds 3 #corner-transitions. A zero-width side leaves
+    // the corner to its neighbor. Retain all four inputs if even a tiny
+    // width could pass the uniform dashed stroke tolerance below.
+    let uniform_widths = matching_border_widths(fragment.border);
+    let needed = fragment.border.map(|w| uniform_widths || w != 0.);
+    let styles: [_; 4] = std::array::from_fn(|side| {
+        if needed[side] {
+            style.value(builder.dom, BORDER_STYLES[side])
+        } else {
+            None
+        }
     });
-    let styles = styles.each_ref().map(|kind| match kind.as_str() {
-        // The relief styles cover a continuous band. Their shading has no
-        // effect on the coverage used for a clipped background.
-        "groove" | "ridge" | "inset" | "outset" if color_override.is_some() => "solid",
-        kind => kind,
-    });
+    let styles = styles
+        .each_ref()
+        .map(|kind| match kind.as_deref().unwrap_or("none") {
+            // The relief styles cover a continuous band. Their shading has no
+            // effect on the coverage used for a clipped background.
+            "groove" | "ridge" | "inset" | "outset" if color_override.is_some() => "solid",
+            kind => kind,
+        });
     let colors = color_override.map_or_else(
         || {
-            SIDES.map(|side| {
-                border_color(builder.dom, style, side)
-                    .unwrap_or_else(|| text_color_for_style(builder.dom, style))
+            let mut fallback = None;
+            std::array::from_fn(|side| {
+                if !needed[side] {
+                    return PaintColor::Foreground;
+                }
+                border_color(builder.dom, style, side).unwrap_or_else(|| {
+                    *fallback.get_or_insert_with(|| text_color_for_style(builder.dom, style))
+                })
             })
         },
         |color| [color; 4],
@@ -6994,7 +7005,7 @@ fn emit_collapsed_borders(
     let mut color_of = |edge: &CollapsedEdge| {
         *colors.entry((edge.source, edge.side)).or_insert_with(|| {
             let style = PaintStyle::Element(edge.source);
-            let side = ["top", "right", "bottom", "left"][edge.side as usize & 3];
+            let side = edge.side as usize & 3;
             border_color(builder.dom, style, side)
                 .unwrap_or_else(|| text_color_for_style(builder.dom, style))
         })
@@ -7113,6 +7124,10 @@ fn emit_collapsed_borders(
     }
 }
 
+fn matching_border_widths([top, right, bottom, left]: [f32; 4]) -> bool {
+    (top - right).abs() < 0.01 && (top - bottom).abs() < 0.01 && (top - left).abs() < 0.01
+}
+
 /// Paint the band of each of a box's border edges, or of its outline.
 fn paint_border_edges(builder: &mut Builder<'_>, edges: BorderEdges<'_>, collapse: bool) {
     let BorderEdges {
@@ -7194,9 +7209,7 @@ fn paint_border_edges(builder: &mut Builder<'_>, edges: BorderEdges<'_>, collaps
         }
         builder.commands.push(DisplayCommand::PopClip);
     }
-    let uniform = (top - right).abs() < 0.01
-        && (top - bottom).abs() < 0.01
-        && (top - left).abs() < 0.01
+    let uniform = matching_border_widths(widths)
         && styles.iter().all(|s| s == &styles[0])
         && colors.iter().all(|c| *c == colors[0]);
     if uniform && top > 0.0 && styles[0] == "dashed" {
@@ -9147,9 +9160,15 @@ fn resolve_color_for_style(dom: &Dom, style: PaintStyle, value: &str) -> Option<
     None
 }
 
-fn border_color(dom: &Dom, style: PaintStyle, side: &str) -> Option<PaintColor> {
+fn border_color(dom: &Dom, style: PaintStyle, side: usize) -> Option<PaintColor> {
+    const COLORS: [&str; 4] = [
+        "border-top-color",
+        "border-right-color",
+        "border-bottom-color",
+        "border-left-color",
+    ];
     style
-        .value(dom, &format!("border-{side}-color"))
+        .value(dom, COLORS[side])
         .as_deref()
         .and_then(|value| resolve_color_for_style(dom, style, value))
 }
@@ -11031,6 +11050,24 @@ mod tests {
                 assert_ne!(pixel(x, y), [0, 0, 255], "({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn sparse_borders_keep_physical_sides_and_current_color() {
+        let pixel = render_pixels(
+            r#"<!doctype html><style>body{margin:0;background:white}
+            div{width:40px;height:20px;color:blue;border:0 solid red;
+                border-bottom:4px solid;border-left:6px solid lime}
+            div::before{content:"";display:block;width:24px;height:6px;
+                border-top:3px solid red;border-right:4px solid}
+            </style><div></div>"#,
+        );
+        assert_eq!(pixel(2, 10), [0, 255, 0]);
+        assert_eq!(pixel(20, 22), [0, 0, 255]);
+        assert_eq!(pixel(20, 1), [255, 0, 0]);
+        assert_eq!(pixel(32, 5), [0, 0, 255]);
+        assert_eq!(pixel(44, 12), [255, 255, 255]);
+        assert_eq!(pixel(40, 1), [255, 255, 255]);
     }
 
     #[test]
