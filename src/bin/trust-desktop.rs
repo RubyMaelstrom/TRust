@@ -1579,6 +1579,12 @@ fn scheduled_page_images(
     viewport: CssSize,
     scene: Option<&Scene>,
 ) -> (Vec<trust::render::ImageRequest>, HashSet<ImageHandle>) {
+    // The visibility set is used only to schedule requests and retry
+    // evicted images. HTML #lazy-loading-attributes also needs elements
+    // whose pending images have no paint command yet.
+    if page.layout.paint.image_requests.is_empty() && page.document.deferred_images.is_empty() {
+        return (Vec::new(), HashSet::new());
+    }
     let band = CssRect::new(
         scroll.x - viewport.width,
         scroll.y - viewport.height * 2.0,
@@ -4446,21 +4452,19 @@ impl DesktopWindow {
             {
                 self.tab.browser.reveal_find_match(node);
             }
-            for (index, found) in self.tab.find_matches.iter().copied().enumerate() {
-                let FindTarget::Text(found) = found else {
-                    continue;
-                };
-                let color = if index == self.tab.find_index {
-                    PaintColor::Rgba(255, 166, 32, 125)
-                } else {
-                    PaintColor::Rgba(255, 226, 64, 80)
-                };
-                for rect in scene.selection_rects(found) {
-                    scene
-                        .primitives
-                        .push(DisplayCommand::FillRect { rect, color });
-                }
-            }
+            scene.append_text_highlights(self.tab.find_matches.iter().enumerate().filter_map(
+                |(index, found)| {
+                    let FindTarget::Text(range) = *found else {
+                        return None;
+                    };
+                    let color = if index == self.tab.find_index {
+                        PaintColor::Rgba(255, 166, 32, 125)
+                    } else {
+                        PaintColor::Rgba(255, 226, 64, 80)
+                    };
+                    Some((range, color))
+                },
+            ));
         }
         self.scene_has_speculative_editor_text = false;
         let scoped_editor_caret = self.paint_focused_form(&mut scene);

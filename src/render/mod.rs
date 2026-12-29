@@ -2633,8 +2633,8 @@ pub fn scene_damage_with_image_changes(
         all
     });
     let changed_images = changed_canvas.as_ref().unwrap_or(changed_images);
-    let old_commands = raster_commands(&old.primitives);
-    let new_commands = raster_commands(&new.primitives);
+    let (old_commands, old_reads_beyond) = raster_commands(&old.primitives);
+    let (new_commands, new_reads_beyond) = raster_commands(&new.primitives);
     let prefix = old_commands
         .iter()
         .zip(&new_commands)
@@ -2642,6 +2642,11 @@ pub fn scene_damage_with_image_changes(
         .count();
     if prefix == old_commands.len() && prefix == new_commands.len() && changed_images.is_empty() {
         return SceneDamage::Unchanged;
+    }
+    // Filter Effects 2 #BackdropRoot. A backdrop can depend on any
+    // preceding paint, and an SVG filter can fill its entire filter region.
+    if old_reads_beyond || new_reads_beyond {
+        return SceneDamage::Full;
     }
     let suffix = old_commands[prefix..]
         .iter()
@@ -2693,18 +2698,6 @@ pub fn scene_damage_with_image_changes(
         new_changed = b;
         aligned = false;
     }
-    // Filter Effects 2 #BackdropRoot: a backdrop filter reads content
-    // painted anywhere behind it, and an SVG filter's output fills its
-    // filter region; neither is bounded by the changed commands.
-    let reads_beyond = |commands: &[&DisplayCommand]| {
-        commands.iter().any(|command| {
-            matches!(command, DisplayCommand::PushLayer(layer)
-                if layer.backdrop.is_some() || layer.needs_offscreen_filters())
-        })
-    };
-    if reads_beyond(&old_commands) || reads_beyond(&new_commands) {
-        return SceneDamage::Full;
-    }
     let Some(old_bounds) = changed_command_bounds(
         old,
         &old_commands,
@@ -2753,16 +2746,21 @@ pub fn scene_damage_with_image_changes(
 /// Keep the original list for hit testing (opacity does not affect it), and
 /// only omit balanced groups. Other Porter-Duff operators can erase pixels
 /// even with a transparent source and must retain their ordinary rendering.
-fn raster_commands(commands: &[DisplayCommand]) -> Vec<&DisplayCommand> {
+fn raster_commands(commands: &[DisplayCommand]) -> (Vec<&DisplayCommand>, bool) {
     let mut paint = Vec::with_capacity(commands.len());
+    let mut reads_beyond = false;
     let mut index = 0;
     while let Some(command) = commands.get(index) {
-        if let DisplayCommand::PushLayer(layer) = command
-            && transparent_source_over(layer)
-            && let Some(end) = clipped_layer_end(commands, index)
-        {
-            index = end + 1;
-            continue;
+        if let DisplayCommand::PushLayer(layer) = command {
+            if transparent_source_over(layer)
+                && let Some(end) = clipped_layer_end(commands, index)
+            {
+                index = end + 1;
+                continue;
+            }
+            // Only retained layers count. Check while the command is hot
+            // instead of walking both display lists again on every scroll.
+            reads_beyond |= layer.backdrop.is_some() || layer.needs_offscreen_filters();
         }
         if !matches!(
             command,
@@ -2779,7 +2777,7 @@ fn raster_commands(commands: &[DisplayCommand]) -> Vec<&DisplayCommand> {
         }
         index += 1;
     }
-    paint
+    (paint, reads_beyond)
 }
 
 fn transparent_source_over(layer: &CompositingLayer) -> bool {
@@ -3106,97 +3104,84 @@ fn changed_command_bounds(
     aligned_other: Option<CommandPeers<'_>>,
     changed_images: &HashSet<ImageHandle>,
 ) -> Option<Option<CssRect>> {
-    let mut transforms = vec![Affine2d::IDENTITY];
-    let mut clips = vec![CssRect::new(
+    // CSS Masking 1 #clipping-paths and Compositing 1 #groups. Each
+    // coordinate space, clip and group has its own lifetime. Save the
+    // inherited flags alongside the geometry on each push, keeping the
+    // active state local for the many leaves between scope changes.
+    let mut transforms = Vec::new();
+    let mut clips = Vec::new();
+    let mut layers = Vec::new();
+    let (mut transform, mut transform_changed) = (Affine2d::IDENTITY, false);
+    let viewport = CssRect::new(
         0.0,
         0.0,
         scene.viewport.css.width,
         scene.viewport.css.height,
-    )];
+    );
+    let (mut clip, mut clip_changed) = (viewport, false);
+    let (mut layer_clip, mut layer_changed, mut filtered) = (viewport, false, false);
     let mut bounds = None;
-    let mut changed_transforms = vec![false];
-    let mut changed_clips = vec![false];
-    let mut changed_layers = vec![false];
-    let mut layer_clips = vec![clips[0]];
-    // Filter Effects 1 #FilterProperty: a filter (blur, drop-shadow, an SVG
-    // graph) spreads a change beyond its command's bounds.
-    let mut filtered_layers = vec![false];
     let gap_aligned = aligned_other
         .as_ref()
         .is_some_and(|peers| peers.gap.is_some());
     for (index, &command) in commands.iter().enumerate() {
-        let transform = *transforms.last()?;
-        let clip = *clips.last()?;
         let differs = (changed.contains(&index)
             && aligned_other.as_ref().and_then(|peers| peers.at(index)) != Some(command))
             || matches!(command, DisplayCommand::Image { handle, .. } if changed_images.contains(handle));
-        let affected = differs
-            || *changed_transforms.last()?
-            || *changed_clips.last()?
-            || *changed_layers.last()?;
-        if affected && *filtered_layers.last()? && leaf_command_bounds(command).is_some() {
-            return None;
-        }
+        let affected = differs || transform_changed || clip_changed || layer_changed;
         if affected && let Some(command_bounds) = leaf_command_bounds(command) {
-            let command_bounds = transformed_css_bounds(command_bounds, transform);
+            // Filter Effects 1 #FilterProperty: a filter can spread a
+            // change beyond the command's bounds.
+            if filtered {
+                return None;
+            }
+            let command_bounds = transformed_bounds(command_bounds, transform);
             if let Some(visible) = intersect_css_rect(command_bounds, clip)
-                .and_then(|visible| intersect_css_rect(visible, *layer_clips.last()?))
+                .and_then(|visible| intersect_css_rect(visible, layer_clip))
             {
                 bounds = Some(bounds.map_or(visible, |old| union_rect(old, visible)));
             }
         }
         match command {
             DisplayCommand::PushTransform(next) => {
-                transforms.push(transform.then(*next));
-                changed_transforms.push(differs || *changed_transforms.last()?);
+                transforms.push((transform, transform_changed));
+                transform = transform.then(*next);
+                transform_changed |= differs;
             }
             DisplayCommand::PopTransform => {
-                if transforms.len() == 1 {
-                    return None;
-                }
-                transforms.pop();
-                changed_transforms.pop();
+                (transform, transform_changed) = transforms.pop()?;
             }
             DisplayCommand::PushClip(shape) => {
-                let shape = shape_css_bounds(shape)?;
-                let transformed = transformed_css_bounds(shape, transform);
-                clips.push(intersect_css_rect(clip, transformed).unwrap_or_default());
+                clips.push((clip, clip_changed));
+                let transformed = transformed_bounds(shape_css_bounds(shape)?, transform);
+                clip = intersect_css_rect(clip, transformed).unwrap_or_default();
                 // The clip captures this transform. Keep its damage active
                 // even if PopTransform precedes the corresponding PopClip.
-                changed_clips.push(affected);
+                clip_changed = affected;
             }
             DisplayCommand::PopClip => {
-                if clips.len() == 1 {
-                    return None;
-                }
-                clips.pop();
-                changed_clips.pop();
+                (clip, clip_changed) = clips.pop()?;
             }
             DisplayCommand::PushLayer(layer) => {
+                layers.push((layer_clip, layer_changed, filtered));
                 // An inserted leaf in a destructive compositing group can
                 // change the result beyond the leaf's own bounds.
                 let destructive_gap = gap_aligned && layer.compose != CompositeOperator::SourceOver;
-                filtered_layers
-                    .push(!layer.filters.is_empty() || destructive_gap || *filtered_layers.last()?);
-                changed_layers.push(affected);
-                let parent = *layer_clips.last()?;
-                layer_clips.push(layer.clip.map_or(parent, |rect| {
-                    intersect_css_rect(parent, transformed_css_bounds(rect, transform))
-                        .unwrap_or_default()
-                }));
+                filtered |= !layer.filters.is_empty() || destructive_gap;
+                layer_changed = affected;
+                if let Some(rect) = layer.clip {
+                    layer_clip =
+                        intersect_css_rect(layer_clip, transformed_bounds(rect, transform))
+                            .unwrap_or_default();
+                }
             }
             DisplayCommand::PopLayer => {
-                if changed_layers.len() == 1 {
-                    return None;
-                }
-                changed_layers.pop();
-                filtered_layers.pop();
-                layer_clips.pop();
+                (layer_clip, layer_changed, filtered) = layers.pop()?;
             }
             _ => {}
         }
     }
-    if transforms.len() != 1 || clips.len() != 1 || changed_layers.len() != 1 {
+    if !transforms.is_empty() || !clips.is_empty() || !layers.is_empty() {
         return None;
     }
     Some(bounds)
@@ -3336,16 +3321,37 @@ fn css_point_bounds(points: impl Iterator<Item = CssPoint>) -> Option<CssRect> {
     any.then(|| CssRect::new(min_x, min_y, max_x - min_x, max_y - min_y))
 }
 
-fn transformed_css_bounds(rect: CssRect, transform: Affine2d) -> CssRect {
+// CSS Transforms 1 #transform-rendering. For a translation or axis-aligned
+// scale, opposite corners provide both extrema even for a reflection.
+// Map both endpoints before subtraction to keep the four-corner rounding.
+fn transformed_bounds(rect: CssRect, transform: Affine2d) -> CssRect {
+    let right = rect.x + rect.width;
+    let bottom = rect.y + rect.height;
+    let first = transform.map_point(CssPoint::new(rect.x, rect.y));
+    let last = transform.map_point(CssPoint::new(right, bottom));
+    let [_, b, c, _, _, _] = transform.0;
+    if b == 0.
+        && c == 0.
+        && first.x.is_finite()
+        && first.y.is_finite()
+        && last.x.is_finite()
+        && last.y.is_finite()
+    {
+        return CssRect::new(
+            first.x.min(last.x),
+            first.y.min(last.y),
+            (last.x - first.x).abs(),
+            (last.y - first.y).abs(),
+        );
+    }
     css_point_bounds(
         [
-            CssPoint::new(rect.x, rect.y),
-            CssPoint::new(rect.x + rect.width, rect.y),
-            CssPoint::new(rect.x, rect.y + rect.height),
-            CssPoint::new(rect.x + rect.width, rect.y + rect.height),
+            first,
+            transform.map_point(CssPoint::new(right, rect.y)),
+            transform.map_point(CssPoint::new(rect.x, bottom)),
+            last,
         ]
-        .into_iter()
-        .map(|point| transform.map_point(point)),
+        .into_iter(),
     )
     .unwrap_or_default()
 }
@@ -3406,12 +3412,6 @@ struct PrimitiveState {
     transform: Affine2d,
 }
 
-#[derive(Clone)]
-struct InteractionState {
-    transform: Affine2d,
-    clips: Vec<(PaintShape, Affine2d)>,
-}
-
 #[derive(Clone, Copy)]
 struct ScrollProperty {
     offset: CssPoint,
@@ -3459,7 +3459,7 @@ impl Scene {
                 }
                 DisplayCommand::PushClip(shape) => {
                     clips.push(shape_css_bounds(shape).map_or(clip, |bounds| {
-                        intersect_css_rect(clip, transformed_css_bounds(bounds, transform))
+                        intersect_css_rect(clip, transformed_bounds(bounds, transform))
                             .unwrap_or_default()
                     }));
                 }
@@ -3468,8 +3468,7 @@ impl Scene {
                 }
                 DisplayCommand::Image { handle, .. }
                     if leaf_command_bounds(command).is_some_and(|bounds| {
-                        intersect_css_rect(clip, transformed_css_bounds(bounds, transform))
-                            .is_some()
+                        intersect_css_rect(clip, transformed_bounds(bounds, transform)).is_some()
                     }) =>
                 {
                     visible.insert(*handle, None);
@@ -3592,41 +3591,56 @@ impl Scene {
         point: CssPoint,
         eligible: impl Fn(&HitRegion) -> bool,
     ) -> Option<(&HitRegion, Affine2d)> {
-        // CSSOM View target determination uses the last eligible painted box.
-        // A point query needs only stack-depth scratch, not a clone of every
-        // polygon/clip stack for every region in an offscreen gallery.
-        let mut transforms = vec![Affine2d::IDENTITY];
-        let mut clips = vec![true];
         let mut hit = None;
-        for primitive in &self.primitives {
-            let transform = *transforms.last().unwrap();
-            match primitive {
-                DisplayCommand::PushTransform(next) => transforms.push(transform.then(*next)),
-                DisplayCommand::PopTransform if transforms.len() > 1 => {
-                    transforms.pop();
+        self.visit_at(point, |_, command, transform, local| {
+            if let DisplayCommand::HitRegion(region) = command
+                && eligible(region)
+                && region.contains(local)
+            {
+                hit = Some((region, transform));
+            }
+        });
+        hit
+    }
+
+    /// CSSOM View #dom-document-elementsfrompoint and CSS Transforms 1
+    /// #current-transformation-matrix-computation. Map a single query
+    /// point once per coordinate space. Clips capture the point in the
+    /// space where they were pushed, independently of later transforms.
+    /// Keep only the active scopes, even on long, deeply clipped pages.
+    fn visit_at<'a>(
+        &'a self,
+        point: CssPoint,
+        mut visit: impl FnMut(usize, &'a DisplayCommand, Affine2d, CssPoint),
+    ) {
+        let root = (Affine2d::IDENTITY, Some(point));
+        let (mut transform, mut local) = root;
+        let mut transforms = Vec::new();
+        let mut clips = Vec::new();
+        let mut visible = true;
+        for (index, command) in self.primitives.iter().enumerate() {
+            match command {
+                DisplayCommand::PushTransform(next) => {
+                    transforms.push((transform, local));
+                    transform = transform.then(*next);
+                    local = transform.inverse().map(|inverse| inverse.map_point(point));
                 }
-                DisplayCommand::PushClip(shape) => clips.push(
-                    *clips.last().unwrap()
-                        && transform
-                            .inverse()
-                            .is_some_and(|inverse| shape_contains(shape, inverse.map_point(point))),
-                ),
-                DisplayCommand::PopClip if clips.len() > 1 => {
-                    clips.pop();
+                DisplayCommand::PopTransform => {
+                    (transform, local) = transforms.pop().unwrap_or(root);
                 }
-                DisplayCommand::HitRegion(region)
-                    if *clips.last().unwrap()
-                        && eligible(region)
-                        && transform
-                            .inverse()
-                            .is_some_and(|inverse| region.contains(inverse.map_point(point))) =>
-                {
-                    hit = Some((region, transform));
+                DisplayCommand::PushClip(shape) => {
+                    clips.push(visible);
+                    visible = visible && local.is_some_and(|p| shape_contains(shape, p));
+                }
+                DisplayCommand::PopClip => visible = clips.pop().unwrap_or(true),
+                DisplayCommand::HitRegion(_) | DisplayCommand::GlyphRun { .. } if visible => {
+                    if let Some(local) = local {
+                        visit(index, command, transform, local);
+                    }
                 }
                 _ => {}
             }
         }
-        hit
     }
 
     /// The external playback target (`PagePaint::media_targets`) of the
@@ -3647,30 +3661,19 @@ impl Scene {
     /// ordinary non-interactive elements remain candidates. Multiple fragments
     /// associated with the same element collapse to its first (topmost) entry.
     fn page_element_hits_at(&self, point: CssPoint) -> Vec<PageHit> {
-        let states = interaction_states(&self.primitives);
-        let mut seen = std::collections::HashSet::new();
-        self.primitives
-            .iter()
-            .enumerate()
+        let mut hits = Vec::new();
+        self.visit_at(point, |_, command, transform, local| {
+            if let DisplayCommand::HitRegion(region) = command
+                && region.contains(local)
+            {
+                hits.push((region, transform));
+            }
+        });
+        let mut seen = HashSet::new();
+        hits.into_iter()
             .rev()
-            .filter_map(|(index, primitive)| {
-                let DisplayCommand::HitRegion(region) = primitive else {
-                    return None;
-                };
-                if seen.contains(&region.node) {
-                    return None;
-                }
-                let state = states.get(index)?.as_ref()?;
-                let hit = point_in_interaction_state(point, state)
-                    .then(|| state.transform.inverse())
-                    .flatten()
-                    .map(|inverse| inverse.map_point(point))
-                    .filter(|local| region.contains(*local));
-                hit.map(|_| {
-                    seen.insert(region.node);
-                    region.page_hit(state.transform)
-                })
-            })
+            .filter(|(region, _)| seen.insert(region.node))
+            .map(|(region, transform)| region.page_hit(transform))
             .collect()
     }
 
@@ -3721,47 +3724,34 @@ impl Scene {
 
     /// Return the closest Parley cluster boundary under a pointer.
     pub fn text_position_at(&self, point: CssPoint) -> Option<TextPosition> {
-        let states = interaction_states(&self.primitives);
-        self.primitives
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, primitive)| {
-                let DisplayCommand::GlyphRun { origin, shaped, .. } = primitive else {
-                    return None;
-                };
-                let state = states.get(index)?.as_ref()?;
-                if !point_in_interaction_state(point, state) {
-                    return None;
-                }
-                let local = state.transform.inverse()?.map_point(point);
+        let mut hit = None;
+        self.visit_at(point, |index, command, _, local| {
+            if let DisplayCommand::GlyphRun { origin, shaped, .. } = command {
                 let bounds = CssRect::new(
                     origin.x,
                     origin.y,
                     shaped.advance.max(1.0),
                     shaped.line_height.max(1.0),
                 );
-                if !bounds.contains(local) {
-                    return None;
+                if bounds.contains(local) {
+                    hit = Some((index, shaped, local.x - origin.x));
                 }
-                let x = local.x - origin.x;
-                let cluster = shaped.clusters.iter().min_by(|left, right| {
-                    let left_distance = distance_to_cluster(x, left.x, left.advance);
-                    let right_distance = distance_to_cluster(x, right.x, right.advance);
-                    left_distance.total_cmp(&right_distance)
-                });
-                let byte = cluster.map_or(0, |cluster| {
-                    let after = x >= cluster.x + cluster.advance / 2.0;
-                    match (cluster.rtl, after) {
-                        (false, false) | (true, true) => cluster.text_range.start,
-                        _ => cluster.text_range.end,
-                    }
-                });
-                Some(TextPosition {
-                    command: index,
-                    byte,
-                })
-            })
+            }
+        });
+        let (command, shaped, x) = hit?;
+        let cluster = shaped.clusters.iter().min_by(|left, right| {
+            let left_distance = distance_to_cluster(x, left.x, left.advance);
+            let right_distance = distance_to_cluster(x, right.x, right.advance);
+            left_distance.total_cmp(&right_distance)
+        });
+        let byte = cluster.map_or(0, |cluster| {
+            let after = x >= cluster.x + cluster.advance / 2.0;
+            match (cluster.rtl, after) {
+                (false, false) | (true, true) => cluster.text_range.start,
+                _ => cluster.text_range.end,
+            }
+        });
+        Some(TextPosition { command, byte })
     }
 
     pub fn selected_text(&self, selection: TextSelection) -> String {
@@ -3848,13 +3838,46 @@ impl Scene {
     }
 
     pub fn selection_rects(&self, selection: TextSelection) -> Vec<CssRect> {
-        let (start, end) = ordered_selection(selection);
+        let mut rects = Vec::new();
+        self.collect_selection_rects(selection, &primitive_states(&self.primitives), &mut rects);
+        rects
+    }
+
+    /// HTML #find-in-page. The matches all refer to the original scene.
+    /// Their order can differ from paint order after merging hidden results.
+    /// Compute the transform table once and preserve caller order, including
+    /// the active match. Appending fills leaves existing command indices valid.
+    pub fn append_text_highlights(
+        &mut self,
+        highlights: impl IntoIterator<Item = (TextSelection, PaintColor)>,
+    ) {
+        let mut highlights = highlights.into_iter().peekable();
+        if highlights.peek().is_none() {
+            return;
+        }
         let states = primitive_states(&self.primitives);
         let mut rects = Vec::new();
+        for (selection, color) in highlights {
+            self.collect_selection_rects(selection, &states, &mut rects);
+            self.primitives.extend(
+                rects
+                    .drain(..)
+                    .map(|rect| DisplayCommand::FillRect { rect, color }),
+            );
+        }
+    }
+
+    fn collect_selection_rects(
+        &self,
+        selection: TextSelection,
+        states: &[PrimitiveState],
+        rects: &mut Vec<CssRect>,
+    ) {
+        let (start, end) = ordered_selection(selection);
         for (index, state) in states
             .iter()
             .enumerate()
-            .take(end.command.min(self.primitives.len().saturating_sub(1)) + 1)
+            .take(end.command.saturating_add(1))
             .skip(start.command)
         {
             let DisplayCommand::GlyphRun { origin, shaped, .. } = &self.primitives[index] else {
@@ -3885,7 +3908,6 @@ impl Scene {
                 ));
             }
         }
-        rects
     }
 
     pub fn scroll_container_at(&self, point: CssPoint) -> Option<&ScrollContainer> {
@@ -3975,6 +3997,15 @@ impl Scene {
         offsets: &HashMap<usize, CssPoint>,
         selection: Option<&PageSelection>,
     ) {
+        // A scroll composes the display list again. Grow once to the same
+        // power-of-two capacity that repeated pushes would reach, retaining
+        // headroom for fixed layers, highlights and browser chrome.
+        let commands = page.primitives.len() + 5; // background, clip and transform pairs
+        let total = self.primitives.len() + commands;
+        if total > self.primitives.capacity() {
+            self.primitives
+                .reserve(total.next_power_of_two() - self.primitives.len());
+        }
         let mut cursor = selection.and_then(|selection| selection::cursor(page, selection));
         let scroll_containers = scroll_container_index(page, offsets);
         self.canvas_images.extend(
@@ -4768,21 +4799,6 @@ fn distance_to_cluster(x: f32, start: f32, advance: f32) -> f32 {
     }
 }
 
-fn transformed_bounds(rect: CssRect, transform: Affine2d) -> CssRect {
-    let points = [
-        CssPoint::new(rect.x, rect.y),
-        CssPoint::new(rect.x + rect.width, rect.y),
-        CssPoint::new(rect.x, rect.y + rect.height),
-        CssPoint::new(rect.x + rect.width, rect.y + rect.height),
-    ]
-    .map(|point| transform.map_point(point));
-    let min_x = points.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
-    let max_x = points.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
-    let min_y = points.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
-    let max_y = points.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
-    CssRect::new(min_x, min_y, max_x - min_x, max_y - min_y)
-}
-
 fn primitive_states(primitives: &[Primitive]) -> Vec<PrimitiveState> {
     let mut result = Vec::with_capacity(primitives.len());
     let mut transform = Affine2d::IDENTITY;
@@ -4799,51 +4815,6 @@ fn primitive_states(primitives: &[Primitive]) -> Vec<PrimitiveState> {
         }
     }
     result
-}
-
-/// Resolve transform/clip state in one forward pass and retain it only for
-/// commands that can participate in pointer or text hit testing. The previous
-/// implementation rescanned the entire display-list prefix for every candidate
-/// hit region, making pointer motion quadratic on image grids and long pages.
-fn interaction_states(primitives: &[Primitive]) -> Vec<Option<InteractionState>> {
-    let mut result = Vec::with_capacity(primitives.len());
-    let mut transform = Affine2d::IDENTITY;
-    let mut transforms = Vec::new();
-    let mut clips: Vec<(PaintShape, Affine2d)> = Vec::new();
-    for primitive in primitives {
-        result.push(
-            matches!(
-                primitive,
-                Primitive::HitRegion(_) | Primitive::GlyphRun { .. }
-            )
-            .then(|| InteractionState {
-                transform,
-                clips: clips.clone(),
-            }),
-        );
-        match primitive {
-            Primitive::PushTransform(next) => {
-                transforms.push(transform);
-                transform = transform.then(*next);
-            }
-            Primitive::PopTransform => transform = transforms.pop().unwrap_or_default(),
-            Primitive::PushClip(shape) => clips.push((shape.clone(), transform)),
-            Primitive::PopClip => {
-                let _ = clips.pop();
-            }
-            _ => {}
-        }
-    }
-    result
-}
-
-fn point_in_interaction_state(point: CssPoint, state: &InteractionState) -> bool {
-    state.clips.iter().all(|(shape, transform)| {
-        transform
-            .inverse()
-            .map(|inverse| shape_contains(shape, inverse.map_point(point)))
-            .unwrap_or(false)
-    })
 }
 
 fn shape_contains(shape: &PaintShape, point: CssPoint) -> bool {
@@ -5854,11 +5825,11 @@ fn editor_caret_in_window(
         caret
     };
     clips.iter().try_fold(
-        transformed_css_bounds(caret, transform),
+        transformed_bounds(caret, transform),
         |rect, (shape, transform)| {
             intersect_css_rect(
                 rect,
-                transformed_css_bounds(shape_css_bounds(shape)?, *transform),
+                transformed_bounds(shape_css_bounds(shape)?, *transform),
             )
         },
     )
@@ -7220,6 +7191,40 @@ mod tests {
     }
 
     #[test]
+    fn damage_restores_the_outer_filter_and_clip_after_nested_layers() {
+        let viewport =
+            ViewportMetrics::from_physical(PhysicalSize::new(200, 120), ScaleFactor::default());
+        let mut old = desktop_shell(viewport, &snapshot());
+        let outer = CompositingLayer::new(1., BlendMode::Normal, Arc::from([CssFilter::Blur(2.)]));
+        let mut inner = CompositingLayer::new(0.5, BlendMode::Normal, Default::default());
+        inner.clip = Some(CssRect::new(0., 0., 8., 8.));
+        let fill = |color| DisplayCommand::FillRect {
+            rect: CssRect::new(20., 30., 40., 50.),
+            color,
+        };
+        old.primitives = vec![
+            DisplayCommand::PushLayer(outer),
+            DisplayCommand::PushLayer(inner),
+            fill(PaintColor::Accent),
+            DisplayCommand::PopLayer,
+            fill(PaintColor::Accent),
+            DisplayCommand::PopLayer,
+            fill(PaintColor::Accent),
+        ];
+        for index in [2, 4] {
+            let mut new = old.clone();
+            new.primitives[index] = fill(PaintColor::Foreground);
+            assert_eq!(scene_damage(&old, &new), SceneDamage::Full);
+        }
+        let mut new = old.clone();
+        new.primitives[6] = fill(PaintColor::Foreground);
+        assert_eq!(
+            scene_damage(&old, &new),
+            SceneDamage::Partial(CssRect::new(18., 28., 44., 54.))
+        );
+    }
+
+    #[test]
     fn a_clip_keeps_damage_from_the_transform_at_its_definition() {
         // CSS Masking 1 #clipping-paths: a clip retains its defining coordinate
         // system after the transform stack returns to the parent's space.
@@ -7288,14 +7293,14 @@ mod tests {
             DisplayCommand::PopClip,
         ];
         assert_eq!(
-            raster_commands(&commands).len(),
+            raster_commands(&commands).0.len(),
             commands.len(),
             "cross-scope clips must be replayed"
         );
         commands.swap(2, 3);
-        assert!(raster_commands(&commands).is_empty());
+        assert!(raster_commands(&commands).0.is_empty());
         commands[0] = DisplayCommand::PushLayer(clear);
-        assert_eq!(raster_commands(&commands).len(), commands.len());
+        assert_eq!(raster_commands(&commands).0.len(), commands.len());
     }
 
     #[test]
@@ -8937,6 +8942,153 @@ mod tests {
             shape_contains(&triangle, CssPoint::new(20., 20.)),
             "closing edge belongs to clip"
         );
+    }
+
+    #[test]
+    fn transform_bounds_match_four_corners_across_scroll_zoom_and_rotation() {
+        for rect in [
+            CssRect::new(-2.5, 0.75, 1.1, 8.2),
+            CssRect::new(125., 1., 0., 0.),
+            CssRect::new(10., 30., -7., -15.),
+            CssRect::new(16777216., 1., 1., 0.25),
+        ] {
+            for matrix in [
+                Affine2d::translate(0.5, -40.25),
+                Affine2d::scale(-1.5, 2.),
+                Affine2d::scale(0., 1.),
+                Affine2d([0., 1., -1., 0., 30., 0.]),
+                Affine2d([1., -0.1, 0.2, 1., 0.5, 3.]),
+            ] {
+                let corners = [rect.x, rect.x + rect.width].into_iter().flat_map(|x| {
+                    [rect.y, rect.y + rect.height].map(|y| matrix.map_point(CssPoint::new(x, y)))
+                });
+                assert_eq!(
+                    transformed_bounds(rect, matrix),
+                    css_point_bounds(corners).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn point_queries_keep_defining_clips_and_topmost_fragment_per_node() {
+        let region = |node| {
+            DisplayCommand::HitRegion(HitRegion {
+                rect: CssRect::new(0., 0., 100., 30.),
+                geometry: None,
+                node,
+                scroll_target: None,
+                actor: Some(node),
+                link: None,
+                cursor: None,
+            })
+        };
+        let mut scene = chromeless_scene(
+            &PagePaint::default(),
+            CssSize::new(200., 50.),
+            CssPoint::default(),
+        );
+        scene.primitives = vec![
+            region(7),
+            region(8),
+            DisplayCommand::PushTransform(Affine2d::translate(30., 0.)),
+            DisplayCommand::PushClip(PaintShape::Rect(CssRect::new(0., 0., 10., 20.))),
+            DisplayCommand::PopTransform,
+            DisplayCommand::PushTransform(Affine2d::translate(12., 0.)),
+            region(7),
+            DisplayCommand::PushTransform(Affine2d::scale(0., 1.)),
+            region(9),
+            DisplayCommand::PopTransform,
+            DisplayCommand::PopTransform,
+            DisplayCommand::PopClip,
+        ];
+        let point = CssPoint::new(33., 3.);
+        let hits = scene.page_element_hits_at(point);
+        assert_eq!(hits.iter().map(|hit| hit.node).collect::<Vec<_>>(), [7, 8]);
+        assert_eq!(hits[0].rect.x, 12.);
+        assert_eq!(scene.page_hit_at(point).unwrap(), hits[0]);
+        let outside = CssPoint::new(15., 3.);
+        let hits = scene.page_element_hits_at(outside);
+        assert_eq!(hits.iter().map(|hit| hit.node).collect::<Vec<_>>(), [8, 7]);
+        assert_eq!(hits[1].rect.x, 0.);
+        assert_eq!(scene.page_hit_at(outside).unwrap(), hits[0]);
+    }
+
+    #[test]
+    fn text_hits_keep_run_clips_and_selectability_separate_from_geometry() {
+        let mut scene = headless::scene_for_html(
+            "<body style='margin:0'>example</body>",
+            &url::Url::parse("https://example.org/").unwrap(),
+            CssSize::new(300., 100.),
+        );
+        let mut glyph = scene.primitives.iter().find(|cmd| matches!(cmd, DisplayCommand::GlyphRun{ selection,.. } if selection.selectable())).unwrap().clone();
+        let DisplayCommand::GlyphRun { origin, .. } = &mut glyph else {
+            unreachable!()
+        };
+        *origin = CssPoint::default();
+        let point = CssPoint::new(33., 3.);
+        scene.primitives = vec![
+            DisplayCommand::PushTransform(Affine2d::translate(30., 0.)),
+            glyph.clone(),
+            DisplayCommand::PushClip(PaintShape::Rect(CssRect::new(4., 0., 10., 10.))),
+            glyph.clone(),
+            DisplayCommand::PopClip,
+            DisplayCommand::PushTransform(Affine2d::scale(0., 1.)),
+            glyph.clone(),
+            DisplayCommand::PopTransform,
+            DisplayCommand::PopTransform,
+        ];
+        assert!(scene.selectable_text_at(point));
+        assert_eq!(scene.text_position_at(point).unwrap().command, 1);
+        assert_eq!(
+            scene
+                .text_position_at(CssPoint::new(36., 3.))
+                .unwrap()
+                .command,
+            3
+        );
+        let DisplayCommand::GlyphRun { clip, .. } = &mut scene.primitives[1] else {
+            unreachable!()
+        };
+        *clip = Some(CssRect::new(10., 0., 12., 18.));
+        assert!(!scene.selectable_text_at(point));
+        let DisplayCommand::GlyphRun { selection, .. } = &mut glyph else {
+            unreachable!()
+        };
+        selection.sources = None;
+        scene.primitives[1] = glyph;
+        assert!(!scene.selectable_text_at(point));
+        assert!(scene.selectable_text_at(CssPoint::new(36., 3.)));
+    }
+
+    #[test]
+    fn batched_find_keeps_match_order_and_transformed_cluster_rectangles() {
+        let mut scene = headless::scene_for_html(
+            "<div>alpha beta</div><div style='transform:translate(10px,20px)'>alpha beta</div>",
+            &url::Url::parse("https://example.org/").unwrap(),
+            CssSize::new(320., 180.),
+        );
+        let matches = scene.find_text("alpha");
+        assert_eq!(matches.len(), 2);
+        let reversed = TextSelection {
+            anchor: matches[1].focus,
+            focus: matches[0].anchor,
+        };
+        let items = [
+            (matches[1], PaintColor::Foreground),
+            (matches[0], PaintColor::Rgba(255, 0, 0, 128)),
+            (reversed, PaintColor::Rgba(0, 0, 255, 127)),
+        ];
+        let mut expected = scene.primitives.clone();
+        for (range, color) in items {
+            for rect in scene.selection_rects(range) {
+                expected.push(DisplayCommand::FillRect { rect, color });
+            }
+        }
+        assert!(expected.len() > scene.primitives.len());
+        scene.append_text_highlights(items);
+        scene.append_text_highlights([]);
+        assert_eq!(scene.primitives, expected);
     }
 
     #[test]

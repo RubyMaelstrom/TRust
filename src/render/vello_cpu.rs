@@ -2396,16 +2396,7 @@ pub(super) fn point_bounds(points: impl Iterator<Item = crate::core::CssPoint>) 
     any.then(|| CssRect::new(min_x, min_y, max_x - min_x, max_y - min_y))
 }
 
-pub(super) fn transformed_bounds(rect: CssRect, transform: Affine2d) -> CssRect {
-    let points = [
-        crate::core::CssPoint::new(rect.x, rect.y),
-        crate::core::CssPoint::new(rect.x + rect.width, rect.y),
-        crate::core::CssPoint::new(rect.x, rect.y + rect.height),
-        crate::core::CssPoint::new(rect.x + rect.width, rect.y + rect.height),
-    ]
-    .map(|point| transform.map_point(point));
-    point_bounds(points.into_iter()).unwrap_or_default()
-}
+pub(super) use super::transformed_bounds;
 
 pub(super) fn intersect_rect(a: CssRect, b: CssRect) -> Option<CssRect> {
     let left = a.x.max(b.x);

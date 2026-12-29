@@ -890,11 +890,15 @@ impl Scene {
     /// glyph box contains it, and the byte nearest to it.
     fn text_hit_at(&self, point: CssPoint) -> Option<(usize, usize)> {
         let mut hit = None;
-        self.visit_selectable_runs(|index, command, transform, visible| {
-            let DisplayCommand::GlyphRun { origin, shaped, .. } = command else {
-                return;
-            };
-            let Some(local) = transform.inverse().map(|inverse| inverse.map_point(point)) else {
+        self.visit_at(point, |index, command, _, local| {
+            let DisplayCommand::GlyphRun {
+                origin,
+                shaped,
+                selection,
+                clip,
+                ..
+            } = command
+            else {
                 return;
             };
             let bounds = CssRect::new(
@@ -903,7 +907,10 @@ impl Scene {
                 shaped.advance.max(1.0),
                 shaped.line_height.max(1.0),
             );
-            if bounds.contains(local) && visible(point) {
+            if selection.selectable()
+                && bounds.contains(local)
+                && clip.is_none_or(|r| r.contains(local))
+            {
                 hit = Some((index, byte_at_x(shaped, local.x - origin.x)));
             }
         });
