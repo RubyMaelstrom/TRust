@@ -60,40 +60,40 @@ impl LayoutFragments {
     /// The canonical measurement transaction transfers its finished output
     /// directly to shared ownership. CSSOM and paint consume the same tree;
     /// retaining a result does not recursively copy it.
-    pub(super) fn from_owned(
+    pub(super) fn from_positioned(
         root: flow::Frag,
         fixed: Vec<flow::Frag>,
         top_layer: Vec<flow::TopFrag>,
         flow_bottom: f32,
         viewport: Viewport,
         anchors: Vec<(NodeId, f32)>,
-    ) -> Option<Arc<Self>> {
-        (flow::positioned_complete(&root)
-            && fixed.iter().all(flow::positioned_complete)
-            && top_layer
-                .iter()
-                .all(|top| flow::positioned_complete(&top.fragment)))
-        .then(|| {
-            Arc::new(Self {
-                root,
-                fixed,
-                top_layer,
-                flow_bottom,
-                viewport,
-                anchors,
-                single_boxes: OnceLock::new(),
-                svg_viewports: OnceLock::new(),
-                image_widths: OnceLock::new(),
-                image_sizes: OnceLock::new(),
-                resize_sizes: OnceLock::new(),
-                client_rects: OnceLock::new(),
-                range_text: OnceLock::new(),
-                layout_boxes: OnceLock::new(),
-                client_metrics: OnceLock::new(),
-                used_bases: OnceLock::new(),
-                scroll_tree: OnceLock::new(),
-                scroll_areas: OnceLock::new(),
-            })
+    ) -> Arc<Self> {
+        debug_assert!(
+            flow::positioned_complete(&root)
+                && fixed.iter().all(flow::positioned_complete)
+                && top_layer
+                    .iter()
+                    .all(|top| flow::positioned_complete(&top.fragment))
+        );
+        Arc::new(Self {
+            root,
+            fixed,
+            top_layer,
+            flow_bottom,
+            viewport,
+            anchors,
+            single_boxes: OnceLock::new(),
+            svg_viewports: OnceLock::new(),
+            image_widths: OnceLock::new(),
+            image_sizes: OnceLock::new(),
+            resize_sizes: OnceLock::new(),
+            client_rects: OnceLock::new(),
+            range_text: OnceLock::new(),
+            layout_boxes: OnceLock::new(),
+            client_metrics: OnceLock::new(),
+            used_bases: OnceLock::new(),
+            scroll_tree: OnceLock::new(),
+            scroll_areas: OnceLock::new(),
         })
     }
 

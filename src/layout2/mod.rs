@@ -1610,16 +1610,16 @@ fn measure_retained(
                 ..Default::default()
             };
         };
-        let single_box = requested_box.and_then(|node| {
-            if !flow::positioned_complete(&layout.root)
-                || !layout.fixed.iter().all(flow::positioned_complete)
-                || !layout
-                    .top_layer
-                    .iter()
-                    .all(|top| flow::positioned_complete(&top.fragment))
-            {
-                return None;
-            }
+        // The same completed tree backs the single-box shortcut,
+        // deferred scrolling areas and the retained paint. Check for
+        // unresolved positioned placeholders only once.
+        let positioned = flow::positioned_complete(&layout.root)
+            && layout.fixed.iter().all(flow::positioned_complete)
+            && layout
+                .top_layer
+                .iter()
+                .all(|top| flow::positioned_complete(&top.fragment));
+        let single_box = requested_box.filter(|_| positioned).and_then(|node| {
             let rect =
                 measure::single_border_box(&layout.root, &layout.fixed, &layout.top_layer, node)?;
             // A node of a nested Document is reported in that Document's
@@ -1640,13 +1640,7 @@ fn measure_retained(
             Some((node, rect, frame))
         });
         // An unretainable tree keeps no fragments to project them from later.
-        let scrolling_areas = scrolling_areas
-            || !(flow::positioned_complete(&layout.root)
-                && layout.fixed.iter().all(flow::positioned_complete)
-                && layout
-                    .top_layer
-                    .iter()
-                    .all(|top| flow::positioned_complete(&top.fragment)));
+        let scrolling_areas = scrolling_areas || !positioned;
         let (boxes, areas, frame_viewports) = match single_box {
             Some((node, rect, frame)) => (
                 HashMap::from([(node, rect)]),
@@ -1681,14 +1675,16 @@ fn measure_retained(
             tracks: layout.tracks,
             scrolling_areas: areas,
             frame_viewports,
-            fragments: LayoutFragments::from_owned(
-                layout.root,
-                layout.fixed,
-                layout.top_layer,
-                layout.flow_bottom,
-                viewport,
-                layout.anchors,
-            ),
+            fragments: positioned.then(|| {
+                LayoutFragments::from_positioned(
+                    layout.root,
+                    layout.fixed,
+                    layout.top_layer,
+                    layout.flow_bottom,
+                    viewport,
+                    layout.anchors,
+                )
+            }),
             work: layout.work,
         }
     })

@@ -29,6 +29,10 @@ const MAX_VARIANTS: usize = 8;
 // Limit admission separately from the total budget so a few large wrappers
 // cannot evict the independent contexts needed by the next edit or resize.
 const MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+// A large unconsumed fragment can be copied at every ancestor of
+// an animating leaf, then discarded on the very next geometry read.
+const LARGE_FRAGMENT_BYTES: usize = 64 * 1024;
+const MAX_ADMISSION_HINTS: usize = 128;
 
 mod inputs;
 pub(super) use inputs::{Inputs, ReadScope};
@@ -288,6 +292,10 @@ pub(crate) struct LayoutCache {
     environment: Option<Environment>,
     environment_bytes: usize,
     entries: FxHashMap<NodeId, Vec<Entry>>,
+    /// Large fragment stores that have yet to serve a hit. Invalidation
+    /// arms a one-store deferral, never a lookup shortcut. This table
+    /// owns no fragments or inputs and can be dropped at any time.
+    unconsumed: FxHashMap<NodeId, bool>,
     entry_storage_bytes: usize,
     bytes: usize,
     count: usize,
@@ -306,6 +314,7 @@ impl LayoutCache {
     pub(crate) fn clear(&mut self) {
         self.shared_bytes = SharedBytes::default();
         self.entries.clear();
+        self.unconsumed.clear();
         self.recency.clear();
         self.inputs.clear_retained();
         self.textarea_extents.clear();
@@ -316,6 +325,9 @@ impl LayoutCache {
 
     pub(crate) fn invalidate(&mut self, node: NodeId) {
         self.recency.remove(node);
+        if let Some(defer) = self.unconsumed.get_mut(&node) {
+            *defer = true;
+        }
         if let Some(entries) = self.entries.remove(&node) {
             self.entry_storage_bytes -= entries.capacity() * size_of::<Entry>();
             self.bytes -= entries.iter().map(|entry| entry.bytes).sum::<usize>();
@@ -336,6 +348,7 @@ impl LayoutCache {
         self.bytes
             + self.entries.capacity() * size_of::<(NodeId, Vec<Entry>)>()
             + self.entry_storage_bytes
+            + self.unconsumed.capacity() * size_of::<(NodeId, bool)>()
             + self.environment_bytes
             + self.recency.retained_bytes()
             + self.inputs.retained_bytes()
@@ -542,6 +555,7 @@ impl LayoutCache {
             return None;
         };
         let item = (**item).clone();
+        self.unconsumed.remove(&request.node.node);
         self.item_hits += 1;
         Some(item)
     }
@@ -561,6 +575,12 @@ impl LayoutCache {
             // unrelated entries just to discover that it cannot fit.
             self.inputs.release(&inputs);
             return;
+        }
+        if payload >= LARGE_FRAGMENT_BYTES {
+            if self.unconsumed.len() >= MAX_ADMISSION_HINTS {
+                self.unconsumed.clear();
+            }
+            self.unconsumed.insert(request.node.node, false);
         }
         if self
             .entries
@@ -654,6 +674,17 @@ impl LayoutCache {
         inputs: Inputs,
     ) {
         let _profile = super::diagnostics::enter(super::diagnostics::Op::CacheWrite);
+        // The enclosing ReadScope has already observed this layout's
+        // resource inputs. Only defer copying the result into the cache.
+        // A second request without another invalidation can cache it
+        // immediately, including a flex/grid pass at a different constraint.
+        if self
+            .unconsumed
+            .get_mut(&request.node.node)
+            .is_some_and(std::mem::take)
+        {
+            return;
+        }
         fn portable(fragment: &Frag) -> bool {
             !matches!(fragment.kind, FragKind::Fixed(_)) && fragment.children.iter().all(portable)
         }
@@ -678,7 +709,9 @@ impl LayoutCache {
                 collect(child, tracks, out);
             }
         }
-        collect(&fragment, tracks, &mut retained_tracks);
+        if !tracks.is_empty() {
+            collect(&fragment, tracks, &mut retained_tracks);
+        }
         let item = Item {
             fragment,
             anchors: anchors.to_vec(),
@@ -1985,6 +2018,50 @@ pub(super) mod tests {
         assert_eq!(warm.boxes, cold.boxes);
         assert_eq!(warm.tracks, cold.tracks);
         assert_eq!(warm.scrolling_areas, cold.scrolling_areas);
+    }
+
+    #[test]
+    fn unused_large_layout_defers_a_copy_until_requested_again() {
+        let dom = Dom::parse_document(HTML);
+        let base = Url::parse("https://example.com/").unwrap();
+        let vp = Vp { w: 640., h: 480. };
+        let root = super::super::tree::build(&dom, &base, &ControlMap::new(), &[], vp).unwrap();
+        let parent = InlineStyle::root();
+        let mut cache = LayoutCache::default();
+        cache.prepare(&dom, &base, vp, &[], &ControlMap::new(), &ImageSizes::new());
+        let request = Request {
+            node: &root,
+            parent: &parent,
+            constraint: Constraint::Item {
+                width: 640.,
+                basis: 640.,
+                height: None,
+                ratio: true,
+                table_size: super::super::table::TableItemSize::Band,
+            },
+        };
+        let mut fragment = Frag::empty();
+        fragment.children = vec![Frag::empty(); LARGE_FRAGMENT_BYTES / size_of::<Frag>() + 1];
+        let store = |cache: &mut LayoutCache, frag: &Frag| {
+            cache.store_item(&request, frag, &[], &GridTrackMap::new(), None);
+        };
+        store(&mut cache, &fragment);
+        assert!(cache.retains(root.node));
+        for x in [1., 2., 3.] {
+            cache.invalidate(root.node);
+            fragment.x = x;
+            store(&mut cache, &fragment);
+            assert!(!cache.retains(root.node));
+            assert!(cache.item(&request).is_none());
+        }
+        store(&mut cache, &fragment);
+        assert_eq!(cache.item(&request).unwrap().fragment.x, 3.);
+        cache.invalidate(root.node);
+        fragment.x = 4.;
+        store(&mut cache, &fragment);
+        assert_eq!(cache.item(&request).unwrap().fragment.x, 4.);
+        cache.clear();
+        assert!(cache.unconsumed.is_empty());
     }
 
     #[test]

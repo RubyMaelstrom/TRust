@@ -5966,16 +5966,24 @@ impl Flow<'_> {
                 (Some(l), Some(w), None) => (l, w, ml0),
             }
         };
-        let vertical_inl = InlineStyle::for_box(self.dom, b.node, s, ctx, self.base);
-        let vertical = self.vertical_lines(
-            b,
-            self.height_value(&s.height, b, bp_t, bp_b, Some(cb.h), cb.w),
-            Some(
-                (cb.h - top.unwrap_or(0.) - bottom.unwrap_or(0.) - bp_v - m[TOP] - m[BOTTOM])
-                    .max(0.),
-            ),
-            &vertical_inl,
-        );
+        // Writing Modes 4 #block-flow. A horizontal positioned box
+        // cannot take the vertical line-sizing path. Avoid constructing
+        // its text style and height basis on every cache hit. The ordinary
+        // content layout below still derives the style when needed.
+        let vertical = if s.vertical.is_some() {
+            let vertical_inl = InlineStyle::for_box(self.dom, b.node, s, ctx, self.base);
+            self.vertical_lines(
+                b,
+                self.height_value(&s.height, b, bp_t, bp_b, Some(cb.h), cb.w),
+                Some(
+                    (cb.h - top.unwrap_or(0.) - bottom.unwrap_or(0.) - bp_v - m[TOP] - m[BOTTOM])
+                        .max(0.),
+                ),
+                &vertical_inl,
+            )
+        } else {
+            None
+        };
         // CSS Sizing 4 #aspect-ratio-automatic: an auto width with a
         // preferred aspect ratio and a definite height is transferred from
         // that height through the ratio (in the box-sizing box).

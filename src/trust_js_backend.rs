@@ -44007,8 +44007,16 @@ fn host_rect<'s>(
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
-    // Sample before the lazy rectangle fast path tests cache freshness.
-    sync_css_transitions(ctx);
+    // CSSOM View #dom-window-innerwidth, CSS Viewport 1 #zoom-om.
+    // A child Window reads the untransformed content size and zoom.
+    // Sample the timeline as usual, but let an existing compositor group
+    // carry transform/opacity changes just as it does at paint. Resizes
+    // and non-composited changes still invalidate layout. A later client
+    // rect or hit test must consume any deferred transform (CSS Transforms
+    // 1 #transform-rendering), even at the same animation timestamp.
+    let viewport_size = matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(true)))
+        && matches!(args.get(2).map(Value::kind), Some(ValueKind::Bool(true)));
+    sync_css_transitions_for(ctx, !viewport_size);
     let dom_handle = host_dom(ctx);
     let cache = ctx
         .host_mut::<HostState>()
@@ -44128,14 +44136,12 @@ fn host_rect<'s>(
     let cache = if reuse_cached {
         cache
     } else {
-        ensure_host_geometry(ctx, "bounding-rect", requested_box)
+        ensure_host_geometry_for(ctx, "bounding-rect", requested_box, !viewport_size)
     };
     // CSSOM View #dom-element-currentcsszoom and CSS Viewport 1
     // #zoom-om. One nested viewport sample supplies both dimensions
     // and its effective scale, including when a listener is installed.
-    if matches!(args.get(1).map(|v| v.kind()), Some(ValueKind::Bool(true)))
-        && matches!(args.get(2).map(|v| v.kind()), Some(ValueKind::Bool(true)))
-    {
+    if viewport_size {
         let Some(frame) = id else {
             return Ok(Value::Null);
         };
@@ -87453,6 +87459,51 @@ mod tests {
                 "{tier:?}"
             );
         }
+    }
+
+    #[test]
+    fn frame_dimensions_defer_composited_motion_but_client_rects_flush_it() {
+        let _inputs = crate::layout2::stable_global_layout_inputs();
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                document.body.innerHTML = '<style>body{margin:0}#holder{animation:slide 2s linear both;animation-composition:add}@keyframes slide{from{transform:translateX(0px)}to{transform:translateX(100px)}}iframe{width:160px;height:80px;border:4px solid;padding:3px}</style><div id=holder></div>';
+                const f = document.createElement("iframe");
+                document.getElementById("holder").appendChild(f);
+                window.testSize = () => [f.contentWindow.innerWidth, f.contentWindow.innerHeight].join(",");
+                window.testFrame = f;
+                return testSize();
+            })()"#
+            ),
+            "160,80"
+        );
+        // Establish the same retained group as the desktop's first paint.
+        engine.scope(|cx| {
+            let _ = ensure_host_geom_cache(cx, "frame test");
+        });
+        string_value(&mut engine, "document.elementFromPoint(1,1).tagName");
+        let start = crate::layout2::layout_pass_count();
+        engine.host_mut::<HostState>().unwrap().animation_sample = 1.;
+        assert_eq!(string_value(&mut engine, "testSize()"), "160,80");
+        assert_eq!(crate::layout2::layout_pass_count(), start);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "String(Math.round(testFrame.getBoundingClientRect().left))"
+            ),
+            "50"
+        );
+        assert!(crate::layout2::layout_pass_count() > start);
+        assert_eq!(
+            string_value(&mut engine, "testFrame.style.width='220px'; testSize()"),
+            "220,80"
+        );
+        assert_eq!(
+            string_value(&mut engine, "testFrame.style.display='none'; testSize()"),
+            "0,0"
+        );
     }
 
     #[test]

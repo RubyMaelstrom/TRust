@@ -663,6 +663,17 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         if node == crate::layout2::NO_NODE {
             return 0;
         }
+        // CSS Conditional 5 #container-type. Ordinary elements cannot
+        // answer size queries, regardless of their display. Only resolve
+        // the principal box for candidates, including during size collection.
+        let kind = match self
+            .computed_value_resolved(node, "container-type")
+            .as_deref()
+        {
+            Some("inline-size") => 1,
+            Some("size") => 2,
+            _ => return 0,
+        };
         if matches!(
             self.effective_display(node).as_deref(),
             None | Some(
@@ -678,14 +689,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         ) {
             return 0;
         }
-        match self
-            .computed_value_resolved(node, "container-type")
-            .as_deref()
-        {
-            Some("inline-size") => 1,
-            Some("size") => 2,
-            _ => 0,
-        }
+        kind
     }
 }
 
