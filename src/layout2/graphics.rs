@@ -136,6 +136,7 @@ struct Builder<'a> {
     scroll_containers: Vec<ScrollContainer>,
     scrolling: std::borrow::Cow<'a, ScrollAreas>,
     sticky_constraints: Vec<StickyConstraint>,
+    sticky_indices: rustc_hash::FxHashMap<NodeId, usize>,
     marquee_scopes: rustc_hash::FxHashMap<NodeId, MarqueeScope>,
     /// CSS 2.2 `clip:rect()` regions keyed by the positioned element that
     /// establishes them. Unlike overflow clips these are not represented in
@@ -402,6 +403,7 @@ impl<'a> Builder<'a> {
                 |geometry| std::borrow::Cow::Borrowed(geometry.scroll_areas(dom)),
             ),
             sticky_constraints: Vec::new(),
+            sticky_indices: Default::default(),
             marquee_scopes: Default::default(),
             legacy_clips: Default::default(),
             replaced_border_boxes: Default::default(),
@@ -467,6 +469,16 @@ impl<'a> Builder<'a> {
             this.collect_patch_boundaries(&top.fragment);
             this.collect_sticky(&top.fragment);
             this.collect_marquees(&top.fragment);
+        }
+        // CSS Position 3 #stacking and #stickypos-insets. Each sticky
+        // box forms a stacking context. Index the first constraint per
+        // node without changing their order, so many headers don't
+        // require a linear search for every stacking context.
+        if this.sticky_constraints.len() > 1 {
+            this.sticky_indices.reserve(this.sticky_constraints.len());
+            for (index, constraint) in this.sticky_constraints.iter().enumerate() {
+                this.sticky_indices.entry(constraint.node).or_insert(index);
+            }
         }
         for index in 0..this.scroll_containers.len() {
             let node = this.scroll_containers[index].node;
@@ -872,69 +884,69 @@ impl<'a> Builder<'a> {
         self.push_scroll_chain(node, true)
     }
 
-    /// The scrollports and clips around `node`, outermost first: for each its
-    /// clip shape and whether it scrolls. A pure function of the builder's
-    /// per-document tables, which a retained leaf records and re-evaluates.
+    /// The scrollports and clips around `node`, innermost first. A
+    /// retained leaf checks this iterator against its recorded chain
+    /// without allocating a temporary vector for every cache hit.
     fn scroll_chain_links(
         &self,
         node: NodeId,
         include_node: bool,
-    ) -> Vec<(NodeId, PaintShape, bool)> {
-        let mut chain = Vec::new();
+    ) -> impl Iterator<Item = (NodeId, PaintShape, bool)> + '_ {
         // CSS Overflow 3 §2.3 clips the contents of a scroll container to
         // its scrollport.  A shadow tree is attached to the light tree through
         // its host (DOM §4.2.2), so paint ancestry must cross that boundary:
         // otherwise a custom element's host box is clipped but the image/text
         // painted by its shadow tree escapes the same scrollport.
-        for link in self.scroll_tree.chain(node, include_node) {
-            let id = link.scroll_key();
-            let container = self
-                .scroll_indices
-                .get(&id)
-                .map(|&index| &self.scroll_containers[index]);
-            let shape = self
-                .rounded_overflow_clips
-                .get(&id)
-                .cloned()
-                .or_else(|| {
-                    container.map(|container| {
-                        // The scrollport continues to size the scrolling
-                        // area even when overflow-clip-margin clips earlier.
-                        let viewport = container.viewport;
-                        let bounds = link.viewport_clip().map_or(viewport, |clip| {
-                            let x = clip.x.max(viewport.x);
-                            let y = clip.y.max(viewport.y);
-                            let end_x = (clip.x + clip.width).min(viewport.x + viewport.width);
-                            let end_y = (clip.y + clip.height).min(viewport.y + viewport.height);
-                            CssRect::new(x, y, (end_x - x).max(0.), (end_y - y).max(0.))
-                        });
-                        PaintShape::Rect(bounds)
+        self.scroll_tree
+            .chain(node, include_node)
+            .filter_map(move |link| {
+                let id = link.scroll_key();
+                let container = self
+                    .scroll_indices
+                    .get(&id)
+                    .map(|&index| &self.scroll_containers[index]);
+                let shape = self
+                    .rounded_overflow_clips
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| {
+                        container.map(|container| {
+                            // The scrollport continues to size the scrolling
+                            // area even when overflow-clip-margin clips earlier.
+                            let viewport = container.viewport;
+                            let bounds = link.viewport_clip().map_or(viewport, |clip| {
+                                let x = clip.x.max(viewport.x);
+                                let y = clip.y.max(viewport.y);
+                                let end_x = (clip.x + clip.width).min(viewport.x + viewport.width);
+                                let end_y =
+                                    (clip.y + clip.height).min(viewport.y + viewport.height);
+                                CssRect::new(x, y, (end_x - x).max(0.), (end_y - y).max(0.))
+                            });
+                            PaintShape::Rect(bounds)
+                        })
                     })
-                })
-                .or_else(|| {
-                    self.overflow_clips
-                        .get(&id)
-                        .map(|clip| PaintShape::Rect(self.clip_rect(*clip)))
-                })
-                .or_else(|| link.picker_clip().map(PaintShape::Rect));
-            if let Some(shape) = shape {
-                chain.push((
+                    .or_else(|| {
+                        self.overflow_clips
+                            .get(&id)
+                            .map(|clip| PaintShape::Rect(self.clip_rect(*clip)))
+                    })
+                    .or_else(|| link.picker_clip().map(PaintShape::Rect));
+                Some((
                     id,
-                    shape,
+                    shape?,
                     container.is_some_and(|container| container.textarea.is_none())
                         && link.axes.iter().any(|axis| *axis),
-                ));
-            }
-        }
-        chain.reverse();
-        chain
+                ))
+            })
     }
 
     fn push_scroll_chain(&mut self, node: NodeId, include_node: bool) -> usize {
         if node == NO_NODE {
             return 0;
         }
-        let chain = self.scroll_chain_links(node, include_node);
+        // Painting and the retained record use outermost-first order.
+        let mut chain: Vec<_> = self.scroll_chain_links(node, include_node).collect();
+        chain.reverse();
         if let Some(recording) = self.recording.get_mut().as_mut() {
             recording.read_chain(node, include_node, &chain);
         }
@@ -1519,7 +1531,7 @@ fn paint_once(
         retained_geometry,
     );
     if cache {
-        builder.retained = paint_cache::begin(&builder);
+        builder.retained = paint_cache::begin(&mut builder);
     }
     // CSS Backgrounds 3 §§2.11.1–2: the root background becomes the canvas
     // background. For HTML, when the root has its initial transparent/none
@@ -1750,12 +1762,16 @@ fn build_sc(fragment: &Frag, builder: &mut Builder<'_>) {
         Some((origin, _)) => builder.push_scroll_content_chain(origin),
         None => builder.push_scroll_ancestors(fragment.node),
     };
-    let sticky = builder
-        .sticky_constraints
-        .iter()
-        .find(|constraint| constraint.node == fragment.node)
-        .cloned();
-    if let Some(constraint) = &sticky {
+    let sticky = match builder.sticky_constraints.as_slice() {
+        [] => None,
+        [only] => (only.node == fragment.node).then_some(only),
+        constraints => builder
+            .sticky_indices
+            .get(&fragment.node)
+            .map(|&i| &constraints[i]),
+    };
+    let is_sticky = sticky.is_some();
+    if let Some(constraint) = sticky {
         builder
             .commands
             .push(DisplayCommand::BeginSticky(constraint.clone()));
@@ -1875,7 +1891,7 @@ fn build_sc(fragment: &Frag, builder: &mut Builder<'_>) {
     if inherited_clip.is_some() {
         builder.transformed_clips.pop();
     }
-    if sticky.is_some() {
+    if is_sticky {
         builder.commands.push(DisplayCommand::EndSticky);
     }
     builder.pop_scroll_ancestors(scroll_depth);

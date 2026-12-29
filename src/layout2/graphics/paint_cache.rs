@@ -416,7 +416,7 @@ struct Span {
 }
 
 /// Open the cache for one paint, or `None` when the paint is uncached.
-pub(super) fn begin(builder: &Builder<'_>) -> Option<Box<Session>> {
+pub(super) fn begin(builder: &mut Builder<'_>) -> Option<Box<Session>> {
     let mode = mode();
     let dom = builder.dom;
     if mode == Mode::Off || !dom.render_live() {
@@ -469,6 +469,14 @@ pub(super) fn begin(builder: &Builder<'_>) -> Option<Box<Session>> {
     }
     if reset != Reset::None {
         cache.clear();
+    }
+    // Replaying thousands of leaf commands used to move the display
+    // list repeatedly as its buffer grew. Use the last paint as a hint,
+    // bounded by the current document and the normal doubling policy.
+    // A reset clears the estimate along with the leaf commands.
+    if cache.commands != 0 && mode == Mode::On {
+        let hint = cache.commands.min(dom.node_count().saturating_mul(8));
+        builder.commands.reserve(hint.next_power_of_two());
     }
     cache.key = Some(key);
     // Anything noted while this paint runs is pending for the next one.
@@ -772,14 +780,13 @@ pub(super) fn paint_leaf(fragment: &Frag, builder: &mut Builder<'_>) {
     session.stats.leaves += 1;
     let key = chunk_key(fragment);
     // A candidate shares the fragment's data and entry state.
-    let found = session.cache.map.get(&key).and_then(|bucket| {
-        bucket.iter().position(|chunk| {
+    let candidate = session.cache.map.get_mut(&key).and_then(|bucket| {
+        bucket.iter_mut().enumerate().find(|(_, chunk)| {
             frag_shallow_eq(&chunk.shallow, fragment) && chunk.entry.matches(builder)
         })
     });
     let mut stale = false;
-    if let Some(index) = found {
-        let chunk = &session.cache.map[&key][index];
+    let found = if let Some((index, chunk)) = candidate {
         if chunk.nodes.iter().any(|node| session.dirty.contains(node)) {
             session.stats.dirty += 1;
             stale = true;
@@ -789,17 +796,35 @@ pub(super) fn paint_leaf(fragment: &Frag, builder: &mut Builder<'_>) {
         } else {
             session.stats.hits += 1;
             if session.mode == Mode::On {
-                replay(&mut session, key, index, fragment, builder);
+                // Reuse the validated entry directly, without two more
+                // bucket lookups for the same fragment.
+                if chunk.frame != session.frame {
+                    session.touched += 1;
+                    chunk.frame = session.frame;
+                }
+                let start = builder.commands.len();
+                replay(chunk, fragment, builder);
+                session.stats.replayed_commands += chunk.commands.len() as u32;
+                if let Some(spans) = session.spans.as_mut() {
+                    spans.push(Span {
+                        commands: (start, builder.commands.len()),
+                        node: fragment.node,
+                        nodes: chunk_nodes(fragment),
+                        replayed: true,
+                    });
+                }
                 builder.retained = Some(session);
                 return;
             }
         }
+        Some(index)
     } else {
         session.stats.new += 1;
         if matches!(fragment.kind, FragKind::Line(_)) {
             session.stats.new_lines += 1;
         }
-    }
+        None
+    };
     if (found.is_none() || stale) && trace_misses() && session.stats.traced < 40 {
         session.stats.traced += 1;
         eprintln!(
@@ -1017,20 +1042,7 @@ impl Marks {
 }
 
 /// Append a validated chunk's outputs, exactly as painting it again would.
-fn replay(
-    session: &mut Session,
-    key: u64,
-    index: usize,
-    fragment: &Frag,
-    builder: &mut Builder<'_>,
-) {
-    let frame = session.frame;
-    let start = builder.commands.len();
-    let chunk = &mut session.cache.map.get_mut(&key).unwrap()[index];
-    if chunk.frame != frame {
-        session.touched += 1;
-    }
-    chunk.frame = frame;
+fn replay(chunk: &mut Chunk, fragment: &Frag, builder: &mut Builder<'_>) {
     // An equal line laid again: hold the new allocation, so the next
     // comparison is a pointer comparison and the old one can be freed.
     if let (FragKind::Line(old), FragKind::Line(new)) = (&mut chunk.shallow.kind, &fragment.kind)
@@ -1055,15 +1067,6 @@ fn replay(
         .replaced_images
         .extend(chunk.replaced.iter().copied());
     builder.has_media_hits |= chunk.media_hits;
-    session.stats.replayed_commands += chunk.commands.len() as u32;
-    if let Some(spans) = session.spans.as_mut() {
-        spans.push(Span {
-            commands: (start, builder.commands.len()),
-            node: fragment.node,
-            nodes: chunk_nodes(fragment),
-            replayed: true,
-        });
-    }
 }
 
 fn chunk_output_eq(a: &Chunk, b: &Chunk) -> bool {
@@ -1081,7 +1084,14 @@ fn reads_valid(reads: &[Read], builder: &Builder<'_>) -> bool {
             node,
             include_node,
             links,
-        } => builder.scroll_chain_links(*node, *include_node) == *links,
+        } => {
+            let mut current = builder.scroll_chain_links(*node, *include_node);
+            links
+                .iter()
+                .rev()
+                .all(|link| current.next().as_ref() == Some(link))
+                && current.next().is_none()
+        }
         Read::LegacyClip(node, value) => builder.legacy_clip(*node) == *value,
         Read::ScrollTarget(node, target) => builder.input_scroll_target(*node) == *target,
         Read::ReplacedBorder(node, rect) => {
@@ -2311,6 +2321,36 @@ mod tests {
             assert!(stats.hits > 0, "{style}: {stats:?}");
             let warm = fuzz.frame();
             assert_eq!(warm.hits + warm.tainted, warm.leaves, "{style}: {warm:?}");
+        }
+    }
+
+    #[test]
+    fn retained_nested_scroll_chains_follow_changes_to_both_clip_levels() {
+        let _inputs = crate::layout2::stable_global_layout_inputs();
+        let mut fuzz = page(&format!(
+            "<div id=outer style='overflow:auto;height:75px'>
+               <div id=inner style='overflow:hidden;border-radius:9px;height:40px'>
+                 <div style='transform:translateX(5px)'>inside</div>
+               </div>
+             </div>{}",
+            "<p>outside</p>".repeat(32)
+        ));
+        let outer = by_id(&fuzz, "outer");
+        let inner = by_id(&fuzz, "inner");
+        fuzz.frame();
+        let unchanged = fuzz.frame();
+        assert_eq!(unchanged.reads, 0);
+        assert!(unchanged.hits > 30);
+        for (node, style) in [
+            (inner, "overflow:visible;height:40px"),
+            (outer, "overflow:clip;height:75px;border-radius:4px"),
+            (inner, "overflow:scroll;height:40px"),
+            (outer, "overflow:visible;height:75px"),
+        ] {
+            fuzz.dom.set_attr(node, "style", style);
+            // Each replay is also compared against a fresh paint.
+            assert!(fuzz.frame().hits > 30);
+            assert_eq!(fuzz.frame().reads, 0);
         }
     }
 
