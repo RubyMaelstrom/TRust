@@ -804,8 +804,9 @@ impl Dom {
     /// them and dropped by each of their evictions, so the paint, geometry
     /// and accessibility passes of every rendering update stop re-reading
     /// and re-parsing the same strings. `computed_value` answers from
-    /// transition- and animation-origin values before its cache, so the memo
-    /// is bypassed while any transition or animation supplies one.
+    /// transition- and animation-origin values before its cache. Bypass
+    /// these records for the whole document if any sample can affect them,
+    /// including through inheritance, pseudo-elements or custom properties.
     pub(crate) fn typed_memo<T: Copy>(
         &self,
         id: NodeId,
@@ -814,7 +815,7 @@ impl Dom {
         compute: impl FnOnce() -> T,
     ) -> T {
         self.flush_style_invalidations();
-        if !self.transitions.idle() || !self.animations.supplies_no_values() {
+        if self.transitions.blocks_typed_memo() || self.animations.blocks_typed_memo() {
             return compute();
         }
         let stamp = (
@@ -1061,6 +1062,72 @@ impl Dom {
 #[cfg(test)]
 mod typed_memo_tests {
     use super::*;
+
+    #[test]
+    fn typed_memo_keeps_unaffected_styles_during_motion_and_rejects_mixed_samples() {
+        let mut dom = Dom::parse_document(
+            "<style>@keyframes slide { from { transform:translateX(0) } to { transform:translateX(100px) } }
+             @keyframes hide { from { visibility:visible } to { visibility:hidden } }
+             #p { animation:slide 2s linear both }
+             #p.mixed { animation:slide 2s linear both, hide 1s linear both }
+             #x { overflow:hidden } #x.open { overflow:auto }</style>
+             <div id=p><div id=x></div></div>",
+        );
+        dom.set_viewport_px(640., 480.);
+        let p = dom.get_by_id("p").unwrap();
+        let x = dom.get_by_id("x").unwrap();
+        dom.update_css_animations(0.);
+        dom.update_css_animations(0.5);
+        assert!(!dom.animations.supplies_no_values());
+        let axes = dom.overflow_axes(x);
+        assert_eq!(axes, [crate::layout2::Overflow::Hidden; 2]);
+        assert_eq!(
+            dom.typed_memo(
+                x,
+                |row| row.overflow,
+                |_, _| unreachable!(),
+                || panic!("lost overflow memo")
+            ),
+            axes
+        );
+        dom.set_attr(x, "class", "open");
+        assert_eq!(dom.overflow_axes(x), [crate::layout2::Overflow::Auto; 2]);
+        dom.set_attr(p, "class", "mixed");
+        dom.update_css_animations(0.5);
+        dom.update_css_animations(1.75);
+        assert!(dom.animations.blocks_typed_memo());
+        assert!(dom.visibility_hidden(x));
+        dom.set_attr(p, "class", "");
+        dom.update_css_animations(1.75);
+        assert!(!dom.animations.blocks_typed_memo());
+        assert!(!dom.visibility_hidden(x));
+    }
+
+    #[test]
+    fn typed_memo_checks_the_transition_origin_independently() {
+        let mut dom = Dom::parse_document(
+            "<style>#p { opacity:1; visibility:visible; transition:opacity 2s linear, visibility 2s linear }
+             #p.fade { opacity:.3 } #p.hide { opacity:.3; visibility:hidden }</style>
+             <div id=p><span id=x>visible</span></div>",
+        );
+        dom.set_viewport_px(640., 480.);
+        let p = dom.get_by_id("p").unwrap();
+        let x = dom.get_by_id("x").unwrap();
+        dom.update_css_transitions(0.);
+        dom.set_attr(p, "class", "fade");
+        dom.update_css_transitions(0.);
+        dom.update_css_transitions(0.5);
+        assert!(dom.css_transitions_active());
+        assert!(!dom.transitions.blocks_typed_memo());
+        assert!(!dom.visibility_hidden(x));
+        dom.set_attr(p, "class", "hide");
+        dom.update_css_transitions(0.5);
+        dom.update_css_transitions(1.);
+        assert!(dom.transitions.blocks_typed_memo());
+        assert!(!dom.visibility_hidden(x));
+        dom.update_css_transitions(3.);
+        assert!(dom.visibility_hidden(x));
+    }
 
     #[test]
     fn typed_memo_follows_class_inheritance_and_sheet_changes() {

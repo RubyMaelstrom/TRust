@@ -893,6 +893,7 @@ pub(super) struct State {
     completed: FxHashMap<Key, Animated>,
     values: FxHashMap<Key, String>,
     background_color_only: bool,
+    affects_typed: bool,
     events: Vec<PendingEvent>,
     generation: u64,
     /// Endpoints computed by a parallel style pass for the next update.
@@ -1111,7 +1112,20 @@ impl State {
         self.running.is_empty() && self.values.is_empty()
     }
 
+    pub(super) fn blocks_typed_memo(&self) -> bool {
+        if self.values.is_empty() {
+            // A target can be removed between samples. Until the next
+            // update only running transitions still require a bypass.
+            !self.running.is_empty()
+        } else {
+            self.affects_typed
+        }
+    }
+
     fn update_sampled_value_scope(&mut self) {
+        self.affects_typed = self.values.keys().any(|&(_, property)| {
+            !super::computed_cache::sample_preserves_typed(property_name(property))
+        });
         self.background_color_only = self
             .values
             .keys()

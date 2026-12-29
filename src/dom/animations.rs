@@ -756,6 +756,9 @@ pub(super) struct State {
     excluded_variables: Cell<Option<StyleTarget>>,
     /// Animation-origin values by target, then `PROPS` index.
     values: FxHashMap<StyleTarget, Vec<(u16, String)>>,
+    /// Summarize the published sample once for all geometry and paint reads.
+    /// Removing a target can only make this flag more conservative.
+    affects_typed: bool,
     /// CSS Display 4 #display-animation. Only a visible effect over a
     /// hidden underlying display needs special inertness and cleanup.
     pub(super) exiting_display: FxHashSet<NodeId>,
@@ -811,6 +814,10 @@ impl State {
     /// No animation supplies an animation-origin value.
     pub(super) fn supplies_no_values(&self) -> bool {
         self.values.is_empty() && self.variables.is_empty()
+    }
+
+    pub(super) fn blocks_typed_memo(&self) -> bool {
+        !self.variables.is_empty() || (self.affects_typed && !self.values.is_empty())
     }
 
     pub(super) fn supplies_content_visibility(&self) -> bool {
@@ -2551,6 +2558,9 @@ impl Dom {
                 layout.push(id);
             }
         }
+        self.animations.affects_typed = values.values().flatten().any(|(property, _)| {
+            !super::computed_cache::sample_preserves_typed(PROPS[usize::from(*property)].name)
+        });
         self.animations.values = values;
         #[cfg(test)]
         {

@@ -100,6 +100,18 @@ struct NodeRows {
     typed: Typed,
 }
 
+/// Web Animations 1 #applying-the-composited-result. These sampled
+/// properties cannot change any of the keywords or image URLs in `Typed`.
+/// In particular a transform can move a scrollport, but it cannot change
+/// which axes scroll or their direction. Only reuse the style answers.
+/// Keep this list conservative when adding a memo or an animation type.
+pub(super) fn sample_preserves_typed(property: &str) -> bool {
+    matches!(
+        property,
+        "opacity" | "transform" | "translate" | "rotate" | "scale" | "color" | "background-color"
+    )
+}
+
 /// Typed results of a node's most-read computed values (`Dom::typed_memo`),
 /// each filled on its first read. They live beside the node's values, so
 /// every eviction of those drops them as well.
