@@ -27608,6 +27608,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             throw new DOMException("Rule is not allowed inside a style rule", "HierarchyRequestError");
         const nested = owner instanceof CSSRule;
         if (nested && (rule.type === 3 || rule.type === 10)) throw new DOMException("Rule is not allowed in a group", "HierarchyRequestError");
+        // CSSOM #insert-a-css-rule, CSS Cascade 5 #at-import and CSS
+        // Namespaces 3 #syntax. Inserting a body rule after all imports
+        // and namespaces cannot invalidate their order. Keep the live list
+        // and parent links. Group rules and constructed sheets still use
+        // the full change propagation below.
+        const slots = internalsFor(owner), kind = internalsFor(rule).json.t;
+        if (!nested && typeof slots.publishedRevision === "number" &&
+            index >= slots.bodyStart && kind !== "import" && kind !== "namespace") {
+            if (index === list.length) list.push(rule);
+            else list.splice(index, 0, rule);
+            attachCssRule(rule, null, owner);
+            sheetChanged.call(owner, rule, index);
+            return index;
+        }
         const trial = list.slice(); trial.splice(index, 0, rule);
         let sawBody = false, sawNamespace = false;
         for (const item of trial) {
@@ -28136,16 +28150,39 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // A sheet's CSS rules changed: an imported sheet's change reaches its
     // parent through its owner rule; a top-level sheet hands the cascade its
     // internal serialization (HTML #update-a-style-block keeps the DOM text).
-    function sheetChanged() {
+    function sheetChanged(inserted, index) {
         const slots = internalsFor(this);
+        const previous = slots.publishedRevision;
+        slots.publishedRevision = undefined;
         slots.serializedText = undefined;
         slots.fontRulePaths = undefined;
         if (slots.ownerRule) cssChanged(slots.ownerRule);
         else if (slots.ownerNode) {
             const owner = slots.ownerNode;
             if (slots.ownerVersion !== undefined && !currentOwnerSheet(slots, false)) return;
-            if (internalsOf(owner).sheet === this)
-                __css_sheet(nodeIds.get(owner), JSON.stringify([sheetText.call(this), slots.media.mediaText, slots.disabled]));
+            if (internalsOf(owner).sheet !== this) return;
+            const id = nodeIds.get(owner);
+            if (inserted && typeof previous === "number") {
+                const edit = JSON.stringify([index, cssSerialize(inserted, true), slots.media.mediaText, slots.disabled]);
+                const revision = __css_sheet(id, edit, previous);
+                if (typeof revision === "number") {
+                    slots.publishedRevision = revision;
+                    return;
+                }
+                // Reading media or serializing a rule can reenter page code.
+                // Never fall back onto a replacement owner's new sheet.
+                if (!currentOwnerSheet(slots, false) || internalsOf(owner).sheet !== this) return;
+            }
+            // Send rule boundaries along with a full update. The cascade
+            // keeps the offsets, so the next insert need only send one rule.
+            let bodyStart = 0;
+            const rules = materializeCssRules(this).map((rule, i) => {
+                const type = internalsFor(rule).json.t;
+                if (type === "import" || type === "namespace") bodyStart = i + 1;
+                return cssSerialize(rule, true);
+            });
+            slots.bodyStart = bodyStart;
+            slots.publishedRevision = __css_sheet(id, JSON.stringify([rules, slots.media.mediaText, slots.disabled]));
         } else sheetSync(this);
     }
     function sheetText() {

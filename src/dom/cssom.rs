@@ -29,6 +29,12 @@ pub(crate) type Declarations = Vec<(String, String, bool)>;
 
 pub(crate) struct Sheet {
     pub text: String,
+    /// DOM revision that published this exact rule list. Distinct from
+    /// the owner version, which survives insertRule and deleteRule.
+    text_revision: u64,
+    /// UTF-8 offsets in text, one per top-level CSSRule. A rule may itself
+    /// contain newlines, so these come from the list, never a text split.
+    pub(super) rule_starts: Vec<usize>,
     pub media: String,
     pub disabled: bool,
 }
@@ -649,20 +655,85 @@ impl Dom {
         media: String,
         disabled: bool,
     ) {
+        self.set_cssom_rules(id, &[text], media, disabled);
+    }
+
+    pub(crate) fn set_cssom_rules(
+        &mut self,
+        id: NodeId,
+        rules: &[String],
+        media: String,
+        disabled: bool,
+    ) {
         if !matches!(self.tag_name(id), Some("style" | "link"))
             && !(self.is_style_pi(id) && self.external_sheets.contains_key(&id))
         {
             return;
         }
+        let mut offset = 0;
+        let rule_starts = rules
+            .iter()
+            .map(|rule| {
+                let start = offset;
+                offset += rule.len() + 1;
+                start
+            })
+            .collect();
         self.touch_style_at(id);
         self.cssom_sheets.insert(
             id,
             Sheet {
-                text,
+                text: rules.join("\n"),
+                rule_starts,
+                text_revision: self.epoch(),
                 media,
                 disabled,
             },
         );
+    }
+
+    /// CSSOM #insert-a-css-rule. Publish the insertion synchronously,
+    /// including normal style invalidation. If another wrapper has edited
+    /// the same sheet, leave the full update to the caller.
+    pub(crate) fn insert_cssom_rule(
+        &mut self,
+        id: NodeId,
+        revision: u64,
+        index: usize,
+        mut rule: String,
+        media: String,
+        disabled: bool,
+    ) -> bool {
+        if self
+            .cssom_sheets
+            .get(&id)
+            .is_none_or(|sheet| sheet.text_revision != revision || index > sheet.rule_starts.len())
+        {
+            return false;
+        }
+        self.touch_style_at(id);
+        let next = self.epoch();
+        let sheet = self.cssom_sheets.get_mut(&id).expect("checked sheet");
+        // Match the full serialization's newline join, including an
+        // insertion before the first rule and into the empty list.
+        if let Some(&start) = sheet.rule_starts.get(index) {
+            rule.push('\n');
+            sheet.text.insert_str(start, &rule);
+            for offset in &mut sheet.rule_starts[index..] {
+                *offset += rule.len();
+            }
+            sheet.rule_starts.insert(index, start);
+        } else {
+            if index != 0 {
+                sheet.text.push('\n');
+            }
+            sheet.rule_starts.push(sheet.text.len());
+            sheet.text.push_str(&rule);
+        }
+        sheet.text_revision = next;
+        sheet.media = media;
+        sheet.disabled = disabled;
+        true
     }
 }
 
@@ -3506,6 +3577,50 @@ mod tests {
             dom.computed_value_resolved(node, "margin-right").as_deref(),
             Some("3px")
         );
+    }
+
+    #[test]
+    fn cssom_rule_insertions_match_full_serialization_and_reject_stale_lists() {
+        let mut dom = Dom::parse_document("<style id=s>p {color:red}</style><p>text</p>");
+        let id = dom.get_by_id("s").unwrap();
+        let mut rules = Vec::new();
+        dom.set_cssom_rules(id, &rules, String::new(), false);
+        let first = dom.epoch();
+        for (i, rule) in [
+            (0, ".α {}"),
+            (1, "@media all {\nb {}\n}"),
+            (1, ".青 {}"),
+            (0, "x {}"),
+            (3, "div {}"),
+            (5, "span {}"),
+        ] {
+            let current = dom.epoch();
+            dom.set_attr(id, "data-test", rule);
+            assert!(dom.insert_cssom_rule(id, current, i, rule.into(), "screen".into(), true));
+            rules.insert(i, rule.to_owned());
+            let sheet = &dom.cssom_sheets[&id];
+            assert_eq!(sheet.text, rules.join("\n"));
+            assert!(sheet.disabled && sheet.media == "screen");
+        }
+        let second = dom.epoch();
+        for (revision, i) in [(first, 1), (second, rules.len() + 1)] {
+            assert!(!dom.insert_cssom_rule(
+                id,
+                revision,
+                i,
+                "stale {}".into(),
+                String::new(),
+                false
+            ));
+            assert_eq!(dom.epoch(), second);
+        }
+        dom.set_cssom_sheet(id, "c {}".into(), String::new(), false);
+        assert!(!dom.insert_cssom_rule(id, second, 0, "d {}".into(), String::new(), false));
+        assert_eq!(dom.cssom_sheets[&id].text, "c {}");
+        let current = dom.epoch();
+        dom.reset_cssom_sheet(id);
+        assert!(!dom.insert_cssom_rule(id, current, 0, "e {}".into(), String::new(), false));
+        assert_eq!(dom.text_content(id), "p {color:red}");
     }
 
     #[test]

@@ -42360,11 +42360,32 @@ fn host_css_sheet<'s>(
         return Ok(Value::Null);
     };
     if let Some(update) = update {
-        if let Ok((text, media, disabled)) = serde_json::from_str::<(String, String, bool)>(&update)
+        // The third argument on a write identifies the exact published
+        // list to splice. A stale revision asks JS for a full synchronous
+        // update. Reads continue to use the owner version below.
+        if let Some(revision) = args.get(2).and_then(Value::as_num_opt) {
+            let Ok((index, rule, media, disabled)) =
+                serde_json::from_str::<(usize, String, String, bool)>(&update)
+            else {
+                return Ok(Value::Null);
+            };
+            if !dom.insert_cssom_rule(id, revision as u64, index, rule, media, disabled) {
+                return Ok(Value::Null);
+            }
+        } else if let Ok((rules, media, disabled)) =
+            serde_json::from_str::<(Vec<String>, String, bool)>(&update)
         {
+            dom.set_cssom_rules(id, &rules, media, disabled);
+        } else if let Ok((text, media, disabled)) =
+            serde_json::from_str::<(String, String, bool)>(&update)
+        {
+            // Older diagnostic preludes supply a single joined string.
             dom.set_cssom_sheet(id, text, media, disabled);
+            return Ok(Value::Undefined);
+        } else {
+            return Ok(Value::Null);
         }
-        return Ok(Value::Undefined);
+        return Ok(Value::Num(dom.epoch() as f64));
     }
     let Some(version) = dom.cssom_sheet_version(id) else {
         return Ok(Value::Null);
@@ -77542,6 +77563,75 @@ mod tests {
         assert_eq!(
             string_value(&mut engine, include_str!("fixtures/cssom_mutations.mjs")),
             "cssom-mutations-ok"
+        );
+    }
+
+    #[test]
+    fn cssom_insertions_publish_synchronously_and_keep_live_rules() {
+        let mut engine = platform_engine();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r##"(() => {
+                    const html = document.createElement('html');
+                    document.appendChild(html);
+                    html.innerHTML = '<style>#x {width:9px}</style><div id=x></div>';
+                    const owner = document.querySelector('style'), x = document.getElementById('x');
+                    const sheet = owner.sheet, list = sheet.cssRules, original = list[0];
+                    const width = () => getComputedStyle(x).width;
+                    for (let i = 0; i < 9; ++i) {
+                        const index = sheet.insertRule('#x {width:' + (20+i) + 'px}', list.length);
+                        if (index !== i+1 || list[index].parentStyleSheet !== sheet ||
+                            width() !== (20+i)+'px') return 'append '+i;
+                    }
+                    if (list !== sheet.cssRules || list[0] !== original ||
+                        owner.textContent !== '#x {width:9px}') return 'identity';
+                    const last = list[9];
+                    sheet.insertRule('@media all { #x { padding-top:5px } }', 3);
+                    sheet.insertRule('.α {color:red}', 0);
+                    sheet.insertRule('#x {padding-top:8px}', 4);
+                    if (list[12] !== last || width() !== '28px' ||
+                        getComputedStyle(x).paddingTop !== '5px') return 'middle';
+                    list[5].cssRules[0].style.paddingTop = '12px';
+                    if (getComputedStyle(x).paddingTop !== '12px') return 'nested';
+                    sheet.deleteRule(5);
+                    sheet.deleteRule(4);
+                    sheet.deleteRule(0);
+                    last.style.width = '42px';
+                    sheet.insertRule('#x {height:17px}', list.length);
+                    if (width() !== '42px' || getComputedStyle(x).height !== '17px') return 'edit';
+                    sheet.deleteRule(9);
+                    sheet.insertRule('#x {height:31px}', 1);
+                    sheet.insertRule('#x {color:blue}', list.length);
+                    if (last.parentStyleSheet || width() !== '27px' ||
+                        getComputedStyle(x).height !== '17px') return 'order';
+                    for (const [rule, index, error] of [
+                        ['b {}', list.length+1, 'IndexSizeError'],
+                        ['@import "wrong.css";', list.length, 'HierarchyRequestError'],
+                        ['a {} b {}', list.length, 'SyntaxError']
+                    ]) {
+                        const n = list.length;
+                        try { sheet.insertRule(rule, index); return 'missing '+error; }
+                        catch (e) { if (e.name !== error || list.length !== n) return 'wrong '+e.name; }
+                    }
+                    sheet.disabled = true;
+                    sheet.insertRule('#x {width:39px}', list.length);
+                    if (width() === '39px') return 'disabled';
+                    sheet.disabled = false;
+                    if (width() !== '39px') return 'enabled';
+                    const other = document.createElement("style");
+                    html.appendChild(other);
+                    const names = other.sheet;
+                    names.insertRule('@namespace svg url("http://www.w3.org/2000/svg");', 0);
+                    names.insertRule("b {}", 1);
+                    try { names.insertRule("b {}", 0); return 'namespace'; }
+                    catch (e) { if (e.name !== 'HierarchyRequestError') return 'namespace exception'; }
+                    owner.textContent = '#x {width:71px}';
+                    sheet.insertRule('#x {width:50px}', list.length);
+                    return owner.sheet !== sheet && width() === '71px' && sheet.ownerNode === null;
+                })()"##,
+            ),
+            "true"
         );
     }
 

@@ -1916,7 +1916,9 @@ impl Dom {
         fixed_map!(cssom_sheets, (NodeId, cssom::Sheet));
         fixed_map!(cssom_sheet_versions, (NodeId, u64));
         for sheet in cssom_sheets.values() {
-            bytes += sheet.text.capacity() + sheet.media.capacity();
+            bytes += sheet.text.capacity()
+                + sheet.media.capacity()
+                + sheet.rule_starts.capacity() * std::mem::size_of::<usize>();
         }
         for sheet in external_sheets.values() {
             bytes = bytes.saturating_add(
