@@ -6614,6 +6614,49 @@ mod tests {
     }
 
     #[test]
+    fn size_contained_images_keep_dimension_attribute_ratio() {
+        let html = r#"<!doctype html><style>
+            body { margin:0 }
+            img { height:auto; max-width:100%; contain-intrinsic-size:3000px 1500px }
+        </style>
+        <img id=photo loading=lazy sizes="auto, 100vw" width=550 height=671 src=i.png>
+        <img id=block style="display:block" sizes=auto width=550 height=671 src=i.png>
+        <div style="display:flex;align-items:start">
+            <img id=flex sizes=auto width=550 height=671 src=i.png>
+        </div>
+        <div style="display:grid;align-items:start">
+            <img id=grid sizes=auto width=550 height=671 src=i.png>
+        </div>
+        <picture><source width=400 height=300 srcset=i.png>
+            <img id=selected sizes=auto width=100 height=200 src=fallback.png>
+        </picture>
+        <img id=override sizes=auto width=200 height=300 src=i.png style="aspect-ratio:2/1">
+        <img id=reset sizes=auto width=200 height=300 src=i.png style="aspect-ratio:auto">
+        <img id=percent sizes=auto width="50%" height=300 src=i.png>"#;
+        let dom = Dom::parse_document(html);
+        // The decoded resource deliberately has a different natural ratio.
+        for images in [
+            HashMap::new(),
+            HashMap::from([("http://e.com/i.png".into(), (300, 100))]),
+        ] {
+            let layout = lay_graphical(html, 275.0, &images);
+            for (id, expected) in [
+                ("photo", (275.0, 335.5)),
+                ("block", (275.0, 335.5)),
+                ("flex", (275.0, 335.5)),
+                ("grid", (275.0, 335.5)),
+                ("selected", (275.0, 206.25)),
+                ("override", (200.0, 100.0)),
+                ("reset", (200.0, 1500.0)),
+                ("percent", (137.5, 1500.0)),
+            ] {
+                let r = layout.boxes[&dom.get_by_id(id).unwrap()];
+                assert_eq!((r.width, r.height), expected, "{id}");
+            }
+        }
+    }
+
+    #[test]
     fn contain_intrinsic_size_supplies_content_sizes_to_each_layout_context() {
         let html = "<!doctype html><style>body{margin:0}\
              .contained {contain:size; width:max-content; height:max-content; \

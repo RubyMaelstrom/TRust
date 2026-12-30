@@ -762,7 +762,7 @@ impl Builder<'_> {
             let b = match rep {
                 Replaced::Atom(kind) => BoxNode {
                     node: id,
-                    style: BoxStyle::of(self.dom, id, self.vp),
+                    style: self.block_atom_style(id, &kind),
                     content: Content::Atomic(Atom { node: id, kind }),
                     marker: None,
                     marker_image: None,
@@ -785,7 +785,7 @@ impl Builder<'_> {
             let b = match rep {
                 Replaced::Atom(kind) => BoxNode {
                     node: id,
-                    style: BoxStyle::of(self.dom, id, self.vp),
+                    style: self.block_atom_style(id, &kind),
                     content: Content::Atomic(Atom { node: id, kind }),
                     marker: None,
                     marker_image: None,
@@ -1238,7 +1238,7 @@ impl Builder<'_> {
         ) {
             return None;
         }
-        let mut style = BoxStyle::of(self.dom, id, self.vp);
+        let style = BoxStyle::of(self.dom, id, self.vp);
         let text = Inline::Text(crate::dom::display_text(alt).into_owned(), TextOrigin::NONE);
         if inline {
             // CSS 2 #inline-non-replaced. The font, padding and borders
@@ -1249,27 +1249,9 @@ impl Builder<'_> {
                 kids: Arc::from([text]),
             }));
         }
-        if !self.dom.author_declares(id, "width")
-            && let Some(width) =
-                super::replaced::dimension_attribute(self.dom, id, *dimension_source, "width")
-        {
-            style.width = width;
-        }
-        if !self.dom.author_declares(id, "height")
-            && let Some(height) =
-                super::replaced::dimension_attribute(self.dom, id, *dimension_source, "height")
-        {
-            style.height = height;
-        }
-        if !self.dom.author_declares(id, "aspect-ratio")
-            && let Some(ratio) =
-                super::replaced::dimension_attribute_ratio(self.dom, *dimension_source)
-        {
-            style.aspect_ratio = Some(ratio);
-        }
         let alt = Arc::new(BoxNode {
             node: id,
-            style,
+            style: self.with_dimension_attributes(id, kind, style),
             content: Content::Inlines(vec![text]),
             marker: None,
             marker_image: None,
@@ -1288,6 +1270,19 @@ impl Builder<'_> {
         })
     }
 
+    // Block, flex and grid sizing can resolve an automatic height from
+    // the box style before laying out the image. For a size-contained
+    // image, carry the HTML hints there too, ahead of the intrinsic
+    // fallback. There is no natural ratio to supersede the hint.
+    fn block_atom_style(&self, id: NodeId, kind: &AtomKind) -> BoxStyle {
+        let style = BoxStyle::of(self.dom, id, self.vp);
+        if style.size_container != 0 && self.dom.tag_name(id) == Some("img") {
+            self.with_dimension_attributes(id, kind, style)
+        } else {
+            style
+        }
+    }
+
     /// HTML Rendering #dimRendering: an image's width and height attributes
     /// map to the dimension properties (and as a pair to `aspect-ratio`),
     /// below author declarations. Inline replaced sizing reads them itself,
@@ -1295,10 +1290,15 @@ impl Builder<'_> {
     /// that box from its style, so the box carries them; a percentage then
     /// resolves against the line's containing block rather than collapsing
     /// to the natural size.
-    fn with_dimension_attributes(&self, id: NodeId, atom: &Atom, mut style: BoxStyle) -> BoxStyle {
+    fn with_dimension_attributes(
+        &self,
+        id: NodeId,
+        kind: &AtomKind,
+        mut style: BoxStyle,
+    ) -> BoxStyle {
         let AtomKind::Img {
             dimension_source, ..
-        } = &atom.kind
+        } = kind
         else {
             return style;
         };
@@ -1324,36 +1324,34 @@ impl Builder<'_> {
     /// line and can center through auto margins).
     fn atom(&mut self, id: NodeId, disp: Disp, kind: AtomKind) -> Built {
         let atom = Atom { node: id, kind };
-        let style = BoxStyle::of(self.dom, id, self.vp);
+        let block = matches!(disp, Disp::Block | Disp::ListItem | Disp::Flex | Disp::Grid);
         // CSS Transforms 1 #transform-rendering applies to inline replaced
         // elements too. Retain their stacking context as an atomic inline
         // fragment, so its background, contents and hit region share the
         // same transform/compositing scope without changing inline flow.
-        let stacking_context = style.stacking_context(false);
-        match disp {
-            Disp::Block | Disp::ListItem | Disp::Flex | Disp::Grid => {
-                Built::Block(Arc::new(BoxNode {
-                    node: id,
-                    style,
-                    content: Content::Atomic(atom),
-                    marker: None,
-                    marker_image: None,
-                    marker_inside: false,
-                    legend: None,
-                    oof: Vec::new(),
-                }))
+        let style = if block {
+            self.block_atom_style(id, &atom.kind)
+        } else {
+            let style = BoxStyle::of(self.dom, id, self.vp);
+            if !style.stacking_context(false) {
+                return Built::Inline(Inline::Atom(atom));
             }
-            _ if stacking_context => Built::Inline(Inline::AtomBox(Arc::new(BoxNode {
-                node: id,
-                style: self.with_dimension_attributes(id, &atom, style),
-                content: Content::Atomic(atom),
-                marker: None,
-                marker_image: None,
-                marker_inside: false,
-                legend: None,
-                oof: Vec::new(),
-            }))),
-            _ => Built::Inline(Inline::Atom(atom)),
+            self.with_dimension_attributes(id, &atom.kind, style)
+        };
+        let boxed = Arc::new(BoxNode {
+            node: id,
+            style,
+            content: Content::Atomic(atom),
+            marker: None,
+            marker_image: None,
+            marker_inside: false,
+            legend: None,
+            oof: Vec::new(),
+        });
+        if block {
+            Built::Block(boxed)
+        } else {
+            Built::Inline(Inline::AtomBox(boxed))
         }
     }
 
@@ -1526,7 +1524,7 @@ impl Builder<'_> {
                     flush(&mut run, &mut items);
                     items.push(Arc::new(BoxNode {
                         node: a.node,
-                        style: BoxStyle::of(self.dom, a.node, self.vp),
+                        style: self.block_atom_style(a.node, &a.kind),
                         content: Content::Atomic(a),
                         marker: None,
                         marker_image: None,

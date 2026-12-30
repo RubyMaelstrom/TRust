@@ -276,7 +276,16 @@ pub(crate) fn size(
         natural
     };
     let ratio = if size_contained {
-        preferred_svg_ratio(dom, node, None)
+        // CSS Containment 2 #containment-size suppresses the natural
+        // ratio, but HTML #dimRendering still supplies aspect-ratio:
+        // auto w / h unless the author overrides it (even with auto).
+        style.aspect_ratio.or_else(|| {
+            if dom.tag_name(node) == Some("img") && !dom.author_declares(node, "aspect-ratio") {
+                dimension_attribute_ratio(dom, dimension_source)
+            } else {
+                None
+            }
+        })
     } else if inline_svg {
         preferred_svg_ratio(dom, node, inline_ratio)
     } else if let Some(vector) = vector {
