@@ -9,7 +9,7 @@ use trust::render::{TAB_STRIP_HEIGHT, TabStripTab};
 /// How long a tab may stay unseen before it sleeps: its page is released
 /// from memory and loads again when the tab is next shown (Page Lifecycle
 /// #discarding).
-pub(super) const SLEEP_AFTER: Duration = Duration::from_secs(10 * 60);
+pub(super) const SLEEP_AFTER: Duration = Duration::from_secs(30 * 60);
 /// Closed tabs that Ctrl+Shift+T can reopen in this session.
 const REMEMBERED_CLOSED: usize = 25;
 

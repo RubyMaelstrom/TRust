@@ -14538,6 +14538,18 @@ mod tests {
         app.service_sleep_check();
         assert_eq!(app.sleep_check_scheduled, Some(sooner));
 
+        // An early check after 15 minutes must keep the tab awake and
+        // retain the original 30-minute deadline, measured from hiding it.
+        let hidden_at = Instant::now() - Duration::from_secs(15 * 60);
+        app.tabs.awake_mut(first).unwrap().last_shown = hidden_at;
+        app.sleep_check_scheduled = Some(Instant::now());
+        app.service_sleep_check();
+        assert!(app.tabs.awake_mut(first).is_some());
+        assert_eq!(
+            app.sleep_check_scheduled,
+            Some(hidden_at + Duration::from_secs(30 * 60))
+        );
+
         let second = app.tab.id;
         app.open_blank_tab();
         let shared = ImageHandle::for_source("https://example.test/shared.png");
