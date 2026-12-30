@@ -266,143 +266,6 @@ type GridRow = (Option<NodeId>, Vec<SharedBox>);
 /// group, or a column and its column group.
 type TrackBoxes = Vec<(Option<NodeId>, Option<NodeId>)>;
 
-#[cfg(test)]
-mod table_contract_tests {
-    use super::*;
-
-    fn table(html: &str, check: impl FnOnce(&Dom, &TableBox)) {
-        let dom = Dom::parse_document(&format!("<!doctype html>{html}"));
-        let base = Url::parse("https://tables.invalid/").unwrap();
-        let controls = ControlMap::new();
-        let mut builder = Builder {
-            dom: &dom,
-            base: &base,
-            controls: &controls,
-            forms: &[],
-            vp: Vp { w: 800., h: 600. },
-            lists: Vec::new(),
-            reuse: false,
-            items_parent: false,
-            children_are_items: false,
-            excluded_legend: None,
-        };
-        let root = builder.table(dom.get_by_id("table").unwrap());
-        let Content::Table(table) = &root.content else {
-            panic!("table must remain a table")
-        };
-        check(&dom, table);
-    }
-
-    #[test]
-    fn zero_rowspan_ends_at_its_row_group_and_group_occupancy_resets() {
-        table(
-            "<table id=table><tbody><tr><td id=growing rowspan=0>grow</td><td>A</td></tr><tr><td id=second>B</td></tr><tr><td>C</td></tr></tbody><tbody><tr><td id=next>D</td></tr></tbody></table>",
-            |dom, table| {
-                let cell = |id| {
-                    table
-                        .cells
-                        .iter()
-                        .find(|cell| Some(cell.b.node) == dom.get_by_id(id))
-                        .unwrap()
-                };
-                assert_eq!((cell("growing").rowspan, cell("second").col), (3, 1));
-                assert_eq!((cell("next").row, cell("next").col), (3, 0));
-                assert_eq!((table.nrows, table.ncols), (4, 2));
-            },
-        );
-    }
-
-    #[test]
-    fn span_area_never_limits_content_and_ghost_tracks_merge_by_coverage() {
-        for (style, columns) in [("", 1), ("table-layout:fixed;width:1000px", 1000)] {
-            table(
-                &format!(
-                    "<table id=table style='{style}'><tr><td colspan=1000 rowspan=65534>large span</td></tr></table>"
-                ),
-                |_, table| {
-                    assert_eq!((table.ncols, table.nrows), (columns, 1));
-                    assert_eq!(
-                        (table.cells[0].colspan, table.cells[0].rowspan),
-                        (columns, 1)
-                    );
-                },
-            );
-        }
-        // An explicit column box prevents merging even in auto layout.
-        table(
-            "<table id=table><colgroup span=1000></colgroup><tr><td colspan=1000 rowspan=65534>large span</td></tr></table>",
-            |_, table| {
-                assert_eq!((table.ncols, table.nrows), (1000, 1));
-                assert_eq!(table.cells[0].colspan, 1000);
-            },
-        );
-    }
-
-    #[test]
-    fn spans_use_html_integer_parsing_and_only_apply_to_html_table_elements() {
-        table(
-            "<table id=table style='table-layout:fixed;width:100px'><tr><td colspan=' +2trailing'>A</td><td colspan='-2'>B</td><td colspan='0'>C</td></tr></table>",
-            |_, table| {
-                assert_eq!(
-                    table.cells.iter().map(|c| c.colspan).collect::<Vec<_>>(),
-                    [2, 1, 1]
-                );
-                assert_eq!(table.ncols, 4);
-            },
-        );
-        table(
-            "<div id=table style='display:table;table-layout:fixed;width:100px'><div style='display:table-row'><div style='display:table-cell' colspan=9 rowspan=8>not HTML td</div></div></div>",
-            |_, table| {
-                assert_eq!((table.ncols, table.nrows), (1, 1));
-            },
-        );
-    }
-
-    #[test]
-    fn only_first_header_and_footer_groups_are_reordered() {
-        table(
-            "<div id=table style='display:table'><div style='display:table-footer-group'><div style='display:table-row'><div id=f1 style='display:table-cell'>f1</div></div></div><div style='display:table-row-group'><div style='display:table-row'><div id=b style='display:table-cell'>b</div></div></div><div style='display:table-header-group'><div style='display:table-row'><div id=h1 style='display:table-cell'>h1</div></div></div><div style='display:table-footer-group'><div style='display:table-row'><div id=f2 style='display:table-cell'>f2</div></div></div><div style='display:table-header-group'><div style='display:table-row'><div id=h2 style='display:table-cell'>h2</div></div></div></div>",
-            |dom, table| {
-                assert_eq!(
-                    table
-                        .cells
-                        .iter()
-                        .map(|c| dom.attr(c.b.node, "id").unwrap())
-                        .collect::<Vec<_>>(),
-                    ["h1", "b", "f2", "h2", "f1"]
-                );
-            },
-        );
-    }
-
-    #[test]
-    fn nested_tables_keep_their_formatting_context_at_every_depth() {
-        let depth = 40;
-        let mut html = "content".to_owned();
-        for index in 0..depth {
-            html = format!(
-                "<table {}><tr><td>{html}</td><td>adjacent</td></tr></table>",
-                if index == depth - 1 { "id=table" } else { "" }
-            );
-        }
-        table(&html, |_, table| {
-            fn nested(node: &BoxNode) -> usize {
-                match &node.content {
-                    Content::Table(table) => {
-                        1 + table.cells.iter().map(|c| nested(&c.b)).sum::<usize>()
-                    }
-                    Content::Blocks(children) => children.iter().map(|c| nested(c)).sum(),
-                    _ => 0,
-                }
-            }
-            assert_eq!(
-                1 + table.cells.iter().map(|c| nested(&c.b)).sum::<usize>(),
-                depth
-            );
-        });
-    }
-}
-
 /// Build the box tree for a document. `None` when there is no root element
 /// (nothing to render).
 #[cfg(test)]
@@ -2840,4 +2703,141 @@ pub(super) fn declared_track_width(dom: &Dom, id: NodeId) -> Option<ColSpec> {
         .ok()
         .filter(|n| *n > 0.0)
         .map(ColSpec::Px)
+}
+
+#[cfg(test)]
+mod table_contract_tests {
+    use super::*;
+
+    fn table(html: &str, check: impl FnOnce(&Dom, &TableBox)) {
+        let dom = Dom::parse_document(&format!("<!doctype html>{html}"));
+        let base = Url::parse("https://tables.invalid/").unwrap();
+        let controls = ControlMap::new();
+        let mut builder = Builder {
+            dom: &dom,
+            base: &base,
+            controls: &controls,
+            forms: &[],
+            vp: Vp { w: 800., h: 600. },
+            lists: Vec::new(),
+            reuse: false,
+            items_parent: false,
+            children_are_items: false,
+            excluded_legend: None,
+        };
+        let root = builder.table(dom.get_by_id("table").unwrap());
+        let Content::Table(table) = &root.content else {
+            panic!("table must remain a table")
+        };
+        check(&dom, table);
+    }
+
+    #[test]
+    fn zero_rowspan_ends_at_its_row_group_and_group_occupancy_resets() {
+        table(
+            "<table id=table><tbody><tr><td id=growing rowspan=0>grow</td><td>A</td></tr><tr><td id=second>B</td></tr><tr><td>C</td></tr></tbody><tbody><tr><td id=next>D</td></tr></tbody></table>",
+            |dom, table| {
+                let cell = |id| {
+                    table
+                        .cells
+                        .iter()
+                        .find(|cell| Some(cell.b.node) == dom.get_by_id(id))
+                        .unwrap()
+                };
+                assert_eq!((cell("growing").rowspan, cell("second").col), (3, 1));
+                assert_eq!((cell("next").row, cell("next").col), (3, 0));
+                assert_eq!((table.nrows, table.ncols), (4, 2));
+            },
+        );
+    }
+
+    #[test]
+    fn span_area_never_limits_content_and_ghost_tracks_merge_by_coverage() {
+        for (style, columns) in [("", 1), ("table-layout:fixed;width:1000px", 1000)] {
+            table(
+                &format!(
+                    "<table id=table style='{style}'><tr><td colspan=1000 rowspan=65534>large span</td></tr></table>"
+                ),
+                |_, table| {
+                    assert_eq!((table.ncols, table.nrows), (columns, 1));
+                    assert_eq!(
+                        (table.cells[0].colspan, table.cells[0].rowspan),
+                        (columns, 1)
+                    );
+                },
+            );
+        }
+        // An explicit column box prevents merging even in auto layout.
+        table(
+            "<table id=table><colgroup span=1000></colgroup><tr><td colspan=1000 rowspan=65534>large span</td></tr></table>",
+            |_, table| {
+                assert_eq!((table.ncols, table.nrows), (1000, 1));
+                assert_eq!(table.cells[0].colspan, 1000);
+            },
+        );
+    }
+
+    #[test]
+    fn spans_use_html_integer_parsing_and_only_apply_to_html_table_elements() {
+        table(
+            "<table id=table style='table-layout:fixed;width:100px'><tr><td colspan=' +2trailing'>A</td><td colspan='-2'>B</td><td colspan='0'>C</td></tr></table>",
+            |_, table| {
+                assert_eq!(
+                    table.cells.iter().map(|c| c.colspan).collect::<Vec<_>>(),
+                    [2, 1, 1]
+                );
+                assert_eq!(table.ncols, 4);
+            },
+        );
+        table(
+            "<div id=table style='display:table;table-layout:fixed;width:100px'><div style='display:table-row'><div style='display:table-cell' colspan=9 rowspan=8>not HTML td</div></div></div>",
+            |_, table| {
+                assert_eq!((table.ncols, table.nrows), (1, 1));
+            },
+        );
+    }
+
+    #[test]
+    fn only_first_header_and_footer_groups_are_reordered() {
+        table(
+            "<div id=table style='display:table'><div style='display:table-footer-group'><div style='display:table-row'><div id=f1 style='display:table-cell'>f1</div></div></div><div style='display:table-row-group'><div style='display:table-row'><div id=b style='display:table-cell'>b</div></div></div><div style='display:table-header-group'><div style='display:table-row'><div id=h1 style='display:table-cell'>h1</div></div></div><div style='display:table-footer-group'><div style='display:table-row'><div id=f2 style='display:table-cell'>f2</div></div></div><div style='display:table-header-group'><div style='display:table-row'><div id=h2 style='display:table-cell'>h2</div></div></div></div>",
+            |dom, table| {
+                assert_eq!(
+                    table
+                        .cells
+                        .iter()
+                        .map(|c| dom.attr(c.b.node, "id").unwrap())
+                        .collect::<Vec<_>>(),
+                    ["h1", "b", "f2", "h2", "f1"]
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn nested_tables_keep_their_formatting_context_at_every_depth() {
+        let depth = 40;
+        let mut html = "content".to_owned();
+        for index in 0..depth {
+            html = format!(
+                "<table {}><tr><td>{html}</td><td>adjacent</td></tr></table>",
+                if index == depth - 1 { "id=table" } else { "" }
+            );
+        }
+        table(&html, |_, table| {
+            fn nested(node: &BoxNode) -> usize {
+                match &node.content {
+                    Content::Table(table) => {
+                        1 + table.cells.iter().map(|c| nested(&c.b)).sum::<usize>()
+                    }
+                    Content::Blocks(children) => children.iter().map(|c| nested(c)).sum(),
+                    _ => 0,
+                }
+            }
+            assert_eq!(
+                1 + table.cells.iter().map(|c| nested(&c.b)).sum::<usize>(),
+                depth
+            );
+        });
+    }
 }

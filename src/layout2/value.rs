@@ -392,13 +392,8 @@ impl MathFn {
 /// multiple of 90°; for radians this recognizes multiples of `pi / 2` built
 /// from the `pi` constant.
 fn half_turns(a: f64, degrees: bool) -> Option<f64> {
-    a.is_finite().then(|| {
-        if degrees {
-            a / 180.0
-        } else {
-            a / std::f64::consts::PI
-        }
-    })
+    let half_turn = if degrees { 180.0 } else { std::f64::consts::PI };
+    a.is_finite().then_some(a / half_turn)
 }
 
 fn radians(a: f64, degrees: bool) -> f64 {

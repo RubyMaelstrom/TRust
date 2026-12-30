@@ -13,70 +13,6 @@ struct Row {
     cursor: [Option<(usize, NodeId)>; 2],
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn live_collections53_counts_and_cursor_follow_all_tree_operations() {
-        let mut dom =
-            Dom::parse_document("<main id=r>a<i></i><!--c--><b></b></main><aside id=p></aside>");
-        let root = dom.get_by_id("r").unwrap();
-        let other = dom.get_by_id("p").unwrap();
-        let check = |dom: &Dom| {
-            for root in [root, other] {
-                for elements in [false, true] {
-                    let expected: Vec<_> = dom
-                        .child_iter(root)
-                        .filter(|&id| included(&dom.nodes[id].data, elements))
-                        .collect();
-                    assert_eq!(dom.child_collection_len(root, elements), expected.len());
-                    for index in (0..expected.len()).rev().chain(0..expected.len()) {
-                        assert_eq!(
-                            dom.child_collection_item(root, index, elements),
-                            Some(expected[index])
-                        );
-                    }
-                    assert_eq!(
-                        dom.child_collection_item(root, expected.len(), elements),
-                        None
-                    );
-                }
-            }
-        };
-        check(&dom);
-        for _ in 0..40 {
-            let child = dom.create_text("x");
-            dom.append(root, child);
-            check(&dom);
-            dom.insert_before(other, child, None);
-            check(&dom);
-            dom.insert_before(root, child, dom.nodes[root].first_child);
-            check(&dom);
-            dom.detach(child);
-            check(&dom);
-        }
-        let scanned = dom.child_lists.borrow().scanned;
-        assert_eq!(
-            scanned, 4,
-            "membership updates must not rescan the growing child list"
-        );
-        let text = dom.create_text("replacement");
-        dom.replace_all_children(root, vec![text]);
-        check(&dom);
-        dom.replace_all_children(root, vec![]);
-        check(&dom);
-        let document = dom.new_node(NodeData::Document);
-        dom.append(root, document);
-        check(&dom);
-        assert_eq!(
-            dom.child_collection_len(root, false),
-            0,
-            "frame Documents are not DOM children"
-        );
-    }
-}
-
 #[derive(Default)]
 pub(super) struct State {
     rows: FxHashMap<NodeId, Row>,
@@ -203,5 +139,69 @@ impl Dom {
             }
         }
         row.cursor = [None; 2];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_collections53_counts_and_cursor_follow_all_tree_operations() {
+        let mut dom =
+            Dom::parse_document("<main id=r>a<i></i><!--c--><b></b></main><aside id=p></aside>");
+        let root = dom.get_by_id("r").unwrap();
+        let other = dom.get_by_id("p").unwrap();
+        let check = |dom: &Dom| {
+            for root in [root, other] {
+                for elements in [false, true] {
+                    let expected: Vec<_> = dom
+                        .child_iter(root)
+                        .filter(|&id| included(&dom.nodes[id].data, elements))
+                        .collect();
+                    assert_eq!(dom.child_collection_len(root, elements), expected.len());
+                    for index in (0..expected.len()).rev().chain(0..expected.len()) {
+                        assert_eq!(
+                            dom.child_collection_item(root, index, elements),
+                            Some(expected[index])
+                        );
+                    }
+                    assert_eq!(
+                        dom.child_collection_item(root, expected.len(), elements),
+                        None
+                    );
+                }
+            }
+        };
+        check(&dom);
+        for _ in 0..40 {
+            let child = dom.create_text("x");
+            dom.append(root, child);
+            check(&dom);
+            dom.insert_before(other, child, None);
+            check(&dom);
+            dom.insert_before(root, child, dom.nodes[root].first_child);
+            check(&dom);
+            dom.detach(child);
+            check(&dom);
+        }
+        let scanned = dom.child_lists.borrow().scanned;
+        assert_eq!(
+            scanned, 4,
+            "membership updates must not rescan the growing child list"
+        );
+        let text = dom.create_text("replacement");
+        dom.replace_all_children(root, vec![text]);
+        check(&dom);
+        dom.replace_all_children(root, vec![]);
+        check(&dom);
+        let document = dom.new_node(NodeData::Document);
+        dom.append(root, document);
+        check(&dom);
+        assert_eq!(
+            dom.child_collection_len(root, false),
+            0,
+            "frame Documents are not DOM children"
+        );
     }
 }

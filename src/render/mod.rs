@@ -1516,7 +1516,10 @@ impl RangeControl {
         };
         let travel = f64::from(maximum) - f64::from(minimum);
         let position = f64::from(position) - f64::from(minimum);
-        (travel != 0.0 && position.is_finite()).then(|| position / travel)
+        if travel == 0.0 || !position.is_finite() {
+            return None;
+        }
+        Some(position / travel)
     }
 
     pub fn is_on_thumb(self, point: CssPoint) -> bool {

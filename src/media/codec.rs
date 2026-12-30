@@ -346,11 +346,7 @@ fn parse_av01(rest: &str) -> Option<CodecString> {
             return None;
         }
         let subsampling = fields[4];
-        if subsampling.len() != 3
-            || !subsampling
-                .bytes()
-                .all(|b| matches!(b, b'0' | b'1' | b'2' | b'3'))
-        {
+        if subsampling.len() != 3 || !subsampling.bytes().all(|b| matches!(b, b'0'..=b'3')) {
             return None;
         }
         let bytes = subsampling.as_bytes();

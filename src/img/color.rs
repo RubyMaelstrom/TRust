@@ -1003,16 +1003,22 @@ pub(crate) fn h273_primaries(code: u8) -> Option<[f64; 8]> {
 
 type Matrix = [[f64; 3]; 3];
 
+/// Convert xy chromaticity to XYZ with unit luminance.
+fn xy_to_xyz([x, y]: [f64; 2]) -> Option<[f64; 3]> {
+    if y > 0.0 {
+        Some([x / y, 1.0, (1.0 - x - y) / y])
+    } else {
+        None
+    }
+}
+
 /// SMPTE RP 177: the RGB to XYZ matrix of a set of primaries and white.
 fn rgb_to_xyz(p: [f64; 8]) -> Option<Matrix> {
-    let column = |x: f64, y: f64| (y > 0.0).then(|| [x / y, 1.0, (1.0 - x - y) / y]);
-    let (r, g, b) = (
-        column(p[0], p[1])?,
-        column(p[2], p[3])?,
-        column(p[4], p[5])?,
-    );
+    let r = xy_to_xyz([p[0], p[1]])?;
+    let g = xy_to_xyz([p[2], p[3]])?;
+    let b = xy_to_xyz([p[4], p[5]])?;
     let primaries = [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]];
-    let white = column(p[6], p[7])?;
+    let white = xy_to_xyz([p[6], p[7]])?;
     let inverse = invert(primaries)?;
     let s = apply(inverse, white);
     Some(primaries.map(|row| [row[0] * s[0], row[1] * s[1], row[2] * s[2]]))
@@ -1025,8 +1031,8 @@ fn bradford(from: [f64; 2], to: [f64; 2]) -> Option<Matrix> {
         [-0.7502, 1.7135, 0.0367],
         [0.0389, -0.0685, 1.0296],
     ];
-    let xyz = |[x, y]: [f64; 2]| (y > 0.0).then(|| [x / y, 1.0, (1.0 - x - y) / y]);
-    let (source, target) = (apply(BRADFORD, xyz(from)?), apply(BRADFORD, xyz(to)?));
+    let source = apply(BRADFORD, xy_to_xyz(from)?);
+    let target = apply(BRADFORD, xy_to_xyz(to)?);
     if source.iter().any(|value| value.abs() < 1e-12) {
         return None;
     }

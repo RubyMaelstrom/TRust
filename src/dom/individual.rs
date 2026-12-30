@@ -333,7 +333,10 @@ impl Individual {
 fn unit(axis: [f32; 3]) -> Option<[f64; 3]> {
     let [x, y, z] = axis.map(f64::from);
     let length = x.hypot(y).hypot(z);
-    (length != 0.).then(|| [x / length, y / length, z / length])
+    if length == 0. {
+        return None;
+    }
+    Some([x / length, y / length, z / length])
 }
 
 // CSS Transforms 2 §Interpolation of primitives and §13.1.2. Retain

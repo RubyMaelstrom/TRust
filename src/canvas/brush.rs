@@ -107,7 +107,11 @@ impl Gradient {
             0 => {
                 let (dx, dy) = (c[2] - c[0], c[3] - c[1]);
                 let len = dx * dx + dy * dy;
-                (len > 0.).then(|| (x * dx + y * dy) / len)
+                if len > 0. {
+                    Some((x * dx + y * dy) / len)
+                } else {
+                    None
+                }
             }
             1 => {
                 // |p - center(t)|² = radius(t)². HTML paints circles

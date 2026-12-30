@@ -272,10 +272,9 @@ impl GopherUrl {
     }
     pub fn is_html(&self) -> bool {
         !self.is_metadata()
-            && self.view_mime().map_or_else(
-                || self.item_type == 'h',
-                |mime| matches!(mime.as_str(), "text/html" | "application/xhtml+xml"),
-            )
+            && self.view_mime().map_or(self.item_type == 'h', |mime| {
+                matches!(mime.as_str(), "text/html" | "application/xhtml+xml")
+            })
     }
     fn legacy_text_framing(&self) -> bool {
         self.gopher_plus.is_none() && self.is_text()
@@ -312,7 +311,7 @@ impl GopherUrl {
             || self.is_html()
             || self
                 .view_mime()
-                .map_or_else(|| self.item_type == '0', |mime| file_is_text(&mime))
+                .map_or(self.item_type == '0', |mime| file_is_text(&mime))
     }
     pub fn filename(&self) -> String {
         String::from_utf8_lossy(
