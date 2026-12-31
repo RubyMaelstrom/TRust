@@ -83214,7 +83214,10 @@ mod tests {
             queueMicrotask(() => { throw new RangeError("microtask"); });
             await Promise.resolve();
             setTimeout(() => { throw new SyntaxError("timer"); }, 0);
-            await new Promise(resolve => setTimeout(resolve, 1));
+            // HTML #run-steps-after-a-timeout orders equal delays. The
+            // Window fixture only drains due tasks, so waiting a millisecond
+            // here could end the fixture before this continuation ran.
+            await new Promise(resolve => setTimeout(resolve, 0));
             removeEventListener("error", listener);
             self.onerror = null;
             check(seen.join("|") === [
