@@ -22,6 +22,7 @@ pub(super) fn call<'s>(
         };
         let order = number(2).unwrap_or_default() as u64;
         return Ok(match action {
+            "offscreen" => Value::Bool(dom.borrow().svg_animation_offscreen(node)),
             "computed-frames" => {
                 let source = host_arg_string(ctx, args, 2);
                 let default = host_arg_string(ctx, args, 3);

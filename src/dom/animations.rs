@@ -481,8 +481,8 @@ struct Element {
     /// The DOM revision `svg` describes; insertions below the element do not
     /// restyle it.
     svg_epoch: u64,
-    /// Inner graphics are serialized into this replaced element. Its
-    /// viewport, unlike the shapes inside it, has a retained CSS box.
+    /// The replaced element containing these graphics. Only the outermost
+    /// svg has a retained CSS box, so its own effects need a stronger check.
     svg_viewport: Option<NodeId>,
     offscreen: bool,
     deferred: bool,
@@ -1689,7 +1689,7 @@ impl Dom {
         !resume.is_empty()
     }
 
-    pub(crate) fn has_inner_svg_animations(&self) -> bool {
+    pub(crate) fn has_svg_animations(&self) -> bool {
         self.animations
             .elements
             .values()
@@ -1700,12 +1700,39 @@ impl Dom {
         self.animations
             .elements
             .get(&(node, None))
-            .is_some_and(|el| el.offscreen)
+            .is_some_and(|el| el.offscreen && el.svg_epoch == self.epoch)
+            && !self.has_script_animation(node)
+    }
+
+    /// CSS Color 4 #transparency: a zero-opacity box composites its whole
+    /// group as transparent, even if descendants transform or overflow.
+    /// A top-layer box escapes its ancestors (CSS Position 4 #top-styling).
+    fn transparent_ancestor(&self, mut node: NodeId) -> bool {
+        while !self.in_top_layer(node) {
+            let Some(parent) = self.parent_flat(node) else {
+                break;
+            };
+            node = parent;
+            if self.tag_name(node).is_some()
+                && self
+                    .computed_value_resolved(node, "opacity")
+                    .and_then(|value| parse_alpha(value.trim()))
+                    .is_some_and(|opacity| opacity <= 0.)
+                && self.generates_principal_box(node)
+                && !self.animations.elements.contains_key(&(node, None))
+                && !self.has_script_animation(node)
+                && self.transitions.value(node, "opacity").is_none()
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// SVG 2 #TermOutermostSVGElement, #OverflowAndClipProperties and
-    /// #UseShadowTree. Only cull an inner animation when the entire clipped
-    /// image misses the viewport and no other image consumes the source.
+    /// #UseShadowTree. A distant clipped image can defer its internal
+    /// graphics. A transform on the viewport itself could bring it back
+    /// into view, so require a transparent ancestor in that case.
     /// Script-observed CSS animations have their own clock, but can defer
     /// presentation on exactly the same terms.
     pub(crate) fn update_svg_animation_visibility(
@@ -1722,18 +1749,25 @@ impl Dom {
             // Reject visible roots before allocating, reading styles or
             // walking ancestors. The margin lets scrolling start paint early.
             let distant = rect(root).is_some_and(|bounds| outside_animation_view(view, bounds))
-                && *roots.entry(root).or_insert_with(|| {
-                    ["overflow-x", "overflow-y"].iter().all(|axis| {
-                        self.cascaded(root, axis).is_none_or(|value| {
-                            matches!(value.trim(), "hidden" | "scroll" | "clip" | "auto")
-                        })
-                    }) && self.animation_box_invisible(root, view, rect, true)
+                && *roots.entry((root, node == root)).or_insert_with(|| {
+                    self.transparent_ancestor(root)
+                        || (node != root
+                            && ["overflow-x", "overflow-y"].iter().all(|axis| {
+                                self.cascaded(root, axis).is_none_or(|value| {
+                                    matches!(value.trim(), "hidden" | "scroll" | "clip" | "auto")
+                                })
+                            })
+                            && self.animation_box_invisible(root, view, rect, true))
                 });
             let offscreen = distant && self.svg_animation_is_local(node, root);
             if offscreen != element.offscreen || (!offscreen && element.deferred) {
                 changes.push((node, offscreen));
             }
         }
+        // A CSSAnimation can be waiting for a distant iteration boundary
+        // without having sampled another value while it was offscreen.
+        // Give it a rendering opportunity as soon as it comes back.
+        let returned = changes.iter().any(|&(_, offscreen)| !offscreen);
         let mut resume = Vec::new();
         for (node, offscreen) in changes {
             let element = self.animations.elements.get_mut(&(node, None)).unwrap();
@@ -1745,7 +1779,7 @@ impl Dom {
         // A paused or filled effect can have the same value at the next
         // sample. Release its pending image even without another change.
         self.invalidate_animation_layout(&resume);
-        !resume.is_empty()
+        returned
     }
 
     /// Gecko `KeyframeEffect::CanThrottleIfNotVisible` for a paint-only
@@ -2061,14 +2095,18 @@ impl Dom {
             if pseudo.is_none() && element.svg_epoch != self.epoch {
                 element.svg = self.subtree_has_svg(id);
                 element.svg_viewport = self.svg_outermost(id).filter(|&root| {
-                    root != id
-                        && element
-                            .animations
-                            .iter()
-                            .flat_map(|a| &a.tracks)
-                            .all(|track| {
-                                svg_image_property(PROPS[usize::from(track.property)].name)
-                            })
+                    element
+                        .animations
+                        .iter()
+                        .flat_map(|a| &a.tracks)
+                        .all(|track| {
+                            let name = PROPS[usize::from(track.property)].name;
+                            if root == id {
+                                matches!(name, "transform" | "opacity")
+                            } else {
+                                svg_image_property(name)
+                            }
+                        })
                 });
                 element.offscreen = false;
                 element.svg_epoch = self.epoch;
@@ -2665,7 +2703,17 @@ impl Dom {
             let scripted = self.has_script_animation(id);
             let (svg, defer) = match self.animations.elements.get_mut(&target) {
                 Some(element) => {
-                    let defer = !scripted && element.offscreen && element.svg_epoch == self.epoch;
+                    let outer = element.svg_viewport == Some(id);
+                    let defer = !scripted
+                        && element.offscreen
+                        && element.svg_epoch == self.epoch
+                        && (!outer || self.animations.defer_compositor_layout);
+                    if defer && outer {
+                        // CSSOM View #dom-element-getclientrects. Opacity does
+                        // not suppress geometry or hit testing. Flush this
+                        // transform on demand just like a retained paint group.
+                        self.animations.compositor_geometry_dirty.insert(id);
+                    }
                     element.deferred |= defer;
                     (element.svg, defer)
                 }

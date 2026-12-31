@@ -695,6 +695,79 @@ fn offscreen_svg_animation_preserves_timing_geometry_and_the_return_frame() {
 }
 
 #[test]
+fn transparent_svg_animation_defers_paint_but_not_geometry_or_reveal() {
+    let _inputs = crate::layout2::stable_global_layout_inputs();
+    let mut dom = setup(
+        "#group{position:fixed;opacity:0;transform:scale(.5)}
+         svg{overflow:visible;animation:turn 4s linear infinite}
+         @keyframes turn{from{transform:rotate(0deg)}to{transform:rotate(180deg)}}",
+        "<div id=group><svg id=root width=100 height=100><circle r=10 /></svg></div>",
+    );
+    let root = dom.get_by_id("root").unwrap();
+    let group = dom.get_by_id("group").unwrap();
+    let rect = |id| (id == root).then_some((0., -1000., 100., 100.));
+    let view = (0., 0., 800., 600.);
+    dom.update_css_animations(0.);
+    dom.svg_image_data(root, None).unwrap();
+    dom.take_css_animation_updates();
+    dom.update_svg_animation_visibility(view, &rect);
+    assert!(dom.svg_animation_offscreen(root));
+    let before = value(&dom, "root", "transform");
+    dom.update_css_timeline_for_paint(1.);
+    assert_eq!(dom.take_css_animation_updates(), (false, false));
+    assert_ne!(value(&dom, "root", "transform"), before);
+    // An explicit CSSOM geometry read at the same sample needs the transform.
+    dom.update_css_animations(1.);
+    assert_eq!(dom.take_css_animation_updates(), (false, true));
+    dom.update_css_timeline_for_paint(2.);
+    assert_eq!(dom.take_css_animation_updates(), (false, false));
+    dom.set_attr(group, "style", "opacity:1");
+    dom.update_css_animations(2.);
+    dom.update_svg_animation_visibility(view, &rect);
+    assert!(!dom.svg_animation_offscreen(root));
+    dom.take_css_animation_updates();
+    dom.update_css_timeline_for_paint(3.);
+    assert_eq!(dom.take_css_animation_updates(), (false, true));
+}
+
+#[test]
+fn transparent_svg_animation_requires_an_invisible_group_and_local_effects() {
+    for (group, track, other) in [
+        ("opacity:1", "", ""),
+        ("opacity:0;display:contents", "", ""),
+        ("opacity:0;animation:fade 1s infinite", "", ""),
+        ("opacity:0", "width:200px", ""),
+        ("opacity:0", "", "<svg><use href='#root'/></svg>"),
+    ] {
+        let mut dom = setup(
+            &format!(
+                "#group{{{group}}}#root{{animation:turn 4s linear infinite}}
+                 @keyframes turn{{to{{transform:rotate(90deg);{track}}}}}
+                 @keyframes fade{{to{{opacity:1}}}}"
+            ),
+            &format!("<div id=group><svg id=root><circle r=10 /></svg></div>{other}"),
+        );
+        let root = dom.get_by_id("root").unwrap();
+        dom.update_css_animations(0.);
+        dom.svg_image_data(root, None).unwrap();
+        if !other.is_empty() {
+            let user = dom
+                .descendants(dom.document())
+                .find(|&id| id != root && dom.tag_name(id) == Some("svg"))
+                .unwrap();
+            dom.svg_image_data(user, None).unwrap();
+        }
+        dom.update_svg_animation_visibility((0., 0., 800., 600.), &|id| {
+            (id == root).then_some((0., -1000., 100., 100.))
+        });
+        assert!(
+            !dom.svg_animation_offscreen(root),
+            "{group} {track} {other}"
+        );
+    }
+}
+
+#[test]
 fn offscreen_svg_animation_ignores_unrelated_paint_server_references() {
     let mut dom = setup(
         "circle{animation:pulse 1s linear infinite}@keyframes pulse{to{opacity:.2}}",

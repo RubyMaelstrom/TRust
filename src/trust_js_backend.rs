@@ -6942,18 +6942,18 @@ mod desktop {
         }
         let targets = page.dom.borrow().css_animation_frame_targets();
         let mut wake = None;
-        let inner_svg = !page.terminal_presentation && page.dom.borrow().has_inner_svg_animations();
+        let svg_animations = !page.terminal_presentation && page.dom.borrow().has_svg_animations();
         let canvases = if page.terminal_presentation {
             0
         } else {
             page.dom.borrow().canvases.borrow().len()
         };
-        if inner_svg || canvases != 0 || !targets.is_empty() {
+        if svg_animations || canvases != 0 || !targets.is_empty() {
             // The terminal's cell compositor paints no CSS colors, shadows
             // or backgrounds: a paint-only animation can never change a cell
             // there, so it is sampled only with other rendering updates.
             let visible_paint = !page.terminal_presentation && !page.hidden;
-            let scroll = if inner_svg
+            let scroll = if svg_animations
                 || canvases != 0
                 || (visible_paint && targets.iter().any(|target| target.paint_only))
             {
@@ -6999,14 +6999,14 @@ mod desktop {
                     f64::from(viewport.width),
                     f64::from(viewport.height),
                 );
-                if inner_svg && dom.update_svg_animation_visibility(view, &rect) {
+                if svg_animations && dom.update_svg_animation_visibility(view, &rect) {
                     page.render_pending = true;
                 }
                 if canvases != 0 && dom.update_canvas_visibility(view, &rect) {
                     page.render_pending = true;
                 }
                 schedule.frames = targets.iter().any(|target| {
-                    !(inner_svg && dom.svg_animation_offscreen(target.node))
+                    !(svg_animations && dom.svg_animation_offscreen(target.node))
                         && (!target.paint_only
                             || (visible_paint
                                 && !dom.css_animation_invisible(target.node, view, &rect)))
@@ -16253,6 +16253,10 @@ mod desktop {
             .expect("timed out sampling the composited animation");
         }
 
+        #[allow(
+            clippy::await_holding_lock,
+            reason = "isolate the retained layout across frames on this test's private runtime"
+        )]
         #[tokio::test]
         async fn offscreen_svg_animation_sleeps_and_resumes_on_scroll() {
             let html = r#"<!doctype html><style>body{margin:0}
@@ -16277,8 +16281,35 @@ mod desktop {
             let raf = format!(
                 "{html}<script>function tick(){{requestAnimationFrame(tick)}}tick()</script>"
             );
+            // Other tests can publish a new page font set, invalidating all
+            // retained animation styles between two callbacks.
+            let _inputs = crate::layout2::stable_global_layout_inputs();
             let (frames, _) = css_animation_frames(&raf, false, window, vec![]).await;
             assert_eq!(frames, 0, "rAF kept repainting an offscreen SVG");
+        }
+
+        #[allow(
+            clippy::await_holding_lock,
+            reason = "isolate the retained layout across frames on this test's private runtime"
+        )]
+        #[tokio::test]
+        async fn transparent_svg_animations_sleep_even_with_css_event_listeners() {
+            let _inputs = crate::layout2::stable_global_layout_inputs();
+            let html = r#"<!doctype html><style>
+                #group{position:fixed;top:-1000px;transform:scale(.5);opacity:0}
+                svg{animation:turn 1.4s linear infinite}
+                circle{animation:dash 1.4s linear infinite}
+                @keyframes turn{from{transform:rotate(0deg)}to{transform:rotate(270deg)}}
+                @keyframes dash{from{stroke-dashoffset:60}to{stroke-dashoffset:0}}
+                </style><div id=group><svg width="80" height="80">
+                <circle cx="40" cy="40" r="30" stroke="red" stroke-dasharray="20 40"/>
+                </svg></div><script>
+                document.addEventListener("animationiteration", () => {});
+                function tick(){ requestAnimationFrame(tick) } tick();
+                </script>"#;
+            let (frames, _) =
+                css_animation_frames(html, false, Duration::from_millis(750), vec![]).await;
+            assert_eq!(frames, 0, "transparent SVG kept rebuilding the page");
         }
 
         #[tokio::test]
@@ -42072,7 +42103,9 @@ fn read_layout_dependent_style<'s, R>(
 ) -> R {
     let dom = host_dom(ctx);
     if dom.borrow().style_depends_on_layout() {
-        let _ = ensure_host_geom_cache(ctx, "computed-container-query");
+        // CSS Conditional 5 #width and #height query the content box.
+        // A deferred transform changes client rects, not container sizes.
+        let _ = ensure_host_geometry_for(ctx, "computed-container-query", None, false);
     }
     let had_units = dom.borrow().has_container_unit_dependencies();
     let value = read(&dom.borrow());
@@ -42080,7 +42113,7 @@ fn read_layout_dependent_style<'s, R>(
         if let Some(state) = ctx.host_mut::<HostState>() {
             state.geom_cache.borrow_mut().epoch = u64::MAX;
         }
-        let _ = ensure_host_geom_cache(ctx, "computed-container-units");
+        let _ = ensure_host_geometry_for(ctx, "computed-container-units", None, false);
         return read(&dom.borrow());
     }
     value
@@ -43615,7 +43648,9 @@ fn host_computed_style<'s>(
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
-    sync_css_transitions(ctx);
+    // CSSOM #resolved-values. Sample the current animation origin, but
+    // leave transformed geometry deferred unless a used value needs it.
+    sync_css_transitions_for(ctx, false);
     let name = host_arg_string(ctx, args, 1);
     {
         let dom = host_dom(ctx);
@@ -50028,6 +50063,57 @@ mod tests {
         })()"#
             ),
             "transitionrun,transitionstart,raf"
+        );
+    }
+
+    #[test]
+    fn observed_svg_animation_sleeps_until_iteration_and_yields_to_new_work() {
+        let _inputs = crate::layout2::stable_global_layout_inputs();
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            "<!doctype html><style>circle{animation:pulse 1s linear 2.5}
+             @keyframes pulse{from{r:10px}to{r:20px}}</style>
+             <svg id=root width=100 height=100><circle id=dot r=10 /></svg>",
+        )));
+        let mut engine = configured_engine(
+            HostState::new(dom.clone(), Rc::new(RealmClock::manual())),
+            DEFAULT_URL,
+        );
+        eval(
+            &mut engine,
+            r#"const dot = document.getElementById('dot'), seen = [];
+            for (const type of ['animationiteration','animationend'])
+                dot.addEventListener(type,e=>seen.push(e.type+':'+e.elapsedTime));
+            __trust.runRenderingFrame(0);"#,
+            "observe animation",
+        )
+        .unwrap();
+        {
+            let mut dom = dom.borrow_mut();
+            let root = dom.get_by_id("root").unwrap();
+            dom.svg_image_data(root, None).unwrap();
+            let rect = |id| (id == root).then_some((0., 2000., 100., 100.));
+            dom.update_svg_animation_visibility((0., 0., 640., 384.), &rect);
+            assert!(dom.svg_animation_offscreen(dom.get_by_id("dot").unwrap()));
+            assert!(dom.update_svg_animation_visibility((0., 1900., 640., 384.), &rect));
+            dom.update_svg_animation_visibility((0., 0., 640., 384.), &rect);
+        }
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                    __trust.runRenderingFrame(100);
+                    const sleeps = __trust.nextDeadline() > 900;
+                    const other = document.body.animate(null,100);
+                    const wakes = __trust.nextDeadline() < 200;
+                    other.cancel();
+                    __trust.runRenderingFrame(1001);
+                    __trust.runRenderingFrame(2001);
+                    const end = __trust.nextDeadline();
+                    __trust.runRenderingFrame(2501);
+                    return [sleeps,wakes,end>2400 && end<2600,...seen].join();
+                })()"#
+            ),
+            "true,true,true,animationiteration:1,animationiteration:2,animationend:2.5"
         );
     }
 
@@ -87597,6 +87683,10 @@ mod tests {
         let start = crate::layout2::layout_pass_count();
         engine.host_mut::<HostState>().unwrap().animation_sample = 1.;
         assert_eq!(string_value(&mut engine, "testSize()"), "160,80");
+        assert_eq!(
+            string_value(&mut engine, "getComputedStyle(holder).transform"),
+            "matrix(1, 0, 0, 1, 50, 0)"
+        );
         assert_eq!(crate::layout2::layout_pass_count(), start);
         assert_eq!(
             string_value(

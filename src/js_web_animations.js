@@ -1314,11 +1314,40 @@ function installWebAnimations(g, api) {
     let remapEpoch = -1;
     let events = [], ticking = false;
     let pendingFrames = 0, pendingRemoval = false;
-    function schedule() {
+    // HTML #update-the-rendering / CSS Animations 2 #event-dispatch.
+    // Exposing a CSSAnimation (including through an event listener) moves
+    // its clock here. If native paint can sleep, wake for the next iteration
+    // or end. Any intervening rendering opportunity still samples the effect.
+    function runningDeadline(frame) {
+        let next = Infinity;
+        apply(each,running,[a=>{
+            if (next <= frame) return;
+            const css = owned(a);
+            if (!css || css.kind !== 1 || css.pseudo || css.custom || a.pending ||
+                css.phase !== "active" || a.rate <= 0 || a.start === null ||
+                a.timeline !== defaultTimeline(g.document) || a.effect.timing.endDelay ||
+                !host("offscreen:",nodeIds.get(css.owner))) {
+                next = frame;
+                return;
+            }
+            const t = a.effect.timing;
+            const boundary = t.delay + (css.iteration + 1 - t.iterationStart) * duration(t);
+            next = min(next, a.start + min(boundary, endTime(t)) / a.rate);
+        }]);
+        // Match the native CSS clock's one-hour bound on distant wakes.
+        return finite(next) ? min(frame + 3600000, max(frame,next)) : frame;
+    }
+    function schedule(afterTick = false) {
         if (ticking) return;
-        if (pendingFrames || pendingRemoval || events.length || apply(size,styleChanges,[])) {
-            if (api.frames.webDeadline === null) api.frames.webDeadline = api.now()+16;
-        } else api.frames.webDeadline = null;
+        const immediate = pendingRemoval || events.length || apply(size,styleChanges,[]);
+        if (!pendingFrames && !immediate) {
+            api.frames.webDeadline = null;
+            return;
+        }
+        const frame = api.now()+16;
+        // Newly queued work must be able to preempt a distant deadline.
+        api.frames.webDeadline = afterTick && !immediate ? runningDeadline(frame) :
+            min(frame, api.frames.webDeadline ?? Infinity);
     }
     const scheduler = {__proto__:null,
         inFrame() { return ticking || api.frames.invoking; },
@@ -1493,7 +1522,7 @@ function installWebAnimations(g, api) {
             }
         } finally {
             ticking = false;
-            schedule();
+            schedule(true);
         }
     }
     trust.webAnimations = {__proto__:null,animate:animateTarget,timeline:defaultTimeline,tick,adopted,agent,refresh,nativeEvents,queueNative,needsStyleUpdate,flushChanges,observeEvents};
