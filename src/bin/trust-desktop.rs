@@ -133,9 +133,8 @@ fn ensure_embedded_heart_assets(store: &ImageStore) -> Result<(), String> {
 #[derive(Debug)]
 enum DesktopEvent {
     Bookmarks(trust::bookmarks::Completion),
-    /// A tab's controller has asynchronous events (`None`: the shown tab's
-    /// shared services, such as site storage notices).
-    BrowserWake(Option<tabs::TabId>),
+    /// The shown tab's controller or shared services have asynchronous events.
+    BrowserWake,
     /// The tab strip's loading jewels need their next frame.
     StripTick,
     ImageLoaded {
@@ -2802,6 +2801,7 @@ impl DesktopWindow {
                 });
         for request in self.tab.image_loads.take_ready(slots) {
             let proxy = self.event_proxy.clone();
+            let tab = self.tab.id;
             let page = page.clone();
             let source = request.source.clone();
             let handle = request.handle;
@@ -2835,13 +2835,16 @@ impl DesktopWindow {
                     }
                     Err(error) => Err(error),
                 };
-                let _ = proxy.send_event(DesktopEvent::ImageLoaded {
-                    generation,
-                    image_epoch,
-                    handle,
-                    source,
-                    result,
-                });
+                let _ = proxy.send_to_tab(
+                    tab,
+                    DesktopEvent::ImageLoaded {
+                        generation,
+                        image_epoch,
+                        handle,
+                        source,
+                        result,
+                    },
+                );
             });
             self.tab.image_tasks.insert(handle, task);
         }
@@ -2852,13 +2855,17 @@ impl DesktopWindow {
             return;
         }
         self.tab.image_flush_scheduled = true;
+        let tab = self.tab.id;
         let proxy = self.event_proxy.clone();
         self.runtime.spawn(async move {
             tokio::time::sleep(IMAGE_PROGRESS_RELAYOUT_DELAY).await;
-            let _ = proxy.send_event(DesktopEvent::ImagesReady {
-                generation,
-                image_epoch,
-            });
+            let _ = proxy.send_to_tab(
+                tab,
+                DesktopEvent::ImagesReady {
+                    generation,
+                    image_epoch,
+                },
+            );
         });
     }
 
@@ -2867,10 +2874,13 @@ impl DesktopWindow {
             // Do not make a fast gallery wait for the progressive-load timer.
             // A previously armed timer is harmless: after this event drains the
             // dirty flag, the delayed event becomes a no-op.
-            let _ = self.event_proxy.send_event(DesktopEvent::ImagesReady {
-                generation,
-                image_epoch,
-            });
+            let _ = self.event_proxy.send_to_tab(
+                self.tab.id,
+                DesktopEvent::ImagesReady {
+                    generation,
+                    image_epoch,
+                },
+            );
         } else {
             self.schedule_image_flush(generation, image_epoch);
         }
@@ -3608,6 +3618,7 @@ impl DesktopWindow {
             trust::telnet::connect(host, port, (cols, rows), tls, view.terminal.encoding);
         drop(_runtime);
         let proxy = self.event_proxy.clone();
+        let tab = self.tab.id;
         let forwarder = self
             .runtime
             .spawn(async move {
@@ -3624,11 +3635,14 @@ impl DesktopWindow {
                         batch.push(event);
                     }
                     let (acknowledged, done) = tokio::sync::oneshot::channel();
-                    if !proxy.send_event(DesktopEvent::Telnet {
-                        session: id,
-                        events: batch,
-                        acknowledged,
-                    }) {
+                    if !proxy.send_to_tab(
+                        tab,
+                        DesktopEvent::Telnet {
+                            session: id,
+                            events: batch,
+                            acknowledged,
+                        },
+                    ) {
                         break;
                     }
                     // At most one batch enters winit's unbounded user-event queue.
@@ -5971,6 +5985,13 @@ impl DesktopWindow {
 
     fn handle_keyboard(&mut self, event: winit::event::KeyEvent) {
         let pressed = event.state == ElementState::Pressed;
+        if pressed
+            && event.logical_key == WinitKey::Named(NamedKey::Escape)
+            && self.cancel_strip_drag()
+        {
+            self.swallowed_keys.insert(event.physical_key);
+            return;
+        }
         if self.pointer_lock.is_some() && event.logical_key == WinitKey::Named(NamedKey::Escape) {
             if pressed {
                 self.release_native_pointer_lock(true);
@@ -10531,6 +10552,7 @@ impl DesktopWindow {
     }
 
     fn suspended(&mut self) {
+        self.clear_strip_press();
         self.scoped_ime_cursor = None;
         self.cancel_range_drag();
         self.release_native_pointer_lock(true);
@@ -10572,14 +10594,11 @@ impl DesktopWindow {
     fn user_event(&mut self, event: DesktopEvent) {
         match event {
             DesktopEvent::Bookmarks(completion) => self.on_bookmark(completion),
-            DesktopEvent::BrowserWake(tab) => {
+            DesktopEvent::BrowserWake => {
                 // Native key/pointer events in this turn get first service.
                 // A wake must not drain a continuously refilled page queue
                 // ahead of window input.
-                match tab {
-                    Some(tab) if tab != self.tab.id => self.tabs.wake(tab),
-                    _ => self.tab.browser_events_pending = true,
-                }
+                self.tab.browser_events_pending = true;
             }
             DesktopEvent::StripTick => {
                 self.strip_tick_scheduled = false;
@@ -10950,6 +10969,7 @@ impl DesktopWindow {
                 self.scoped_ime_cursor = None;
                 self.window_focused = focused;
                 if !focused {
+                    self.clear_strip_press();
                     self.cancel_touches();
                     self.cancel_range_drag();
                     self.close_select_popup();
@@ -13863,6 +13883,7 @@ mod tests {
         tabs_open_switch_close_and_reopen(&event_loop);
         background_tab_work_sleep_and_shared_images(&event_loop);
         the_strip_switches_closes_and_reorders_tabs(&event_loop);
+        drag_live_tabs_between_windows(&event_loop).await;
         strip_release_keeps_its_target_and_only_repaints_chrome(&event_loop);
         links_open_in_new_tabs(&event_loop);
         occlusion_follows_the_window_across_tab_switches(&event_loop).await;
@@ -14853,6 +14874,128 @@ mod tests {
             app.tab.browser.title().as_deref() == Some("selected")
         })
         .await;
+    }
+
+    async fn drag_live_tabs_between_windows(event_loop: &EventLoop<AppEvent>) {
+        // HTML #top-level-traversable-set and #page-visibility. A transfer
+        // between visible surfaces leaves the same live document visible.
+        const PAGE: &str = r#"<title>live</title><script>
+            addEventListener('beforeunload', e => e.preventDefault());
+            document.addEventListener('visibilitychange', () => document.title = 'hidden');
+            setInterval(() => {}, 1000);
+            </script>"#;
+        static PAGES: [(&str, &str); 1] = [("/move", PAGE)];
+        let (base, requests) = serve_pages(&PAGES).await;
+        let mut source = static_page_app(event_loop, "<p>Source</p>");
+        let first = source.tab.id;
+        source.open_blank_tab();
+        source.set_focus(FocusTarget::Page);
+        source.navigate(format!("{base}/move"));
+        wait_for_app(&mut source, "live movable tab", |w| {
+            w.tab.browser.page_is_live()
+                && w.tab.browser.unload_needs_check()
+                && w.tab.browser.title().as_deref() == Some("live")
+        })
+        .await;
+        source.tab.command.set_text("unfinished draft");
+        source.tab.browser.set_audio_muted(true);
+        let handle = ImageHandle::for_source("https://example.test/move.png");
+        source.image_store.insert(
+            handle,
+            ImageResource {
+                width: 1,
+                height: 1,
+                rgba: Arc::from([0, 0, 255, 255]),
+                has_alpha: false,
+                svg_source: None,
+            },
+        );
+        source.tab.image_loads.completed.insert(handle);
+        let moving = source.tab.id;
+        let controller = std::ptr::from_ref(&source.tab.browser);
+        let other = static_page_app(event_loop, "<p>Target</p>");
+        let second = other.tab.id;
+        let mut app = DesktopApp::for_test(
+            Handle::current(),
+            event_loop.create_proxy(),
+            vec![source, other],
+        );
+
+        let start = CssPoint::new(12.0, 12.0);
+        app.drag_for_test(0, Some((1, start)), true);
+        assert_eq!(app.windows()[0].tabs.order, [first, moving]);
+        assert_eq!(app.windows()[1].tabs.order, [second]);
+        // A modal target cannot be displaced. Returning to the original
+        // strip is a reorder, including the old slot in the hit test.
+        app.windows()[1].file_dialog = Some(FileDialogOwner {
+            tab: second,
+            generation: 1,
+        });
+        app.drag_for_test(0, Some((1, start)), false);
+        assert_eq!(app.windows().len(), 2);
+        assert_eq!(app.windows()[1].tab.id, second);
+        app.windows()[1].file_dialog = None;
+        app.drag_for_test(0, Some((0, start)), false);
+        assert_eq!(app.windows()[0].tabs.order, [moving, first]);
+
+        app.drag_for_test(0, None, false);
+        assert_eq!(app.windows().len(), 3);
+        assert_eq!(app.windows()[0].tabs.order, [first]);
+        assert_eq!(app.windows()[0].tab.id, first);
+        assert!(!app.windows()[0].image_store.contains(handle));
+        assert!(app.windows()[2].image_store.contains(handle));
+        app.windows()[0].reopen_closed_tab();
+        assert_eq!(
+            app.windows()[0].tabs.order,
+            [first],
+            "a move is not a close"
+        );
+        assert_eq!(app.windows()[2].tabs.order, [moving]);
+        app.drag_for_test(2, None, false);
+        assert_eq!(app.windows().len(), 3, "already in its own window");
+
+        // The sole tab of the new window joins an existing strip. Its
+        // controller and queued wakes follow it after the shell goes away.
+        app.drag_for_test(2, Some((1, start)), false);
+        assert_eq!(app.windows().len(), 2);
+        assert_eq!(app.windows()[1].tabs.order, [moving, second]);
+        app.windows()[1].tab.browser_events_pending = false;
+        app.deliver_tab_wake_for_test(moving);
+        assert!(app.windows()[1].tab.browser_events_pending);
+        assert_eq!(
+            app.windows()[1].tab.browser.snapshot().viewport,
+            app.windows()[1].browser_viewport()
+        );
+
+        // Move directly from one populated window to another, this time
+        // appending after the last tab.
+        app.drag_for_test(1, Some((0, CssPoint::new(400.0, 12.0))), false);
+        assert_eq!(app.windows()[1].tabs.order, [second]);
+        assert_eq!(app.windows()[1].tab.id, second);
+        let window = &mut app.windows()[0];
+        assert_eq!(window.tabs.order, [first, moving]);
+        assert_eq!(window.tab.id, moving);
+        assert_eq!(controller, std::ptr::from_ref(&window.tab.browser));
+        assert!(window.tab.browser.is_audio_muted());
+        assert!(window.image_store.contains(handle));
+        assert_eq!(window.tab.command.text(), "unfinished draft");
+        assert!(window.tab.browser.page_is_live());
+        window.process_browser_events();
+        assert_eq!(window.tab.browser.title().as_deref(), Some("live"));
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(path, _)| path == "/move")
+                .count(),
+            1
+        );
+
+        window.activate_tab(first);
+        window.service_background_tabs();
+        app.deliver_tab_wake_for_test(moving);
+        assert!(app.windows()[0].tabs.wake_pending(moving));
     }
 
     fn the_strip_switches_closes_and_reorders_tabs(event_loop: &EventLoop<AppEvent>) {

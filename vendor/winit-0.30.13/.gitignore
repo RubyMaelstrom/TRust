@@ -1,0 +1,2 @@
+# Compiled into winit's changelog module via include_str!.
+!src/changelog/*.md

@@ -28,6 +28,8 @@ pub(super) struct StripUi {
     /// The part a press began on, its button, and its tab's stable identity.
     pressed: Option<StripPress>,
     drag: Option<TabDrag>,
+    /// Insertion gap under a tab arriving from another window.
+    insertion: Option<usize>,
     last_empty_press: Option<Instant>,
     /// Scroll the shown tab into view at the next paint.
     pub(super) reveal_active: bool,
@@ -73,6 +75,8 @@ impl StripPress {
 /// A tab the pointer pressed, and how far it has been dragged.
 struct TabDrag {
     id: TabId,
+    index: usize,
+    hotspot: CssPoint,
     /// The pointer's x where the dragged tab's slot would put it unmoved.
     origin: f32,
     offset: f32,
@@ -141,7 +145,31 @@ impl DesktopWindow {
             }
         }
         paint_tab_strip(&mut scene.primitives, &geometry, &tabs, &state);
+        if let Some(index) = self.strip.insertion {
+            let x = geometry
+                .tabs
+                .get(index)
+                .map_or(geometry.new_tab.x, |tab| tab.x);
+            let left = geometry.viewport.x;
+            let right = left + geometry.viewport.width;
+            scene.primitives.push(DisplayCommand::FillRect {
+                rect: CssRect::new(
+                    x.clamp(left, right) - 1.5,
+                    1.0,
+                    3.0,
+                    geometry.strip.height - 2.0,
+                ),
+                color: PaintColor::Rgba(0, 255, 255, 255),
+            });
+        }
         self.strip_range = start..scene.primitives.len();
+    }
+
+    pub(super) fn set_tab_insertion(&mut self, index: Option<usize>) {
+        if self.strip.insertion != index {
+            self.strip.insertion = index;
+            self.request_strip_redraw();
+        }
     }
 
     /// Repaint only the strip: its hover, press, drag and scroll, and
@@ -201,9 +229,24 @@ impl DesktopWindow {
         let page_owned = self.page_pointer_buttons != 0 || self.tab.heart_drag.is_some();
         if let Some(drag) = &mut self.strip.drag {
             let offset = point.x - drag.origin;
-            drag.moved |= offset.abs() >= DRAG_THRESHOLD;
+            drag.moved |= offset.abs().max((point.y - drag.hotspot.y).abs()) >= DRAG_THRESHOLD;
             drag.offset = offset;
             if drag.moved {
+                if outside_strip(point, self.metrics.css.width) {
+                    let (id, hotspot) = (drag.id, drag.hotspot);
+                    // Restore tentative reordering. DesktopApp owns the
+                    // gesture until drop, even on return to this strip.
+                    self.cancel_strip_drag();
+                    // Keep ownership of the eventual release if Escape
+                    // cancels while the native pointer is still captured.
+                    self.strip.hovered = None;
+                    self.app_requests.push(AppRequest::DragTab {
+                        source: self.event_proxy.window(),
+                        id,
+                        hotspot,
+                    });
+                    return true;
+                }
                 self.reorder_dragged_tab();
             }
             self.request_strip_redraw();
@@ -279,6 +322,9 @@ impl DesktopWindow {
         if !pressed {
             return self.release_strip_press(button, point);
         }
+        if self.strip.drag.is_some() {
+            return true;
+        }
         if self.page_pointer_buttons != 0 || self.tab.heart_drag.is_some() {
             return false;
         }
@@ -326,11 +372,12 @@ impl DesktopWindow {
             (TabStripPart::Tab(index), MouseButton::Left) => {
                 if let Some(&id) = self.tabs.order.get(index) {
                     self.activate_tab(id);
-                    let geometry = self.strip_geometry();
-                    let slot = geometry.tabs.get(index).map_or(point.x, |tab| tab.x);
+                    let slot = self.strip_geometry().tabs[index];
                     self.strip.drag = Some(TabDrag {
                         id,
-                        origin: point.x - (geometry.tabs[index].x - slot),
+                        index,
+                        hotspot: CssPoint::new(point.x - slot.x, point.y),
+                        origin: point.x,
                         offset: 0.0,
                         moved: false,
                     });
@@ -409,6 +456,30 @@ impl DesktopWindow {
         self.request_redraw();
     }
 
+    pub(super) fn cancel_strip_drag(&mut self) -> bool {
+        let Some(drag) = self.strip.drag.take() else {
+            return false;
+        };
+        if drag.moved
+            && let Some(from) = self.tabs.index_of(drag.id)
+        {
+            self.tabs.order.remove(from);
+            self.tabs
+                .order
+                .insert(drag.index.min(self.tabs.order.len()), drag.id);
+            self.update_accessibility(false);
+        }
+        self.request_strip_redraw();
+        true
+    }
+
+    pub(super) fn clear_strip_press(&mut self) {
+        self.cancel_strip_drag();
+        if self.strip.pressed.take().is_some() {
+            self.request_strip_redraw();
+        }
+    }
+
     /// Move a dragged tab to the slot its center is over.
     fn reorder_dragged_tab(&mut self) {
         let Some(drag) = &self.strip.drag else {
@@ -461,6 +532,12 @@ impl DesktopWindow {
         }
         true
     }
+}
+
+/// A half-strip margin lets the user reorder with a little vertical drift.
+pub(super) fn outside_strip(point: CssPoint, width: f32) -> bool {
+    let margin = trust::render::TAB_STRIP_HEIGHT / 2.0;
+    point.x < -margin || point.x >= width + margin || point.y < -margin || point.y >= 3.0 * margin
 }
 
 /// Accessibility node ids of the strip, above every other node's range.

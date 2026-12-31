@@ -339,7 +339,7 @@ pub(super) fn new_controller(
     let mut browser = BrowserController::new(
         runtime.clone(),
         move || {
-            let _ = proxy.send_event(DesktopEvent::BrowserWake(Some(id)));
+            let _ = proxy.send_to_tab(id, DesktopEvent::BrowserWake);
         },
         CssSize::new(960.0, 640.0),
     );
@@ -725,6 +725,17 @@ impl DesktopWindow {
     /// with its page, tell the page it is hidden, and release what only
     /// presentation needs.
     fn hide_shown_tab(&mut self) {
+        self.end_tab_interactions();
+        self.tab.last_shown = Instant::now();
+        self.set_active_animations(HashSet::new());
+        release_presentation(&mut self.tab);
+        self.tab.browser.handle_action(UserAction::Focus(false));
+        self.tab.browser.handle_action(UserAction::Visible(false));
+    }
+
+    /// These belong to the old native surface even when the page stays
+    /// visible throughout a move to another window.
+    pub(super) fn end_tab_interactions(&mut self) {
         self.cancel_touches();
         self.cancel_range_drag();
         // Pointer Events #dom-pointerevent-pointerid: another top-level
@@ -761,11 +772,8 @@ impl DesktopWindow {
             });
         }
         self.tab.link_preview.clear();
-        self.tab.last_shown = Instant::now();
-        release_presentation(&mut self.tab);
-        self.set_active_animations(HashSet::new());
-        self.tab.browser.handle_action(UserAction::Focus(false));
-        self.tab.browser.handle_action(UserAction::Visible(false));
+        self.scoped_ime_cursor = None;
+        self.aux_press_link = None;
     }
 
     /// `self.tab` was just swapped in: present it.
@@ -902,19 +910,7 @@ impl DesktopWindow {
             opened_from: tab.opened_from,
             muted: tab.browser.is_audio_muted(),
         };
-        // Decoded pixels only this tab showed go with it. Other awake tabs
-        // can have the same source handle, so preserve their shared pixels.
-        let mut retained = self.tab.image_loads.completed.clone();
-        for hidden in self.tabs.hidden.values() {
-            if let Hidden::Awake(other) = hidden {
-                retained.extend(other.image_loads.completed.iter().copied());
-            }
-        }
-        for handle in &tab.image_loads.completed {
-            if !retained.contains(handle) {
-                self.image_store.remove(*handle);
-            }
-        }
+        self.release_unused_images(&tab);
         let mut tab = tab;
         for (_, task) in tab.image_tasks.drain() {
             task.abort();
@@ -927,6 +923,25 @@ impl DesktopWindow {
             .insert(id, Hidden::Asleep(Box::new(sleeping)));
         trust::release_allocator_memory();
         self.request_redraw();
+    }
+
+    /// A tab that went to sleep or changed windows no longer needs this
+    /// window's pixels, except those also used by a remaining awake tab.
+    pub(super) fn release_unused_images(&self, tab: &Tab) {
+        if tab.image_loads.completed.is_empty() {
+            return;
+        }
+        let mut retained = self.tab.image_loads.completed.clone();
+        for hidden in self.tabs.hidden.values() {
+            if let Hidden::Awake(other) = hidden {
+                retained.extend(other.image_loads.completed.iter().copied());
+            }
+        }
+        for handle in &tab.image_loads.completed {
+            if !retained.contains(handle) {
+                self.image_store.remove(*handle);
+            }
+        }
     }
 
     /// Wake the event loop at `at` to put unseen tabs to sleep.
@@ -949,6 +964,63 @@ impl DesktopWindow {
         }
     }
 
+    /// The tab to show after the current tab leaves the strip.
+    fn take_neighbor(&mut self, index: usize) -> Option<Box<Tab>> {
+        let next = self.tabs.order[if index + 1 < self.tabs.order.len() {
+            index + 1
+        } else {
+            index.checked_sub(1)?
+        }];
+        Some(match self.tabs.take_hidden(next)? {
+            Hidden::Awake(tab) => tab,
+            Hidden::Asleep(sleeping) => self.wake_sleeping_tab(next, *sleeping),
+        })
+    }
+
+    /// HTML #top-level-traversable-set: only the presentation changes.
+    /// Never close, navigate, or send a transient visibilitychange to the
+    /// moved tab. The caller consumes an empty window along with its last tab.
+    pub(super) fn take_shown_tab(&mut self) -> Option<Box<Tab>> {
+        let index = self.tabs.index_of(self.tab.id)?;
+        let incoming = self.take_neighbor(index)?;
+        self.end_tab_interactions();
+        let moved = std::mem::replace(&mut self.tab, incoming);
+        self.tabs.order.remove(index);
+        self.animations.reset(
+            self.tab.browser.document_generation(),
+            self.tab.image_loads.epoch(),
+        );
+        self.show_current_tab();
+        Some(moved)
+    }
+
+    pub(super) fn adopt_tab(&mut self, mut tab: Box<Tab>, index: usize, fresh: bool) {
+        tab.browser
+            .set_clipboard_available(self.clipboard.is_some());
+        tab.active_animations.clear();
+        let generation = tab.browser.document_generation();
+        let epoch = tab.image_loads.epoch();
+        if fresh {
+            // The blank controller existed only to initialize the native
+            // surface. It never becomes a background or recently closed tab.
+            self.tabs.order[0] = tab.id;
+            self.tab = tab;
+        } else {
+            self.tabs
+                .order
+                .insert(index.min(self.tabs.order.len()), tab.id);
+            self.hide_shown_tab();
+            let outgoing = std::mem::replace(&mut self.tab, tab);
+            self.park_background_tab(outgoing);
+        }
+        self.animations.reset(generation, epoch);
+        for (&handle, animation) in &self.tab.animation_sources.entries {
+            self.animations
+                .register(generation, epoch, handle, animation.clone());
+        }
+        self.show_current_tab();
+    }
+
     /// Close tab `id` once its page allowed it (`close_tab`): its page
     /// unloads and the tab goes, to be reopened with Ctrl+Shift+T. Closing
     /// the shown one shows its right neighbor, else its left; the last tab
@@ -964,17 +1036,8 @@ impl DesktopWindow {
         self.leaving.remove(&id);
         self.queued_unload_prompts.retain(|(tab, _)| *tab != id);
         if id == self.tab.id {
-            let next = self.tabs.order[if index + 1 < self.tabs.order.len() {
-                index + 1
-            } else {
-                index - 1
-            }];
-            let Some(hidden) = self.tabs.take_hidden(next) else {
+            let Some(incoming) = self.take_neighbor(index) else {
                 return;
-            };
-            let incoming = match hidden {
-                Hidden::Awake(tab) => tab,
-                Hidden::Asleep(sleeping) => self.wake_sleeping_tab(next, *sleeping),
             };
             self.hide_shown_tab();
             let closed = std::mem::replace(&mut self.tab, incoming);
@@ -1145,7 +1208,7 @@ impl DesktopWindow {
     }
 }
 
-fn strip_entry(tab: &Tab) -> TabStripTab {
+pub(super) fn strip_entry(tab: &Tab) -> TabStripTab {
     TabStripTab {
         title: tab_title(tab),
         icon: tab

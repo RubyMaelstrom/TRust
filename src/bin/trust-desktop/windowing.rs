@@ -16,6 +16,9 @@ use super::*;
 use winit::event_loop::AsyncRequestSerial;
 use winit::window::WindowAttributes;
 
+#[path = "tab_drag.rs"]
+mod tab_drag;
+
 /// How long Ctrl+N waits for the window manager's activation token before
 /// opening its window without one.
 const ACTIVATION_TOKEN_PATIENCE: Duration = Duration::from_millis(500);
@@ -29,6 +32,8 @@ pub(super) struct WindowKey(u64);
 pub(super) enum AppEvent {
     /// An event for one window.
     Window(WindowKey, DesktopEvent),
+    /// A controller or task that follows its tab between native windows.
+    Tab(tabs::TabId, DesktopEvent),
     /// The shared services (site storage notices) have news for the pages.
     ServicesWake,
     /// A video element's player showed a new frame (`media::player`).
@@ -58,6 +63,10 @@ impl WindowProxy {
         self.proxy
             .send_event(AppEvent::Window(self.window, event))
             .is_ok()
+    }
+
+    pub(super) fn send_to_tab(&self, tab: tabs::TabId, event: DesktopEvent) -> bool {
+        self.proxy.send_event(AppEvent::Tab(tab, event)).is_ok()
     }
 
     pub(super) fn window(&self) -> WindowKey {
@@ -98,6 +107,11 @@ pub(super) struct NewWindow {
 /// What a window asks of the application, taken after each of its events.
 pub(super) enum AppRequest {
     NewWindow(NewWindow),
+    DragTab {
+        source: WindowKey,
+        id: tabs::TabId,
+        hotspot: CssPoint,
+    },
     /// Quit the browser (Ctrl+Q): every window's pages are asked first.
     Quit,
 }
@@ -107,6 +121,7 @@ pub(super) struct DesktopApp {
     proxy: EventLoopProxy<AppEvent>,
     renderer_preference: RendererPreference,
     windows: Vec<DesktopWindow>,
+    drag: Option<Box<tab_drag::Drag>>,
     next_window: u64,
     /// Quitting the browser: it ends once every window's pages allowed it,
     /// and a page that keeps the user keeps every window.
@@ -131,6 +146,7 @@ impl DesktopApp {
             proxy,
             renderer_preference,
             windows: Vec::new(),
+            drag: None,
             next_window: 0,
             quitting: false,
             resumed: false,
@@ -184,6 +200,25 @@ impl DesktopApp {
             .find(|window| window.window.as_ref().is_some_and(|w| w.id() == id))
     }
 
+    /// The hot path still finds one window by one ID. Only background
+    /// wakes and terminal batches need to look in the hidden tab sets.
+    fn tab_event(&mut self, id: tabs::TabId, event: DesktopEvent) {
+        if let Some(window) = self.windows.iter_mut().find(|window| window.tab.id == id) {
+            window.user_event(event);
+        } else if let Some(window) = self
+            .windows
+            .iter_mut()
+            .find(|window| window.tabs.hidden.contains_key(&id))
+        {
+            match event {
+                DesktopEvent::BrowserWake => window.tabs.wake(id),
+                DesktopEvent::Telnet { .. } => window.user_event(event),
+                // A background tab suspended its image work.
+                _ => {}
+            }
+        }
+    }
+
     /// Ctrl+Q: ask every window's pages whether the browser may quit.
     fn request_quit(&mut self) {
         self.quitting = true;
@@ -225,7 +260,7 @@ impl DesktopApp {
     /// windows' native windows, drop the windows that closed, and end the
     /// process with the last.
     fn settle(&mut self, event_loop: &ActiveEventLoop) {
-        self.service();
+        self.service(Some(event_loop));
         if self.resumed {
             for key in std::mem::take(&mut self.opening) {
                 if let Some(window) = self.window_mut(key) {
@@ -233,7 +268,7 @@ impl DesktopApp {
                 }
             }
             // A window that could not open closed.
-            self.service();
+            self.service(Some(event_loop));
         }
         if self.windows.is_empty() {
             event_loop.exit();
@@ -242,7 +277,7 @@ impl DesktopApp {
 
     /// Carry out what the windows asked, keep a quit going, and drop the
     /// windows that closed.
-    fn service(&mut self) {
+    fn service(&mut self, event_loop: Option<&ActiveEventLoop>) {
         loop {
             let requests: Vec<AppRequest> = self
                 .windows
@@ -255,12 +290,22 @@ impl DesktopApp {
             for request in requests {
                 match request {
                     AppRequest::NewWindow(new) => self.open_window(new),
+                    AppRequest::DragTab {
+                        source,
+                        id,
+                        hotspot,
+                    } => {
+                        self.begin_tab_drag(event_loop, source, id, hotspot);
+                    }
                     AppRequest::Quit => self.request_quit(),
                 }
             }
         }
         self.service_quit();
         if self.windows.iter().any(|window| window.closed) {
+            if self.drag.is_some() {
+                self.cancel_tab_drag(event_loop);
+            }
             for window in self.windows.iter_mut().filter(|window| window.closed) {
                 window.release_native_pointer_lock(false);
             }
@@ -286,6 +331,7 @@ impl DesktopApp {
             proxy,
             renderer_preference: RendererPreference::Cpu,
             windows,
+            drag: None,
             next_window: 0,
             quitting: false,
             resumed: false,
@@ -303,7 +349,7 @@ impl DesktopApp {
     }
 
     pub(super) fn serve(&mut self) {
-        self.service();
+        self.service(None);
     }
 }
 
@@ -317,7 +363,8 @@ impl ApplicationHandler<AppEvent> for DesktopApp {
         self.settle(event_loop);
     }
 
-    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.cancel_tab_drag(Some(event_loop));
         for window in &mut self.windows {
             window.suspended();
         }
@@ -361,6 +408,7 @@ impl ApplicationHandler<AppEvent> for DesktopApp {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
+            AppEvent::Tab(tab, event) => self.tab_event(tab, event),
             AppEvent::Window(key, event) => {
                 if let Some(window) = self.window_mut(key) {
                     window.user_event(event);
@@ -368,7 +416,7 @@ impl ApplicationHandler<AppEvent> for DesktopApp {
             }
             AppEvent::ServicesWake => {
                 for window in &mut self.windows {
-                    window.user_event(DesktopEvent::BrowserWake(None));
+                    window.user_event(DesktopEvent::BrowserWake);
                 }
             }
             AppEvent::MediaFrame => {
@@ -388,7 +436,8 @@ impl ApplicationHandler<AppEvent> for DesktopApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        if let Some(window) = self.native_window_mut(id) {
+        let consumed = self.drag.is_some() && self.tab_drag_event(event_loop, id, &event);
+        if !consumed && let Some(window) = self.native_window_mut(id) {
             window.window_event(event_loop, event);
         }
         self.settle(event_loop);
