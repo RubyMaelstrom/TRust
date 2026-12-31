@@ -432,7 +432,11 @@ impl StructureDependency {
 /// negated, but the `:has()` result still only matters for elements matching
 /// both, so the conjunction stays a necessary anchor condition.
 #[derive(Clone, Default)]
-struct AnchorParts {
+struct AnchorParts<'a> {
+    /// A positive :is() or :where() on this same subject may constrain
+    /// a nested :has() even when the branches have no common key. Defer
+    /// building alternatives until we actually encounter a dependency.
+    alternatives: Option<&'a Compound>,
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
@@ -442,7 +446,7 @@ struct AnchorParts {
     impossible: bool,
 }
 
-impl AnchorParts {
+impl<'a> AnchorParts<'a> {
     /// Direct necessary keys for a same-subject branch. A complex selector or
     /// a shadow/pseudo-element crossing is deliberately unproved; it makes
     /// the enclosing disjunction contribute no additional keys.
@@ -462,6 +466,7 @@ impl AnchorParts {
             return None;
         }
         Some(Self {
+            alternatives: None,
             tag: compound.tag.as_ref().filter(|tag| *tag != "*").cloned(),
             id: compound.id.clone(),
             classes: compound.classes.clone(),
@@ -498,8 +503,11 @@ impl AnchorParts {
         self.attributes.extend(necessary.attributes.iter().cloned());
     }
 
-    fn and(&self, compound: &Compound) -> Self {
+    fn and(&self, compound: &'a Compound) -> Self {
         let mut parts = self.clone();
+        if !compound.selects.is_empty() && parts.alternatives.is_none() {
+            parts.alternatives = Some(compound);
+        }
         match (&parts.tag, compound.tag.as_deref()) {
             (_, None | Some("*")) => {}
             (None, Some(tag)) => parts.tag = Some(tag.to_string()),
@@ -568,48 +576,104 @@ struct RelationalDependency {
 /// parent for the preceding compound separated by `>`. The parent key also
 /// distinguishes otherwise indistinguishable anchors such as `div` siblings
 /// outside the relevant component.
-#[derive(Clone)]
-enum AnchorGuard {
-    Subject(Vec<rule_index::Key<Box<str>>>),
-    Parent(Vec<rule_index::Key<Box<str>>>),
+#[derive(Clone, Default)]
+struct AnchorGuard {
+    subject: Vec<rule_index::Key<Box<str>>>,
+    parent: Vec<rule_index::Key<Box<str>>>,
 }
 
 impl AnchorGuard {
     fn build(anchor: &AnchorParts, compound: &Compound, parent: Option<&Compound>) -> Option<Self> {
-        let owned = |compound| {
-            rule_index::subject_keys(compound)
-                .map(|keys| keys.into_iter().map(rule_index::Key::into_owned).collect())
-        };
         let needs_subject_key = anchor.tag.as_deref().is_none_or(|tag| tag == "*")
             && anchor.id.is_none()
             && anchor.classes.is_empty()
             && anchor.attributes.is_empty();
-        if needs_subject_key && let Some(keys) = owned(compound) {
-            return Some(Self::Subject(keys));
+        if needs_subject_key {
+            if let Some(keys) = rule_index::subject_keys(compound) {
+                return Some(Self {
+                    subject: keys.into_iter().map(rule_index::Key::into_owned).collect(),
+                    ..Self::default()
+                });
+            }
+            if let Some(outer) = anchor.alternatives
+                && let Some(guard) = Self::alternatives(outer)
+            {
+                return Some(guard);
+            }
         }
-        parent.and_then(owned).map(Self::Parent)
+        Some(Self {
+            parent: rule_index::subject_keys(parent?)?
+                .into_iter()
+                .map(rule_index::Key::into_owned)
+                .collect(),
+            ..Self::default()
+        })
+    }
+
+    /// For :is(.a, .b > *):not(:has(...)), either the subject needs
+    /// .a or its parent needs .b. A branch with neither proof (including
+    /// an arbitrary ancestor instead of a direct parent) defeats the union.
+    fn alternatives(compound: &Compound) -> Option<Self> {
+        let (branches, _) = compound.selects.first()?;
+        let mut guard = Self::default();
+        for branch in branches {
+            let ((axis, subject), prefix) = branch.0.split_last()?;
+            if subject.allows_shadow_host()
+                || subject.slotted.is_some()
+                || subject.pseudo.is_some()
+                || subject.part.is_some()
+                || subject.part_follows.is_some()
+            {
+                return None;
+            }
+            let (output, keys) = if let Some(keys) = rule_index::subject_keys(subject) {
+                (&mut guard.subject, keys)
+            } else if *axis == Combinator::Child {
+                (
+                    &mut guard.parent,
+                    rule_index::subject_keys(&prefix.last()?.1)?,
+                )
+            } else {
+                return None;
+            };
+            output.extend(keys.into_iter().map(rule_index::Key::into_owned));
+            if guard.subject.len() + guard.parent.len() > 64 {
+                return None;
+            }
+        }
+        (!branches.is_empty()).then_some(guard)
     }
 
     fn possible(&self, dom: &Dom, node: NodeId) -> bool {
-        let (node, keys) = match self {
-            Self::Subject(keys) => (node, keys),
-            Self::Parent(keys) => {
-                let Some(parent) = dom.selector_parent(node) else {
-                    // CSS Shadow 1 #host-element-in-tree lets a shadow
-                    // sheet see its host as the parent at this boundary.
-                    return !dom.shadow_hosts.is_empty()
-                        && dom.shadow_hosts.contains_key(&dom.tree_scope(node));
-                };
-                (parent, keys)
-            }
+        if self
+            .subject
+            .iter()
+            .any(|key| has_subject_key(dom, node, key))
+        {
+            return true;
+        }
+        if self.parent.is_empty() {
+            return false;
+        }
+        let Some(parent) = dom.selector_parent(node) else {
+            // CSS Shadow 1 #host-element-in-tree lets a shadow
+            // sheet see its host as the parent at this boundary.
+            return !dom.shadow_hosts.is_empty()
+                && dom.shadow_hosts.contains_key(&dom.tree_scope(node));
         };
-        keys.iter().any(|key| has_subject_key(dom, node, key))
+        self.parent
+            .iter()
+            .any(|key| has_subject_key(dom, parent, key))
     }
 
     fn retained_bytes(&self) -> usize {
-        let (Self::Subject(keys) | Self::Parent(keys)) = self;
-        keys.capacity() * std::mem::size_of::<rule_index::Key<Box<str>>>()
-            + keys.iter().map(retained_key_bytes).sum::<usize>()
+        [&self.subject, &self.parent]
+            .into_iter()
+            .map(|keys| {
+                keys.capacity() * std::mem::size_of::<rule_index::Key<Box<str>>>()
+                    + keys.iter().map(retained_key_bytes).sum::<usize>()
+            })
+            .sum()
     }
 }
 
@@ -5645,6 +5709,46 @@ mod tests {
         check_peer(&dom, false);
         assert_matches_full_scan(&dom);
         assert_style_values_match_cold(&mut dom);
+    }
+
+    #[test]
+    fn nested_has_keeps_alternative_subject_and_direct_parent_constraints() {
+        let mut dom = Dom::parse_document(
+            "<style>
+             :where([data-card], :is(.list, .grid) > *):not(:has(:not(.allowed))){width:17px}
+             :is(.list > *):has(:first-child){height:23px}
+             :is(.badge, .grid > p):not(:has(:first-child)){color:red}
+             </style>
+             <section class=list><p id=row></p></section>
+             <section class=grid><p id=tile></p></section>
+             <div id=card data-card class=badge></div>
+             <main><div><p id=editor></p></div></main><aside id=stable>stable</aside>",
+        );
+        let stable = cached(&dom, "stable");
+        let editor = dom.get_by_id("editor").unwrap();
+        let child = dom.create_element("br");
+        dom.append(editor, child);
+        assert!(std::rc::Rc::ptr_eq(&stable, &cached(&dom, "stable")));
+        dom.detach(child);
+        assert!(std::rc::Rc::ptr_eq(&stable, &cached(&dom, "stable")));
+        for id in ["card", "tile", "row"] {
+            let node = dom.get_by_id(id).unwrap();
+            assert_eq!(value_of(&dom, id, "width").as_deref(), Some("17px"));
+            dom.append(node, child);
+            assert_ne!(value_of(&dom, id, "width").as_deref(), Some("17px"));
+            if id == "row" {
+                assert_eq!(value_of(&dom, id, "height").as_deref(), Some("23px"));
+            } else {
+                assert_ne!(value_of(&dom, id, "color").as_deref(), Some("red"));
+            }
+            assert_matches_full_scan(&dom);
+            dom.detach(child);
+            assert_eq!(value_of(&dom, id, "width").as_deref(), Some("17px"));
+            if id != "row" {
+                assert_eq!(value_of(&dom, id, "color").as_deref(), Some("red"));
+            }
+            assert_style_values_match_cold(&mut dom);
+        }
     }
 
     #[test]
