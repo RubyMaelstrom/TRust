@@ -59066,13 +59066,48 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const names = keys(value);
             for (let i = 0; i < names.length; i++) {
                 const field = getOwn(value, names[i]);
-                if (field && apply(own, field, ["value"])) put(out, names[i], wireData(field.value));
+                // Both destinations are fresh and have null prototypes.
+                // OrdinarySetWithOwnDescriptor creates an own data property
+                // even for "__proto__" and indices with inherited setters.
+                if (field && apply(own, field, ["value"])) out[names[i]] = wireData(field.value);
             }
             return out;
         }
         function stringify(value) { return jsonStringify(wireData(value)); }
-        function parseWire(value) { return wireData(parse(value)); }
-        g.__message_wire_codec = {stringify, parse:parseWire};
+        // Only for fresh private trees of dense arrays and ordinary objects
+        // with own data fields. Strip prototypes before using the Records.
+        // HTML #structureddeserialize still builds the public graph in the
+        // receiving Realm with CreateDataProperty, including holes and cycles.
+        function isolateTree(value) {
+            if (value === null || typeof value !== "object") return;
+            setPrototypeOf(value, null);
+            if (isArray(value)) {
+                for (let i = 0; i < value.length; i++) isolateTree(value[i]);
+            } else {
+                const names = keys(value);
+                for (let i = 0; i < names.length; i++) isolateTree(value[names[i]]);
+            }
+        }
+        function stringifyGraph(graph) {
+            // enc() and propertiesOf() construct all of these Lists from
+            // scratch. References are numeric indices, including cycles.
+            // Platform and transfer records can have other owners, so keep
+            // copying the complete graph if any such record is present.
+            const heap = graph[1];
+            for (let i = 0; i < heap.length; i++) {
+                const tag = heap[i][0];
+                if (tag !== "O" && tag !== "A") return stringify(graph);
+            }
+            isolateTree(graph);
+            return jsonStringify(graph);
+        }
+        function parseWire(value) {
+            // ECMA-262 #sec-json.parse without a reviver creates a fresh tree.
+            const data = parse(value);
+            isolateTree(data);
+            return data;
+        }
+        g.__message_wire_codec = {stringify:stringifyGraph, parse:parseWire};
         const token = {}, portsById = new Map();
         const MapCtor = Map, SetCtor = Set;
         const mapGet = Map.prototype.get, mapSet = Map.prototype.set, mapDelete = Map.prototype.delete;

@@ -122,6 +122,36 @@ const sparse = []; sparse.length=4; sparse[2]=key; sparse.extra=sparse;
 const sparseClone = structuredClone(sparse);
 check(sparseClone.length === 4 && !(0 in sparseClone) && sparseClone.extra === sparseClone, 'array holes and cycles');
 
+// MessagePort crosses the wire codec even within one realm. The private
+// Lists for plain objects and arrays are dense, unlike the source graph.
+const child = {answer:42}, items = new Array(7);
+items[3] = child;
+items.extra = items;
+const plain = {items, child};
+define(plain, '__proto__', {enumerable:true, value:child});
+const setProto = Object.setPrototypeOf;
+received = null;
+define(Array.prototype, 'toJSON', {configurable:true, value:unexpected});
+define(Object.prototype, 'toJSON', {configurable:true, value:unexpected});
+Object.setPrototypeOf = unexpected;
+try {
+    channel.port1.postMessage(plain);
+    child.answer = 0;
+    while (hasPortTask()) runPortTask();
+} finally {
+    Object.setPrototypeOf = setProto;
+    delete Array.prototype.toJSON;
+    delete Object.prototype.toJSON;
+}
+const graph = received.data;
+check(replacementCalls === 0 && Object.getPrototypeOf(plain) === Object.prototype &&
+    Object.getPrototypeOf(items) === Array.prototype && Object.getPrototypeOf(child) === Object.prototype,
+    'wire codec keeps the source graph and hooks separate');
+check(Object.getPrototypeOf(graph) === Object.prototype && Object.getPrototypeOf(graph.items) === Array.prototype &&
+    Object.hasOwn(graph, '__proto__') && graph.__proto__ === graph.child && graph.child.answer === 42 &&
+    graph.items.length === 7 && !(0 in graph.items) && graph.items[3] === graph.child &&
+    graph.items.extra === graph.items, 'wire round trip preserves prototypes, holes, shared values and cycles');
+
 const map = new Map(), set = new Set();
 const mapEntry = {get value() { map.clear(); map.set('new',9); return 1; }};
 const setEntry = {get value() { set.clear(); set.add('new'); return 2; }};
