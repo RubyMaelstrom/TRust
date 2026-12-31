@@ -1616,6 +1616,7 @@ struct Pass<'a> {
     now: f64,
     /// Targets with running transitions before this update.
     active: FxHashSet<StyleTarget>,
+    defer_hidden: bool,
     replacements: FxHashMap<Key, String>,
 }
 
@@ -1808,6 +1809,21 @@ impl Dom {
                 state.cancel((target, property), now);
                 state.completed.remove(&(target, property));
             }
+            return false;
+        }
+        // CSS Containment 2 #cv-notes (10): skipped descendants cannot
+        // start transitions, including on the change that reveals them.
+        // Discard ordinary endpoints so the revealed style becomes the
+        // next baseline. Leave existing effects and @starting-style to
+        // their normal bookkeeping. The skipping box itself still animates.
+        if pass.defer_hidden && !pass.active.contains(&target) && self.inside_hidden_contents(id) {
+            if state.before.remove(&target).is_some() && !state.completed.is_empty() {
+                for property in 0..COUNT {
+                    state.completed.remove(&(target, property));
+                }
+            }
+            state.before_extended.remove(&target);
+            state.snapshots.remove(&target);
             return false;
         }
         #[cfg(test)]
@@ -2283,6 +2299,13 @@ impl Dom {
                 h: self.viewport_px.1,
             };
             let mut pass = Pass {
+                // The transition origin is detached during this comparison.
+                // Don't cache ancestor visibility without a sampled value
+                // that may still be keeping the ancestor's contents visible.
+                defer_hidden: !state.has_starting_style
+                    && !state.values.keys().any(|&(_, property)| {
+                        matches!(property_name(property), "content-visibility" | "display")
+                    }),
                 replacements: state.replacement_values(self, now),
                 prepared: prepared.as_ref(),
                 participation: FxHashMap::default(),
@@ -2444,6 +2467,40 @@ mod tests {
     }
     fn close(a: f32, b: f32) {
         assert!((a - b).abs() < 0.001, "{a} != {b}");
+    }
+
+    #[test]
+    fn skipped_contents_need_no_transition_endpoints_until_revealed() {
+        let mut dom = Dom::parse_document(
+            r#"<style>p { opacity: .5; transition: opacity 1s linear }
+                    .on p { opacity: 1 }</style>
+                <p id=other>Independent</p>
+                <div id=group hidden=until-found><p id=child>Detail</p></div>"#,
+        );
+        let group = dom.get_by_id("group").unwrap();
+        let child = dom.get_by_id("child").unwrap();
+        dom.update_css_transitions(0.);
+        assert!(dom.transitions.before.contains_key(&(group, None)));
+        assert!(!dom.transitions.before.contains_key(&(child, None)));
+        // An unrelated completed transition must not make a hidden
+        // branch pay for endpoints on the next style change.
+        let other = dom.get_by_id("other").unwrap();
+        dom.set_attr(other, "style", "opacity:1");
+        dom.update_css_transitions(0.1);
+        dom.update_css_transitions(1.2);
+        assert!(!dom.transitions.completed.is_empty());
+        dom.take_css_transition_events();
+        dom.set_attr(group, "class", "on");
+        dom.update_css_transitions(1.5);
+        assert!(!dom.transitions.before.contains_key(&(child, None)));
+        assert!(!dom.css_transitions_active());
+        dom.remove_attr(group, "hidden");
+        dom.update_css_transitions(2.);
+        assert!(dom.transitions.before.contains_key(&(child, None)));
+        assert!(dom.take_css_transition_events().is_empty());
+        dom.set_attr(group, "class", "");
+        dom.update_css_transitions(3.);
+        assert!(dom.css_transitions_active());
     }
 
     #[test]
