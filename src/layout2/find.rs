@@ -1,6 +1,6 @@
 //! HTML #find-in-page and #interaction-with-details-and-hidden=until-found.
-//! Reuse the measured, logical text pieces that the two paint adapters
-//! suppress. Searching never opens a disclosure or makes a DOM mutation.
+//! Use logical text for deferred subtrees and measured pieces for laid
+//! content. Searching never opens a disclosure or makes a DOM mutation.
 //! Only choosing a result sends a node to its browsing context.
 
 use super::{
@@ -112,6 +112,27 @@ impl FindContent {
 }
 
 fn visit(frag: &Frag, dom: &Dom, previous: &mut Option<(NodeId, bool)>, out: &mut Vec<Line>) {
+    if frag.paint.skips_contents
+        && frag.node != super::NO_NODE
+        && frag.paint.pseudo.is_none()
+        && dom.hidden_until_found(frag.node)
+        && dom.defer_hidden_contents()
+        && dom.hides_contents(frag.node)
+    {
+        let mut line = Line::default();
+        super::rendered_text::find_text(dom, frag.node, |node, text| {
+            for (i, part) in text.split(['\n', '\t']).enumerate() {
+                if i > 0 {
+                    line.finish(out);
+                }
+                if !part.is_empty() {
+                    line.push(node, part, false);
+                }
+            }
+        });
+        line.finish(out);
+        return;
+    }
     if let FragKind::Line(line) = &frag.kind {
         let mut text = Line::default();
         for piece in line.laid_pieces() {
@@ -159,6 +180,49 @@ fn visit(frag: &Frag, dom: &Dom, previous: &mut Option<(NodeId, bool)>, out: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn find_in_deferred_rows_uses_text_sources_without_opening_either_table() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+                [hidden=until-found] { display:block; position:absolute; width:0; height:0 }
+            </style><table><tr hidden=until-found id=outer><td>
+            <table><tr hidden=until-found id=inner><td>
+            <div><span>Needle</span>   <b>point</b></div><p>Next</p>
+            <div hidden>Needle</div><div inert>Needle</div>
+            <div style="content-visibility:hidden">Needle</div>
+            </td></tr></table></td></tr></table>"#,
+        );
+        let base = url::Url::parse("https://find.test/").unwrap();
+        dom.set_render_clickables(Default::default(), true);
+        let page = crate::http::render_arena(
+            &dom,
+            &base,
+            super::super::Viewport::new(800., 600.),
+            1.,
+            None,
+            &Default::default(),
+        );
+        assert!(
+            !page
+                .layout
+                .boxes
+                .contains_key(&dom.get_by_id("inner").unwrap())
+        );
+        for (query, expected) in [("needle", 1), ("needle point", 1), ("pointNext", 0)] {
+            let mut matches = Vec::new();
+            page.find_content
+                .merge(query, &mut matches, |&id| id, |id| id);
+            assert_eq!(matches.len(), expected, "{query} {:?}", page.find_content);
+            if let Some(&node) = matches.first() {
+                assert_eq!(dom.text_content(node), "Needle");
+                assert!(dom.revealable_find_text(node));
+            }
+        }
+        for id in ["outer", "inner"] {
+            assert!(dom.hidden_until_found(dom.get_by_id(id).unwrap()));
+        }
+    }
+
     #[test]
     fn find_in_page_keeps_skipped_matches_in_order_and_ignores_non_searchable_content() {
         let mut dom = Dom::parse_document(

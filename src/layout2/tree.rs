@@ -1232,14 +1232,24 @@ impl Builder<'_> {
         } else {
             (None, None, false)
         };
-        let legend = if tag == "fieldset" && self.dom.is_html_element(id) {
+        let style = BoxStyle::of(self.dom, id, self.vp);
+        // CSS Containment 2 #skips-its-contents: keep the principal box
+        // (including its intrinsic-size substitute), but don't construct
+        // child formatting contexts merely to discard them during paint.
+        // Auto contents still participate in viewport proximity sampling.
+        let defer =
+            style.skips_contents && self.dom.defer_hidden_contents() && self.dom.hides_contents(id);
+        let legend = if !defer && tag == "fieldset" && self.dom.is_html_element(id) {
             self.fieldset_legend(id)
                 .map(|node| self.rendered_legend(node))
         } else {
             None
         };
         self.children_are_items = matches!(disp, Disp::Flex | Disp::Grid);
-        let kids = if let Some(child) = &legend {
+        let kids = if defer {
+            self.children_are_items = false;
+            Vec::new()
+        } else if let Some(child) = &legend {
             let previous = self.excluded_legend.replace(child.node);
             let old_reuse = self.reuse;
             // A cached contents/slot projection can still include the
@@ -1261,7 +1271,7 @@ impl Builder<'_> {
             let (its, oof) = self.itemize(kids);
             return BoxNode {
                 node: id,
-                style: BoxStyle::of(self.dom, id, self.vp),
+                style,
                 content: if disp == Disp::Flex {
                     Content::Flex(its)
                 } else {
@@ -1274,14 +1284,7 @@ impl Builder<'_> {
                 oof,
             };
         }
-        let mut node = self.assemble(
-            id,
-            BoxStyle::of(self.dom, id, self.vp),
-            kids,
-            marker,
-            marker_image,
-            inside,
-        );
+        let mut node = self.assemble(id, style, kids, marker, marker_image, inside);
         node.legend = legend;
         if self.dom.has_first_letter_style(id) {
             self.first_letter(id, &mut node.content);

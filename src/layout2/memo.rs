@@ -217,6 +217,7 @@ struct Environment {
     forms: Vec<Form>,
     controls: ControlMap,
     images: ImageSizes,
+    defer_hidden_contents: bool,
     font_epoch: u64,
     image_metadata_epoch: u64,
     svg_sprite_revision: u64,
@@ -387,6 +388,9 @@ impl LayoutCache {
         let same_global = self.environment.as_ref().is_some_and(|e| {
             e.base == *base
                 && e.vp == vp
+                // A CSSOM measurement can require descendants omitted by
+                // the presentation pass, including inside a cached ancestor.
+                && e.defer_hidden_contents == dom.defer_hidden_contents()
                 && e.font_epoch == font_epoch
                 && e.image_metadata_epoch == image_metadata_epoch
                 && e.svg_sprite_revision == svg_sprite_revision
@@ -472,6 +476,7 @@ impl LayoutCache {
                 forms: forms.to_vec(),
                 controls: controls.clone(),
                 images: images.clone(),
+                defer_hidden_contents: dom.defer_hidden_contents(),
                 font_epoch,
                 image_metadata_epoch,
                 svg_sprite_revision,

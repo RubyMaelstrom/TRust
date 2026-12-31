@@ -319,7 +319,7 @@ impl Collector<'_> {
         last.is_none_or(|last| last == id)
     }
 
-    fn collect(&mut self, root: NodeId, clip: Option<&Clip>) {
+    fn collect(&mut self, root: NodeId, clip: Option<&Clip>, find: bool) {
         let dom = self.dom;
         let mut select = FxHashMap::default();
         let mut stack = vec![Step::Visit(root, Contents::Normal)];
@@ -348,7 +348,12 @@ impl Collector<'_> {
                 }
             };
             let skip = may_skip
-                && if clip.is_some() {
+                && if find {
+                    // HTML #interaction-with-details-and-hidden=until-found.
+                    // Only revealable hidden subtrees take part in Find.
+                    dom.is_inert(node)
+                        || (dom.hides_contents(node) && !dom.hidden_until_found(node))
+                } else if clip.is_some() {
                     dom.inside_hidden_contents(node)
                 } else {
                     dom.inside_skipped_contents(node)
@@ -493,7 +498,16 @@ impl Collector<'_> {
             // generated and shadow content. A light child must still have a
             // box in the flat tree to contribute.
             let mode = next_mode(tag, &display, svg, mode);
-            children(dom, &mut stack, node, mode, clip);
+            if find {
+                stack.extend(
+                    dom.flat_children(node)
+                        .into_iter()
+                        .rev()
+                        .map(|id| Step::Visit(id, mode)),
+                );
+            } else {
+                children(dom, &mut stack, node, mode, clip);
+            }
         }
     }
 }
@@ -588,7 +602,7 @@ fn advance_utf16(data: &str, offset: u32) -> usize {
 }
 
 pub(crate) fn get(dom: &Dom, root: NodeId, fragments: Option<&LayoutFragments>) -> Option<String> {
-    collect_text(dom, root, fragments, None)
+    collect_text(dom, root, fragments, None, None)
 }
 
 pub(crate) fn selected(
@@ -598,14 +612,23 @@ pub(crate) fn selected(
     points: [(NodeId, u32); 2],
 ) -> Option<String> {
     let clip = Clip::new(dom, root, points)?;
-    collect_text(dom, root, fragments, Some(&clip))
+    collect_text(dom, root, fragments, Some(&clip), None)
 }
+
+/// Find needs the logical text and its source nodes, but no line breaking,
+/// shaping or intrinsic sizing for descendants skipped by layout.
+pub(super) fn find_text(dom: &Dom, root: NodeId, mut emit: impl FnMut(NodeId, &str)) {
+    collect_text(dom, root, None, None, Some(&mut emit));
+}
+
+type TextSink<'a> = &'a mut dyn FnMut(NodeId, &str);
 
 fn collect_text(
     dom: &Dom,
     root: NodeId,
     fragments: Option<&LayoutFragments>,
     clip: Option<&Clip>,
+    mut find: Option<TextSink<'_>>,
 ) -> Option<String> {
     if !in_rendered_tree(dom, root, false) {
         return None;
@@ -615,7 +638,7 @@ fn collect_text(
         parts: Vec::new(),
         last: FxHashMap::default(),
     };
-    collector.collect(root, clip);
+    collector.collect(root, clip, find.is_some());
     let contexts = DomTextContexts::new(
         dom,
         collector.parts.iter().filter_map(|part| match part {
@@ -628,6 +651,11 @@ fn collect_text(
     let spans = typography(fragments);
     let mut out = Output::default();
     for part in collector.parts {
+        let start = out.value.len();
+        let source = match &part {
+            Part::Text { node, .. } => *node,
+            _ => root,
+        };
         match part {
             Part::Required(n) => out.boundary(n),
             Part::Unselectable => out.space(),
@@ -710,6 +738,11 @@ fn collect_text(
                     out.space();
                 }
             }
+        }
+        if let Some(sink) = &mut find
+            && start < out.value.len()
+        {
+            sink(source, &out.value[start..]);
         }
     }
     Some(out.value)

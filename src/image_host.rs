@@ -590,6 +590,7 @@ pub(super) fn call<'s>(
             if !dom.borrow().is_connected(id) {
                 return Ok(Value::Null);
             }
+            super::request_element_geometry(ctx, id);
             let geometry = super::ensure_host_geometry_for(ctx, "image-dimension", None, false);
             let axis = usize::from(matches!(
                 args.get(2).map(|v| v.kind()),

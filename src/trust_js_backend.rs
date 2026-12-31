@@ -42319,6 +42319,7 @@ fn host_css_style<'s>(
             return Ok(ctx.string_from_engine_text("null"));
         };
         sync_css_transitions(ctx);
+        request_element_geometry(ctx, id);
         let value = read_layout_dependent_style(ctx, |dom| {
             if op == "typed-names" {
                 if dom.is_valid(id) && dom.has_css_context(id) {
@@ -42337,8 +42338,14 @@ fn host_css_style<'s>(
         // #model-liveness. Pseudo-element reads and enumeration must
         // flush pending style changes just like an element value read.
         sync_css_transitions(ctx);
+        let target = serde_json::from_str::<(usize, Option<String>)>(&text).ok();
+        if let Some((id, _)) = &target
+            && host_dom(ctx).borrow().is_valid(*id)
+        {
+            request_element_geometry(ctx, *id);
+        }
         let value = read_layout_dependent_style(ctx, |dom| {
-            if let Ok((id, pseudo)) = serde_json::from_str::<(usize, Option<String>)>(&text) {
+            if let Some((id, ref pseudo)) = target {
                 // CSSOM #dom-window-getcomputedstyle parses the argument as a
                 // <pseudo-element-selector>: CSS2's single-colon spellings
                 // too, and ::placeholder's legacy aliases (CSS Pseudo 4
@@ -42980,6 +42987,16 @@ fn host_animation_events<'s>(
     Ok(ctx.string_from_engine_text(serde_json::to_string(&events).unwrap()))
 }
 
+/// CSSOM View #dom-element-getclientrects. Explicit reads of skipped
+/// contents need their real fragments even if the current presentation
+/// already has a complete projection of all visible boxes.
+fn request_element_geometry(ctx: &Ctx<'_>, id: crate::dom::NodeId) {
+    let state = ctx.host::<HostState>().expect("DOM host");
+    if state.dom.borrow().request_hidden_geometry(id) {
+        state.geom_cache.borrow_mut().epoch = u64::MAX;
+    }
+}
+
 fn ensure_host_geom_cache<'s>(
     ctx: &mut Ctx<'s>,
     reason: &'static str,
@@ -43002,6 +43019,9 @@ fn ensure_host_geometry_for<'s>(
     geometry_read: bool,
 ) -> Rc<RefCell<TrustJsGeomCache>> {
     sync_css_transitions_for(ctx, geometry_read);
+    if let Some(id) = requested_box {
+        request_element_geometry(ctx, id);
+    }
     project_host_geometry(
         ctx,
         reason,
@@ -43538,12 +43558,12 @@ fn host_resolved_grid_tracks<'s>(
     args: &[Value<'s>],
     columns: bool,
 ) -> Option<String> {
-    let cache = ensure_host_geom_cache(ctx, "computed-grid-tracks");
     let id = {
         let dom = host_dom(ctx);
         let dom = dom.borrow();
         host_arg_node(&dom, args, 0)?
     };
+    let cache = ensure_host_geom_cache(ctx, "computed-grid-tracks");
     let cached = cache.borrow();
     let (column_tracks, row_tracks) = cached.tracks.get(&id)?;
     let tracks = if columns { column_tracks } else { row_tracks };
@@ -43665,9 +43685,12 @@ fn host_computed_style<'s>(
     {
         let dom = host_dom(ctx);
         let dom = dom.borrow();
-        if host_arg_node(&dom, args, 0).is_none_or(|id| !dom.has_css_context(id)) {
+        let Some(id) = host_arg_node(&dom, args, 0).filter(|&id| dom.has_css_context(id)) else {
             return Ok(Value::Null);
-        }
+        };
+        // Even non-geometric properties may depend on a query container
+        // inside the skipped subtree.
+        request_element_geometry(ctx, id);
     }
     if matches!(
         name.as_str(),
@@ -44019,6 +44042,7 @@ fn host_text_rects<'s>(
     let units = number(1) as u32..number(2) as u32;
     let zoom = dom.borrow().document_zoom(node);
     let scroll = CssPoint::new((number(3) * zoom) as f32, (number(4) * zoom) as f32);
+    request_element_geometry(ctx, node);
     let cache = ensure_host_geometry(ctx, "text range rects", None);
 
     let rects = {
@@ -44165,6 +44189,9 @@ fn host_rect<'s>(
             requested_box,
         )
     };
+    if let Some(id) = id {
+        request_element_geometry(ctx, id);
+    }
     let (
         cached_epoch,
         cached_presentation_epoch,
@@ -44854,12 +44881,13 @@ fn host_scroll_get<'s>(
         } else {
             Value::Num(0.)
         };
-        let cache = ensure_host_geom_cache(ctx, "client-metrics");
         let dom_handle = host_dom(ctx);
-        let dom = dom_handle.borrow();
-        let Some(id) = host_arg_node(&dom, args, 0) else {
+        let Some(id) = host_arg_node(&dom_handle.borrow(), args, 0) else {
             return Ok(missing);
         };
+        request_element_geometry(ctx, id);
+        let cache = ensure_host_geom_cache(ctx, "client-metrics");
+        let dom = dom_handle.borrow();
         let cached = cache.borrow();
         let Some(metrics) = cached
             .fragments
@@ -48439,6 +48467,70 @@ mod tests {
                 "{tier:?}"
             );
         }
+    }
+
+    #[test]
+    fn live_collapsed_rows_defer_descendants_until_measured_or_revealed() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+                [hidden=until-found] { display:block; position:absolute; width:0; height:0; overflow:hidden }
+                #item { width:83px; height:34px }
+            </style>
+            <table><tr><th>Heading</th></tr><tr hidden=until-found id=outer><td>
+              <table><tr><th id=caption>Nested</th></tr><tr hidden=until-found id=inner><td>
+                <div id=item>Detail</div>
+              </td></tr></table>
+            </td></tr></table>"#,
+        );
+        dom.set_render_clickables(Default::default(), true);
+        let [outer, caption, inner, item] =
+            ["outer", "caption", "inner", "item"].map(|id| dom.get_by_id(id).unwrap());
+        let mut engine = configured_engine(
+            HostState::new(Rc::new(RefCell::new(dom)), Rc::new(RealmClock::new())),
+            DEFAULT_URL,
+        );
+        let cache = engine.scope(|cx| ensure_host_geom_cache(cx, "collapsed"));
+        assert!(cache.borrow().boxes.contains_key(&outer));
+        assert!(!cache.borrow().boxes.contains_key(&caption));
+        assert!(!cache.borrow().boxes.contains_key(&item));
+
+        // A complete projection of the visible page cannot satisfy the
+        // first explicit CSSOM read inside a deferred subtree.
+        let passes = crate::layout2::layout_pass_count();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            const item = document.getElementById('item');
+            [item.getBoundingClientRect().width, item.clientHeight, getComputedStyle(item).width].join()
+        "#
+            ),
+            "83,34,83px"
+        );
+        assert_eq!(crate::layout2::layout_pass_count(), passes + 1);
+
+        for (id, visible, deferred) in [("outer", inner, Some(item)), ("inner", item, None)] {
+            eval(
+                &mut engine,
+                &format!("document.getElementById('{id}').removeAttribute('hidden')"),
+                "reveal",
+            )
+            .unwrap();
+            engine.scope(|cx| ensure_host_geom_cache(cx, "reveal"));
+            assert!(cache.borrow().boxes.contains_key(&visible));
+            if let Some(deferred) = deferred {
+                assert!(!cache.borrow().boxes.contains_key(&deferred));
+            }
+        }
+        eval(
+            &mut engine,
+            "document.getElementById('outer').hidden='until-found'",
+            "collapse",
+        )
+        .unwrap();
+        engine.scope(|cx| ensure_host_geom_cache(cx, "collapse"));
+        assert!(!cache.borrow().boxes.contains_key(&item));
+        assert_eq!(string_value(&mut engine, "String(item.clientWidth)"), "83");
     }
 
     #[test]

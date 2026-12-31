@@ -14,6 +14,7 @@ pub(super) struct State {
     ancestors: RefCell<(Option<Revision>, FxHashMap<NodeId, u8>)>,
     hidden_subjects: RefCell<Option<(u64, std::rc::Rc<HiddenSubjects>)>>,
     focus_change_pending: bool,
+    measured_hidden: std::cell::Cell<Option<Revision>>,
 }
 
 #[derive(Default)]
@@ -481,6 +482,27 @@ impl Dom {
         let subjects = std::rc::Rc::new(subjects);
         *state.borrow_mut() = Some((self.style_epoch, subjects.clone()));
         Some(subjects)
+    }
+
+    /// CSS Containment 2 #skips-its-contents. A live page can defer layout
+    /// below hidden boxes until script needs their geometry. Keep a forced
+    /// measurement for the rest of the revision so consecutive reads share it.
+    pub(crate) fn defer_hidden_contents(&self) -> bool {
+        self.render_live()
+            && self.content_visibility.measured_hidden.get()
+                != Some(self.content_visibility_revision())
+    }
+
+    pub(crate) fn request_hidden_geometry(&self, id: NodeId) -> bool {
+        if self.defer_hidden_contents()
+            && (self.inside_hidden_contents(id) || self.hides_contents(id))
+        {
+            self.content_visibility
+                .measured_hidden
+                .set(Some(self.content_visibility_revision()));
+            return true;
+        }
+        false
     }
 
     pub(crate) fn hidden_until_found(&self, id: NodeId) -> bool {
