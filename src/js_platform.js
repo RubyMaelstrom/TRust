@@ -40547,14 +40547,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     let roInitialUpdatePending = false;
     // Called after every task: each Realm also takes the arena's records of
     // its autofocus insertions and style block updates here.
-    trust.hasRenderingUpdate = function () {
+    trust.hasRenderingUpdate = function (renderPending = false) {
         styleLoadTask();
         refreshEmbedded();
         // A blur or observer callback can focus another area after its
         // Document's fixup step. Request a further rendering opportunity
         // only if the new area actually needs the viewport fallback.
         let fixup = false;
-        if (focusedArea && focusCheckedEpoch !== __dom_epoch()) {
+        // HTML #focus-fixup-rule runs after the resize observation loop.
+        // If a frame is already pending, avoid forcing style here just to
+        // schedule it again. Leave the epoch unchecked until fixupFocus so
+        // a cancelled frame cannot lose the need for a later check.
+        if (!renderPending && focusedArea && focusCheckedEpoch !== __dom_epoch()) {
             focusCheckedEpoch = __dom_epoch();
             fixup = __dom_focus(nodeIds.get(g.document)) === nodeIds.get(focusedArea) && !elementCanFocus(focusedArea);
         }
@@ -40563,7 +40567,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             ioInitialUpdatePending || (ioCheckAt !== null && currentTime() >= ioCheckAt) ||
             roInitialUpdatePending || lazyLoadUpdatePending ||
             smoothScrolls.size > 0 || PENDING_ELEMENT_SCROLLS.size > 0 || viewportScrollRequest !== null);
-        for (const child of renderingChildren()) if (child.hasRenderingUpdate()) pending = true;
+        for (const child of renderingChildren()) if (child.hasRenderingUpdate(renderPending)) pending = true;
         // A child's insertion steps append to this Document's candidates.
         return pending || (!waiting && autofocusRenderingUpdate());
     };

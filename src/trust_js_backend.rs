@@ -5673,9 +5673,19 @@ mod desktop {
     ) -> TurnPlan {
         let deadline = trust_number(page, "nextDeadline");
         let timer_due = deadline.is_some_and(|deadline| deadline <= now);
+        let render_pending = page.render_pending;
         if page.dom.borrow().css_transition_work_pending()
             || page.dom.borrow().css_animation_events_pending()
-            || trust_bool(page, "hasRenderingUpdate")
+            // Continue collecting stylesheet, autofocus and embedding work
+            // on every turn. The focusability probe alone can wait for a
+            // rendering update that is already scheduled.
+            || call_trust(
+                page,
+                "hasRenderingUpdate",
+                &[TrustValue::Bool(render_pending)],
+                "hasRenderingUpdate",
+            )
+            .is_some_and(|value| value.truthy())
         {
             page.render_pending = true;
         }
@@ -59246,6 +59256,32 @@ mod tests {
             })()"#
             ),
             "true,focus,true,true,true,out,true,true"
+        );
+    }
+
+    #[test]
+    fn pending_render_defers_focus_probe_without_consuming_a_dropped_frame() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const input = document.createElement('input');
+                document.body.appendChild(input);
+                input.focus();
+                const log = [];
+                input.onblur = () => log.push('blur');
+                input.disabled = true;
+                log.push(__trust.hasRenderingUpdate(true), document.activeElement === input);
+                // An already requested update could be cancelled. A later
+                // turn still has to notice the disabled control.
+                log.push(__trust.hasRenderingUpdate(false));
+                const changed = __trust.fixupFocus();
+                log.push(changed, document.activeElement === document.body);
+                return log.join();
+            })()"#
+            ),
+            "false,true,true,blur,true,true"
         );
     }
 
