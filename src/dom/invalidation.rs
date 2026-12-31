@@ -551,18 +551,15 @@ struct RelationalDependency {
     /// Some arguments can change when only text/comment children change
     /// (:empty, text-derived control state, direction, or an unproved state).
     text_sensitive: bool,
-    /// For an argument whose every combinator is `>` (`:has(> a > b)`), the
-    /// number of elements it spans: a changed node can only alter anchors that
-    /// close above it. `None` when a descendant step makes the reach unbounded.
+    /// Maximum distance from the anchor to an edited child, when known.
     depth: Option<usize>,
     /// A `+`/`~` combinator follows the anchor's compound, so a subject can be
     /// a following sibling of the anchor rather than inside it.
     subject_siblings: bool,
     anchor_guard: Option<AnchorGuard>,
     subject_guard: Option<RelationalSubjectGuard>,
-    /// A necessary key of a stateless child/descendant argument's last
-    /// compound. When the mutation forest lacks this key, the argument's
-    /// match cannot have changed.
+    /// A necessary key of a downward argument's last compound. Its only
+    /// permitted structural test is local emptiness (see relative_subject_key).
     subject_key: Option<rule_index::Key<Box<str>>>,
 }
 
@@ -860,20 +857,38 @@ fn relational_compound(compound: &Compound, allow_local_nth: bool) -> bool {
         && !compound.inert_pseudo_element
 }
 
-/// A direct-child-only :has() can ordinarily bound the ancestor search by its
-/// selector depth. A child-list change inside :empty or an `of S` member can
-/// instead affect a matching child or one of its siblings, and logical
-/// arguments can inspect a more distant ancestor. Keep those searches
-/// unbounded along the (still scoped) ancestor chain.
-fn relational_needs_unbounded_depth(compound: &Compound) -> bool {
-    !compound.nots.is_empty()
-        || !compound.selects.is_empty()
-        || compound.structural.iter().any(|structural| {
-            matches!(
-                structural,
-                Structural::Empty | Structural::Nth { of: Some(_), .. }
-            )
-        })
+/// Selectors 4 #relational, #the-empty-pseudo and #the-nth-child-pseudo.
+/// On a child-only path, a change one level below a candidate can flip
+/// :empty, including inside a logical test or the `of S` filter of a sibling.
+/// Reranking those siblings stays at the candidate's depth. More distant
+/// edits cannot change these tests. Keep the unbounded walk for complex
+/// logical branches and state that can depend on deeper descendants.
+fn relational_child_depth(argument: &HasArg) -> Option<usize> {
+    let mut extra_child = false;
+    // Skip the synthetic anchor. relational_compound already checked that
+    // every filtered index here has local membership tests.
+    for (axis, compound) in argument.complex.0.iter().skip(1) {
+        if *axis != Combinator::Child {
+            return None;
+        }
+        if !compound.nots.is_empty()
+            || !compound.selects.is_empty()
+            || compound.structural.iter().any(|structural| {
+                matches!(
+                    structural,
+                    Structural::Empty | Structural::Nth { of: Some(_), .. }
+                )
+            })
+        {
+            if !local_element_tests(compound)
+                || !logical_arguments(compound).all(local_nth_membership)
+            {
+                return None;
+            }
+            extra_child = true;
+        }
+    }
+    Some(argument.complex.0.len().saturating_sub(1) + usize::from(extra_child))
 }
 
 /// Selectors 4 #the-nth-child-pseudo: membership in an `of S` list can be
@@ -885,6 +900,10 @@ fn local_nth_membership(selector: &Complex) -> bool {
     let [(_, compound)] = selector.0.as_slice() else {
         return false;
     };
+    local_tests_with_emptiness(compound)
+}
+
+fn local_tests_with_emptiness(compound: &Compound) -> bool {
     local_element_tests(compound)
         && compound
             .structural
@@ -975,15 +994,18 @@ fn static_ancestor_tests(compound: &Compound) -> bool {
 /// Selectors 4 #relative, #relational and #match-against-element (CSSWG
 /// 5e83e63e7561). For a downward path of static ancestor tests, inserting
 /// or removing a subtree can only change paths ending inside that subtree.
-/// Reject positional and other structure-sensitive predicates even if the
-/// affected element would have a known key: an unchanged sibling or parent
-/// could gain or lose a match without being part of the mutation forest.
+/// If the endpoint also tests :empty, the edited parent itself may gain or
+/// lose a match. Positional and ancestor structure tests remain unbounded:
+/// an unchanged sibling or descendant could gain or lose a match as well.
 fn relative_subject_key(argument: &Complex) -> Option<rule_index::Key<Box<str>>> {
-    let (_, subject) = argument.0.last()?;
-    if argument.0.iter().skip(1).any(|(combinator, compound)| {
-        !matches!(combinator, Combinator::Child | Combinator::Descendant)
-            || !static_ancestor_tests(compound)
-    }) {
+    let ((axis, subject), ancestors) = argument.0.get(1..)?.split_last()?;
+    if !matches!(axis, Combinator::Child | Combinator::Descendant)
+        || !(static_ancestor_tests(subject) || local_tests_with_emptiness(subject))
+        || ancestors.iter().any(|(combinator, compound)| {
+            !matches!(combinator, Combinator::Child | Combinator::Descendant)
+                || !static_ancestor_tests(compound)
+        })
+    {
         return None;
     }
     let keys = rule_index::subject_keys(subject)?;
@@ -1093,25 +1115,11 @@ impl RelationalDependency {
             attributes,
             siblings: argument.sibling,
             text_sensitive,
-            depth: (!argument.sibling
-                && argument
-                    .complex
-                    .0
-                    .iter()
-                    .skip(1)
-                    .all(|(combinator, compound)| {
-                        *combinator == Combinator::Child
-                            && !relational_needs_unbounded_depth(compound)
-                    }))
-            .then(|| argument.complex.0.len().saturating_sub(1)),
+            depth: relational_child_depth(argument),
             subject_siblings,
             anchor_guard: None,
             subject_guard: None,
-            subject_key: if text_sensitive {
-                None
-            } else {
-                relative_subject_key(&argument.complex)
-            },
+            subject_key: relative_subject_key(&argument.complex),
         })
     }
 
@@ -1423,6 +1431,11 @@ impl SelectorDependencies {
                         && dependency.depth.is_none_or(|depth| level <= depth)
                         && dependency.possible_anchor(dom, node)
                         && dependency.subject_key.as_ref().is_none_or(|key| {
+                            // The only surviving endpoint whose :empty can
+                            // change is the parent of the edited children.
+                            if dependency.text_sensitive && has_subject_key(dom, parent, key) {
+                                return true;
+                            }
                             elements
                                 .get_or_insert_with(|| changed_elements(dom, changed))
                                 .as_ref()
@@ -6455,6 +6468,80 @@ mod tests {
         dom.detach(duplicate);
         assert_eq!(dom.form_owner(radio), Some(owner));
         assert_ne!(dom.style_value_epoch, epoch);
+        assert_matches_full_scan(&dom);
+        assert_style_values_match_cold(&mut dom);
+    }
+
+    #[test]
+    fn relational_empty_endpoint_checks_parent_and_changed_subtrees() {
+        let mut dom = Dom::parse_document(
+            "<style>main:has(section #preview:not(:empty)) #stable{color:red}
+             main:has([data-note]:empty) #stable{width:14px}</style>
+             <main><section id=area><div id=preview></div><p id=editor></p></section>
+             <aside id=stable>fixed</aside></main>",
+        );
+        let editor = dom.get_by_id("editor").unwrap();
+        let preview = dom.get_by_id("preview").unwrap();
+        let area = dom.get_by_id("area").unwrap();
+        let text = dom.create_text("draft");
+        let stable = cached(&dom, "stable");
+        dom.append(editor, text);
+        assert!(std::rc::Rc::ptr_eq(&stable, &cached(&dom, "stable")));
+        dom.detach(text);
+        assert!(std::rc::Rc::ptr_eq(&stable, &cached(&dom, "stable")));
+
+        dom.append(preview, text);
+        assert_eq!(value_of(&dom, "stable", "color").as_deref(), Some("red"));
+        dom.detach(preview);
+        assert_ne!(value_of(&dom, "stable", "color").as_deref(), Some("red"));
+        dom.append(area, preview);
+        assert_eq!(value_of(&dom, "stable", "color").as_deref(), Some("red"));
+        dom.detach(text);
+        assert_ne!(value_of(&dom, "stable", "color").as_deref(), Some("red"));
+
+        let note = dom.create_element("span");
+        dom.set_attr(note, "data-note", "");
+        dom.append(editor, note);
+        assert_eq!(value_of(&dom, "stable", "width").as_deref(), Some("14px"));
+        let child = dom.create_element("i");
+        dom.append(note, child);
+        assert_ne!(value_of(&dom, "stable", "width").as_deref(), Some("14px"));
+        dom.detach(child);
+        assert_eq!(value_of(&dom, "stable", "width").as_deref(), Some("14px"));
+        assert_matches_full_scan(&dom);
+        assert_style_values_match_cold(&mut dom);
+    }
+
+    #[test]
+    fn child_only_relational_filters_do_not_restyle_distant_ancestors() {
+        let mut dom = Dom::parse_document(
+            "<style>div:has(> :nth-child(3 of :not(.optional:empty))) > #stable{color:red}
+             div:has(> section > :not(:empty)) > #stable{width:14px}</style>
+             <div><aside id=stable>fixed</aside><section class=optional id=slot></section>
+             <article class=optional><div><div><p id=editor></p></div></div></article></div>",
+        );
+        let editor = dom.get_by_id("editor").unwrap();
+        let stable = cached(&dom, "stable");
+        let text = dom.create_text("a");
+        dom.append(editor, text);
+        assert!(std::rc::Rc::ptr_eq(&stable, &cached(&dom, "stable")));
+        dom.detach(text);
+        assert!(std::rc::Rc::ptr_eq(&stable, &cached(&dom, "stable")));
+        assert_matches_full_scan(&dom);
+
+        // The deepest child of a matching path can still gain or lose
+        // contents. Its parent and the filtered sibling list must update.
+        let slot = dom.get_by_id("slot").unwrap();
+        let span = dom.create_element("span");
+        assert_ne!(value_of(&dom, "stable", "color").as_deref(), Some("red"));
+        dom.append(slot, span);
+        assert_eq!(value_of(&dom, "stable", "color").as_deref(), Some("red"));
+        assert_ne!(value_of(&dom, "stable", "width").as_deref(), Some("14px"));
+        dom.append(span, text);
+        assert_eq!(value_of(&dom, "stable", "width").as_deref(), Some("14px"));
+        assert_matches_full_scan(&dom);
+        dom.detach(text);
+        assert_ne!(value_of(&dom, "stable", "width").as_deref(), Some("14px"));
         assert_matches_full_scan(&dom);
         assert_style_values_match_cold(&mut dom);
     }
