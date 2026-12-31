@@ -11711,11 +11711,6 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         // Keep every layer candidate, including a physical fallback below a
         // logical revert-layer. Source order includes declaration order.
         if has_logical {
-            self.cascaded_cache().borrow_mut().put(
-                id,
-                self.style_value_epoch(),
-                std::rc::Rc::new(maps.clone()),
-            );
             for (pseudo, winners) in [
                 (None, &mut elem),
                 (Some(PseudoEl::Before), &mut before),
@@ -11737,6 +11732,18 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                     .filter(|key| logical_to_physical(key).is_some())
                     .cloned()
                     .collect();
+                if logical.is_empty() {
+                    continue;
+                }
+                // Axis and inheritance reads need a stable snapshot including
+                // the originating element's resolved sides. Publish it only
+                // before a target that will read it. The caller installs the
+                // final maps, so unused pseudo slots need no copies.
+                self.cascaded_cache().borrow_mut().put(
+                    id,
+                    self.style_value_epoch(),
+                    std::rc::Rc::new(maps.clone()),
+                );
                 let mut physical = Vec::new();
                 for name in logical {
                     let target = self.logical_property(id, pseudo, &name).unwrap();
@@ -11779,11 +11786,6 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                         .to_owned();
                     maps.target_mut(pseudo).insert(name, value);
                 }
-                self.cascaded_cache().borrow_mut().put(
-                    id,
-                    self.style_value_epoch(),
-                    std::rc::Rc::new(maps.clone()),
-                );
             }
         }
         maps
@@ -34338,6 +34340,30 @@ mod tests {
                 .as_deref(),
             Some("11px")
         );
+    }
+
+    #[test]
+    fn logical_pseudos_inherit_the_resolved_origin_across_empty_targets() {
+        let mut dom = Dom::parse_document(
+            "<style>#item { direction:rtl; margin-inline-start:13px; margin-inline-end:7px }
+             #item::after { content:'x'; direction:ltr; margin-inline-start:inherit }
+             #item::selection { color:blue }</style><div id=item></div>",
+        );
+        let id = dom.get_by_id("item").unwrap();
+        for (direction, side) in [("rtl", "margin-right"), ("ltr", "margin-left")] {
+            dom.set_attr(id, "style", &format!("direction:{direction}"));
+            // The pseudo uses its own axes but inherits the logical value
+            // from the element, even when their physical sides differ.
+            assert_eq!(
+                dom.pseudo_style(id, PseudoEl::After, "margin-left")
+                    .as_deref(),
+                Some("13px")
+            );
+            assert_eq!(
+                dom.computed_value_resolved(id, side).as_deref(),
+                Some("13px")
+            );
+        }
     }
 
     #[test]
