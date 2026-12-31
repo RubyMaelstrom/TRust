@@ -658,6 +658,9 @@ fn invisible_paint_only_animations_can_be_throttled() {
 
 #[test]
 fn offscreen_svg_animation_preserves_timing_geometry_and_the_return_frame() {
+    // A page font change in a parallel test would rescan the animations
+    // and reset their offscreen state between these timeline samples.
+    let _inputs = crate::layout2::stable_global_layout_inputs();
     let mut dom = setup(
         "circle{animation:grow 4s linear forwards}
          @keyframes grow{from{r:10px}to{r:30px}}",
