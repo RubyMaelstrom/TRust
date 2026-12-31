@@ -66147,6 +66147,11 @@ mod tests {
                     for (const value of ['t', 'ty', 'typing']) {
                         input.value = value; body.style.color = value === 't' ? 'red' : 'blue';
                         input.className = value; input.title = value;
+                        input.name = value;
+                        assert(form.elements.namedItem(value) === input && !(value in window),
+                            'control names are live on the form only');
+                        input.removeAttribute('name');
+                        assert(form.elements.namedItem(value) === null, 'control name removed');
                         assert(window.named === first && first.length === 2 && window.entry === input,
                             'unrelated mutations preserve live named values');
                     }

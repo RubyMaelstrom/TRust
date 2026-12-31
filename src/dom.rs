@@ -3814,7 +3814,14 @@ impl Dom {
             let consumers = self.svg_dirty_consumers(&[id], true);
             self.invalidate_layout_paths(consumers);
         }
-        if name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name") {
+        // HTML #named-access-on-the-window-object. Input names affect
+        // form collections, but only child navigables and the legacy named
+        // elements can change Window's candidate list through a name write.
+        if name.eq_ignore_ascii_case("id")
+            || (name.eq_ignore_ascii_case("name")
+                && (self.is_child_viewport(id)
+                    || self.tag_name(id).is_some_and(Self::window_named_tag)))
+        {
             self.invalidate_document_name_attribute(id, name);
             self.window_names_epoch = self.window_names_epoch.wrapping_add(1);
         }
@@ -13069,12 +13076,16 @@ impl Dom {
         let html = self.namespace_uri(node) == Some("http://www.w3.org/1999/xhtml");
         let frame = html && self.is_child_viewport(node);
         let id = self.attr(node, "id").unwrap_or("");
-        let name = if html && matches!(tag, "embed" | "form" | "img" | "object") {
+        let name = if html && Self::window_named_tag(tag) {
             self.attr(node, "name").unwrap_or("")
         } else {
             ""
         };
         (frame || !id.is_empty() || !name.is_empty()).then_some((node, frame, id, name))
+    }
+
+    fn window_named_tag(tag: &str) -> bool {
+        matches!(tag, "embed" | "form" | "img" | "object")
     }
 
     /// Whether `root` or a node below it in any tree reachable through child

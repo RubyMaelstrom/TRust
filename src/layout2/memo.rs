@@ -1362,6 +1362,40 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn renaming_nonradio_inputs_reuses_unrelated_boxes_and_updates_name_selectors() {
+        let _inputs = crate::layout2::stable_global_layout_inputs();
+        let mut dom = Dom::parse_document(&format!(
+            "{HTML}<style>form:has([name=upload]) + aside {{ width:37px }}
+             input[name=upload] + label {{ padding:5px }}</style>
+             <form><input id=control type=file><label for=control>file</label></form>
+             <aside id=status>status</aside>"
+        ));
+        let base = Url::parse("https://example.com/").unwrap();
+        let vp = Viewport::new(640., 480.);
+        let images = ImageSizes::new();
+        let island = dom.get_by_id("island").unwrap();
+        let status = dom.get_by_id("status").unwrap();
+        let input = dom.get_by_id("control").unwrap();
+        for present in [true, false] {
+            let (forms, controls) = crate::http::extract_forms_arena(&dom, &base, None);
+            measure_retained_layout(&dom, &base, vp, &forms, &controls, &images);
+            if present {
+                dom.set_attr(input, "name", "upload");
+            } else {
+                dom.remove_attr(input, "name");
+            }
+            let (forms, controls) = crate::http::extract_forms_arena(&dom, &base, None);
+            assert_eq!(
+                dom.computed_value_resolved(status, "width").as_deref() == Some("37px"),
+                present
+            );
+            assert!(dom.layout_cache.borrow().retains(island));
+            let hits = assert_cold_unguarded(&mut dom, &base, vp, &forms, &controls, &images);
+            assert!(hits.0 + hits.1 > 0);
+        }
+    }
+
+    #[test]
     fn form_edits_and_associations_reuse_independent_formatting_contexts() {
         let mut dom = Dom::parse_document(&format!(
             "{HTML}<form id=entry style='display:flex'><input name=x value=hello><input type=hidden name=h value=secret><button name=send><b>Send</b></button></form>"

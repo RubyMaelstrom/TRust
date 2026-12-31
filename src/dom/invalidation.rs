@@ -2375,16 +2375,21 @@ impl Dom {
         } else {
             node
         };
-        // HTML form/label/named associations can point outside a selector's
-        // subject subtree and retain their existing broad layout invalidation.
+        // HTML #reset-the-form-owner uses the form's ID, not an input's
+        // name. Only radios group by name (#radio-button-group). For other
+        // inputs the selector routes, local attr() and the layout cache's
+        // form binding comparison cover the affected boxes. Keep the broad
+        // invalidation for other associations, including slot distribution.
         // SVG instance resources are tracked separately by svg_dirty_consumers,
         // including unresolved IDs and sources outside the consumer's subtree.
-        if self.is_connected(node)
-            && matches!(
-                name.to_ascii_lowercase().as_str(),
-                "id" | "name" | "form" | "for" | "type"
-            )
-        {
+        let association = match name.to_ascii_lowercase().as_str() {
+            "name" if self.is_html_element(node) && self.tag_name(node) == Some("input") => {
+                self.input_type(node) == "radio"
+            }
+            "id" | "name" | "form" | "for" | "type" => true,
+            _ => false,
+        };
+        if association && self.is_connected(node) {
             if casc_diag_on() {
                 eprintln!(
                     "DIAGINVALID association node={node} tag={:?} name={name}",
