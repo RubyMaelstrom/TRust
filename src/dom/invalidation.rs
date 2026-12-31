@@ -565,6 +565,9 @@ struct RelationalDependency {
     /// a following sibling of the anchor rather than inside it.
     subject_siblings: bool,
     anchor_guard: Option<AnchorGuard>,
+    /// Required by the compound before a descendant combinator leading
+    /// to this anchor, e.g. the class in `.panel div:has(button)`.
+    ancestor_key: Option<rule_index::Key<Box<str>>>,
     subject_guard: Option<RelationalSubjectGuard>,
     /// A necessary key of a downward argument's last compound. Its only
     /// permitted structural test is local emptiness (see relative_subject_key).
@@ -1182,6 +1185,7 @@ impl RelationalDependency {
             depth: relational_child_depth(argument),
             subject_siblings,
             anchor_guard: None,
+            ancestor_key: None,
             subject_guard: None,
             subject_key: relative_subject_key(&argument.complex),
         })
@@ -1206,6 +1210,27 @@ impl RelationalDependency {
                     .as_ref()
                     .is_none_or(|guard| guard.possible(dom, node))
         })
+    }
+
+    /// Selectors 4 #descendant-combinators. Editing children below an
+    /// anchor leaves its own ancestor chain intact. Bound this extra walk
+    /// per candidate, retaining the restyle on deep paths and at shadow
+    /// boundaries where the host can serve as a selector parent.
+    fn possible_ancestor(&self, dom: &Dom, mut node: NodeId) -> bool {
+        let Some(key) = &self.ancestor_key else {
+            return true;
+        };
+        for _ in 0..32 {
+            let Some(parent) = dom.selector_parent(node) else {
+                return !dom.shadow_hosts.is_empty()
+                    && dom.shadow_hosts.contains_key(&dom.tree_scope(node));
+            };
+            if has_subject_key(dom, parent, key) {
+                return true;
+            }
+            node = parent;
+        }
+        true
     }
 
     /// The subtree a child-list change under `parent` can restyle through this
@@ -1304,6 +1329,7 @@ impl RelationalDependency {
                 })
                 .sum::<usize>()
             + self.subject_key.as_ref().map_or(0, retained_key_bytes)
+            + self.ancestor_key.as_ref().map_or(0, retained_key_bytes)
             + self
                 .anchor_guard
                 .as_ref()
@@ -1507,6 +1533,7 @@ impl SelectorDependencies {
                                     nodes.iter().any(|&node| has_subject_key(dom, node, key))
                                 })
                         })
+                        && dependency.possible_ancestor(dom, node)
                         && dependency
                             .subject_guard
                             .as_ref()
@@ -1632,11 +1659,7 @@ impl SelectorDependencies {
     fn complex_in(&mut self, selector: &Complex, subject: &AnchorParts, subject_siblings: bool) {
         let last = selector.0.len().saturating_sub(1);
         for (index, (combinator, compound)) in selector.0.iter().enumerate() {
-            let parent = if *combinator == Combinator::Child && index > 0 {
-                Some(&selector.0[index - 1].1)
-            } else {
-                None
-            };
+            let preceding = (index > 0).then(|| (combinator, &selector.0[index - 1].1));
             let siblings_after = selector.0[index + 1..].iter().any(|(combinator, _)| {
                 matches!(
                     combinator,
@@ -1644,13 +1667,13 @@ impl SelectorDependencies {
                 )
             });
             if index == last {
-                self.compound_in(compound, subject, subject_siblings, parent, &[]);
+                self.compound_in(compound, subject, subject_siblings, preceding, &[]);
             } else {
                 self.compound_in(
                     compound,
                     &AnchorParts::default(),
                     siblings_after,
-                    parent,
+                    preceding,
                     &selector.0[index + 1..],
                 );
             }
@@ -1666,7 +1689,7 @@ impl SelectorDependencies {
         compound: &Compound,
         outer: &AnchorParts,
         siblings_after: bool,
-        parent: Option<&Compound>,
+        preceding: Option<(&Combinator, &Compound)>,
         suffix: &[(Combinator, Compound)],
     ) {
         let anchor = outer.and(compound);
@@ -1722,11 +1745,24 @@ impl SelectorDependencies {
         {
             self.complex_in(selector, &anchor, siblings_after);
         }
-        let (anchor_guard, subject_guard) = if has.is_empty() {
-            (None, None)
+        let (anchor_guard, ancestor_key, subject_guard) = if has.is_empty() {
+            (None, None, None)
         } else {
+            let (parent, ancestor_key) = match preceding {
+                Some((Combinator::Child, parent)) => (Some(parent), None),
+                Some((Combinator::Descendant, ancestor)) => {
+                    let key =
+                        rule_index::subject_keys(ancestor).and_then(|keys| match keys.as_slice() {
+                            [key] => Some(key.into_owned()),
+                            _ => None,
+                        });
+                    (None, key)
+                }
+                _ => (None, None),
+            };
             (
                 AnchorGuard::build(&anchor, compound, parent),
+                ancestor_key,
                 RelationalSubjectGuard::build(suffix),
             )
         };
@@ -1739,6 +1775,7 @@ impl SelectorDependencies {
             {
                 dependency.anchor_guard = anchor_guard.clone();
                 if !dependency.siblings {
+                    dependency.ancestor_key = ancestor_key.clone();
                     dependency.subject_guard = subject_guard.clone();
                 }
                 self.relational.push(dependency);
@@ -5712,6 +5749,59 @@ mod tests {
         check_peer(&dom, true);
         dom.detach(probe);
         check_peer(&dom, false);
+        assert_matches_full_scan(&dom);
+        assert_style_values_match_cold(&mut dom);
+    }
+
+    #[test]
+    fn descendant_context_limits_has_restyles_without_losing_nearby_matches() {
+        let mut dom = Dom::parse_document(
+            "<style>.panel :where(span,div):has(button,.flag) {padding-left:19px}
+             .panel div:has(button) + output {color:red}</style>
+             <div><aside id=stable>untouched</aside>
+             <section id=panel class=panel><article><div id=box></div><output id=out></output>
+             </article></section><div id=other></div></div>",
+        );
+        let panel = dom.get_by_id("panel").unwrap();
+        let target = dom.get_by_id("box").unwrap();
+        let other = dom.get_by_id("other").unwrap();
+        let button = dom.create_element("button");
+        let active = |dom: &Dom| {
+            value_of(dom, "box", "padding-left").as_deref() == Some("19px")
+                && value_of(dom, "out", "color").as_deref() == Some("red")
+        };
+        let stable = cached(&dom, "stable");
+        dom.append(other, button);
+        assert!(std::rc::Rc::ptr_eq(&stable, &cached(&dom, "stable")));
+        dom.append(target, button);
+        assert!(active(&dom));
+        assert!(std::rc::Rc::ptr_eq(&stable, &cached(&dom, "stable")));
+        dom.remove_attr(panel, "class");
+        assert!(!active(&dom));
+        assert_matches_full_scan(&dom);
+        dom.set_attr(panel, "class", "panel");
+        assert!(active(&dom));
+        dom.detach(button);
+        assert!(!active(&dom));
+        assert_matches_full_scan(&dom);
+
+        // Exhausting the ancestor search budget must retain the restyle.
+        let mut branch = panel;
+        for _ in 0..40 {
+            let section = dom.create_element("section");
+            dom.append(branch, section);
+            branch = section;
+        }
+        dom.append(branch, target);
+        assert_ne!(
+            value_of(&dom, "box", "padding-left").as_deref(),
+            Some("19px")
+        );
+        dom.append(target, button);
+        assert_eq!(
+            value_of(&dom, "box", "padding-left").as_deref(),
+            Some("19px")
+        );
         assert_matches_full_scan(&dom);
         assert_style_values_match_cold(&mut dom);
     }
