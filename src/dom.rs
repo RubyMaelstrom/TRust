@@ -4040,6 +4040,20 @@ impl Dom {
             && (self.external_sheets.contains_key(&id) || self.cssom_sheets.contains_key(&id))
     }
 
+    /// HTML #custom-data-attribute. Author metadata cannot change which
+    /// sheets apply. Attribute selectors (including :has()) and attr() still
+    /// follow the normal mutation path. Keep the conservative path for
+    /// renderer markers and for changes to resource and policy attributes.
+    fn may_change_sheet_attribute(&self, id: NodeId, name: &str) -> bool {
+        matches!(self.tag_name(id), Some("style" | "link"))
+            && !(self.is_html_element(id)
+                && name.strip_prefix("data-").is_some_and(|suffix| {
+                    !suffix.is_empty()
+                        && !suffix.starts_with("trust-")
+                        && !suffix.bytes().any(|b| b.is_ascii_uppercase())
+                }))
+    }
+
     /// A childList/text change whose content lives under `id` (the parent whose
     /// children changed, or a text node's parent element). `None` = a structural
     /// no-op for the rendered tree (detaching an already-orphan node) — still
@@ -6925,9 +6939,7 @@ impl Dom {
             && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height"));
         let input_reset = name.eq_ignore_ascii_case("value")
             && self.input_values.get(&id).is_some_and(|s| !s.dirty);
-        // An attribute change on a sheet-bearing element can change the
-        // sheet set (`<link rel/href/disabled>`; conservatively any).
-        let sheet_el = matches!(self.tag_name(id), Some("style" | "link"));
+        let sheet_el = self.may_change_sheet_attribute(id, name);
         let scheme_meta = self.color_scheme_meta_attribute(id, name);
         let base_reset = self.reset_base_href(id, name);
         let prior_details = self.details_before_change(id, name);
@@ -7128,7 +7140,7 @@ impl Dom {
             .iter()
             .any(|attr| name.eq_ignore_ascii_case(attr)))
         .then(|| (self.input_type(id), self.input_value(id)));
-        let sheet_el = matches!(self.tag_name(id), Some("style" | "link"));
+        let sheet_el = self.may_change_sheet_attribute(id, name);
         let scheme_meta = self.color_scheme_meta_attribute(id, name);
         if let NodeData::Element { attrs, .. } = &mut self.nodes[id].data {
             let removed = attrs.remove(index);
@@ -36997,6 +37009,45 @@ mod tests {
         assert_eq!(dom.stylesheet_links(), vec![String::from("/a.css")]);
         dom.attach_external_sheets(&[crate::http::PageSheet::link("/a.css", ".x{display:none}")]);
         assert!(!dom.serialize(DOCUMENT).contains("linked hide"));
+    }
+
+    #[test]
+    fn sheet_owner_metadata_keeps_the_index_and_invalidates_attribute_selectors() {
+        let mut dom = Dom::parse_document(
+            "<head><style id=inline>
+             html:has(style[data-state=busy]) #witness {width:13px}
+             html:has(link[data-state=busy]) #witness {width:13px}
+             </style><link id=theme rel=stylesheet href='/theme.css'></head>
+             <body><main id=witness>test</main></body>",
+        );
+        dom.attach_external_sheets(&[crate::http::PageSheet::link(
+            "/theme.css",
+            "#witness{color:red}",
+        )]);
+        let witness = dom.get_by_id("witness").unwrap();
+        let index = dom.style_index();
+        for owner in ["inline", "theme"] {
+            let node = dom.get_by_id(owner).unwrap();
+            let version = dom.cssom_sheet_version(node).unwrap();
+            for value in [Some("busy"), Some("ready"), Some("busy"), None] {
+                match value {
+                    Some(value) => dom.set_attr(node, "data-state", value),
+                    None => dom.remove_attr(node, "data-state"),
+                }
+                assert_eq!(
+                    dom.computed_style(witness, "width").as_deref() == Some("13px"),
+                    value == Some("busy")
+                );
+                assert_eq!(dom.cssom_sheet_version(node), Some(version));
+                assert!(std::rc::Rc::ptr_eq(&index, &dom.style_index()));
+            }
+        }
+        let theme = dom.get_by_id("theme").unwrap();
+        assert_eq!(dom.computed_style(witness, "color").as_deref(), Some("red"));
+        dom.set_attr(theme, "media", "not all");
+        assert_ne!(dom.computed_style(witness, "color").as_deref(), Some("red"));
+        dom.remove_attr(theme, "media");
+        assert_eq!(dom.computed_style(witness, "color").as_deref(), Some("red"));
     }
 
     #[test]
