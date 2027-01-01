@@ -29,9 +29,43 @@ fn main() {
     let snapshot = trust_js::compile_host_snapshot(&source)
         .unwrap_or_else(|error| panic!("Window platform prelude failed to compile: {error}"));
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo build output directory"));
+    build_cdm_host(&out);
     compile_filters(&out);
     std::fs::write(out.join("window-prelude.snapshot"), snapshot)
         .expect("write Window platform prelude snapshot");
+}
+
+// Build only the open host adapter. Never link a CDM (or its C++ runtime)
+// into the browser. Other targets and toolchains retain Clear Key alone.
+fn build_cdm_host(out: &std::path::Path) {
+    println!("cargo::rustc-check-cfg=cfg(linux_cdm_host)");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
+        || !matches!(
+            std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
+            Ok("aarch64" | "x86_64")
+        )
+    {
+        return;
+    }
+    let source = "src/media/eme/native/host.cc";
+    println!("cargo::rerun-if-changed={source}");
+    println!("cargo::rerun-if-changed=vendor/chromium-cdm");
+    let Ok(compiler) = cc::Build::new().cpp(true).try_get_compiler() else {
+        return;
+    };
+    let status = compiler
+        .to_command()
+        .args(["-std=c++17", "-Ivendor/chromium-cdm", source, "-ldl", "-o"])
+        .arg(out.join("cdm-host"))
+        .status();
+    if matches!(status, Err(ref e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return;
+    }
+    assert!(
+        status.expect("compile CDM host").success(),
+        "CDM host compilation failed"
+    );
+    println!("cargo::rustc-cfg=linux_cdm_host");
 }
 
 // No downloads at build or runtime. Use the same engine version and

@@ -1,0 +1,4 @@
+Public browser/CDM interface declarations from Chromium, BSD-3-Clause.
+https://chromium.googlesource.com/chromium/cdm/+/d6c4e1ea4c8fc3dcd98ac3ab5a981f63067223a4/
+LICENSE from https://chromium.googlesource.com/chromium/src/+/refs/heads/main/LICENSE
+No vendor CDM implementation or credentials are included.

@@ -415,6 +415,8 @@ wasmi_collections = { path = "vendor/wasmi_collections-2.0.5" }
 ratatui-image = { path = "vendor/ratatui-image-11.1.0" }
 
 [build-dependencies]
+# Find the target C++ compiler for the optional, isolated Linux CDM host.
+cc = "1"
 # Compile the pinned local subscriptions with the runtime codec.
 adblock = { version = "=0.13.10", default-features = false, features = ["full-regex-handling"] }
 flate2 = "1"

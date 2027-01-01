@@ -7,11 +7,13 @@
 //! a [`KeyRing`] that the players of the media elements it is attached to
 //! decrypt with, waking them when keys arrive.
 //!
-//! No other key system exists (Widevine and PlayReady are proprietary
-//! CDMs), so `requestMediaKeySystemAccess()` rejects them.
+//! A locally installed Widevine CDM can instead service the player's
+//! packet requests from a sandbox. Its keys never enter the Clear Key map.
 
 pub mod cenc;
 mod clearkey;
+#[cfg(linux_cdm_host)]
+pub(crate) mod native;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -35,6 +37,8 @@ type Holders = Vec<(u32, [u8; 16])>;
 
 #[derive(Default)]
 struct Ring {
+    #[cfg(linux_cdm_host)]
+    native: std::sync::OnceLock<native::Client>,
     /// Key ID to the sessions holding a key for it (sessions keep their own
     /// keys: closing one leaves another's identical key ID usable).
     keys: Mutex<HashMap<Vec<u8>, Holders>>,
@@ -108,6 +112,10 @@ impl KeyRing {
         let Some(encryption) = &packet.encryption else {
             return Ok(packet.clone());
         };
+        #[cfg(linux_cdm_host)]
+        if let Some(client) = self.inner.native.get() {
+            return client.decrypt(packet);
+        }
         let key = self.key(&encryption.kid).ok_or(DecryptError::NoKey)?;
         let mut data = packet.data.to_vec();
         cenc::decrypt(&key, encryption, &mut data).map_err(|_| DecryptError::Malformed)?;
