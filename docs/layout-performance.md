@@ -90,6 +90,23 @@ The CSSWG draft snapshot used for these two changes is `5e83e63e7561`
 for the cross-size passes, and `css-transforms-1/Overview.bs` lines 317–321
 for overflow, stacking and containing blocks.
 
+### Scrolling and lazy image completion
+
+The page actor checks for viewport scroll requests at task boundaries.
+When an internal task has no request, this check can leave layout pending
+for the next rendering opportunity. Script-visible offset reads, scroll
+steps and pending viewport requests still reconcile the anchor. See
+[CSS Scroll Anchoring 1](https://drafts.csswg.org/css-scroll-anchoring-1/#suppression-windows)
+in `css-scroll-anchoring-1/Overview.bs`, lines 248–274 of the same snapshot.
+
+The desktop may discover a nearby image before the document runs its
+[lazy load resumption steps](https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data)
+(WHATWG HTML `c4aab9e`, `source` lines 33592–33608). It skips those requests
+in the fetch pool and subscribes once to changes in the document's
+deferred requests. Resumption prompts a fresh check against the current
+viewport. A visible image with an existing paint command can redraw as
+soon as decoding finishes, independently of the intrinsic size batch.
+
 ## Container-size dependencies
 
 Size queries record the subject, candidate container and dimensions read,

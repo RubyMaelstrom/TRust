@@ -376,12 +376,16 @@ struct Inner {
     /// URLs the document announced it will request later (lazy images
     /// awaiting their resumption steps). Presentation waits only for these.
     expected: HashSet<String>,
+    /// One wakeup source for schedulers with bounded fetch/decode slots.
+    resumed: tokio::sync::watch::Sender<()>,
     closed: bool,
 }
 
 impl Inner {
     fn publish(&mut self, url: &str, fetch: &SharedImageFetch) {
-        self.expected.remove(url);
+        if self.expected.remove(url) {
+            let _ = self.resumed.send(());
+        }
         for waiter in self.waiters.remove(url).unwrap_or_default() {
             let _ = waiter.send(fetch.clone());
         }
@@ -704,6 +708,21 @@ impl PageImages {
         }
     }
 
+    /// HTML #updating-the-image-data. A lazy image awaiting intersection
+    /// has no fetch to join yet. A presentation scheduler can leave it
+    /// out of its active jobs and recheck the viewport when any deferred
+    /// request starts or the document closes. Check and subscribe under
+    /// the same lock so a resumption cannot race the subscription.
+    pub fn deferred_presentation(&self, url: &str) -> Option<impl Future<Output = ()> + use<>> {
+        let inner = self.inner.lock().unwrap();
+        inner.expected.contains(url).then(|| {
+            let mut signal = inner.resumed.subscribe();
+            async move {
+                let _ = signal.changed().await;
+            }
+        })
+    }
+
     /// A CSS image can be rediscovered on every render. Report a local
     /// policy violation only once per document and URL.
     pub(crate) fn begin_local_check(&self, document: crate::dom::NodeId, url: &str) -> bool {
@@ -935,6 +954,7 @@ impl PageImages {
         inner.closed = true;
         inner.waiters.clear();
         inner.expected.clear();
+        let _ = inner.resumed.send(());
     }
 }
 
@@ -1015,6 +1035,33 @@ mod tests {
         assert!(matches!(fetch.await, Err(ImageFailure::Refused)));
         // The older consumer remains entitled to its original response.
         assert!(response.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn presentation_rechecks_deferred_images_on_resumption_or_close() {
+        let images = PageImages::default();
+        let first = "https://a.test/first.png";
+        let second = "https://a.test/second.png";
+        assert!(images.deferred_presentation(first).is_none());
+        images.expect(first);
+        images.expect(second);
+        let wake = images.deferred_presentation(first).unwrap();
+        // Publication can precede the scheduler's first poll. A single
+        // notification covers the whole queue, including failures.
+        images.refuse(key(second, None), 0);
+        assert!(wake.now_or_never().is_some());
+        assert!(images.deferred_presentation(second).is_none());
+        assert!(
+            images
+                .deferred_presentation(first)
+                .unwrap()
+                .now_or_never()
+                .is_none()
+        );
+        let wake = images.deferred_presentation(first).unwrap();
+        images.close();
+        assert!(wake.now_or_never().is_some());
+        assert!(images.deferred_presentation(first).is_none());
     }
 
     #[tokio::test]

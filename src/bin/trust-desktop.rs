@@ -144,6 +144,10 @@ enum DesktopEvent {
         source: String,
         result: Result<trust::img::DecodedGraphicalImage, String>,
     },
+    LazyImagesResumed {
+        generation: u64,
+        image_epoch: u64,
+    },
     ImagesReady {
         generation: u64,
         image_epoch: u64,
@@ -1381,6 +1385,9 @@ struct ImageLoadScheduler {
     pending: HashSet<ImageHandle>,
     failed: HashSet<ImageHandle>,
     completed: HashSet<ImageHandle>,
+    // At most one sleeping notification per document, outside the fetch
+    // pool. Deferred images do not keep the loading animation running.
+    lazy_wake: Option<tokio::task::JoinHandle<()>>,
     retired: bool,
 }
 
@@ -1391,12 +1398,29 @@ fn next_image_epoch() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+impl Drop for ImageLoadScheduler {
+    fn drop(&mut self) {
+        self.cancel_lazy_wake();
+    }
+}
+
 impl ImageLoadScheduler {
+    fn cancel_lazy_wake(&mut self) {
+        if let Some(wake) = self.lazy_wake.take() {
+            wake.abort();
+        }
+    }
+
+    fn advance_epoch(&mut self) {
+        self.cancel_lazy_wake();
+        self.epoch = next_image_epoch();
+    }
+
     /// The tab went to the background: its requests stop, and those still
     /// wanted are made again when it is shown (they are neither failed nor
     /// complete).
     fn suspend(&mut self) {
-        self.epoch = next_image_epoch();
+        self.advance_epoch();
         self.queued.clear();
         self.pending.clear();
     }
@@ -1405,10 +1429,12 @@ impl ImageLoadScheduler {
     /// as broken (their fetches were aborted) and their completions become
     /// inert, while the document may still request images afterwards.
     fn stop_pending(&mut self) -> bool {
-        if self.retired || (self.pending.is_empty() && self.queued.is_empty()) {
+        if self.retired
+            || (self.pending.is_empty() && self.queued.is_empty() && self.lazy_wake.is_none())
+        {
             return false;
         }
-        self.epoch = next_image_epoch();
+        self.advance_epoch();
         self.queued.clear();
         let pending: Vec<ImageHandle> = self.pending.drain().collect();
         self.failed.extend(pending);
@@ -1421,7 +1447,7 @@ impl ImageLoadScheduler {
         }
         self.generation = Some(generation);
         self.page = Some(page.to_string());
-        self.epoch = next_image_epoch();
+        self.advance_epoch();
         self.queued.clear();
         self.pending.clear();
         self.failed.clear();
@@ -1435,7 +1461,7 @@ impl ImageLoadScheduler {
             return false;
         }
         self.retired = true;
-        self.epoch = next_image_epoch();
+        self.advance_epoch();
         self.queued.clear();
         self.pending.clear();
         true
@@ -1463,11 +1489,24 @@ impl ImageLoadScheduler {
         self.queued.push_back(request);
     }
 
-    fn take_ready(&mut self, slots: usize) -> Vec<trust::render::ImageRequest> {
-        if self.retired {
-            return Vec::new();
+    fn take_ready(
+        &mut self,
+        slots: usize,
+        mut deferred: impl FnMut(&trust::render::ImageRequest) -> bool,
+    ) -> Vec<trust::render::ImageRequest> {
+        let mut ready = Vec::new();
+        while !self.retired && ready.len() < slots {
+            let Some(request) = self.queued.pop_front() else {
+                break;
+            };
+            if deferred(&request) {
+                // Reconsider only if still wanted at the next wake or scroll.
+                self.pending.remove(&request.handle);
+            } else {
+                ready.push(request);
+            }
         }
-        (0..slots).filter_map(|_| self.queued.pop_front()).collect()
+        ready
     }
 
     fn finish(&mut self, handle: ImageHandle, success: bool) -> bool {
@@ -2799,7 +2838,38 @@ impl DesktopWindow {
                     }
                     _ => Default::default(),
                 });
-        for request in self.tab.image_loads.take_ready(slots) {
+        // The native look-ahead can lead HTML's lazy observer. Waiting
+        // for those resumption steps inside the fetch pool can occupy all
+        // eight slots indefinitely, even with ready responses behind them.
+        let mut resumed = None;
+        let ready = self.tab.image_loads.take_ready(slots, |request| {
+            if let Some(wake) = images
+                .as_ref()
+                .and_then(|images| images.deferred_presentation(&request.source))
+            {
+                resumed.get_or_insert(wake);
+                true
+            } else {
+                false
+            }
+        });
+        if self.tab.image_loads.lazy_wake.is_none()
+            && let Some(wake) = resumed
+        {
+            let tab = self.tab.id;
+            let proxy = self.event_proxy.clone();
+            self.tab.image_loads.lazy_wake = Some(self.runtime.spawn(async move {
+                wake.await;
+                let _ = proxy.send_to_tab(
+                    tab,
+                    DesktopEvent::LazyImagesResumed {
+                        generation,
+                        image_epoch,
+                    },
+                );
+            }));
+        }
+        for request in ready {
             let proxy = self.event_proxy.clone();
             let tab = self.tab.id;
             let page = page.clone();
@@ -10696,6 +10766,12 @@ impl DesktopWindow {
                                 animation_registered = true;
                             }
                         }
+                        // An existing image command can use the new pixels
+                        // immediately. Keep intrinsic-size relayout batched,
+                        // including when unrelated requests are still pending.
+                        if self.presented_image_revisions.contains_key(&handle) {
+                            self.request_redraw();
+                        }
                         if animation_registered {
                             // The visibility schedule may already have been
                             // cached while this handle was still a pending
@@ -10726,6 +10802,18 @@ impl DesktopWindow {
                     self.pump_image_loads(generation, image_epoch, &page);
                 }
                 self.flush_images_when_settled(generation, image_epoch);
+            }
+            DesktopEvent::LazyImagesResumed {
+                generation,
+                image_epoch,
+            } => {
+                if generation == self.tab.browser.document_generation()
+                    && self.tab.image_loads.accepts(generation, image_epoch)
+                {
+                    self.tab.image_loads.lazy_wake = None;
+                    self.tab.image_schedule_key = None;
+                    self.request_redraw();
+                }
             }
             DesktopEvent::ImagesReady {
                 generation,
@@ -17415,12 +17503,12 @@ mod tests {
             scheduler.enqueue(image_request(index));
         }
 
-        let first = scheduler.take_ready(IMAGE_FETCH_CONCURRENCY);
+        let first = scheduler.take_ready(IMAGE_FETCH_CONCURRENCY, |_| false);
         assert_eq!(first.len(), IMAGE_FETCH_CONCURRENCY);
         assert_eq!(scheduler.pending.len(), 20, "queued and active are pending");
         assert!(scheduler.finish(first[0].handle, true));
         assert!(!scheduler.finish(first[0].handle, true));
-        assert_eq!(scheduler.take_ready(1).len(), 1);
+        assert_eq!(scheduler.take_ready(1, |_| false).len(), 1);
         scheduler.enqueue(first[0].clone());
         assert_eq!(
             scheduler.pending.len(),
@@ -17434,6 +17522,29 @@ mod tests {
         assert!(scheduler.pending.is_empty());
         assert!(scheduler.failed.is_empty());
         assert!(scheduler.completed.is_empty());
+    }
+
+    #[test]
+    fn unstarted_lazy_images_leave_slots_for_ready_images() {
+        let mut scheduler = ImageLoadScheduler::default();
+        let deferred: HashSet<_> = (0..IMAGE_FETCH_CONCURRENCY)
+            .map(|index| image_request(index).handle)
+            .collect();
+        for i in 0..2 * IMAGE_FETCH_CONCURRENCY {
+            scheduler.enqueue(image_request(i));
+        }
+        let ready = scheduler.take_ready(IMAGE_FETCH_CONCURRENCY, |r| deferred.contains(&r.handle));
+        assert_eq!(ready.len(), IMAGE_FETCH_CONCURRENCY);
+        assert!(ready.iter().all(|r| !deferred.contains(&r.handle)));
+        for request in ready {
+            assert!(scheduler.finish(request.handle, true));
+        }
+        assert!(scheduler.pending.is_empty());
+        scheduler.enqueue(image_request(0));
+        assert_eq!(
+            scheduler.take_ready(1, |_| false)[0].handle,
+            image_request(0).handle
+        );
     }
 
     #[test]
@@ -17452,7 +17563,7 @@ mod tests {
         assert!(scheduler.pending.is_empty());
         assert!(scheduler.completed.contains(&available.handle));
         scheduler.enqueue(pending);
-        assert!(scheduler.take_ready(1).is_empty());
+        assert!(scheduler.take_ready(1, |_| false).is_empty());
         assert!(
             !scheduler.reset(7, &page),
             "painting the frozen document must not reactivate its scheduler"
@@ -17461,7 +17572,7 @@ mod tests {
         let next = url::Url::parse("https://example.com/next").unwrap();
         assert!(scheduler.reset(8, &next));
         scheduler.enqueue(image_request(3));
-        assert_eq!(scheduler.take_ready(1).len(), 1);
+        assert_eq!(scheduler.take_ready(1, |_| false).len(), 1);
     }
 
     #[test]
@@ -17494,7 +17605,7 @@ mod tests {
         assert!(scheduler.mark_cached(handle));
         assert!(!scheduler.mark_cached(handle));
         scheduler.enqueue(image_request(1));
-        assert!(scheduler.take_ready(1).is_empty());
+        assert!(scheduler.take_ready(1, |_| false).is_empty());
     }
 
     #[test]
@@ -17518,7 +17629,7 @@ mod tests {
                 .unwrap();
             assert!(scheduler.completed.contains(&handle));
             assert!(scheduler.pending.is_empty());
-            assert!(scheduler.take_ready(1).is_empty());
+            assert!(scheduler.take_ready(1, |_| false).is_empty());
             assert_eq!(sizes[&request.source], (32, 16));
             let scene = Scene {
                 viewport: ViewportMetrics::from_physical(
@@ -17564,7 +17675,7 @@ mod tests {
         );
         scheduler.enqueue(external);
         assert_eq!(
-            scheduler.take_ready(1).len(),
+            scheduler.take_ready(1, |_| false).len(),
             1,
             "network images stay asynchronous"
         );
