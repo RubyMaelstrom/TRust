@@ -402,6 +402,28 @@ fn a_seek_outside_active_buffers_waits_at_metadata_then_resumes_on_append() {
 }
 
 #[test]
+fn a_replaced_video_segment_starts_with_its_own_sync_sample() {
+    let (source, id, media) = video_source();
+    let mut demuxer = source.demuxer();
+    demuxer.wait_for_tracks(&AtomicBool::new(false)).unwrap();
+    let track = demuxer.tracks()[0].id;
+    append(&source, id, &media[0]);
+    let first = demuxer.read(track).unwrap().unwrap();
+    assert!(first.keyframe && first.encryption.is_none());
+
+    // Replace the group at the same timestamps under another initialization
+    // segment before the decoder asks for the second packet.
+    let (init, replacement) = segments("mse_video_cenc.mp4");
+    assert_eq!(append(&source, id, &init).append_error, None);
+    assert_eq!(append(&source, id, &replacement[0]).append_error, None);
+    let sync = demuxer.read(track).unwrap().unwrap();
+    assert_eq!(sync.pts, first.pts);
+    assert!(sync.keyframe && sync.config.is_some() && sync.encryption.is_some());
+    let next = demuxer.read(track).unwrap().unwrap();
+    assert!(next.pts > sync.pts && next.config.is_none());
+}
+
+#[test]
 fn the_demuxer_reads_appended_frames_and_waits_for_more() {
     let (source, id, media) = video_source();
     let mut demuxer = source.demuxer();

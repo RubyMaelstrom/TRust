@@ -315,6 +315,7 @@ impl Reader {
     pub fn seek(&mut self, time: Micros) {
         self.seek = Some(time);
         self.last = None;
+        self.config = None;
         self.need_keyframe = false;
     }
 
@@ -342,7 +343,7 @@ impl Reader {
                 }
             }
         } else if let Some((dts, pts, end)) = self.last {
-            let next = buffer
+            let mut next = buffer
                 .frames
                 .partition_point(|f| (f.dts, f.pts) <= (dts, pts));
             // When the frame read last is gone (removed or overwritten),
@@ -353,6 +354,22 @@ impl Reader {
             };
             if !present {
                 self.need_keyframe = true;
+            } else if buffer.kind == TrackKind::Video
+                && let previous = &buffer.frames[next - 1]
+                && self
+                    .config
+                    .as_ref()
+                    .is_some_and(|c| !Arc::ptr_eq(c, &previous.config))
+            {
+                // An adaptive stream may replace a segment while its first
+                // packet waits for a license. Identical timestamps do not
+                // make the old picture a reference for the new rendition.
+                // Feed the replacement sync sample before its dependants.
+                if previous.keyframe {
+                    next -= 1;
+                } else {
+                    self.need_keyframe = true;
+                }
             }
             // A gap in decode time: wait for the frames that fill it.
             if let Some(frame) = buffer.frames.get(next)
