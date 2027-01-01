@@ -1772,6 +1772,95 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn generated_transform_reuses_flow_and_updates_overflow() {
+        // CSS Transforms 1 #transform-rendering. The transform extends
+        // overflow without moving the next box in normal flow.
+        let _guard = crate::layout2::stable_global_layout_inputs();
+        let base = Url::parse("https://layout.invalid/").unwrap();
+        let vp = Viewport::new(640., 480.);
+        let controls = ControlMap::new();
+        let images = ImageSizes::new();
+        let read = |dom: &Dom| measure_retained_layout(dom, &base, vp, &[], &controls, &images);
+        for (pseudo, position) in [("before", "absolute"), ("after", "static")] {
+            let mut dom = Dom::parse_document(&format!(
+                "<style>body{{margin:0}}#host{{width:100px;height:20px;position:relative;overflow:auto}}\
+                 #host::{pseudo}{{content:'';display:block;position:{position};left:0;top:0;\
+                 width:100px;height:20px;background:blue;animation:slide 1s linear}}\
+                 @keyframes slide{{from{{transform:translateX(0%)}}to{{transform:translateX(100%)}}}}\
+                 </style><div id=host></div><div id=next>text</div>"
+            ));
+            dom.set_viewport_px(vp.width, vp.height);
+            let host = dom.get_by_id("host").unwrap();
+            let next = dom.get_by_id("next").unwrap();
+            dom.update_css_animations(0.);
+            dom.update_css_animations(0.25);
+            let first = read(&dom);
+            assert_eq!(first.scrolling_areas[&host].width, 125.);
+            let _ = dom.take_css_animation_updates();
+            let epoch = dom.layout_presentation_epoch();
+            dom.update_css_animations(0.75);
+            assert_ne!(epoch, dom.layout_presentation_epoch());
+            assert!(dom.take_css_animation_updates().1);
+            let moved = read(&dom);
+            assert_eq!(moved.work.tree_builds, 0);
+            assert!(moved.work.item_hits > 0);
+            assert_eq!(moved.scrolling_areas[&host].width, 175.);
+            assert_eq!(moved.boxes[&next].top, 20.);
+            let paint = |frame: &super::super::RetainedMeasurement| {
+                paint_retained_layout(
+                    &dom,
+                    &base,
+                    &controls,
+                    &images,
+                    frame.fragments.clone().unwrap(),
+                    frame.boxes.clone(),
+                    frame.tracks.clone(),
+                    true,
+                )
+            };
+            // The two snapshots own distinct transforms even though the
+            // current DOM sample is already at 75%.
+            for (frame, shift) in [(&first, 25.), (&moved, 75.)] {
+                assert!(paint(frame).paint.primitives.iter().any(|command| matches!(
+                    command, crate::render::DisplayCommand::PushTransform(matrix)
+                    if (matrix.0[4] - shift).abs() < 0.01
+                )));
+            }
+            assert_cold_unguarded(&mut dom, &base, vp, &[], &controls, &images);
+            dom.update_css_animations(1.);
+            let ended = read(&dom);
+            assert_eq!(ended.scrolling_areas[&host].width, 100.);
+            assert_cold_unguarded(&mut dom, &base, vp, &[], &controls, &images);
+        }
+    }
+
+    #[test]
+    fn generated_transform_with_a_size_change_rebuilds_the_box() {
+        let mut dom = Dom::parse_document(
+            "<style>body{margin:0}#host::after{content:'';display:block;animation:grow 1s linear}\
+             @keyframes grow{from{height:10px;transform:translateX(0px)}\
+             to{height:50px;transform:translateX(40px)}}</style><div id=host></div>",
+        );
+        let base = Url::parse("https://layout.invalid/").unwrap();
+        let vp = Viewport::new(640., 480.);
+        dom.set_viewport_px(vp.width, vp.height);
+        let host = dom.get_by_id("host").unwrap();
+        dom.update_css_animations(0.);
+        for (time, height) in [(0.25, 20.), (0.75, 40.)] {
+            dom.update_css_animations(time);
+            let frame = measure_retained_layout(
+                &dom,
+                &base,
+                vp,
+                &[],
+                &ControlMap::new(),
+                &ImageSizes::new(),
+            );
+            assert_eq!(frame.boxes[&host].height, height);
+        }
+    }
+
+    #[test]
     fn image_arrival_reuses_the_formatting_tree_and_independent_fragments() {
         let base = Url::parse("https://image-inputs.test/").unwrap();
         let vp = Viewport::new(640., 480.);

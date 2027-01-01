@@ -2324,8 +2324,14 @@ impl Dom {
     /// Animation-origin values can affect explicit inheritance and containing
     /// block constraints, but cannot change selectors or base declarations.
     pub(super) fn invalidate_transition_layout(&mut self, changed: &[NodeId]) {
-        self.paint_journal.note_all(changed);
         self.invalidate_activation_layout(changed);
+        self.invalidate_animation_consumers(changed);
+    }
+
+    /// Paint and embedded SVG consumers observe even those animation
+    /// samples which leave the formatting tree and normal flow unchanged.
+    pub(super) fn invalidate_animation_consumers(&mut self, changed: &[NodeId]) {
+        self.paint_journal.note_all(changed);
         let consumers = self.svg_dirty_consumers(changed, false);
         self.invalidate_layout_paths(consumers);
     }

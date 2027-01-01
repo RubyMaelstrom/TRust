@@ -5376,6 +5376,20 @@ impl Flow<'_> {
         fixed_clip: Option<Clip>,
     ) {
         let _profile = super::diagnostics::enter(super::diagnostics::Op::Positioned);
+        // CSS Transforms 1 #transform-rendering. Even a cached subtree runs
+        // this pass before measuring overflow, hit testing and painting.
+        // Re-resolve against the current sample without changing the
+        // immutable boxes or pre-positioning fragments kept by the caches.
+        if self.reuse
+            && let Some((origin, which)) = f.paint.pseudo
+            && self.dom.has_generated_transform_sample(origin, which)
+        {
+            f.paint.transform = super::transform::Transform::parse(
+                |prop| self.dom.pseudo_layout_value(origin, which, prop),
+                super::style::used_pseudo_units(self.dom, origin, which),
+                self.vp,
+            );
+        }
         if f.flow.clamp_container {
             let content = f.content_box();
             super::clamp::clip_floats(&mut f.children, content.y + content.height);

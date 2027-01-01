@@ -70,6 +70,23 @@ test changes the position of 40 rows of 20 cards and counts actual item
 and intrinsic computations. It also edits a card and compares the retained
 result with a fresh layout, including graphical and terminal presentation.
 
+### Animated generated boxes
+
+Under [CSS Transforms 1](https://drafts.csswg.org/css-transforms-1/#transform-rendering),
+a transform can extend overflow without changing surrounding flow. Every
+non-`none` transform establishes a stacking context and a containing block.
+When consecutive animation samples on `::before` or `::after` supply only
+such a transform, the positioned pass updates the output fragment from the
+current style. It leaves the cached formatting tree, pre-positioning results
+and previously published frames intact. Overflow, hit testing and paint use
+the updated transform. Adding or removing the effect and sampling other
+properties still invalidate the affected formatting paths.
+
+The CSSWG draft snapshot used for these two changes is `5e83e63e7561`
+(2026-11-19). See `css-flexbox-1/Overview.bs` lines 3896–3901 and 3989–4001
+for the cross-size passes, and `css-transforms-1/Overview.bs` lines 317–321
+for overflow, stacking and containing blocks.
+
 ## Container-size dependencies
 
 Size queries record the subject, candidate container and dimensions read,

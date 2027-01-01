@@ -2027,6 +2027,23 @@ impl Dom {
         }
     }
 
+    // CSS Transforms 1 #transform-rendering. Between two non-none
+    // transforms the generated box keeps its stacking context and containing
+    // block. Only its final transform and the resulting overflow can change.
+    fn generated_transform(which: PseudoEl, values: &[(u16, String)]) -> bool {
+        matches!(which, PseudoEl::Before | PseudoEl::After)
+            && matches!(values, [(property, value)]
+                if PROPS[usize::from(*property)].name == "transform"
+                    && !value.is_empty() && value != "none")
+    }
+
+    pub(crate) fn has_generated_transform_sample(&self, id: NodeId, which: PseudoEl) -> bool {
+        self.animations
+            .values
+            .get(&(id, Some(which)))
+            .is_some_and(|values| Self::generated_transform(which, values))
+    }
+
     /// Sample every CSS animation on the document timeline.
     pub(crate) fn update_css_animations(&mut self, seconds: f64) {
         self.flush_css_removals();
@@ -2686,6 +2703,7 @@ impl Dom {
         // Originating elements of changed pseudo-element values: layout
         // rebuilds the pseudo-element's box style from them.
         let mut pseudo_layout: Vec<NodeId> = Vec::new();
+        let mut pseudo_transforms = Vec::new();
         let background = prop_index("background-color").expect("background-color is tracked");
         let mut targets = old.keys().chain(values.keys()).copied().collect::<Vec<_>>();
         targets.sort_unstable_by_key(|&(id, pseudo)| (id, pseudo.map(PseudoEl::content_slot)));
@@ -2696,8 +2714,14 @@ impl Dom {
                 continue;
             }
             let (id, pseudo) = target;
-            if pseudo.is_some() {
-                pseudo_layout.push(id);
+            if let Some(which) = pseudo {
+                if before.is_some_and(|v| Self::generated_transform(which, v))
+                    && after.is_some_and(|v| Self::generated_transform(which, v))
+                {
+                    pseudo_transforms.push(id);
+                } else {
+                    pseudo_layout.push(id);
+                }
                 continue;
             }
             let scripted = self.has_script_animation(id);
@@ -2780,12 +2804,21 @@ impl Dom {
         #[cfg(test)]
         {
             self.animations.last_paint_changes = paint.len();
-            self.animations.last_layout_changes = layout.len() + pseudo_layout.len();
+            self.animations.last_layout_changes =
+                layout.len() + pseudo_layout.len() + pseudo_transforms.len();
         }
-        if !pseudo_layout.is_empty() {
-            pseudo_layout.dedup();
+        if !pseudo_layout.is_empty() || !pseudo_transforms.is_empty() {
             self.layout_presentation_epoch = self.layout_presentation_epoch.wrapping_add(1);
-            self.invalidate_transition_layout(&pseudo_layout);
+            if !pseudo_layout.is_empty() {
+                pseudo_layout.dedup();
+                self.invalidate_transition_layout(&pseudo_layout);
+            }
+            // The positioned pass refreshes the transform on every output
+            // fragment, including hits. Retain the pre-positioning caches.
+            if !pseudo_transforms.is_empty() {
+                pseudo_transforms.dedup();
+                self.invalidate_animation_consumers(&pseudo_transforms);
+            }
             self.unattributed_geometry_change();
             self.dirty_attributed = false;
             self.animations.layout_pending = true;
