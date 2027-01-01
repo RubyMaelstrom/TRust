@@ -3381,7 +3381,16 @@ impl DesktopWindow {
                 Some(FieldKind::Select(_)) => {
                     self.select_key_default(form, field, &pending.input);
                 }
-                Some(FieldKind::Range(_)) if pending.input.key == Key::Tab => {
+                Some(
+                    FieldKind::Range(_)
+                    | FieldKind::Textarea
+                    | FieldKind::Text
+                    | FieldKind::Password
+                    | FieldKind::Number,
+                ) if pending.input.key == Key::Tab
+                    && !pending.input.modifiers.control
+                    && !pending.input.modifiers.meta =>
+                {
                     self.focus_next(pending.input.modifiers.shift);
                 }
                 Some(FieldKind::Number)
@@ -6254,32 +6263,13 @@ impl DesktopWindow {
         if self.tab.select_popup.is_some() && self.select_popup_key(&input, event.text.as_deref()) {
             return;
         }
-        // UI Events §3.5.6.1 routes keydown to the focused element and makes
-        // Tab's default action focus transfer. HTML §6.6.5 explicitly allows
-        // that transfer to enter UA controls after the document. TRust uses
-        // that UA-control transfer as COMMAND. An active text editor retains
-        // the document's sequential-focus behavior. Sliders also retain
-        // sequential focus and the live slider first receives cancelable
-        // keydown. COMMAND itself always yields to Tab.
         if pressed
             && !remote_focus
             && input.key == Key::Tab
             && !input.modifiers.control
             && !input.modifiers.meta
         {
-            let range = self.focused_range();
-            if range && self.dispatch_live_form_key(&input, None) {
-                return;
-            }
-            if self.tab.focus == FocusTarget::Command {
-                self.close_command();
-            } else if range
-                || tab_keeps_document_focus(self.tab.focus, self.tab.form_editor.is_some())
-            {
-                self.focus_next(input.modifiers.shift);
-            } else {
-                self.open_command(false);
-            }
+            self.handle_tab_press(&input);
             return;
         }
         if pressed
@@ -7571,6 +7561,24 @@ impl DesktopWindow {
             sy = self.tab.browser.interaction().scroll.y,
         )
         .into_bytes()
+    }
+
+    // UI Events #event-type-keydown (8c1b809, sections/event-keyboardevent.txt:
+    // 708–720) makes focus transfer the cancelable default of Tab. Give live
+    // editors the same opportunity to handle it as sliders. HTML §6.6.5
+    // permits focus to enter UA controls, which TRust uses for COMMAND.
+    fn handle_tab_press(&mut self, input: &KeyInput) {
+        if self.tab.focus == FocusTarget::Command {
+            self.close_command();
+        } else if self.focused_range()
+            || tab_keeps_document_focus(self.tab.focus, self.tab.form_editor.is_some())
+        {
+            if !self.dispatch_live_form_key(input, None) {
+                self.focus_next(input.modifiers.shift);
+            }
+        } else {
+            self.open_command(false);
+        }
     }
 
     fn focus_next(&mut self, reverse: bool) {
@@ -13037,6 +13045,68 @@ mod tests {
                 if *owner == node && shaped.text.contains("Describe your image"))
                 })
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Wayland for the native event-loop proxy; creates no window"]
+    async fn live_editor_tab_waits_for_cancellation_before_focus_transfer() {
+        use winit::platform::wayland::EventLoopBuilderExtWayland;
+        let mut builder = EventLoop::<AppEvent>::with_user_event();
+        builder.with_any_thread(true).with_wayland();
+        let event_loop = builder.build().unwrap();
+        static PAGES: [(&str, &str); 1] = [(
+            "/tab",
+            r#"<textarea id=term>first</textarea><input value=second><input value=third>
+            <script>
+            const term = document.getElementById('term');
+            term.focus();
+            let seen = false;
+            term.addEventListener('keydown', e => {
+                if (e.key === 'Tab' && !seen) {
+                    seen = true;
+                    e.preventDefault();
+                    document.title = "completed";
+                }
+            });
+            </script>"#,
+        )];
+        let (base, _requests) = serve_pages(&PAGES).await;
+        let mut app = static_page_app(&event_loop, "<p>Before</p>");
+        app.tab.page_layout = None;
+        app.scene = None;
+        app.navigate(format!("{base}/tab"));
+        let focused = |app: &DesktopWindow, text: &str| {
+            app.tab
+                .form_editor
+                .as_ref()
+                .is_some_and(|editor| editor.text() == text)
+        };
+        wait_for_app(&mut app, "the live textarea", |app| focused(app, "first")).await;
+        for (shift, expected) in [(false, "first"), (false, "second"), (true, "first")] {
+            app.ensure_page_layout(app.browser_viewport());
+            recompose(&mut app);
+            let mut input = KeyInput {
+                key: Key::Tab,
+                code: "Tab".into(),
+                location: 0,
+                state: KeyState::Pressed,
+                modifiers: Default::default(),
+                repeat: false,
+                composing: false,
+            };
+            input.modifiers.shift = shift;
+            app.handle_tab_press(&input);
+            input.state = KeyState::Released;
+            assert!(app.dispatch_live_form_key(&input, None));
+            wait_for_app(&mut app, "keydown and focus default", |app| {
+                app.tab.pending_page_keys.is_empty()
+                    && app.tab.queued_form_input.is_empty()
+                    && app.tab.browser.page_title() == Some("completed")
+                    && focused(app, expected)
+            })
+            .await;
+        }
     }
 
     #[cfg(target_os = "linux")]
