@@ -730,7 +730,7 @@ impl RelationalSubjectGuard {
         dom: &Dom,
         anchor: NodeId,
         changed: &[NodeId],
-        elements: &mut Option<Option<Vec<NodeId>>>,
+        elements: &mut ChangedElements,
     ) -> bool {
         match self {
             Self::NextSibling(keys) => Self::following_sibling(dom, anchor, keys, true),
@@ -738,8 +738,7 @@ impl RelationalSubjectGuard {
             Self::Descendant(keys) => {
                 const MAX_DESCENDANTS: usize = 128;
                 elements
-                    .get_or_insert_with(|| changed_elements(dom, changed))
-                    .as_ref()
+                    .candidates(dom, changed, keys.len())
                     .is_none_or(|nodes| {
                         let matches_key =
                             |node| keys.iter().any(|key| has_subject_key(dom, node, key));
@@ -1082,9 +1081,64 @@ fn relative_subject_key(argument: &Complex) -> Option<rule_index::Key<Box<str>>>
     Some(key.into_owned())
 }
 
+/// Selectors 4 #relational. Share the traversal of the changed subtrees
+/// across candidate anchors. On a large document a single appended row can
+/// contain hundreds of nodes. Proving that none has a required key avoids
+/// retiring every style and layout under a document-wide anchor.
+#[derive(Default)]
+struct ChangedElements {
+    nodes: std::cell::OnceCell<Option<Vec<NodeId>>>,
+    extra_checks: usize,
+    subject_matches: FxHashMap<u32, bool>,
+}
+
+impl ChangedElements {
+    const SMALL_EDIT: usize = 32;
+
+    /// Whether the changed forest contains a possible endpoint does not
+    /// depend on which ancestor is the anchor. Reuse the answer for the
+    /// same compiled dependency during this one child-list mutation.
+    fn may_contain(
+        &mut self,
+        dom: &Dom,
+        roots: &[NodeId],
+        index: u32,
+        key: &rule_index::Key<Box<str>>,
+    ) -> bool {
+        if let Some(&found) = self.subject_matches.get(&index) {
+            return found;
+        }
+        let Some(nodes) = self.candidates(dom, roots, 1) else {
+            return true;
+        };
+        let found = nodes.iter().any(|&node| has_subject_key(dom, node, key));
+        if nodes.len() > Self::SMALL_EDIT {
+            self.subject_matches.insert(index, found);
+        }
+        found
+    }
+
+    fn candidates(&mut self, dom: &Dom, roots: &[NodeId], keys: usize) -> Option<&[NodeId]> {
+        let nodes = self
+            .nodes
+            .get_or_init(|| changed_elements(dom, roots))
+            .as_deref()?;
+        // Bound the extra work even with many selectors or a deep chain
+        // of candidate anchors. A missing proof always triggers restyling.
+        const EXTRA_CHECKS: usize = 16_384;
+        let extra = nodes
+            .len()
+            .saturating_sub(Self::SMALL_EDIT)
+            .saturating_mul(keys);
+        self.extra_checks = self.extra_checks.saturating_add(extra);
+        (self.extra_checks <= EXTRA_CHECKS).then_some(nodes)
+    }
+}
+
 fn changed_elements(dom: &Dom, roots: &[NodeId]) -> Option<Vec<NodeId>> {
-    // Unknown changes and large moves retain the ordinary ancestor proof.
-    const MAX_VISITS: usize = 32;
+    // Keep the small-edit path, and cap larger scans at a fraction of the
+    // document and 2,048 node identities. Never use a partial list.
+    let max_visits = (dom.node_count() / 4).clamp(ChangedElements::SMALL_EDIT, 2048);
     if roots.is_empty() {
         return None;
     }
@@ -1094,7 +1148,7 @@ fn changed_elements(dom: &Dom, roots: &[NodeId]) -> Option<Vec<NodeId>> {
         .copied()
         .flat_map(|root| std::iter::once(root).chain(dom.descendants(root)));
     for (visited, node) in nodes.enumerate() {
-        if visited == MAX_VISITS || !dom.is_valid(node) {
+        if visited == max_visits || !dom.is_valid(node) {
             return None;
         }
         if dom.tag_name(node).is_some() {
@@ -1511,7 +1565,7 @@ impl SelectorDependencies {
             // One ancestor walk for every other dependency (see `restyle_root`).
             let mut next = Some(parent);
             let mut level = 0;
-            let mut elements = None;
+            let mut elements = ChangedElements::default();
             while let Some(node) = next {
                 level += 1;
                 let up = dom.selector_parent(node);
@@ -1526,12 +1580,7 @@ impl SelectorDependencies {
                             if dependency.text_sensitive && has_subject_key(dom, parent, key) {
                                 return true;
                             }
-                            elements
-                                .get_or_insert_with(|| changed_elements(dom, changed))
-                                .as_ref()
-                                .is_none_or(|nodes| {
-                                    nodes.iter().any(|&node| has_subject_key(dom, node, key))
-                                })
+                            elements.may_contain(dom, changed, index, key)
                         })
                         && dependency.possible_ancestor(dom, node)
                         && dependency
@@ -5657,6 +5706,39 @@ mod tests {
         dom.replace_all_children(active, vec![spacer]);
         matches(&dom, false, false);
         assert_matches_full_scan(&dom);
+        assert_style_values_match_cold(&mut dom);
+    }
+
+    #[test]
+    fn relational_checks_retain_unrelated_styles_when_a_row_is_appended() {
+        let mut dom = Dom::parse_document(&format!(
+            "<style>:root:has(.notice) #stable{{width:24px}}\
+             :root:has(.banner) #stable{{height:48px}}</style>\
+             <aside id=stable>stable</aside>{}<main id=feed>{}</main>",
+            // Rechecking both keys at every level would exhaust the budget.
+            "<div>".repeat(96),
+            "<article><div>Card</div></article>".repeat(200)
+        ));
+        let feed = dom.get_by_id("feed").unwrap();
+        let row = dom.create_element("section");
+        for _ in 0..128 {
+            let card = dom.create_element("article");
+            dom.append(row, card);
+        }
+        let style = cached(&dom, "stable");
+        dom.append(feed, row);
+        assert!(std::rc::Rc::ptr_eq(&style, &cached(&dom, "stable")));
+        dom.detach(row);
+        assert!(std::rc::Rc::ptr_eq(&style, &cached(&dom, "stable")));
+
+        // A necessary key at the very end of a batch must still be seen.
+        let notice = dom.create_element("span");
+        dom.set_attr(notice, "class", "notice");
+        dom.append(row, notice);
+        dom.append(feed, row);
+        assert_eq!(value_of(&dom, "stable", "width").as_deref(), Some("24px"));
+        dom.detach(row);
+        assert_ne!(value_of(&dom, "stable", "width").as_deref(), Some("24px"));
         assert_style_values_match_cold(&mut dom);
     }
 

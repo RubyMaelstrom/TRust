@@ -75,6 +75,19 @@ test changes the position of 80 rows of 20 cards and counts actual item
 and intrinsic computations. It also edits a card and compares the retained
 result with a fresh layout, including graphical and terminal presentation.
 
+### Appending rows under a relational selector
+
+For a downward [`:has()` selector](https://drafts.csswg.org/selectors-4/#relational)
+with a known required key, an inserted or removed subtree can often be
+ruled out by checking its elements once. A 32-node limit made a single row
+fall back to restyling the entire document when the anchor was `html`.
+The check now scales up to a quarter of the DOM, capped at 2,048 visited
+nodes. Candidate selectors share the list and a budget of 16,384 additional
+key comparisons per edit. A dependency that checks several possible
+anchors can reuse the result of its search in the changed subtree.
+Exceeding either limit keeps the conservative restyle. The check for an
+edited parent's own `:empty` state is unchanged.
+
 ### Animated generated boxes
 
 Under [CSS Transforms 1](https://drafts.csswg.org/css-transforms-1/#transform-rendering),
@@ -87,9 +100,10 @@ and previously published frames intact. Overflow, hit testing and paint use
 the updated transform. Adding or removing the effect and sampling other
 properties still invalidate the affected formatting paths.
 
-The CSSWG draft snapshot used for these two changes is `5e83e63e7561`
+The CSSWG draft snapshot used here is `5e83e63e7561`
 (2026-11-19). See `css-flexbox-1/Overview.bs` lines 3896–3901 and 3989–4001
-for the cross-size passes, and `css-transforms-1/Overview.bs` lines 317–321
+for the cross-size passes, `selectors-4/Overview.bs` lines 1768–1772 for
+relative matching, and `css-transforms-1/Overview.bs` lines 317–321
 for overflow, stacking and containing blocks.
 
 ### Scrolling and lazy image completion
