@@ -12265,7 +12265,7 @@ mod desktop {
         let viewport_scroll = call_trust_read(
             page,
             "takeViewportScroll",
-            &[],
+            &[TrustValue::Bool(render_now)],
             "viewport scroll",
             |ctx, v| {
                 if v.is_nullish() {
@@ -21324,7 +21324,9 @@ mod desktop {
         #[test]
         fn decoded_images_share_the_next_rendering_opportunity() {
             let html = r#"<!doctype html><style>img{display:block;width:40px;height:auto}</style>
+                <div style="height:500px"></div>
                 <img id="first" src="/first.png"><img id="second" src="/second.png">
+                <div style="height:3000px"></div>
                 <script>
                     const observed = [];
                     new ResizeObserver(entries => {
@@ -21343,8 +21345,17 @@ mod desktop {
             .unwrap_or_else(|outcome| panic!("fixture load failed: {outcome:?}"));
             let (_, rendered, _) = render_with_observers(&mut page);
             page.last_render = Some(rendered);
-            let passes = crate::layout2::layout_pass_count();
             let (events, mut receiver) = tokio::sync::mpsc::channel(16);
+            // A nonzero offset enables viewport anchoring. Polling for
+            // scroll requests on each decode must not force layout.
+            assert!(dispatch_command(
+                &mut page,
+                PageCmd::Scroll { x: 0., y: 300. },
+                &events,
+                &interrupt,
+            ));
+            assert_eq!(trust_number(&mut page, "windowScrollY"), Some(300.));
+            let passes = crate::layout2::layout_pass_count();
             for (source, dimensions) in [("first.png", (80, 40)), ("second.png", (80, 120))] {
                 assert!(dispatch_command(
                     &mut page,

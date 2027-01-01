@@ -38211,8 +38211,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // the CSS-pixel offset; the frontends receive the latest requested offset.
     // Scroll events are coalesced at the rendering update, before rAF.
     let viewportScrollRequest = null;
-    trust.takeViewportScroll = function () {
-        flushViewportAnchor();
+    trust.takeViewportScroll = function (rendering = true) {
+        // CSS Scroll Anchoring #suppression-windows. Polling for a
+        // frontend request between rendering opportunities observes no
+        // offset when there is no request. Let image completions share
+        // the next layout. A synchronous scroll read, scroll steps or
+        // publication of an actual request still reconciles the anchor.
+        if (rendering || viewportScrollRequest !== null) flushViewportAnchor();
         const request = viewportScrollRequest;
         viewportScrollRequest = null;
         return request;
