@@ -872,10 +872,11 @@ impl Flow<'_> {
             && !self.subgrid_rows.borrow().active()
             && !self.subgrid_columns.borrow().active()
             && self.marker_line.get().is_none();
-        let request = super::memo::Request {
-            node: b,
-            parent: parent_inl,
-            constraint: super::memo::Constraint::Block {
+        let request = super::memo::Request::new(
+            self.dom,
+            b,
+            parent_inl,
+            super::memo::Constraint::Block {
                 x: cb_x,
                 width: cb_w,
                 height: cb_h,
@@ -883,7 +884,7 @@ impl Flow<'_> {
                 positive_margin: cur.pos,
                 negative_margin: cur.neg,
             },
-        };
+        );
         if reuse && let Some(item) = self.dom.layout_cache.borrow_mut().item(&request) {
             let block = item.block.expect("block constraint has cursor output");
             cur.y = block.y;
@@ -4495,17 +4496,18 @@ impl Flow<'_> {
         } else {
             TableItemSize::Band
         };
-        let request = super::memo::Request {
-            node: b,
-            parent: parent_inl,
-            constraint: super::memo::Constraint::Item {
+        let request = super::memo::Request::new(
+            self.dom,
+            b,
+            parent_inl,
+            super::memo::Constraint::Item {
                 width: content_w,
                 basis: pct_basis,
                 height: def_h,
                 ratio: transfer_preferred_ratio,
                 table_size,
             },
-        };
+        );
         // Subgrid descendants depend on inherited track positions as well as
         // their own containing-block size. Do not reuse independent-item
         // entries while these additional per-axis constraints are active.

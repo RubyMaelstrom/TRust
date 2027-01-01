@@ -306,11 +306,12 @@ impl Flow<'_> {
                 .replay_inputs(&hit.inputs);
             return hit.value;
         }
-        let request = super::memo::Request {
-            node: b,
-            parent: inl,
-            constraint: super::memo::Constraint::Intrinsic(mode == IMode::Min, height),
-        };
+        let request = super::memo::Request::new(
+            self.dom,
+            b,
+            inl,
+            super::memo::Constraint::Intrinsic(mode == IMode::Min, height),
+        );
         let reuse = self.reuse && b.node != NO_NODE && independent;
         if reuse && let Some(value) = self.dom.layout_cache.borrow_mut().intrinsic(&request) {
             let width = value.value;

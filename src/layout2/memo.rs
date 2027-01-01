@@ -25,6 +25,9 @@ use url::Url;
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8192;
 const MAX_VARIANTS: usize = 8;
+const MAX_CHANCES: u8 = 4;
+// Bound the work of a single victim choice even when every node was reused.
+const MAX_SKIPS: usize = 16;
 // Whole-page wrapper fragments duplicate the cards retained below them.
 // Limit admission separately from the total budget so a few large wrappers
 // cannot evict the independent contexts needed by the next edit or resize.
@@ -85,9 +88,41 @@ pub(super) enum Constraint {
 }
 
 pub(super) struct Request<'a> {
-    pub node: &'a BoxNode,
-    pub parent: &'a InlineStyle,
-    pub constraint: Constraint,
+    node: &'a BoxNode,
+    parent: &'a InlineStyle,
+    constraint: Constraint,
+    // The cache's logical clock at lookup. This is an eviction hint only.
+    started: u64,
+}
+
+impl<'a> Request<'a> {
+    pub(super) fn new(
+        dom: &Dom,
+        node: &'a BoxNode,
+        parent: &'a InlineStyle,
+        constraint: Constraint,
+    ) -> Self {
+        Self {
+            node,
+            parent,
+            constraint,
+            started: dom.layout_cache.borrow().clock,
+        }
+    }
+
+    fn initial_chances(&self, clock: u64) -> u8 {
+        // A block key includes its absolute cursor. Each shift of a preceding
+        // sibling can leave a large, single-use copy of the same subtree.
+        // Give such results extra chances only after demonstrated reuse.
+        if matches!(self.constraint, Constraint::Block { .. }) {
+            return 0;
+        }
+        // Each nested hit or store advanced the clock once. Prefer results
+        // that can skip a whole subtree on the next pass. Count the current
+        // store too, so a leaf scores zero and the weight grows logarithmically.
+        let work = clock.wrapping_sub(self.started).max(1);
+        work.ilog2().min(u32::from(MAX_CHANCES)) as u8
+    }
 }
 
 struct Key {
@@ -205,6 +240,7 @@ struct Entry {
     value: Value,
     bytes: usize,
     used: u64,
+    chances: u8,
     inputs: Inputs,
 }
 
@@ -301,6 +337,7 @@ pub(crate) struct LayoutCache {
     bytes: usize,
     count: usize,
     clock: u64,
+    transaction_start: u64,
     recency: super::cache_order::Recency,
     inputs: inputs::Tracker,
     shared_bytes: SharedBytes,
@@ -367,6 +404,7 @@ impl LayoutCache {
         controls: &ControlMap,
         images: &ImageSizes,
     ) -> bool {
+        self.transaction_start = self.clock;
         self.item_hits = 0;
         self.intrinsic_hits = 0;
         self.shared_bytes.prune();
@@ -496,7 +534,7 @@ impl LayoutCache {
                 return false;
             }
             while self.retained_bytes() > MAX_BYTES {
-                let Some(node) = self.recency.oldest() else {
+                let Some(node) = self.victim() else {
                     self.environment = None;
                     self.environment_bytes = 0;
                     return false;
@@ -536,6 +574,12 @@ impl LayoutCache {
         }
         self.clock = self.clock.wrapping_add(1);
         let entry = &mut self.entries.get_mut(&request.node.node)?[index];
+        // Flex and grid sizing revisit many children within a single
+        // transaction. Reward hits across transactions, where the same
+        // traversal would otherwise evict each node just before its turn.
+        if entry.used <= self.transaction_start {
+            entry.chances = MAX_CHANCES;
+        }
         entry.used = self.clock;
         self.recency.touch(request.node.node);
         self.inputs.replay(&entry.inputs);
@@ -563,6 +607,24 @@ impl LayoutCache {
         self.unconsumed.remove(&request.node.node);
         self.item_hits += 1;
         Some(item)
+    }
+
+    /// Bounded second-chance replacement. Eviction drops a node's whole
+    /// bucket, so any useful constraint variant can protect it. Age all
+    /// variants together and keep the real use stamps for local replacement.
+    fn victim(&mut self) -> Option<NodeId> {
+        for _ in 0..MAX_SKIPS {
+            let node = self.recency.oldest()?;
+            let entries = self.entries.get_mut(&node).unwrap();
+            if entries.iter().all(|e| e.chances == 0) {
+                return Some(node);
+            }
+            for entry in entries {
+                entry.chances = entry.chances.saturating_sub(1);
+            }
+            self.recency.touch(node);
+        }
+        self.recency.oldest()
     }
 
     fn insert(&mut self, request: &Request<'_>, value: Value, payload: usize, inputs: Inputs) {
@@ -607,8 +669,7 @@ impl LayoutCache {
         while self.count >= MAX_ENTRIES
             || self.retained_bytes() + bytes + size_of::<Entry>() > MAX_BYTES
         {
-            let oldest = self.recency.oldest();
-            let Some(node) = oldest else {
+            let Some(node) = self.victim() else {
                 self.inputs.release(&inputs);
                 return;
             };
@@ -622,6 +683,7 @@ impl LayoutCache {
             value,
             bytes,
             used: self.clock,
+            chances: request.initial_chances(self.clock),
             inputs,
         });
         self.entry_storage_bytes += (entries.capacity() - old_capacity) * size_of::<Entry>();
@@ -630,7 +692,7 @@ impl LayoutCache {
         self.recency.touch(request.node.node);
         // Vec/hash-table growth can reserve more than the inserted payload.
         while self.retained_bytes() > MAX_BYTES {
-            let Some(node) = self.recency.oldest() else {
+            let Some(node) = self.victim() else {
                 break;
             };
             self.invalidate(node);
@@ -1657,6 +1719,58 @@ pub(super) mod tests {
         panic!("no resource-stable gallery transaction");
     }
 
+    // CSS Flexbox 1 #algo-cross-item and #algo-stretch can lay out the
+    // same item under distinct constraints. The enclosing rows move on
+    // each pass, so a cached absolute block position cannot hide item work.
+    #[test]
+    fn moving_rows_reuse_items_when_their_descendants_exceed_the_cache() {
+        use super::super::diagnostics::{Op, measure};
+        let _guard = crate::layout2::stable_global_layout_inputs();
+        let base = Url::parse("https://layout.invalid/").unwrap();
+        let vp = Viewport::new(1366., 768.);
+        let controls = ControlMap::new();
+        let images = ImageSizes::new();
+        let card = "<article><div><b>badge</b></div><h3>Title</h3>\
+            <footer><span>one</span><span>two</span></footer></article>";
+        let row = format!("<section>{}</section>", card.repeat(20));
+        let mut dom = Dom::parse_document(&format!(
+            "<style>body{{margin:0}}section{{display:flex;overflow:hidden}}\
+            article{{display:flex;flex-direction:column;flex:0 0 220px}}\
+            article div{{height:180px;position:relative}}b{{position:absolute;right:0;bottom:0}}\
+            footer{{display:flex;justify-content:space-between;padding:5px}}\
+            </style><div id=marker></div><main id=gallery>{}</main>",
+            row.repeat(40)
+        ));
+        let marker = dom.get_by_id("marker").unwrap();
+        let gallery = dom.get_by_id("gallery").unwrap();
+        let read = |dom: &Dom| {
+            measure(|| measure_retained_layout(dom, &base, vp, &[], &controls, &images))
+        };
+        let operations = |work: &super::super::diagnostics::Profile| {
+            work.samples[Op::ItemCompute as usize].calls
+                + work.samples[Op::IntrinsicCompute as usize].calls
+        };
+        let (_, first) = read(&dom);
+        assert!(operations(&first) > MAX_ENTRIES);
+        for height in 1..=3 {
+            dom.set_attr(marker, "style", &format!("height:{height}px"));
+            let (warm, work) = read(&dom);
+            assert_eq!(warm.boxes[&gallery].top, f64::from(height));
+            assert!(operations(&work) < operations(&first) / 2, "{work:?}");
+            let cache = dom.layout_cache.borrow();
+            assert!(cache.count <= MAX_ENTRIES);
+            assert!(cache.retained_bytes() <= MAX_BYTES);
+        }
+        // A changed card must still discard cached ancestors, including
+        // any that earned priority by serving the preceding reads.
+        let title = dom
+            .descendants(gallery)
+            .find(|&n| dom.tag_name(n) == Some("h3"))
+            .unwrap();
+        dom.set_attr(title, "style", "height:123px");
+        assert_cold_unguarded(&mut dom, &base, vp, &[], &controls, &images);
+    }
+
     #[test]
     fn image_arrival_reuses_the_formatting_tree_and_independent_fragments() {
         let base = Url::parse("https://image-inputs.test/").unwrap();
@@ -2069,6 +2183,7 @@ pub(super) mod tests {
         let mut cache = LayoutCache::default();
         cache.prepare(&dom, &base, vp, &[], &ControlMap::new(), &ImageSizes::new());
         let request = Request {
+            started: cache.clock,
             node: &root,
             parent: &parent,
             constraint: Constraint::Item {
@@ -2141,6 +2256,7 @@ pub(super) mod tests {
         cache.prepare(&dom, &base, vp, &[], &ControlMap::new(), &ImageSizes::new());
         for width in 0..5000 {
             let request = Request {
+                started: cache.clock,
                 node: &root,
                 parent: &parent,
                 constraint: Constraint::Item {
@@ -2171,6 +2287,7 @@ pub(super) mod tests {
         for node in 0..MAX_ENTRIES {
             root.node = node;
             let request = Request {
+                started: cache.clock,
                 node: &root,
                 parent: &large_parent,
                 constraint: Constraint::Intrinsic(true, None),
