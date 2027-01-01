@@ -29,7 +29,11 @@ const MAX_VARIANTS: usize = 8;
 // Small probes can outnumber the independent results that cover them by
 // an order of magnitude during a single traversal of a large collection.
 const SUBTREE_WORK: u64 = 8;
-const PROTECTED_AGE_WEIGHT: u64 = 32;
+const LARGE_SUBTREE_WORK: u64 = 32;
+// Compare age using a common scale across ordinary measurements,
+// independent items and larger subtrees. Favor reuse without pinning
+// old variants after the document moves on to other content.
+const AGE_WEIGHTS: [u64; 3] = [64, 8, 1];
 // Whole-page wrapper fragments duplicate the cards retained below them.
 // Limit admission separately from the total budget so a few large wrappers
 // cannot evict the independent contexts needed by the next edit or resize.
@@ -112,12 +116,21 @@ impl<'a> Request<'a> {
         }
     }
 
-    fn protect_on_insert(&self, clock: u64) -> bool {
-        // A block key includes its absolute cursor. Each shift of a preceding
+    fn priority_on_insert(&self, clock: u64) -> usize {
+        // Block keys include their absolute cursor. Moving a preceding
         // sibling can leave a large, single-use copy of the same subtree.
         // Only promote those results on actual reuse.
-        !matches!(self.constraint, Constraint::Block { .. })
-            && clock.wrapping_sub(self.started) >= SUBTREE_WORK
+        if matches!(self.constraint, Constraint::Block { .. }) {
+            return 0;
+        }
+        let work = clock.wrapping_sub(self.started);
+        if work >= LARGE_SUBTREE_WORK {
+            2
+        } else if work >= SUBTREE_WORK {
+            1
+        } else {
+            0
+        }
     }
 }
 
@@ -334,8 +347,7 @@ pub(crate) struct LayoutCache {
     clock: u64,
     transaction_start: u64,
     // Every node belongs to exactly one list, across all of its variants.
-    probation: super::cache_order::Recency,
-    protected: super::cache_order::Recency,
+    recency: [super::cache_order::Recency; AGE_WEIGHTS.len()],
     inputs: inputs::Tracker,
     shared_bytes: SharedBytes,
     // One live measurement per control, tied to the fragments and paint
@@ -350,8 +362,9 @@ impl LayoutCache {
         self.shared_bytes = SharedBytes::default();
         self.entries.clear();
         self.unconsumed.clear();
-        self.probation.clear();
-        self.protected.clear();
+        for list in &mut self.recency {
+            list.clear();
+        }
         self.inputs.clear_retained();
         self.textarea_extents.clear();
         self.entry_storage_bytes = 0;
@@ -360,8 +373,9 @@ impl LayoutCache {
     }
 
     pub(crate) fn invalidate(&mut self, node: NodeId) {
-        self.probation.remove(node);
-        self.protected.remove(node);
+        for list in &mut self.recency {
+            list.remove(node);
+        }
         if let Some(defer) = self.unconsumed.get_mut(&node) {
             *defer = true;
         }
@@ -387,8 +401,11 @@ impl LayoutCache {
             + self.entry_storage_bytes
             + self.unconsumed.capacity() * size_of::<(NodeId, bool)>()
             + self.environment_bytes
-            + self.probation.retained_bytes()
-            + self.protected.retained_bytes()
+            + self
+                .recency
+                .iter()
+                .map(|list| list.retained_bytes())
+                .sum::<usize>()
             + self.inputs.retained_bytes()
             + self.shared_bytes.retained_bytes()
             + self.textarea_extents.capacity()
@@ -577,7 +594,7 @@ impl LayoutCache {
         // independent of those sizing passes.
         let promote = entries[index].used <= self.transaction_start;
         self.clock = self.clock.wrapping_add(1);
-        self.touch(request.node.node, promote);
+        self.touch(request.node.node, usize::from(promote));
         // Moving between lists may allocate recency metadata even on a hit.
         self.trim();
         let entry = &mut self.entries.get_mut(&request.node.node)?[index];
@@ -609,41 +626,36 @@ impl LayoutCache {
         Some(item)
     }
 
-    fn touch(&mut self, node: NodeId, promote: bool) {
-        if promote {
-            self.probation.remove(node);
-            self.protected.touch(node);
-        } else if self.protected.contains(node) {
-            self.protected.touch(node);
-        } else {
-            self.probation.touch(node);
+    fn touch(&mut self, node: NodeId, priority: usize) {
+        // A cheap variant must not demote a costly sibling in the bucket.
+        for list in &mut self.recency[priority..] {
+            if list.contains(node) {
+                list.touch(node);
+                return;
+            }
         }
+        for list in &mut self.recency[..priority] {
+            list.remove(node);
+        }
+        self.recency[priority].touch(node);
     }
 
-    /// Compare the two oldest nodes. A stream of one-use measurements
-    /// should mostly replace other probes, but even expensive subtrees
-    /// age out once they stop being used. No scans beyond MAX_VARIANTS.
+    /// Only the oldest node of each list competes for eviction. A node's
+    /// age is that of its most recently used surviving constraint variant.
     fn victim(&self) -> Option<NodeId> {
-        let Some(cold) = self.probation.oldest() else {
-            return self.protected.oldest();
-        };
-        let Some(hot) = self.protected.oldest() else {
-            return Some(cold);
-        };
-        let age = |node| {
-            self.entries[&node]
-                .iter()
-                .map(|entry| self.clock.wrapping_sub(entry.used))
-                .min()
-                .unwrap()
-        };
-        Some(
-            if age(hot) > age(cold).saturating_mul(PROTECTED_AGE_WEIGHT) {
-                hot
-            } else {
-                cold
-            },
-        )
+        self.recency
+            .iter()
+            .zip(AGE_WEIGHTS)
+            .filter_map(|(list, weight)| list.oldest().map(|node| (node, weight)))
+            .max_by_key(|&(node, weight)| {
+                let age = self.entries[&node]
+                    .iter()
+                    .map(|entry| self.clock.wrapping_sub(entry.used))
+                    .min()
+                    .unwrap();
+                (u128::from(age) + 1) * u128::from(weight)
+            })
+            .map(|(node, _)| node)
     }
 
     fn trim(&mut self) {
@@ -714,7 +726,7 @@ impl LayoutCache {
         self.entry_storage_bytes += (entries.capacity() - old_capacity) * size_of::<Entry>();
         self.bytes += bytes;
         self.count += 1;
-        self.touch(request.node.node, request.protect_on_insert(self.clock));
+        self.touch(request.node.node, request.priority_on_insert(self.clock));
         // Vec/hash-table growth can reserve more than the inserted payload.
         self.trim();
     }
@@ -2325,6 +2337,54 @@ pub(super) mod tests {
         assert_eq!(cache.item(&request).unwrap().fragment.x, 4.);
         cache.clear();
         assert!(cache.unconsumed.is_empty());
+    }
+
+    #[test]
+    fn costly_subtrees_survive_smaller_items_but_age_out() {
+        let dom = Dom::parse_document(HTML);
+        let base = Url::parse("https://example.com/").unwrap();
+        let vp = Vp { w: 640., h: 480. };
+        let mut root = super::super::tree::build(&dom, &base, &ControlMap::new(), &[], vp).unwrap();
+        let parent = InlineStyle::root();
+        let mut cache = LayoutCache::default();
+        cache.prepare(&dom, &base, vp, &[], &ControlMap::new(), &ImageSizes::new());
+        // Simulate nested measurements between the lookup and store.
+        for (node, work) in [(1, LARGE_SUBTREE_WORK), (2, SUBTREE_WORK), (3, 1)] {
+            root.node = node;
+            let request = Request {
+                started: cache.clock,
+                node: &root,
+                parent: &parent,
+                constraint: Constraint::Intrinsic(true, None),
+            };
+            cache.clock += work - 1;
+            cache.store_intrinsic(
+                &request,
+                &Intrinsic {
+                    value: 10.,
+                    inputs: None,
+                },
+            );
+        }
+        assert_eq!(cache.victim(), Some(3));
+        cache.invalidate(3);
+        assert_eq!(cache.victim(), Some(2));
+        // A long run of hits on the smaller result lets the old one go.
+        root.node = 2;
+        let request = Request {
+            started: cache.clock,
+            node: &root,
+            parent: &parent,
+            constraint: Constraint::Intrinsic(true, None),
+        };
+        for _ in 0..32 {
+            assert!(cache.intrinsic(&request).is_some());
+        }
+        assert_eq!(cache.victim(), Some(1));
+        cache.invalidate(1);
+        assert_eq!(cache.victim(), Some(2));
+        cache.clear();
+        assert_eq!(cache.victim(), None);
     }
 
     #[test]

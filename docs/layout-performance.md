@@ -56,17 +56,19 @@ row changes its incoming block cursor, even if every card in it keeps the
 same constraints. Flexbox [cross sizing](https://drafts.csswg.org/css-flexbox-1/#cross-sizing)
 can measure the same card more than once in that row.
 
-The formatting cache keeps separate recency lists for ordinary and
-protected results. A hit across transactions promotes a node. New item
-and intrinsic results also qualify when they cover at least eight cache
-operations, counting their own store. The logical access counter supplies
-this estimate without timing layout. Block results earn priority through
-reuse because their positions can change on every pass.
+The formatting cache keeps three recency lists. Most measurements start
+in the first list. A hit across transactions promotes a node to at least
+the second. New item and intrinsic results enter the second or third list
+when they cover at least 8 or 32 cache operations respectively, counting
+their own store. The logical access counter supplies this estimate without
+timing layout. Block results earn priority through reuse because their
+positions can change on every pass.
 
-Eviction compares only the oldest node from each list. A protected node
-can outlive an ordinary node by a factor of 32 in cache accesses before
-it loses priority. Both lists share the 8,192-entry and 128 MiB limits.
-Invalidation and constraint comparisons apply equally to both.
+The third list lets a large subtree survive a scan of many smaller items
+that also qualify for the second list. Eviction compares the oldest node
+from each list, discounting age by a factor of eight per level. All lists
+share the 8,192-entry and 128 MiB limits and use the same invalidation and
+constraint checks.
 
 The `moving_rows_reuse_items_when_their_descendants_exceed_the_cache`
 test changes the position of 80 rows of 20 cards and counts actual item
