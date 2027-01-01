@@ -2196,6 +2196,10 @@ fn optional_widevine_session_and_capabilities() {
             const keys = await access.createMediaKeys();
             const element = document.body.appendChild(document.createElement("video"));
             await element.setMediaKeys(keys);
+            const other = document.createElement("video");
+            try { await other.setMediaKeys(keys); log.push("unexpected attachment"); }
+            catch (e) { if (e.name !== "QuotaExceededError") throw e; }
+            if (other.mediaKeys !== null || element.mediaKeys !== keys) log.push("changed association");
             const session = keys.createSession();
             const message = new Promise(resolve=>session.addEventListener("message",resolve,{once:true}));
             const pssh='000000327073736800000000edef8ba979d64acea3c827dcd51d21ed00000012121000112233445566778899aabbccddeeff';
@@ -2205,6 +2209,8 @@ fn optional_widevine_session_and_capabilities() {
             await session.close();
             log.push(await session.closed);
             await element.setMediaKeys(null);
+            await other.setMediaKeys(keys);
+            await other.setMediaKeys(null);
         })().catch(e=>log.push(e.name)).finally(()=>log.push("done"));
     "#,"optional CDM").unwrap();
     run_until(&runtime, &mut engine, &mut tasks, "log.includes('done')");

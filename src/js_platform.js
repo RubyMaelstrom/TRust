@@ -37415,16 +37415,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (mediaKeys === state.mediaKeys) return apply(promiseResolve, PromiseCtor, [undefined]);
                 state.attachingMediaKeys = true;
                 const element = this;
-                return new PromiseCtor(function (resolve) {
+                return new PromiseCtor(function (resolve, reject) {
                     __queue_dom_task(function () {
+                        state.attachingMediaKeys = false;
+                        // A CDM instance owns a single video decoder. Never
+                        // replace the current association on a failed attach.
+                        if (keys?.native) {
+                            if (keys.dead || nativeKeys.get(keys.cdm)?.deref() !== keys)
+                                return reject(new DOMException("CDM unavailable in this Window", "InvalidStateError"));
+                            if (keys.elements.size)
+                                return reject(new DOMException("CDM already attached", "QuotaExceededError"));
+                        }
+                        const cdm = keys === null ? -1 : keys.cdm;
+                        if (state.player >= 0 && __eme("attach", cdm, state.player) === false)
+                            return reject(new DOMException("CDM attachment failed", "InvalidStateError"));
                         if (state.mediaKeys !== null) emeRecords.get(state.mediaKeys).elements.delete(element);
                         state.mediaKeys = mediaKeys;
-                        state.cdm = keys === null ? -1 : keys.cdm;
+                        state.cdm = cdm;
                         if (keys !== null) keys.elements.add(element);
-                        // The player decrypts with the CDM's keys, retrying
-                        // what waited for them (#resume-playback).
-                        if (state.player >= 0) __eme("attach", state.cdm, state.player);
-                        state.attachingMediaKeys = false;
                         resolve(undefined);
                     });
                 });
