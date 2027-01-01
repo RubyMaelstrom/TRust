@@ -1783,10 +1783,7 @@ fn svg_bytes_ratio_only(bytes: &[u8]) -> Option<f32> {
 /// asynchronous decode. Reuse the metadata for a known source.
 pub(crate) fn svg_url_intrinsic(src: &str) -> Option<SvgIntrinsic> {
     let src = src.trim();
-    if src
-        .get(..14)
-        .is_none_or(|prefix| !prefix.eq_ignore_ascii_case("data:image/svg"))
-    {
+    if !is_svg_data_url(src) {
         return None;
     }
     #[cfg(test)]
@@ -1807,7 +1804,12 @@ thread_local! {
 /// images whose markup is unavailable to layout. Avoid retaining large
 /// data URL payloads. Revalidation can change these inputs without
 /// changing the pixel dimensions, so retained layout needs a revision.
-type SvgSizes = std::collections::HashMap<String, SvgIntrinsic>;
+struct CachedSvgSize {
+    size: SvgIntrinsic,
+    // A long URL is hashed in the table, so keep this with the value.
+    embedded: bool,
+}
+type SvgSizes = std::collections::HashMap<String, CachedSvgSize>;
 static SVG_SIZES: std::sync::LazyLock<std::sync::Mutex<SvgSizes>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(SvgSizes::new()));
 // A data URL never changes its bytes. While all SVG data URLs are
@@ -1815,12 +1817,14 @@ static SVG_SIZES: std::sync::LazyLock<std::sync::Mutex<SvgSizes>> =
 // map lock and hashing its entire base64 payload, even after SVG loads.
 static UNLABELLED_DATA_SVG: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+fn is_svg_data_url(url: &str) -> bool {
+    url.get(..14)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:image/svg"))
+}
 fn other_data_url(url: &str) -> bool {
     url.get(..5)
         .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
-        && url
-            .get(..14)
-            .is_none_or(|s| !s.eq_ignore_ascii_case("data:image/svg"))
+        && !is_svg_data_url(url)
 }
 static HAS_SVG_SIZES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SVG_INTRINSIC_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1874,23 +1878,43 @@ fn record_svg_size(url: &str, dimensions: Option<SvgIntrinsic>) {
     #[cfg(test)]
     let _inputs = crate::layout2::global_layout_input_change();
     let key = resource_key(url);
+    let embedded = url.starts_with("data:") && is_svg_data_url(url);
     let mut sizes = SVG_SIZES.lock().unwrap();
-    if sizes.get(key.as_ref()).copied() == dimensions {
-        return;
-    }
-    if let Some(size) = dimensions {
-        if sizes.len() >= 1024
-            && !sizes.contains_key(key.as_ref())
-            && let Some(victim) = sizes.keys().next().cloned()
-        {
-            sizes.remove(&victim);
-        }
-        sizes.insert(key.into_owned(), size);
-    } else {
-        sizes.remove(key.as_ref());
-    }
+    let changed = update_svg_size(&mut sizes, key, embedded, dimensions, 1024);
     HAS_SVG_SIZES.store(!sizes.is_empty(), Ordering::Release);
-    SVG_INTRINSIC_EPOCH.fetch_add(1, Ordering::Release);
+    if changed {
+        SVG_INTRINSIC_EPOCH.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Does the update change what layout can observe? For a labelled data
+/// URL, svg_url_intrinsic already reads the exact same bytes on a miss.
+/// Caching that answer or evicting it cannot change the result. External
+/// and unlabelled resources depend on the table even after eviction.
+fn update_svg_size(
+    sizes: &mut SvgSizes,
+    key: Cow<'_, str>,
+    embedded: bool,
+    dimensions: Option<SvgIntrinsic>,
+    limit: usize,
+) -> bool {
+    let old = sizes.get(key.as_ref()).map(|entry| entry.size);
+    if old == dimensions {
+        return false;
+    }
+    let Some(size) = dimensions else {
+        sizes.remove(key.as_ref());
+        return true;
+    };
+    let mut changed = !embedded || old.is_some();
+    if old.is_none()
+        && sizes.len() >= limit
+        && let Some(victim) = sizes.keys().next().cloned()
+    {
+        changed |= !sizes.remove(&victim).unwrap().embedded;
+    }
+    sizes.insert(key.into_owned(), CachedSvgSize { size, embedded });
+    changed
 }
 
 pub(crate) fn svg_intrinsic_get(url: &str) -> Option<SvgIntrinsic> {
@@ -1901,7 +1925,11 @@ pub(crate) fn svg_intrinsic_get(url: &str) -> Option<SvgIntrinsic> {
         return None;
     }
     let key = resource_key(url);
-    SVG_SIZES.lock().unwrap().get(key.as_ref()).copied()
+    SVG_SIZES
+        .lock()
+        .unwrap()
+        .get(key.as_ref())
+        .map(|entry| entry.size)
 }
 
 pub(crate) fn svg_ratio_only_get(url: &str) -> Option<f32> {
@@ -3548,6 +3576,24 @@ mod tests {
         let url = "data:image/svg+xml,%3csvg%20viewBox='0%200%20300%20300'%3e%3c/svg%3e";
         assert_eq!(svg_url_ratio_only(url), Some(1.0));
         assert_eq!(svg_url_ratio_only("data:image/png;base64,iVBOR"), None);
+    }
+
+    #[test]
+    fn caching_an_inline_svg_preserves_layout_unless_external_metadata_is_evicted() {
+        let mut sizes = SvgSizes::new();
+        let mut record = |url: &str, size| {
+            update_svg_size(&mut sizes, resource_key(url), is_svg_data_url(url), size, 1)
+        };
+        let a = svg_data_url("<svg viewBox='0 0 100 50'/>");
+        let b = svg_data_url(&format!("<svg width='20'>{}</svg>", " ".repeat(4096)));
+        let size = svg_url_intrinsic(&a).unwrap();
+        assert!(!record(&a, Some(size)));
+        assert!(!record(&b, Some(svg_url_intrinsic(&b).unwrap())));
+        let external = "https://images.example/icon.svg";
+        assert!(record(external, Some(size)));
+        assert!(!record(external, Some(size)));
+        assert!(record(&a, Some(size)));
+        assert!(record("data:,%3Csvg/%3E", Some(size)));
     }
 
     #[test]
