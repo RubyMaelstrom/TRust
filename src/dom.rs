@@ -20703,8 +20703,10 @@ impl SvgImageRefs<'_> {
 
 /// SVG 2 presentation properties retained in an isolated inline-SVG image.
 /// Keep attribute var() substitution and stylesheet winner materialization
-/// aligned.
+/// aligned. SVG 2 #VisibilityControl lets a child override hidden visibility,
+/// so carry the inherited property into the image just like fill and stroke.
 const SVG_PRESENTATION_PROPERTIES: &[&str] = &[
+    "visibility",
     "text-transform",
     "fill",
     "fill-opacity",
@@ -20735,6 +20737,7 @@ const SVG_PRESENTATION_PROPERTIES: &[&str] = &[
 /// tables): `vector-effect`, `stop-color`, `stop-opacity`, `flood-color`,
 /// `flood-opacity`, `lighting-color` and `mask-type` do not inherit.
 const SVG_INHERITED_PRESENTATION_PROPERTIES: &[&str] = &[
+    "visibility",
     "text-transform",
     "color-interpolation-filters",
     "color-interpolation",

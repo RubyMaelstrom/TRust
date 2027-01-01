@@ -1155,6 +1155,7 @@ fn initial_presentation_value(property: &str) -> &'static str {
         "stroke-miterlimit" => "4",
         "stroke-dashoffset" => "0",
         "paint-order" => "normal",
+        "visibility" => "visible",
         _ => "auto",
     }
 }

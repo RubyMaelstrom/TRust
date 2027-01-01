@@ -152,6 +152,33 @@ fn backdrop_filter_reads_content_behind_the_element() {
 }
 
 #[test]
+fn hidden_backdrop_and_inline_svg_allow_visible_descendants() {
+    // CSS Display 3 #visibility and SVG 2 #VisibilityControl. A hidden
+    // ancestor suppresses both the backdrop and inherited SVG paint, while
+    // explicitly visible descendants of each still paint.
+    let (scene, frame) = render(
+        r#"<!doctype html><body style="margin:0;background:white">
+        <div style="visibility:hidden">
+          <div style="position:absolute;top:0;left:0;width:100px;height:80px;backdrop-filter:invert(1)">
+            <div style="visibility:visible;background:blue;width:20px;height:20px"></div>
+          </div>
+          <svg viewBox="0 0 80 80" width="80" height="80" style="position:absolute;top:0;left:100px">
+            <rect width="40" height="80" fill="red"/>
+            <rect x="40" width="40" height="80" fill="blue" style="visibility:visible"/>
+          </svg>
+        </div>"#,
+    );
+    assert_eq!(pixel(&frame, 10, 10), BLUE);
+    assert_eq!(pixel(&frame, 50, 50), WHITE);
+    assert_eq!(pixel(&frame, 120, 40), WHITE);
+    assert_eq!(pixel(&frame, 160, 40), BLUE);
+    assert!(!scene.primitives.iter().any(|command| matches!(
+        command,
+        DisplayCommand::PushLayer(layer) if layer.backdrop.is_some()
+    )));
+}
+
+#[test]
 fn backdrop_filter_stops_at_backdrop_roots_and_contains_fixed_boxes() {
     // #BackdropRoot: an ancestor with opacity < 1 bounds the backdrop. The
     // page's red is behind the root, so only the root's own (transparent)

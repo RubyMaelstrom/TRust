@@ -4551,11 +4551,16 @@ fn push_layer(
         border_box,
         builder,
     );
-    let backdrop = fragment
-        .paint
-        .backdrop
-        .then(|| backdrop_filter(fragment, style, builder))
-        .flatten();
+    // CSS Display 3 #visibility suppresses the box's own paint, including
+    // its filtered backdrop. Keep its Backdrop Root for visible descendants
+    // (Filter Effects 2 #BackdropRoot).
+    let backdrop = (fragment.paint.backdrop
+        && !matches!(
+            style.value(builder.dom, "visibility").as_deref(),
+            Some("hidden" | "collapse" | "force-hidden")
+        ))
+    .then(|| backdrop_filter(fragment, style, builder))
+    .flatten();
     // Filter Effects 2 #BackdropRoot: filter, opacity below 1, a mask or
     // clip-path, a backdrop-filter, a blend mode, or will-change naming one
     // of those. Only needed once some box uses a backdrop filter.
@@ -4563,7 +4568,7 @@ fn push_layer(
         && ((!animated_opacity && fragment.paint.opacity < 1.0)
             || !filters.is_empty()
             || mask.is_some()
-            || backdrop.is_some()
+            || fragment.paint.backdrop
             || blend != BlendMode::Normal
             || has_clip_path_value(builder.dom, style)
             || will_change_backdrop_root(builder.dom, style));
