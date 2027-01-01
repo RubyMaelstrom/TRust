@@ -73,6 +73,12 @@ wasmi
   and `Store::visit_exception_references` (which held exceptions Wasm still
   reaches, and the exception references in exception fields) serve the
   WebAssembly JS API's Exception objects.
+- WebAssembly JS Promise Integration (js-promise-integration@5b247b1,
+  document/js-api/index.bs:1430-1530, https://webassembly.github.io/js-promise-integration/js-api/#jspi).
+  `ResumableCallHostTrap::resume_with` accepts a host exception as well as
+  results, restoring the stack to raise it at the original call instruction.
+  `stack_bytes` and `visit_function_references` let the embedder account for
+  suspended stacks and trace the funcrefs in their locals during collection.
 - Public API: `Memory::share`, `SharedBytes`,
   `Store::visit_function_references` (conservative function-liveness groups
   and funcref roots, including stored exception fields, for an embedder's

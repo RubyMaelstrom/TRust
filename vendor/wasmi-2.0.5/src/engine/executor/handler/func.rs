@@ -122,6 +122,30 @@ impl<'a, T, State: state::Execute> WasmFuncCall<'a, T, State> {
 }
 
 impl<'a, T> WasmFuncCall<'a, T, state::Resumed> {
+    /// TRust: a rejected JSPI import throws at the same call site as a synchronous
+    /// host exception. The restored instruction pointer is the return address.
+    pub fn raise_host_error(
+        mut self,
+        error: Error,
+    ) -> Result<WasmFuncCall<'a, T, state::Init>, ExecutionOutcome> {
+        use super::exec::{HostRaise, raise_host_exception};
+        let store = &mut self.store.inner;
+        if error.as_exception().is_none() {
+            return Err(error.into());
+        }
+        match raise_host_exception(store, self.callee_ip, error) {
+            HostRaise::Caught => {
+                (self.callee_ip, self.callee_sp, self.instance) = store
+                    .exec_mut()
+                    .stack_mut()
+                    .take_unwind_target()
+                    .expect("caught exception has an unwind target");
+                Ok(self.new_state(PhantomData))
+            }
+            HostRaise::Uncaught => Err(store.exec_mut().execution_outcome().unwrap_err()),
+        }
+    }
+
     pub fn provide_host_results<Params>(
         self,
         params: Params,

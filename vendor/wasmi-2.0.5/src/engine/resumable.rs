@@ -297,6 +297,26 @@ impl ResumableCallHostTrap {
         }
     }
 
+    /// Heap bytes retained by this suspended stack.
+    pub fn stack_bytes(&self) -> usize {
+        self.common.stack.bytes_allocated()
+    }
+
+    /// TRust: visit conservative funcref roots on a suspended stack, including
+    /// locals no longer reachable through a table or global.
+    pub fn visit_function_references(&self, ctx: impl AsContext, mut visit: impl FnMut(Func)) {
+        let store = &ctx.as_context().store.inner;
+        for cell in self.common.stack.exn_ref_cells() {
+            if let Ok(raw) = u32::try_from(cell)
+                && let Some(func) =
+                    crate::Nullable::<Func>::from_raw_parts(raw.into(), store.id()).val()
+                && store.try_resolve_func(func).is_ok()
+            {
+                visit(*func);
+            }
+        }
+    }
+
     /// Returns the host [`Func`] that returned the host error.
     ///
     /// # Note
@@ -370,11 +390,28 @@ impl ResumableCallHostTrap {
     ///   outputs required by the called function.
     pub fn resume<T>(
         self,
-        mut ctx: impl AsContextMut<Data = T>,
+        ctx: impl AsContextMut<Data = T>,
         inputs: &[Val],
         outputs: &mut [Val],
     ) -> Result<ResumableCall, Error> {
-        self.validate_inputs(ctx.as_context(), inputs)?;
+        self.resume_with(ctx, Ok(inputs), outputs)
+    }
+
+    /// TRust: resume with the host call's completion. An exception transfers
+    /// its hold and can be caught in Wasm. A non-exception error is a trap.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::resume`], including uncaught exceptions.
+    pub fn resume_with<T>(
+        self,
+        mut ctx: impl AsContextMut<Data = T>,
+        inputs: Result<&[Val], Error>,
+        outputs: &mut [Val],
+    ) -> Result<ResumableCall, Error> {
+        if let Ok(values) = inputs {
+            self.validate_inputs(ctx.as_context(), values)?;
+        }
         self.common.prepare_outputs(ctx.as_context(), outputs)?;
         let call = self
             .common
@@ -539,7 +576,7 @@ impl<Results> TypedResumableCallHostTrap<Results> {
             .resume_func_host_trap(
                 ctx.as_context_mut(),
                 self.invocation,
-                inputs,
+                Ok(inputs),
                 <LoadByVal<Results>>::default(),
             )
             .map(TypedResumableCall::new)

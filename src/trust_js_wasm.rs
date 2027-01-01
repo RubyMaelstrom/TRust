@@ -65,6 +65,13 @@ pub(super) struct PageWasm {
 
 impl PageWasm {
     #[cfg(test)]
+    pub(super) fn suspended_calls(&self) -> (usize, usize) {
+        self.state.borrow().as_ref().map_or((0, 0), |state| {
+            (state.suspended.len(), state.suspended_bytes)
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn cached_functions(&self) -> usize {
         self.state
             .borrow()
@@ -101,6 +108,14 @@ impl PageWasm {
                             .capacity()
                             .saturating_mul(std::mem::size_of::<(usize, WeakHandle)>()),
                     );
+                    state_bytes = state_bytes
+                        .saturating_add(state.suspended_bytes)
+                        .saturating_add(
+                            state
+                                .suspended
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<(usize, SuspendedCall)>()),
+                        );
                     let objects = &state.exceptions;
                     state_bytes = state_bytes
                         .saturating_add(
@@ -264,6 +279,13 @@ impl PageWasm {
             },
             |function| roots.push(function),
         );
+        // Include funcrefs held only in suspended locals. Wasmi already
+        // traces suspended exnrefs through visit_exception_references.
+        for call in state.suspended.values() {
+            if let Some(stack) = &call.stack {
+                stack.visit_function_references(&state.store, |function| roots.push(function));
+            }
+        }
         // An importer keeps its dependencies alive, never the reverse. Otherwise a
         // long-lived shared import would pin every throwaway importing instance.
         let mut links: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -319,6 +341,13 @@ impl PageWasm {
             return;
         };
         if let Some(state) = state.as_mut() {
+            state.suspended.retain(|_, call| {
+                if call.owner.is_cleared() {
+                    state.suspended_bytes -= call.bytes();
+                    return false;
+                }
+                true
+            });
             state.function_cache.retain(|_, value| !value.is_cleared());
             state
                 .exceptions
@@ -508,6 +537,10 @@ struct WasmState {
     table_ids: HashMap<wasmi::Table, usize>,
     /// Tags and the Tag and Exception object caches.
     exceptions: ExceptionObjects,
+    // Keyed by the address of the async wrapper's private owner object. The
+    // engine does not move objects and sweep removes dead keys before reuse.
+    suspended: HashMap<usize, SuspendedCall>,
+    suspended_bytes: usize,
 }
 
 /// The tags and exception objects of one agent (JS API #object-caches, #js-exceptions).
@@ -569,6 +602,8 @@ impl WasmState {
             tables: Vec::new(),
             table_ids: HashMap::new(),
             exceptions: ExceptionObjects::default(),
+            suspended: HashMap::new(),
+            suspended_bytes: 0,
         }
     }
 
@@ -1033,16 +1068,25 @@ thread_local! {
     /// The value an imported function threw while Wasm unwinds to its JavaScript caller,
     /// which rethrows it.
     static PENDING_THROW: RefCell<Option<Handle>> = const { RefCell::new(None) };
+    // Execution context status (JSPI #jspi). Each JS -> Wasm entry,
+    // including synchronous reentry and start functions, gets its own status.
+    static JSPI: RefCell<PromiseStatus> = const { RefCell::new(PromiseStatus::Disabled) };
 }
 
-struct ContextGuard(*mut Ctx<'static>);
+enum PromiseStatus {
+    Disabled,
+    Active,
+    Paused(Handle, Vec<wasmi::ValType>),
+}
+
+struct ContextGuard(*mut Ctx<'static>, PromiseStatus);
 
 impl ContextGuard {
     fn set<'s>(ctx: &mut Ctx<'s>) -> Self {
         let pointer = std::ptr::from_mut(ctx).cast::<Ctx<'static>>();
         let previous = ACTIVE_CTX.with(|slot| slot.replace(pointer));
         PENDING_THROW.with(|slot| *slot.borrow_mut() = None);
-        Self(previous)
+        Self(previous, JSPI.with(|s| s.replace(PromiseStatus::Disabled)))
     }
 }
 
@@ -1066,6 +1110,7 @@ fn take_pending_throw<'s>(ctx: &Ctx<'s>) -> Option<Value<'s>> {
 impl Drop for ContextGuard {
     fn drop(&mut self) {
         ACTIVE_CTX.with(|slot| slot.set(self.0));
+        JSPI.with(|s| s.replace(std::mem::replace(&mut self.1, PromiseStatus::Disabled)));
     }
 }
 
@@ -1317,6 +1362,7 @@ fn make_import_func<C: wasmi::AsContextMut<Data = StoreData>>(
     ty: wasmi::FuncType,
     token: u32,
     index: u32,
+    suspending: bool,
 ) -> wasmi::Func {
     let result_types = ty.results().to_vec();
     let opaque = ty
@@ -1364,16 +1410,20 @@ fn make_import_func<C: wasmi::AsContextMut<Data = StoreData>>(
                 }
             }
             let arguments = arguments.into_array(ctx);
-            let result = call_bridge(
-                ctx,
-                "invokeImport",
-                &[
-                    Value::Num(f64::from(token)),
-                    Value::Num(f64::from(index)),
-                    arguments,
-                ],
-            )
-            .and_then(|returned| import_results(ctx, returned, &result_types, output));
+            let token_arg = Value::Num(f64::from(token));
+            let index_arg = Value::Num(f64::from(index));
+            if suspending {
+                let active = JSPI.with(|s| matches!(*s.borrow(), PromiseStatus::Active));
+                let promise = call_bridge(ctx, "invokeSuspending",
+                    &[token_arg, index_arg, arguments, Value::Bool(active)])
+                    .map_err(|error| thrown_to_wasm(ctx, error))?;
+                JSPI.with(|s| s.replace(PromiseStatus::Paused(hold(ctx, &promise), result_types.clone())));
+                // An ordinary host trap saves the Wasm stack without unwinding
+                // its handlers. Only the paused status makes it a suspension.
+                return Err(wasmi::Error::new("suspended WebAssembly import"));
+            }
+            let result = call_bridge(ctx, "invokeImport", &[token_arg, index_arg, arguments])
+                .and_then(|returned| import_results(ctx, returned, &result_types, output));
             if let Err(error) = &result {
                 // Inspect only engine-owned Error data, never [[Get]] or toString.
                 // The diagnostic is bounded and cannot run author code or alter the throw (§7).
@@ -1708,7 +1758,7 @@ pub(super) fn host_module_custom_sections<'s>(
 }
 
 enum ImportBinding {
-    Func(u32),
+    Func(u32, bool),
     FuncRef(usize),
     GlobalRef(usize),
     GlobalValue(wasmi::Val),
@@ -1734,8 +1784,9 @@ fn parse_imports<'s>(
             .map_err(|_| ("Link", format!("import {index}: invalid binding")))?;
         let payload = array_get(ctx, &entry, 1).unwrap_or(Value::Undefined);
         match tag.as_str() {
-            "f" => output.push(ImportBinding::Func(
-                payload.as_num_opt().unwrap_or(0.0) as u32
+            "f" | "fs" => output.push(ImportBinding::Func(
+                payload.as_num_opt().unwrap_or(0.0) as u32,
+                tag == "fs",
             )),
             "fr" => output.push(ImportBinding::FuncRef(
                 payload.as_num_opt().unwrap_or(0.0) as usize
@@ -1781,12 +1832,13 @@ fn instantiate_state(
     for (index, import) in module.imports().enumerate() {
         let binding = bindings.get(index);
         let external = match (import.ty(), binding) {
-            (wasmi::ExternType::Func(ty), Some(ImportBinding::Func(js_index))) => {
+            (wasmi::ExternType::Func(ty), Some(ImportBinding::Func(js_index, suspending))) => {
                 wasmi::Extern::Func(make_import_func(
                     &mut state.store,
                     ty.clone(),
                     token,
                     *js_index,
+                    *suspending,
                 ))
             }
             (wasmi::ExternType::Func(_), Some(ImportBinding::FuncRef(id))) => state
@@ -1911,9 +1963,15 @@ fn instantiate_active(
     for (index, import) in module.imports().enumerate() {
         let binding = bindings.get(index);
         let external = match (import.ty(), binding) {
-            (wasmi::ExternType::Func(ty), Some(ImportBinding::Func(js_index))) => {
+            (wasmi::ExternType::Func(ty), Some(ImportBinding::Func(js_index, suspending))) => {
                 with_active_caller(|caller| {
-                    wasmi::Extern::Func(make_import_func(caller, ty.clone(), token, *js_index))
+                    wasmi::Extern::Func(make_import_func(
+                        caller,
+                        ty.clone(),
+                        token,
+                        *js_index,
+                        *suspending,
+                    ))
                 })
                 .ok_or((
                     "Runtime",
@@ -2299,6 +2357,119 @@ pub(super) fn host_instance_exports<'s>(
     Ok(ctx.make_array(output))
 }
 
+// Keep many concurrent tasks possible without letting never-settling
+// promises hold arbitrarily many independent Wasmi stacks.
+const MAX_SUSPENDED_BYTES: usize = 128 * 1024 * 1024;
+const MAX_SUSPENDED_CALLS: usize = 4096;
+
+struct SuspendedCall {
+    owner: WeakHandle,
+    // An exported host function or a root tail-call has no caller to restore.
+    stack: Option<Box<wasmi::ResumableCallHostTrap>>,
+    types: Vec<wasmi::ValType>,
+}
+
+impl SuspendedCall {
+    fn bytes(&self) -> usize {
+        self.stack
+            .as_ref()
+            .map_or(0, |s| std::mem::size_of_val(&**s) + s.stack_bytes())
+            + self.types.capacity() * std::mem::size_of::<wasmi::ValType>()
+    }
+}
+
+enum Invocation<'s> {
+    Sync,
+    Start,
+    Resume(SuspendedCall, Result<Value<'s>, Value<'s>>),
+}
+
+struct Pause {
+    promise: Handle,
+    types: Vec<wasmi::ValType>,
+    stack: Option<Box<wasmi::ResumableCallHostTrap>>,
+}
+
+/// Drive one synchronous stretch. No borrowed JS values, Caller, thread-local
+/// context pointers or Rust frames cross the await in the platform prelude.
+fn invoke<'s>(
+    ctx: &mut Ctx<'s>,
+    mut store: impl wasmi::AsContextMut<Data = StoreData>,
+    function: wasmi::Func,
+    invocation: Invocation<'s>,
+    inputs: &[wasmi::Val],
+    outputs: &mut [wasmi::Val],
+    paused: &mut Option<Pause>,
+) -> Result<(), wasmi::Error> {
+    use wasmi::ResumableCall;
+    // Install the context after any result conversion, so the pointer
+    // remains dormant throughout the call, including synchronous callbacks.
+    let _context_guard;
+    let result = match invocation {
+        Invocation::Sync => {
+            _context_guard = ContextGuard::set(ctx);
+            return function.call(store, inputs, outputs);
+        }
+        Invocation::Start => {
+            _context_guard = ContextGuard::set(ctx);
+            JSPI.with(|s| s.replace(PromiseStatus::Active));
+            function.call_resumable(store, inputs, outputs)
+        }
+        Invocation::Resume(call, completion) => {
+            let mut values: Vec<_> = call
+                .types
+                .iter()
+                .copied()
+                .map(wasmi::Val::default_for_ty)
+                .collect();
+            let converted = {
+                // Conversions can run JS and re-enter the same store, just
+                // like the synchronous return from an imported function.
+                let mut caller = wasmi::Caller::from(&mut store);
+                let _guard = CallerGuard::set(&mut caller);
+                completion
+                    .and_then(|value| import_results(ctx, value, &call.types, &mut values))
+                    .map_err(|error| thrown_to_wasm(ctx, error))
+            };
+            let Some(stack) = call.stack else {
+                converted?;
+                outputs.clone_from_slice(&values);
+                return Ok(());
+            };
+            if converted
+                .as_ref()
+                .is_err_and(|error| error.as_exception().is_none())
+            {
+                return converted;
+            }
+            _context_guard = ContextGuard::set(ctx);
+            JSPI.with(|s| s.replace(PromiseStatus::Active));
+            stack.resume_with(store, converted.map(|()| values.as_slice()), outputs)
+        }
+    };
+    if let PromiseStatus::Paused(promise, types) = JSPI.with(|s| s.replace(PromiseStatus::Disabled))
+    {
+        let stack = match result {
+            Ok(ResumableCall::HostTrap(stack)) => Some(Box::new(stack)),
+            // Wasmi has no resumable frame when the root itself was a host call.
+            Err(_) => None,
+            _ => return Err(wasmi::Error::new("invalid WebAssembly suspension")),
+        };
+        *paused = Some(Pause {
+            promise,
+            types,
+            stack,
+        });
+        return Ok(());
+    }
+    match result {
+        Ok(ResumableCall::Finished) => Ok(()),
+        Ok(ResumableCall::HostTrap(stack)) => Err(stack.into_host_error()),
+        Ok(ResumableCall::OutOfFuel(_)) => Err(wasmi::Error::new("WebAssembly out of fuel")),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn host_call_export<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -2353,14 +2524,44 @@ pub(super) fn host_call_export<'s>(
         ));
     }
 
-    let arguments = args.get(1).cloned().unwrap_or(Value::Undefined);
-    let mut prepared = Vec::with_capacity(parameters.len());
-    for (index, ty) in parameters.iter().copied().enumerate() {
-        let value = array_get(ctx, &arguments, index).unwrap_or(Value::Undefined);
-        prepared.push(prepare_value(ctx, &value, ty)?);
-    }
+    let arguments = args.get(1).copied().unwrap_or(Value::Undefined);
+    let owner = args.get(2).and_then(Value::as_obj);
+    let mut prepared = Vec::new();
+    let invocation = if let (Some(owner), Some(ValueKind::Bool(rejected))) =
+        (owner, args.get(3).map(Value::kind))
+    {
+        let take = |state: &mut WasmState| {
+            let call = state.suspended.remove(&owner.addr())?;
+            state.suspended_bytes -= call.bytes();
+            Some(call)
+        };
+        let call = match page.state.try_borrow_mut() {
+            Ok(mut slot) => slot.as_mut().and_then(take),
+            Err(_) => with_active_state(take).flatten(),
+        }
+        .ok_or_else(|| type_error(ctx, "WebAssembly: missing suspended call"))?;
+        Invocation::Resume(
+            call,
+            if rejected {
+                Err(arguments)
+            } else {
+                Ok(arguments)
+            },
+        )
+    } else {
+        prepared.reserve(parameters.len());
+        for (index, ty) in parameters.iter().copied().enumerate() {
+            let value = array_get(ctx, &arguments, index).unwrap_or(Value::Undefined);
+            prepared.push(prepare_value(ctx, &value, ty)?);
+        }
+        if owner.is_some() {
+            Invocation::Start
+        } else {
+            Invocation::Sync
+        }
+    };
 
-    let _context_guard = ContextGuard::set(ctx);
+    let mut paused = None;
     let call: Result<Vec<OutputToken>, Failure> = match page.state.try_borrow_mut() {
         Ok(mut state_slot) => (|| -> Result<Vec<OutputToken>, Failure> {
             let state = state_slot.get_or_insert_with(WasmState::new);
@@ -2384,7 +2585,15 @@ pub(super) fn host_call_export<'s>(
                 .collect();
             let _state_guard = StateGuard::set(state);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                function.call(&mut state.store, &inputs, &mut outputs)
+                invoke(
+                    ctx,
+                    &mut state.store,
+                    function,
+                    invocation,
+                    &inputs,
+                    &mut outputs,
+                    &mut paused,
+                )
             }));
             // JS API §§4.1, 5.6: publish the updated store before throwing. A trap
             // does not roll back writes or memory.grow (including buffer detachment).
@@ -2395,6 +2604,7 @@ pub(super) fn host_call_export<'s>(
                 &mut page.buffers.borrow_mut(),
             );
             let tokens = match result {
+                Ok(Ok(())) if paused.is_some() => return Ok(Vec::new()),
                 Ok(Ok(())) => {
                     let store = &state.store as *const wasmi::Store<StoreData>;
                     outputs
@@ -2433,7 +2643,15 @@ pub(super) fn host_call_export<'s>(
                 .collect();
             let invoked = with_active_caller(|caller| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    function.call(&mut *caller, &inputs, &mut outputs)
+                    invoke(
+                        ctx,
+                        &mut *caller,
+                        function,
+                        invocation,
+                        &inputs,
+                        &mut outputs,
+                        &mut paused,
+                    )
                 }))
             })
             .ok_or((
@@ -2444,6 +2662,7 @@ pub(super) fn host_call_export<'s>(
             // immediately, before returning to the outer Wasm activation.
             refresh_active_buffers(ctx);
             match invoked {
+                Ok(Ok(())) if paused.is_some() => Ok(Vec::new()),
                 Ok(Ok(())) => {
                     let mut tokens = Vec::with_capacity(outputs.len());
                     for value in &outputs {
@@ -2486,6 +2705,41 @@ pub(super) fn host_call_export<'s>(
             return Err(thrown_to_js(ctx, &page, thrown));
         }
     };
+    if let Some(Pause {
+        promise,
+        types,
+        stack,
+    }) = paused
+    {
+        let owner =
+            owner.ok_or_else(|| type_error(ctx, "WebAssembly: missing promising caller"))?;
+        let suspended = SuspendedCall {
+            owner: hold_weakly(ctx, &Value::Obj(owner)),
+            stack,
+            types,
+        };
+        let save = |state: &mut WasmState| {
+            let size = state.suspended_bytes.saturating_add(suspended.bytes());
+            if size > MAX_SUSPENDED_BYTES || state.suspended.len() >= MAX_SUSPENDED_CALLS {
+                return false;
+            }
+            state.suspended_bytes = size;
+            state.suspended.insert(owner.addr(), suspended);
+            true
+        };
+        let saved = match page.state.try_borrow_mut() {
+            Ok(mut slot) => slot.as_mut().is_some_and(save),
+            Err(_) => with_active_state(save).unwrap_or(false),
+        };
+        if !saved {
+            return Ok(wasm_err(
+                ctx,
+                "Runtime",
+                "WebAssembly suspended stack limit reached",
+            ));
+        }
+        return Ok(ctx.make_array(vec![Value::Num(1.0), held(ctx, &promise)]));
+    }
     // Making an exported function's wrapper can run JavaScript: the list keeps the results.
     let mut values = ValueList::with_capacity(tokens.len());
     for token in tokens {

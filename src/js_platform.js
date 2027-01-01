@@ -60795,15 +60795,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     ownSlot(platformSlots, "urlPattern")))
                 throw dce("A platform object");
             // Of the WebAssembly interfaces only Module is [Serializable]
-            // (Web API #serialization); Instance, Memory, Table, Global, Tag
-            // and Exception are not (JS API), so HTML
+            // (Web API #serialization); Instance, Memory, Table, Global, Tag,
+            // Exception and Suspending are not (JS API), so HTML
             // #structuredserializeinternal throws a DataCloneError. Their
             // store addresses may be 0.
             if (platformSlots && (ownSlot(platformSlots, "wasmTag") !== undefined ||
                     ownSlot(platformSlots, "wasmExn") !== undefined || ownSlot(platformSlots, "wasmGlobal") !== undefined ||
                     ownSlot(platformSlots, "wasmMemory") !== undefined || ownSlot(platformSlots, "wasmTable") !== undefined ||
+                    ownSlot(platformSlots, "wasmSuspending") !== undefined ||
                     ownSlot(platformSlots, "wasmInstanceExports") !== undefined))
                 throw dce("A WebAssembly." + (ownSlot(platformSlots, "wasmTag") !== undefined ? "Tag"
+                    : ownSlot(platformSlots, "wasmSuspending") !== undefined ? "Suspending"
                     : ownSlot(platformSlots, "wasmExn") !== undefined ? "Exception"
                     : ownSlot(platformSlots, "wasmGlobal") !== undefined ? "Global"
                     : ownSlot(platformSlots, "wasmMemory") !== undefined ? "Memory"
@@ -63750,7 +63752,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function isObject(value) {
         return value !== null && (typeof value === "object" || typeof value === "function");
     }
-    // The three error types are real `Error` subclasses; `name` is fixed on the
+    // The error types are real `Error` subclasses; `name` is fixed on the
     // prototype so `(new WebAssembly.CompileError("x")).toString()` is
     // "CompileError: x" and `instanceof Error` holds (js-api §Error types).
     function makeError(tag) {
@@ -63766,6 +63768,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const CompileError = makeError("CompileError");
     const LinkError = makeError("LinkError");
     const RuntimeError = makeError("RuntimeError");
+    const SuspendError = makeError("SuspendError");
     const moduleBinding = __wasm_module_binding(new WeakMap());
     const moduleSlots = moduleBinding[0], agentCluster = moduleBinding[1];
     const weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;
@@ -63916,6 +63919,34 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             throw new TypeError("Illegal invocation: not a WebAssembly." + name);
         }
         return address;
+    }
+    // https://webassembly.github.io/js-promise-integration/js-api/#jspi
+    // (5b247b1, document/js-api/index.bs
+    // lines 1430–1530). Only the private async invocation owns the continuation.
+    // A fresh key per invocation lets overlapping calls resume independently.
+    class Suspending {
+        constructor(fn) {
+            if (typeof fn !== "function") throw new TypeError("WebAssembly.Suspending requires a function");
+            setWasmAddress(this, "wasmSuspending", fn);
+        }
+    }
+    function promising(fn) {
+        const id = exportedFunctionId(fn);
+        if (id < 0) throw new TypeError("WebAssembly.promising requires a WebAssembly exported function");
+        const wrapper = async (...args) => {
+            const owner = { fn };
+            let step = __wasm_call_export(id, args, owner);
+            while (step[0] === 1) {
+                let value, rejected = false;
+                try { value = await step[1]; }
+                catch (error) { value = error; rejected = true; }
+                step = __wasm_call_export(id, value, owner, rejected);
+            }
+            return unwrap(step);
+        };
+        defineProperty(wrapper, "name", {value: "", configurable: true});
+        defineProperty(wrapper, "length", {value: 1, configurable: true});
+        return wrapper;
     }
     const functionCache = __wasm_function_cache;
     function exportedFunction(funcId, arity) {
@@ -64446,6 +64477,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             references.push(value);
             switch (imp.kind) {
                 case "function":
+                    const wrapped = wasmAddress(value, "wasmSuspending");
+                    if (wrapped !== undefined) {
+                        descriptor.push(["fs", funcs.length]);
+                        funcs.push(wrapped);
+                        break;
+                    }
                     if (typeof value !== "function") {
                         throw new LinkError(
                             "import '" + imp.module + "." + imp.name + "' is not a function"
@@ -64602,6 +64639,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // built-in functions that are not constructors, with the length of
     // their shortest overload.
     const operations = {
+        promising(fn) { return promising(fn); },
         validate(bytes) { return validate(bytes); },
         compile(bytes) { return compile(bytes); },
         instantiate(bytes) { return apply(instantiate, undefined, [bytes, arguments[1]]); },
@@ -64611,7 +64649,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         },
     };
     const WebAssembly = {};
-    for (const name of ["validate", "compile", "instantiate", "compileStreaming", "instantiateStreaming"]) {
+    for (const name of ["validate", "compile", "instantiate", "compileStreaming", "instantiateStreaming", "promising"]) {
         const operation = operations[name];
         const required = operation.length;
         const checked = {
@@ -64638,6 +64676,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // false): writable, configurable and not enumerable.
     for (const [name, value] of [["Module", Module], ["Instance", Instance], ["Memory", Memory],
             ["Table", Table], ["Global", Global], ["Tag", Tag], ["Exception", Exception],
+            ["Suspending", Suspending], ["SuspendError", SuspendError],
             ["CompileError", CompileError], ["LinkError", LinkError], ["RuntimeError", RuntimeError]])
         defineProperty(WebAssembly, name, { value, writable: true, configurable: true });
     // Web IDL #interface-object, #interface-prototype-object, #js-operations
@@ -64645,7 +64684,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // shortest argument list, static and regular operations and attributes
     // are enumerable, and @@toStringTag is the qualified name
     // ("WebAssembly." + identifier, Web IDL #dfn-qualified-name).
-    for (const [Interface, length] of [[Module, 1], [Instance, 1], [Memory, 1], [Table, 1], [Global, 1]]) {
+    for (const [Interface, length] of [[Module, 1], [Instance, 1], [Memory, 1], [Table, 1], [Global, 1], [Suspending, 1]]) {
         defineProperty(Interface, "length", { value: length, configurable: true });
         for (const target of [Interface, Interface.prototype]) {
             for (const key of Object.getOwnPropertyNames(target)) {
@@ -64685,6 +64724,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     bridge.externIntern = externIntern;
     bridge.externGet = externGet;
     bridge.invokeImport = invokeImport;
+    bridge.invokeSuspending = function (token, index, args, active) {
+        if (!active) throw new SuspendError("WebAssembly suspension requires a promising call");
+        return apply(promiseResolve, PromiseCtor, [invokeImport(token, index, args)]);
+    };
     bridge.importResults = importResults;
     bridge.makeException = makeException;
     bridge.exceptionAddress = exceptionAddress;

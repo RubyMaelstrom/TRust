@@ -138,7 +138,7 @@ impl EngineInner {
         &self,
         ctx: StoreContextMut<T>,
         mut invocation: ResumableCallHostTrap,
-        params: Params,
+        params: Result<Params, Error>,
         results: Results,
     ) -> Result<ResumableCallBase<Results::Value>, Error>
     where
@@ -147,10 +147,12 @@ impl EngineInner {
     {
         let caller_results = invocation.caller_results();
         let outcome = resume_func(&mut *ctx.store, &mut invocation.common, |store| {
-            let value = resume_wasm_func_call(store)?
-                .provide_host_results(params, caller_results)
-                .execute()?
-                .write_results(results);
+            let call = resume_wasm_func_call(store)?;
+            let call = match params {
+                Ok(values) => call.provide_host_results(values, caller_results),
+                Err(error) => call.raise_host_error(error)?,
+            };
+            let value = call.execute()?.write_results(results);
             Ok(value)
         });
         if matches!(

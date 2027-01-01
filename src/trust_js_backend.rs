@@ -70287,7 +70287,7 @@ mod tests {
                 check(name + ' property', d.writable && !d.enumerable && d.configurable);
             }
             check('enumerable keys', Object.keys(W).join() ===
-                'validate,compile,instantiate,compileStreaming,instantiateStreaming,JSTag');
+                'validate,compile,instantiate,compileStreaming,instantiateStreaming,promising,JSTag');
             const module = new W.Module(wasmFixture);
             const instance = new W.Instance(module, {});
             const memory = new W.Memory({ initial: 1 });
@@ -70662,6 +70662,133 @@ mod tests {
         assert_eq!(
             string_value(&mut engine, "realmResult"),
             "true,true,true,true,true,true,true,true,true,true,true"
+        );
+    }
+
+    #[test]
+    fn webassembly_promise_integration() {
+        // JSPI #jspi, 5b247b1. Each suspend has observable effects on both sides.
+        // Verify the saved locals, handlers and return address survive repeated
+        // yields, nested calls, concurrent invocations and garbage collection.
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = platform_engine();
+            engine.set_tier(tier);
+            install_wasm_test_fixture(
+                &mut engine,
+                r#"
+                (module
+                  (import "m" "pause" (func $pause (param i32) (result i32)))
+                  (import "m" "callback" (func $callback (result i32)))
+                  (import "m" "tag" (tag $tag (param i32)))
+                  (export "direct" (func $pause))
+                  (global $count (export "count") (mut i32) (i32.const 0))
+                  (func (export "twice") (param i32) (result i32)
+                    (global.set $count (i32.add (global.get $count) (i32.const 1)))
+                    (i32.add (local.get 0) (call $pause (call $pause (local.get 0)))))
+                  (func (export "once") (param i32) (result i32) (call $pause (local.get 0)))
+                  (func (export "callback") (result i32) (call $callback))
+                  (func (export "caught") (result i32)
+                    (block $h (result i32)
+                      (try_table (catch $tag $h) (drop (call $pause (i32.const -1))))
+                      (i32.const 0)))
+                  (func (export "trap") (drop (call $pause (i32.const 1))) unreachable))
+            "#,
+            );
+            eval(&mut engine, r#"
+                const W = WebAssembly, failures = [], tag = new W.Tag({parameters:['i32']});
+                const reason = {}, check = (ok, label) => { if (!ok) failures.push(label); };
+                let resolveA, resolveB, calls = 0, done = false;
+                const pause = new W.Suspending(x => {
+                    calls++;
+                    if (x === -1) return Promise.reject(new W.Exception(tag, [42]));
+                    if (x === -2) return Promise.reject(reason);
+                    if (x === -3) return W.promising(ex.once)(6);
+                    if (x === -4) throw reason;
+                    if (x === 10) return new Promise(r => { resolveA = r; });
+                    if (x === 20) return new Promise(r => { resolveB = r; });
+                    return x + 1;
+                });
+                const ex = new W.Instance(new W.Module(wasmFixture), {m:{
+                    pause, tag, callback() { return ex.once(0); }
+                }}).exports;
+                function throws(C, f) {
+                    try { f(); } catch(e) { return e instanceof C; } return false;
+                }
+                check(throws(TypeError, () => W.promising(() => {})), 'non-export');
+                check(throws(TypeError, () => new W.Suspending(null)), 'non-callable');
+                check(throws(W.SuspendError, () => ex.once(1)) && calls === 0, 'unwrapped');
+                check(throws(DOMException, () => structuredClone(pause)), 'clone');
+                const run = W.promising(ex.twice), a = run(10), b = run(20);
+                check(ex.count.value === 2 && calls === 2 && a instanceof Promise, 'synchronous entry');
+                async function test() {
+                    resolveB(7);
+                    check(await b === 28, 'second call first');
+                    resolveA(3);
+                    check(await a === 14 && ex.count.value === 2 && calls === 4, 'first call second');
+                    check(await W.promising(ex.caught)() === 42, 'tag catch');
+                    check(await W.promising(ex.direct)(4) === 5, 're-export');
+                    check(await W.promising(ex.once)(-3) === 7, 'nested');
+                    for (const x of [-2, -4]) {
+                        let caught;
+                        try { await W.promising(ex.once)(x); } catch (e) { caught = e; }
+                        check(caught === reason, 'reason ' + x);
+                    }
+                    for (const [name, C] of [['callback', W.SuspendError], ['trap', W.RuntimeError]]) {
+                        let caught;
+                        try { await W.promising(ex[name])(); } catch (e) { caught = e; }
+                        check(caught instanceof C, name);
+                    }
+                    done = true;
+                }
+            "#,"set up JSPI").unwrap();
+            collect_wasm_test_garbage(&mut engine);
+            eval(
+                &mut engine,
+                "test().catch(e => failures.push(String(e)))",
+                "resume JSPI",
+            )
+            .unwrap();
+            collect_wasm_test_garbage(&mut engine);
+            assert_eq!(
+                string_value(&mut engine, "[done,...failures].join('|')"),
+                "true",
+                "{tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn webassembly_worker_abandoned_suspensions_collect() {
+        let mut engine = worker_platform_engine();
+        install_wasm_test_fixture(
+            &mut engine,
+            r#"
+            (module
+              (import "m" "wait" (func $wait (result i32)))
+              (func (export "run") (result i32) (call $wait)))
+        "#,
+        );
+        eval(&mut engine, r#"
+            const W = WebAssembly;
+            let abandon = false, result;
+            const wait = new W.Suspending(() => abandon ? new Promise(() => {}) : 42);
+            const run = W.promising(new W.Instance(new W.Module(wasmFixture), {m:{wait}}).exports.run);
+            abandon = true;
+            for (let i = 0; i < 25; ++i) run();
+            // End the script with a live, settling invocation so its completion
+            // value cannot itself retain the last abandoned promise.
+            abandon = false;
+            run().then(v => result = v);
+        "#, "worker JSPI").unwrap();
+        collect_wasm_test_garbage(&mut engine);
+        assert_eq!(string_value(&mut engine, "String(result)"), "42");
+        assert_eq!(
+            engine
+                .host_mut::<HostState>()
+                .unwrap()
+                .wasm
+                .suspended_calls(),
+            (0, 0)
         );
     }
 

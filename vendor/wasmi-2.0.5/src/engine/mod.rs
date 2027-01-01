@@ -419,7 +419,7 @@ impl Engine {
         &self,
         ctx: StoreContextMut<T>,
         invocation: ResumableCallHostTrap,
-        params: Params,
+        params: Result<Params, Error>,
         results: Results,
     ) -> Result<ResumableCallBase<Results::Value>, Error>
     where
