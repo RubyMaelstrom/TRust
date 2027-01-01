@@ -56,17 +56,20 @@ row changes its incoming block cursor, even if every card in it keeps the
 same constraints. Flexbox [cross sizing](https://drafts.csswg.org/css-flexbox-1/#cross-sizing)
 can measure the same card more than once in that row.
 
-The formatting cache gives a node bounded extra chances at eviction. A
-reused result from an earlier transaction earns priority. New item and
-intrinsic results earn priority according to how many nested cache hits
-and stores they cover. The logical access counter supplies this estimate
-without timing layout. Block results must earn priority through reuse
-because their positions can change on every pass. Each victim selection
-skips at most 16 nodes. The 8,192-entry and 128 MiB limits, invalidation
-paths and constraint comparisons still apply.
+The formatting cache keeps separate recency lists for ordinary and
+protected results. A hit across transactions promotes a node. New item
+and intrinsic results also qualify when they cover at least eight cache
+operations, counting their own store. The logical access counter supplies
+this estimate without timing layout. Block results earn priority through
+reuse because their positions can change on every pass.
+
+Eviction compares only the oldest node from each list. A protected node
+can outlive an ordinary node by a factor of 32 in cache accesses before
+it loses priority. Both lists share the 8,192-entry and 128 MiB limits.
+Invalidation and constraint comparisons apply equally to both.
 
 The `moving_rows_reuse_items_when_their_descendants_exceed_the_cache`
-test changes the position of 40 rows of 20 cards and counts actual item
+test changes the position of 80 rows of 20 cards and counts actual item
 and intrinsic computations. It also edits a card and compares the retained
 result with a fresh layout, including graphical and terminal presentation.
 

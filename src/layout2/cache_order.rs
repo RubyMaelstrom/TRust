@@ -63,6 +63,10 @@ impl Recency {
         self.newest = Some(node);
     }
 
+    pub(super) fn contains(&self, node: NodeId) -> bool {
+        self.links.contains_key(&node)
+    }
+
     pub(super) fn oldest(&self) -> Option<NodeId> {
         self.oldest
     }

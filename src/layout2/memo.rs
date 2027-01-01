@@ -25,9 +25,11 @@ use url::Url;
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8192;
 const MAX_VARIANTS: usize = 8;
-const MAX_CHANCES: u8 = 4;
-// Bound the work of a single victim choice even when every node was reused.
-const MAX_SKIPS: usize = 16;
+// Count the store itself and all intervening nested cache operations.
+// Small probes can outnumber the independent results that cover them by
+// an order of magnitude during a single traversal of a large collection.
+const SUBTREE_WORK: u64 = 8;
+const PROTECTED_AGE_WEIGHT: u64 = 32;
 // Whole-page wrapper fragments duplicate the cards retained below them.
 // Limit admission separately from the total budget so a few large wrappers
 // cannot evict the independent contexts needed by the next edit or resize.
@@ -110,18 +112,12 @@ impl<'a> Request<'a> {
         }
     }
 
-    fn initial_chances(&self, clock: u64) -> u8 {
+    fn protect_on_insert(&self, clock: u64) -> bool {
         // A block key includes its absolute cursor. Each shift of a preceding
         // sibling can leave a large, single-use copy of the same subtree.
-        // Give such results extra chances only after demonstrated reuse.
-        if matches!(self.constraint, Constraint::Block { .. }) {
-            return 0;
-        }
-        // Each nested hit or store advanced the clock once. Prefer results
-        // that can skip a whole subtree on the next pass. Count the current
-        // store too, so a leaf scores zero and the weight grows logarithmically.
-        let work = clock.wrapping_sub(self.started).max(1);
-        work.ilog2().min(u32::from(MAX_CHANCES)) as u8
+        // Only promote those results on actual reuse.
+        !matches!(self.constraint, Constraint::Block { .. })
+            && clock.wrapping_sub(self.started) >= SUBTREE_WORK
     }
 }
 
@@ -240,7 +236,6 @@ struct Entry {
     value: Value,
     bytes: usize,
     used: u64,
-    chances: u8,
     inputs: Inputs,
 }
 
@@ -338,7 +333,9 @@ pub(crate) struct LayoutCache {
     count: usize,
     clock: u64,
     transaction_start: u64,
-    recency: super::cache_order::Recency,
+    // Every node belongs to exactly one list, across all of its variants.
+    probation: super::cache_order::Recency,
+    protected: super::cache_order::Recency,
     inputs: inputs::Tracker,
     shared_bytes: SharedBytes,
     // One live measurement per control, tied to the fragments and paint
@@ -353,7 +350,8 @@ impl LayoutCache {
         self.shared_bytes = SharedBytes::default();
         self.entries.clear();
         self.unconsumed.clear();
-        self.recency.clear();
+        self.probation.clear();
+        self.protected.clear();
         self.inputs.clear_retained();
         self.textarea_extents.clear();
         self.entry_storage_bytes = 0;
@@ -362,7 +360,8 @@ impl LayoutCache {
     }
 
     pub(crate) fn invalidate(&mut self, node: NodeId) {
-        self.recency.remove(node);
+        self.probation.remove(node);
+        self.protected.remove(node);
         if let Some(defer) = self.unconsumed.get_mut(&node) {
             *defer = true;
         }
@@ -388,7 +387,8 @@ impl LayoutCache {
             + self.entry_storage_bytes
             + self.unconsumed.capacity() * size_of::<(NodeId, bool)>()
             + self.environment_bytes
-            + self.recency.retained_bytes()
+            + self.probation.retained_bytes()
+            + self.protected.retained_bytes()
             + self.inputs.retained_bytes()
             + self.shared_bytes.retained_bytes()
             + self.textarea_extents.capacity()
@@ -572,16 +572,16 @@ impl LayoutCache {
             self.remove_variant(request.node.node, index);
             return None;
         }
-        self.clock = self.clock.wrapping_add(1);
-        let entry = &mut self.entries.get_mut(&request.node.node)?[index];
         // Flex and grid sizing revisit many children within a single
-        // transaction. Reward hits across transactions, where the same
-        // traversal would otherwise evict each node just before its turn.
-        if entry.used <= self.transaction_start {
-            entry.chances = MAX_CHANCES;
-        }
+        // transaction. Only a hit across transactions demonstrates reuse
+        // independent of those sizing passes.
+        let promote = entries[index].used <= self.transaction_start;
+        self.clock = self.clock.wrapping_add(1);
+        self.touch(request.node.node, promote);
+        // Moving between lists may allocate recency metadata even on a hit.
+        self.trim();
+        let entry = &mut self.entries.get_mut(&request.node.node)?[index];
         entry.used = self.clock;
-        self.recency.touch(request.node.node);
         self.inputs.replay(&entry.inputs);
         Some((&entry.value, &entry.inputs))
     }
@@ -609,22 +609,48 @@ impl LayoutCache {
         Some(item)
     }
 
-    /// Bounded second-chance replacement. Eviction drops a node's whole
-    /// bucket, so any useful constraint variant can protect it. Age all
-    /// variants together and keep the real use stamps for local replacement.
-    fn victim(&mut self) -> Option<NodeId> {
-        for _ in 0..MAX_SKIPS {
-            let node = self.recency.oldest()?;
-            let entries = self.entries.get_mut(&node).unwrap();
-            if entries.iter().all(|e| e.chances == 0) {
-                return Some(node);
-            }
-            for entry in entries {
-                entry.chances = entry.chances.saturating_sub(1);
-            }
-            self.recency.touch(node);
+    fn touch(&mut self, node: NodeId, promote: bool) {
+        if promote {
+            self.probation.remove(node);
+            self.protected.touch(node);
+        } else if self.protected.contains(node) {
+            self.protected.touch(node);
+        } else {
+            self.probation.touch(node);
         }
-        self.recency.oldest()
+    }
+
+    /// Compare the two oldest nodes. A stream of one-use measurements
+    /// should mostly replace other probes, but even expensive subtrees
+    /// age out once they stop being used. No scans beyond MAX_VARIANTS.
+    fn victim(&self) -> Option<NodeId> {
+        let Some(cold) = self.probation.oldest() else {
+            return self.protected.oldest();
+        };
+        let Some(hot) = self.protected.oldest() else {
+            return Some(cold);
+        };
+        let age = |node| {
+            self.entries[&node]
+                .iter()
+                .map(|entry| self.clock.wrapping_sub(entry.used))
+                .min()
+                .unwrap()
+        };
+        Some(
+            if age(hot) > age(cold).saturating_mul(PROTECTED_AGE_WEIGHT) {
+                hot
+            } else {
+                cold
+            },
+        )
+    }
+
+    fn trim(&mut self) {
+        while self.retained_bytes() > MAX_BYTES {
+            let Some(node) = self.victim() else { break };
+            self.invalidate(node);
+        }
     }
 
     fn insert(&mut self, request: &Request<'_>, value: Value, payload: usize, inputs: Inputs) {
@@ -683,20 +709,14 @@ impl LayoutCache {
             value,
             bytes,
             used: self.clock,
-            chances: request.initial_chances(self.clock),
             inputs,
         });
         self.entry_storage_bytes += (entries.capacity() - old_capacity) * size_of::<Entry>();
         self.bytes += bytes;
         self.count += 1;
-        self.recency.touch(request.node.node);
+        self.touch(request.node.node, request.protect_on_insert(self.clock));
         // Vec/hash-table growth can reserve more than the inserted payload.
-        while self.retained_bytes() > MAX_BYTES {
-            let Some(node) = self.victim() else {
-                break;
-            };
-            self.invalidate(node);
-        }
+        self.trim();
     }
 
     pub(super) fn store_intrinsic(&mut self, request: &Request<'_>, value: &Intrinsic) {
@@ -1739,7 +1759,7 @@ pub(super) mod tests {
             article div{{height:180px;position:relative}}b{{position:absolute;right:0;bottom:0}}\
             footer{{display:flex;justify-content:space-between;padding:5px}}\
             </style><div id=marker></div><main id=gallery>{}</main>",
-            row.repeat(40)
+            row.repeat(80)
         ));
         let marker = dom.get_by_id("marker").unwrap();
         let gallery = dom.get_by_id("gallery").unwrap();
