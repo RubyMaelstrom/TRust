@@ -425,7 +425,7 @@ impl ClipPath {
         let parse = |property: &str| {
             dom.computed_value_resolved(node, property)
                 .and_then(|value| Len::parse(value.trim(), units, vp))
-                .unwrap_or(Len::Val(super::value::Node::Lin { k: 0., b: 0. }))
+                .unwrap_or(Len::px(0.))
         };
         if matches!(self.source, Source::Box) {
             let corner = |property: &str| -> [Len; 2] {
@@ -433,10 +433,7 @@ impl ClipPath {
                     .computed_value_resolved(node, property)
                     .unwrap_or_default();
                 let parts = crate::dom::split_top_level_ws(&value);
-                let len = |text: &str| {
-                    Len::parse(text, units, vp)
-                        .unwrap_or(Len::Val(super::value::Node::Lin { k: 0., b: 0. }))
-                };
+                let len = |text: &str| Len::parse(text, units, vp).unwrap_or(Len::px(0.));
                 let x = parts.first().map_or_else(|| len("0"), |v| len(v));
                 let y = parts.get(1).map_or_else(|| x.clone(), |v| len(v));
                 [x, y]
@@ -1285,7 +1282,7 @@ fn shape_elements(
 }
 
 fn percent(k: f32) -> Len {
-    Len::Val(super::value::Node::Lin { k, b: 0. })
+    Len::Val(super::value::Node::percent(k))
 }
 fn shape_length(text: &str, units: Units, vp: Vp, nonnegative: bool) -> Option<Len> {
     let values = lengths(&[text], units, vp, nonnegative)?;
@@ -1331,10 +1328,7 @@ fn shape_position(tokens: &[&str], units: Units, vp: Vp) -> Option<[Len; 2]> {
                     i += 1;
                     if let Len::Val(node) = offset {
                         Len::Val(super::value::Node::Sum(
-                            Box::new(super::value::Node::Lin {
-                                k: if end { 1. } else { 0. },
-                                b: 0.,
-                            }),
+                            Box::new(super::value::Node::percent(if end { 1. } else { 0. })),
                             Box::new(node),
                             if end { -1. } else { 1. },
                         ))
@@ -1465,7 +1459,7 @@ impl Inset {
         let complement = |len: Len| -> Option<Len> {
             let Len::Val(node) = len else { return None };
             Some(Len::Val(super::value::Node::Sum(
-                Box::new(super::value::Node::Lin { k: 1., b: 0. }),
+                Box::new(super::value::Node::percent(1.)),
                 Box::new(node),
                 -1.,
             )))
@@ -1503,7 +1497,7 @@ impl Inset {
         let far = |origin: super::value::Node, size: super::value::Node| {
             Len::Val(super::value::Node::Sum(
                 Box::new(super::value::Node::Sum(
-                    Box::new(super::value::Node::Lin { k: 1., b: 0. }),
+                    Box::new(super::value::Node::percent(1.)),
                     Box::new(origin),
                     -1.,
                 )),

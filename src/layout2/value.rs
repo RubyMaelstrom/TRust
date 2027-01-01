@@ -51,9 +51,10 @@ pub(crate) enum Len {
 /// type `<length>`; number- and angle-typed nodes occur as subtrees.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Node {
-    /// `k·basis + b`.
+    /// `k·basis + b`. CSS Values 4 #calc-computed-value retains even a
+    /// zero percentage term. Only `None` means the basis isn't needed.
     Lin {
-        k: f32,
+        k: Option<f32>,
         b: f32,
     },
     Min(Vec<Node>),
@@ -74,13 +75,20 @@ pub(crate) enum Node {
 
 impl Node {
     fn px(b: f32) -> Node {
-        Node::Lin { k: 0.0, b }
+        Node::Lin { k: None, b }
+    }
+
+    pub(super) fn percent(fraction: f32) -> Node {
+        Node::Lin {
+            k: Some(fraction),
+            b: 0.0,
+        }
     }
 
     /// The value of a node that needs no percentage basis.
     fn constant(&self) -> Option<f32> {
         match self {
-            Node::Lin { k, b } if *k == 0.0 => Some(*b),
+            Node::Lin { k: None, b } => Some(*b),
             _ => None,
         }
     }
@@ -109,13 +117,8 @@ impl Node {
     /// and signed zeros (CSS Values 4 #calc-ieee).
     fn eval(&self, basis: Option<f32>) -> Option<f32> {
         match self {
-            Node::Lin { k, b } => {
-                if *k == 0.0 {
-                    Some(*b)
-                } else {
-                    basis.map(|base| k * base + b)
-                }
-            }
+            Node::Lin { k: None, b } => Some(*b),
+            Node::Lin { k: Some(k), b } => basis.map(|base| k * base + b),
             Node::Min(args) | Node::Max(args) => {
                 let min = matches!(self, Node::Min(_));
                 let mut values = args.iter();
@@ -530,7 +533,7 @@ impl Len {
                 if node.resolve(Some(0.)).is_some_and(|n| n < 0.) {
                     return None;
                 }
-                if let Node::Lin { k, .. } = node
+                if let Node::Lin { k: Some(k), .. } = node
                     && k < 0.
                 {
                     return None;
@@ -582,7 +585,19 @@ fn parse_node(v: &str, u: Units, vp: Vp) -> Option<Node> {
         // CSS Values 4 #calc-type-checking: a math function is valid in a
         // `<length-percentage>` context only when its type is `<length>`.
         let term = Calc::new(args, u, vp, 0).function(&name, args)?;
-        return (term.dims == LENGTH).then_some(term.node);
+        if term.dims != LENGTH {
+            return None;
+        }
+        // CSS Values 4 #calc-ieee. Censor NaN only at the outermost
+        // calculation. Keep the basis dependency, and avoid storing NaN
+        // in an otherwise reusable style key.
+        return Some(match term.node {
+            Node::Lin { k, b } if b.is_nan() || k.is_some_and(f32::is_nan) => Node::Lin {
+                k: k.map(|_| 0.),
+                b: 0.,
+            },
+            node => node,
+        });
     }
     let term = leaf(v, u, vp)?;
     match term.dims {
@@ -737,7 +752,11 @@ impl Term {
         }
         let node = match (self.node, o.node) {
             (Node::Lin { k, b }, Node::Lin { k: k2, b: b2 }) => Node::Lin {
-                k: k + sign * k2,
+                k: match (k, k2) {
+                    (Some(a), Some(b)) => Some(a + sign * b),
+                    (None, Some(b)) => Some(sign * b),
+                    (a, None) => a,
+                },
                 b: b + sign * b2,
             },
             // A non-linear side: keep the sum as a tree.
@@ -779,12 +798,10 @@ impl Term {
 fn scale(node: Node, n: f32, divide: bool) -> Node {
     let apply = |c: f32| if divide { c / n } else { c * n };
     match node {
-        Node::Lin { k: 0.0, b } => Node::px(apply(b)),
-        // A zero coefficient means "no such component", not a value: a
-        // length with no percentage stays percentage-free under
-        // `calc(infinity * 1px)` (0 × ∞ is NaN, which would poison it).
-        Node::Lin { k, b } => Node::Lin {
-            k: if k == 0.0 { 0.0 } else { apply(k) },
+        Node::Lin { k: None, b } => Node::px(apply(b)),
+        Node::Lin { k: Some(k), b } => Node::Lin {
+            k: Some(apply(k)),
+            // A pure percentage has no pixel term to divide by zero.
             b: if b == 0.0 { 0.0 } else { apply(b) },
         },
         Node::Scale(a, f) => Node::Scale(a, apply(f)),
@@ -804,10 +821,7 @@ fn leaf(v: &str, u: Units, vp: Vp) -> Option<Term> {
         "%" => {
             return Some(Term {
                 dims: LENGTH,
-                node: Node::Lin {
-                    k: n / 100.0,
-                    b: 0.0,
-                },
+                node: Node::percent(n / 100.0),
             });
         }
         "deg" => (ANGLE, n),
@@ -1180,6 +1194,26 @@ mod tests {
     }
 
     #[test]
+    fn zero_percentages_still_need_a_basis_after_simplification() {
+        // CSS Values 4 #calc-computed-value and #calc-ieee.
+        for (text, pixels) in [
+            ("0%", 0.),
+            ("calc(100% * 0)", 0.),
+            ("calc(100% * 0 / 0)", 0.),
+            ("calc(100% - 100% + 1px)", 1.),
+            ("calc(3px + 0%)", 3.),
+            ("min(20px, 0%)", 0.),
+        ] {
+            let length = val(text);
+            assert_eq!(length.resolve(None), None, "{text}");
+            assert_eq!(length.resolve(Some(160.)), Some(pixels), "{text}");
+        }
+        assert_eq!(val("calc(100% * 0 / 0)"), val("0%"));
+        assert_eq!(val("calc(100px * 0 / 0)"), val("0px"));
+        assert_eq!(val("0px").resolve(None), Some(0.));
+    }
+
+    #[test]
     fn calc_folds_linear() {
         // (100% - 20px) / 4  =  0.25·basis - 5
         let l = val("calc((100% - 20px) / 4)");
@@ -1311,7 +1345,7 @@ mod tests {
         assert_eq!(val("min-content"), Len::MinContent);
         assert_eq!(
             val("fit-content(20%)"),
-            Len::FitContentLimit(Node::Lin { k: 0.2, b: 0. })
+            Len::FitContentLimit(Node::percent(0.2))
         );
         assert_eq!(val("AUTO"), Len::Auto);
     }

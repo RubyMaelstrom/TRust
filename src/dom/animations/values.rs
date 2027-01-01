@@ -362,7 +362,7 @@ fn parse_shadows(dom: &Dom, id: NodeId, text: &str, spread: bool, vp: Vp) -> Opt
                     inset = true;
                 } else if let Some(length) =
                     Len::parse(token, units, vp).and_then(|length| match length {
-                        Len::Val(Length::Lin { k: 0.0, b }) => Some(b),
+                        Len::Val(Length::Lin { k: None, b }) => Some(b),
                         _ => None,
                     })
                 {
@@ -419,7 +419,10 @@ impl Linear {
             });
         }
         match Len::parse(text, crate::layout2::Units::of(dom, id), vp)? {
-            Len::Val(Length::Lin { k, b }) => Some(Self { px: b, pct: k }),
+            Len::Val(Length::Lin { k, b }) => Some(Self {
+                px: b,
+                pct: k.unwrap_or(0.),
+            }),
             _ => None,
         }
     }
@@ -579,7 +582,7 @@ fn parse_filters(dom: &Dom, id: NodeId, text: &str, vp: Vp) -> Option<Vec<Filter
             Some(match name.as_str() {
                 "blur" if argument.is_empty() => Filter::Blur(0.0),
                 "blur" => match Len::parse(argument, units, vp)? {
-                    Len::Val(Length::Lin { k, b }) if k == 0.0 && b >= 0.0 => Filter::Blur(b),
+                    Len::Val(Length::Lin { k: None, b }) if b >= 0.0 => Filter::Blur(b),
                     _ => return None,
                 },
                 "brightness" | "contrast" | "opacity" | "saturate" => {

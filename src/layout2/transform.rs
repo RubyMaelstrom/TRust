@@ -346,10 +346,7 @@ pub(super) fn origin_depth(text: &str, units: Units, viewport: Vp) -> Option<f32
 }
 
 fn percent(value: f32) -> Len {
-    Len::Val(super::value::Node::Lin {
-        k: value / 100.,
-        b: 0.,
-    })
+    Len::Val(super::value::Node::percent(value / 100.))
 }
 
 fn number(text: &str) -> Option<f32> {

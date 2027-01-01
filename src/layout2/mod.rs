@@ -17274,6 +17274,53 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn zero_percentage_height_preserves_the_svg_sizer_for_an_absolute_preview() {
+        // CSS Sizing 3 #cyclic-percentage-contribution. The wrapper's
+        // height depends on its contents. Its inherited percentage cannot
+        // resolve yet, so the SVG viewBox supplies the preview's height.
+        let dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            * { margin:0 }
+            a { display:block; --priority:0 }
+            .preview { width:100%; height:calc(100% * var(--priority) / var(--priority)) }
+            .frame { display:flex }
+            .sizer { display:inline-flex; position:relative }
+            .sizer, svg { width:inherit; height:inherit }
+            svg { display:block; align-self:flex-start }
+            figure { position:absolute; inset:0 }
+            img { display:block; width:100%; height:100%; object-fit:cover }
+            </style>
+            <a><div class=preview><div class="preview frame"><div class=sizer>
+            <svg viewBox="0 0 16 9"></svg>
+            <figure><img id=photo src=photo.jpg></figure>
+            </div></div></div></a><p id=caption>Caption</p>"#,
+        );
+        let base = Url::parse("https://example.test/").unwrap();
+        let images = HashMap::from([("https://example.test/photo.jpg".to_string(), (640, 360))]);
+        for (width, height) in [(320., 180.0_f32), (280., 157.5)] {
+            let layout = lay_out_graphical(
+                &dom,
+                &base,
+                Viewport::new(width, 600.),
+                &[],
+                &HashMap::new(),
+                &images,
+            );
+            let photo = node_by_id(&dom, "photo");
+            assert_eq!(layout.boxes[&photo].height, f64::from(height));
+            assert_eq!(
+                layout.boxes[&node_by_id(&dom, "caption")].top,
+                f64::from(height)
+            );
+            // Image paint snaps the fractional edge to a whole pixel.
+            assert!(layout.paint.primitives.iter().any(|cmd| matches!(
+                cmd, crate::render::DisplayCommand::Image { node, rect, .. }
+                if *node == photo && (rect.width, rect.height) == (width, height.round())
+            )));
+        }
+    }
+
+    #[test]
     fn non_replaced_aspect_ratio_sizes_an_overflow_clip_for_absolute_image() {
         // CSS Sizing 4 §§4.1–4.2: an automatic height is transferred from the
         // definite used width through the preferred ratio. The resulting box

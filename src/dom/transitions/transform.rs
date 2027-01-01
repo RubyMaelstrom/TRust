@@ -426,7 +426,10 @@ impl Transform {
         let mut result = Vec::new();
         let mut rest = value.trim();
         let length = |v: &str| match Len::parse(v, units, vp)? {
-            Len::Val(Length::Lin { k, b }) => Some(Linear { px: b, pct: k }),
+            Len::Val(Length::Lin { k, b }) => Some(Linear {
+                px: b,
+                pct: k.unwrap_or(0.),
+            }),
             _ => None,
         };
         // A z offset or depth: a length that cannot be a percentage.

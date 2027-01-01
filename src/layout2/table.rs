@@ -1432,8 +1432,8 @@ impl FixedWidth {
     fn from_len(width: &Len, fallback: impl FnOnce() -> Option<ColSpec>) -> Option<Self> {
         // CSS Tables 3 treats a sum of a length and a percentage as separate
         // length and percentage tracks for distribution.
-        if let Len::Val(Node::Lin { k, b }) = width
-            && *k > 0.0
+        if let Len::Val(Node::Lin { k: Some(k), b }) = width
+            && *k >= 0.0
             && *b >= 0.0
         {
             return Some(Self {

@@ -1419,7 +1419,10 @@ fn parse_endpoint(i: usize, value: &str, units: crate::layout2::Units, vp: Vp) -
         }));
     }
     match Len::parse(value, units, vp)? {
-        Len::Val(Length::Lin { k, b }) => Some(Animated::Linear(Linear { px: b, pct: k })),
+        Len::Val(Length::Lin { k, b }) => Some(Animated::Linear(Linear {
+            px: b,
+            pct: k.unwrap_or(0.),
+        })),
         _ => None,
     }
 }

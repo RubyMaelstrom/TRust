@@ -581,10 +581,9 @@ pub(crate) fn dimension_attribute(
         HtmlDimension::Pixels(px) => {
             (px >= 0.0).then(|| Len::px(px * dom.effective_zoom(node) as f32))
         }
-        HtmlDimension::Percentage(percent) => Some(Len::Val(super::value::Node::Lin {
-            k: percent / 100.0,
-            b: 0.0,
-        })),
+        HtmlDimension::Percentage(percent) => {
+            Some(Len::Val(super::value::Node::percent(percent / 100.0)))
+        }
     }
 }
 

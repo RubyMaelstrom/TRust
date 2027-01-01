@@ -63,8 +63,8 @@ impl Offset {
         match Len::parse(text, units, vp)? {
             Len::Val(Length::Lin { k, b }) => Some(Self {
                 px: b,
-                percent: k * 100.,
-                has_percentage: k != 0. || text.contains('%'),
+                percent: k.unwrap_or(0.) * 100.,
+                has_percentage: k.is_some(),
             }),
             _ => None,
         }
