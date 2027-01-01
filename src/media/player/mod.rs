@@ -435,6 +435,8 @@ impl Drop for Player {
 
 enum VideoMessage {
     Packet(u64, Packet),
+    #[cfg(linux_cdm_host)]
+    Picture(u64, super::frame::VideoFrame),
     EndOfStream(u64),
     Flush(u64),
 }
@@ -513,6 +515,22 @@ fn video_thread(
                 durations.0.clear();
                 current = generation;
                 need_keyframe = false;
+            }
+            #[cfg(linux_cdm_host)]
+            VideoMessage::Picture(which, frame) => {
+                let _decoding = Decoding {
+                    count: &in_flight,
+                    sink: &sink,
+                };
+                if which != current || generation.load(Ordering::Acquire) != current {
+                    continue;
+                }
+                let display = (frame.display_width, frame.display_height);
+                if size != Some(display) {
+                    size = Some(display);
+                    events(Event::Resize(display.0, display.1));
+                }
+                sink.push(frame, &generation, current);
             }
             VideoMessage::Packet(generation_of_packet, packet) => {
                 let _decoding = Decoding {
@@ -629,7 +647,9 @@ struct VideoState {
     sink: Arc<VideoSink>,
     in_flight: Arc<AtomicUsize>,
     /// A packet the decode thread could not take yet.
-    pending: Option<Packet>,
+    pending: Option<VideoMessage>,
+    #[cfg(linux_cdm_host)]
+    native: Option<(super::eme::native::Video, FrameDurations)>,
     end_of_stream: bool,
     starved: bool,
     blocked: Option<Packet>,
@@ -637,6 +657,51 @@ struct VideoState {
     /// Latest presentation end submitted for this seek generation.
     submitted_until: Micros,
     threads: Vec<JoinHandle<()>>,
+}
+
+impl VideoState {
+    fn enqueue(&mut self, message: VideoMessage) -> bool {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        match self.messages.try_send(message) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(message)) => self.pending = Some(message),
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        false
+    }
+
+    // The CDM has one ordered audio/video input stream. Keep submissions
+    // here so #wait-for-key can hold the exact packet for either track.
+    #[cfg(linux_cdm_host)]
+    fn decode_native(
+        &mut self,
+        keys: &super::eme::KeyRing,
+        packet: Option<&Packet>,
+    ) -> Result<Option<super::frame::VideoFrame>, super::eme::DecryptError> {
+        if let Some(config) = packet.and_then(|p| p.config.as_ref())
+            && !same_decoder_config(&self.track, config)
+        {
+            self.native = None;
+            self.track = config.as_ref().clone();
+        }
+        if self.native.is_none() {
+            let scheme = packet
+                .and_then(|p| p.encryption.as_ref().map(|e| e.scheme))
+                .or_else(|| self.track.encryption.as_ref().map(|e| e.scheme))
+                .ok_or(super::eme::DecryptError::Malformed)?;
+            self.native = Some((
+                keys.open_video(&self.track, scheme)?,
+                FrameDurations::default(),
+            ));
+        }
+        let (decoder, durations) = self.native.as_mut().unwrap();
+        let frame = decoder.decode(packet)?;
+        if let Some(packet) = packet {
+            durations.remember(packet.pts, packet.duration);
+        }
+        Ok(frame.map(|f| durations.apply(f)))
+    }
 }
 
 /// Video packets queued for the decode thread.
@@ -874,6 +939,8 @@ impl Control {
                         sink,
                         in_flight,
                         pending: None,
+                        #[cfg(linux_cdm_host)]
+                        native: None,
                         end_of_stream: false,
                         starved: false,
                         blocked: None,
@@ -1011,6 +1078,10 @@ impl Control {
                 if let Some(keys) = &keys {
                     keys.add_waker(&self.key_waker);
                 }
+                #[cfg(linux_cdm_host)]
+                if let Some(video) = self.video.as_mut() {
+                    video.native = None;
+                }
                 self.keys = keys;
             }
             Command::Route(tap) => {
@@ -1107,6 +1178,11 @@ impl Control {
         }
         if let Some(video) = self.video.as_mut() {
             video.pending = None;
+            #[cfg(linux_cdm_host)]
+            if let Some((decoder, durations)) = &mut video.native {
+                decoder.reset();
+                durations.0.clear();
+            }
             video.end_of_stream = false;
             video.starved = false;
             video.blocked = None;
@@ -1178,29 +1254,20 @@ impl Control {
                     .is_none_or(|s| s.queued() < audio_sink::TARGET_AHEAD)
         });
         let video_need = self.video.as_ref().is_some_and(|v| {
+            // A decoded picture is much larger than a compressed packet.
+            let limit = VIDEO_PACKETS;
+            #[cfg(linux_cdm_host)]
+            let limit = if v.native.is_some() { 3 } else { limit };
             !v.end_of_stream
                 && !v.starved
                 && v.pending.is_none()
-                && v.in_flight.load(Ordering::Acquire) < VIDEO_PACKETS
+                && v.in_flight.load(Ordering::Acquire) < limit
         });
         if let Some(video) = self.video.as_mut()
-            && let Some(packet) = video.pending.take()
+            && let Some(message) = video.pending.take()
+            && video.enqueue(message)
         {
-            let generation = self.shared.generation.load(Ordering::Acquire);
-            video.in_flight.fetch_add(1, Ordering::AcqRel);
-            match video
-                .messages
-                .try_send(VideoMessage::Packet(generation, packet))
-            {
-                Ok(()) => return true,
-                Err(TrySendError::Full(VideoMessage::Packet(_, packet))) => {
-                    video.in_flight.fetch_sub(1, Ordering::AcqRel);
-                    video.pending = Some(packet);
-                }
-                Err(_) => {
-                    video.in_flight.fetch_sub(1, Ordering::AcqRel);
-                }
-            }
+            return true;
         }
         let read_audio = match (audio_need, video_need) {
             (false, false) => return false,
@@ -1413,6 +1480,49 @@ impl Control {
             }
         };
         let generation = self.shared.generation.load(Ordering::Acquire);
+        #[cfg(linux_cdm_host)]
+        if let Some(keys) = self.keys.as_ref().filter(|k| k.is_native())
+            && (video.native.is_some()
+                || packet
+                    .as_ref()
+                    .is_some_and(|p| p.encryption.is_some() || video.track.encryption.is_some()))
+        {
+            let decoded = video.decode_native(keys, packet.as_ref());
+            match decoded {
+                Ok(frame) => {
+                    self.waiting_for_key = false;
+                    if let Some(p) = packet.as_ref() {
+                        video.next_dts = p.dts;
+                        video.submitted_until = video.submitted_until.max(p.end());
+                        self.end_seen = self.end_seen.max(p.end());
+                    }
+                    if let Some(frame) = frame {
+                        video.enqueue(VideoMessage::Picture(generation, frame));
+                        return;
+                    }
+                    if packet.is_some() {
+                        return;
+                    }
+                }
+                Err(super::eme::DecryptError::NoKey) if packet.is_some() => {
+                    video.blocked = packet;
+                    video.starved = true;
+                    if !self.waiting_for_key {
+                        self.waiting_for_key = true;
+                        (self.events)(Event::WaitingForKey);
+                    }
+                    return;
+                }
+                Err(_) => {
+                    self.emit(Event::Error(
+                        ErrorKind::Decode,
+                        String::from("CDM video decoder failed"),
+                    ));
+                    self.shared.stop.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        }
         let Some(packet) = packet else {
             video.end_of_stream = true;
             let _ = video.messages.send(VideoMessage::EndOfStream(generation));
@@ -1442,20 +1552,7 @@ impl Control {
         video.next_dts = packet.dts;
         video.submitted_until = video.submitted_until.max(packet.end());
         self.end_seen = self.end_seen.max(packet.end());
-        video.in_flight.fetch_add(1, Ordering::AcqRel);
-        match video
-            .messages
-            .try_send(VideoMessage::Packet(generation, packet))
-        {
-            Ok(()) => {}
-            Err(TrySendError::Full(VideoMessage::Packet(_, packet))) => {
-                video.in_flight.fetch_sub(1, Ordering::AcqRel);
-                video.pending = Some(packet);
-            }
-            Err(_) => {
-                video.in_flight.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
+        video.enqueue(VideoMessage::Packet(generation, packet));
     }
 
     fn read_failed(&mut self, error: demux::Error) {

@@ -8,7 +8,10 @@
 //! results run as page tasks. Sample replies never pass through script.
 
 use super::{DecryptError, KeyRing, Packet};
-use crate::media::track::EncryptionScheme;
+use crate::media::codec::Codec;
+use crate::media::decode::annexb::AnnexB;
+use crate::media::frame::{self, Layout, Plane, VideoFrame};
+use crate::media::track::{ColorInfo, EncryptionScheme, TrackInfo, VideoInfo};
 use serde_json::json;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
@@ -328,7 +331,7 @@ pub(crate) struct Event {
     _pending: Arc<()>,
 }
 
-type Sample = Result<Vec<u8>, DecryptError>;
+type Sample = Result<Option<Vec<u8>>, DecryptError>;
 struct Decoder {
     replies: mpsc::Receiver<Sample>,
     // EME #wait-for-key. A player clock tick is not a reason to submit
@@ -388,9 +391,13 @@ impl KeyRing {
                     }
                     if op == 8 {
                         let sample = match id {
-                            0 => Ok(data),
+                            0 => Ok(Some(data)),
+                            1 if data.is_empty() => Ok(None),
                             2 => Err(DecryptError::NoKey),
-                            _ => Err(DecryptError::Malformed),
+                            _ => {
+                                crate::media_log!("CDM sample rejected, status {id}");
+                                Err(DecryptError::Malformed)
+                            }
                         };
                         if tx.try_send(sample).is_err() {
                             break;
@@ -500,12 +507,26 @@ impl Client {
         }
         result
     }
-    pub(super) fn decrypt(&self, packet: &Packet) -> Result<Packet, DecryptError> {
-        let e = packet.encryption.as_ref().ok_or(DecryptError::Malformed)?;
+    fn exchange(&self, decoder: &Decoder, op: u32, header: &[u8], data: &[u8]) -> Sample {
+        self.send(op, 0, header, data)
+            .map_err(|_| DecryptError::Malformed)?;
+        let Ok(reply) = decoder.replies.recv_timeout(TIMEOUT) else {
+            let _ = self.process.lock().unwrap().socket.shutdown(Shutdown::Both);
+            return Err(DecryptError::Malformed);
+        };
+        reply
+    }
+
+    fn sample(&self, op: u32, packet: &Packet) -> Sample {
+        let mut decoder = self.decoder.lock().unwrap();
+        let Some(e) = &packet.encryption else {
+            let mut header = 0u32.to_ne_bytes().to_vec();
+            header.extend(packet.pts.to_ne_bytes());
+            return self.exchange(&decoder, op, &header, &packet.data);
+        };
         if e.subsamples.len() > 65536 || !matches!(e.iv.len(), 8 | 16) {
             return Err(DecryptError::Malformed);
         }
-        let mut decoder = self.decoder.lock().unwrap();
         let revision = self.revision.load(Ordering::Acquire);
         if revision != decoder.revision {
             decoder.missing.clear();
@@ -514,13 +535,7 @@ impl Client {
             return Err(DecryptError::NoKey);
         }
         let mut header = Vec::new();
-        header.extend(
-            (match e.scheme {
-                EncryptionScheme::Cenc => 1u32,
-                EncryptionScheme::Cbcs => 2,
-            })
-            .to_ne_bytes(),
-        );
+        header.extend(scheme_id(e.scheme).to_ne_bytes());
         header.extend(packet.pts.to_ne_bytes());
         put_blob(&mut header, &e.kid);
         // Chromium media/base/decrypt_config.h expects a full 16-byte
@@ -539,12 +554,7 @@ impl Client {
             header.extend(entry.clear.to_ne_bytes());
             header.extend(entry.protected.to_ne_bytes());
         }
-        self.send(6, 0, &header, &packet.data)
-            .map_err(|_| DecryptError::Malformed)?;
-        let Ok(reply) = decoder.replies.recv_timeout(TIMEOUT) else {
-            let _ = self.process.lock().unwrap().socket.shutdown(Shutdown::Both);
-            return Err(DecryptError::Malformed);
-        };
+        let reply = self.exchange(&decoder, op, &header, &packet.data);
         if matches!(reply, Err(DecryptError::NoKey)) && decoder.missing.len() < 64 {
             crate::media_log!(
                 "CDM waiting for a key at {}us, revision {revision}",
@@ -552,7 +562,11 @@ impl Client {
             );
             decoder.missing.push(e.kid);
         }
-        let data = reply?;
+        reply
+    }
+
+    pub(super) fn decrypt(&self, packet: &Packet) -> Result<Packet, DecryptError> {
+        let data = self.sample(6, packet)?.ok_or(DecryptError::Malformed)?;
         if data.len() != packet.data.len() {
             return Err(DecryptError::Malformed);
         }
@@ -563,9 +577,223 @@ impl Client {
     }
 }
 
+fn scheme_id(scheme: EncryptionScheme) -> u32 {
+    match scheme {
+        EncryptionScheme::Cenc => 1,
+        EncryptionScheme::Cbcs => 2,
+    }
+}
+
+/// One decoder per CDM. Video stays inside the CDM through decoding, while
+/// audio continues through the player's ordinary compressed audio path.
+pub(crate) struct Video {
+    keys: KeyRing,
+    info: VideoInfo,
+    annex_b: Option<AnnexB>,
+}
+impl KeyRing {
+    pub(crate) fn is_native(&self) -> bool {
+        self.inner.native.get().is_some()
+    }
+
+    pub(crate) fn open_video(
+        &self,
+        track: &TrackInfo,
+        scheme: EncryptionScheme,
+    ) -> Result<Video, DecryptError> {
+        use DecryptError::Malformed;
+        let client = self.inner.native.get().ok_or(Malformed)?;
+        let info = track.video.ok_or(Malformed)?;
+        let profile = track.details.profile.unwrap_or(0);
+        let (codec, profile) = match track.codec {
+            Codec::H264 => (
+                2,
+                match profile {
+                    66 => 2,
+                    77 => 3,
+                    88 => 4,
+                    100 => 5,
+                    110 => 6,
+                    122 => 7,
+                    244 => 8,
+                    _ => 0,
+                },
+            ),
+            Codec::Vp8 => (1, 1),
+            Codec::Vp9 if profile <= 3 => (3, 9 + u32::from(profile)),
+            Codec::Av1 if profile <= 2 => (4, 13 + u32::from(profile)),
+            _ => return Err(Malformed),
+        };
+        if !(1..=8192).contains(&info.width)
+            || !(1..=8192).contains(&info.height)
+            || track.config.len() > MAX_MESSAGE
+        {
+            return Err(Malformed);
+        }
+        let annex_b = if track.codec == Codec::H264 {
+            Some(AnnexB::from_avcc(&track.config).ok_or(Malformed)?)
+        } else {
+            None
+        };
+        let mut header = Vec::new();
+        for n in [codec, profile, info.width, info.height, scheme_id(scheme)] {
+            header.extend(n.to_ne_bytes());
+        }
+        let decoder = client.decoder.lock().unwrap();
+        if !matches!(client.exchange(&decoder, 8, &header, &track.config)?, Some(v) if v.is_empty())
+        {
+            return Err(Malformed);
+        }
+        crate::media_log!(
+            "CDM initialized video decoder {}x{}",
+            info.width,
+            info.height
+        );
+        Ok(Video {
+            keys: self.clone(),
+            info,
+            annex_b,
+        })
+    }
+}
+
+impl Video {
+    fn client(&self) -> &Client {
+        self.keys.inner.native.get().unwrap()
+    }
+    pub(crate) fn reset(&self) {
+        let _ = self.client().send(10, 0, &[], &[]);
+    }
+    // An empty input drains one picture. kNeedMoreData is not an error.
+    pub(crate) fn decode(
+        &self,
+        packet: Option<&Packet>,
+    ) -> Result<Option<VideoFrame>, DecryptError> {
+        let client = self.client();
+        let bytes = if let (Some(packet), Some(annex_b)) = (packet, &self.annex_b) {
+            let mut sample = packet.clone();
+            sample.data = match &mut sample.encryption {
+                Some(e) => {
+                    annex_b.convert_subsamples(&packet.data, packet.keyframe, &mut e.subsamples)
+                }
+                None => annex_b.convert(&packet.data, packet.keyframe),
+            }
+            .ok_or_else(|| {
+                crate::media_log!(
+                    "CDM invalid AVC framing at {}us, sync {}",
+                    packet.pts,
+                    packet.keyframe
+                );
+                DecryptError::Malformed
+            })?
+            .into();
+            client.sample(9, &sample)?
+        } else if let Some(packet) = packet {
+            client.sample(9, packet)?
+        } else {
+            let decoder = client.decoder.lock().unwrap();
+            client.exchange(&decoder, 9, &[], &[])?
+        };
+        bytes
+            .map(|data| {
+                picture(&data, self.info).ok_or_else(|| {
+                    crate::media_log!("CDM invalid picture");
+                    DecryptError::Malformed
+                })
+            })
+            .transpose()
+    }
+}
+impl Drop for Video {
+    fn drop(&mut self) {
+        let _ = self.client().send(11, 0, &[], &[]);
+    }
+}
+
+fn picture(mut bytes: &[u8], info: VideoInfo) -> Option<VideoFrame> {
+    let width = word(&mut bytes)?;
+    let height = word(&mut bytes)?;
+    if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+        return None;
+    }
+    let pts = i64::from_ne_bytes(bytes.split_off(..8)?.try_into().ok()?);
+    let &[primaries, transfer, matrix, range] = bytes.split_off(..4)? else {
+        return None;
+    };
+    let stream = ColorInfo {
+        primaries,
+        transfer,
+        matrix,
+        full_range: range == 2,
+    };
+    let color = frame::resolve_color(
+        if matrix == 2 {
+            info.color.or(Some(stream))
+        } else {
+            Some(stream)
+        },
+        width,
+        height,
+    );
+    let aspect = (
+        info.width,
+        info.height,
+        info.display_width,
+        info.display_height,
+    );
+    let (display_width, display_height) = crate::media::decode::bundled::display_size(
+        Some(aspect).filter(|&(w, h, dw, dh)| w > 0 && h > 0 && dw > 0 && dh > 0),
+        width,
+        height,
+    );
+    let (w, h) = (width as usize, height as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    if bytes.len() != w * h + 2 * cw * ch {
+        return None;
+    }
+    let mut plane =
+        |w: usize, h: usize| Some(Plane::u8(bytes.split_off(..w * h)?.to_vec(), w, w, h));
+    let planes = vec![plane(w, h)?, plane(cw, ch)?, plane(cw, ch)?];
+    Some(VideoFrame {
+        pts,
+        duration: 0,
+        width,
+        height,
+        display_width,
+        display_height,
+        bit_depth: 8,
+        layout: Layout::Planar {
+            chroma_shift: (1, 1),
+        },
+        color,
+        planes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_validate_all_three_planes_before_display() {
+        let mut data = Vec::new();
+        data.extend(3u32.to_ne_bytes());
+        data.extend(3u32.to_ne_bytes());
+        data.extend(12345i64.to_ne_bytes());
+        data.extend([2, 2, 2, 0]);
+        data.extend([40; 9]);
+        data.extend([128; 8]);
+        let info = VideoInfo::default();
+        let frame = picture(&data, info).unwrap();
+        assert!(frame.valid());
+        assert_eq!((frame.width, frame.height, frame.pts), (3, 3, 12345));
+        assert_eq!((frame.planes[1].width, frame.planes[2].height), (2, 2));
+        for n in 0..data.len() {
+            assert!(picture(&data[..n], info).is_none());
+        }
+        data[..4].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert!(picture(&data, info).is_none());
+    }
 
     #[test]
     fn missing_installation_and_relative_directories_stay_disabled() {

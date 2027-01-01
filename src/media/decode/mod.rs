@@ -22,7 +22,7 @@ use super::track::{Packet, TrackInfo};
 // Annex B conversion for decoders that take start codes (Media
 // Foundation); built everywhere so it is tested everywhere.
 #[cfg_attr(not(windows), allow(dead_code))]
-mod annexb;
+pub(crate) mod annexb;
 pub mod bundled;
 #[cfg(target_os = "linux")]
 pub mod ffmpeg;

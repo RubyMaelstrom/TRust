@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 #include "content_decryption_module.h"
@@ -26,7 +27,11 @@ enum Command : uint32_t {
   Certificate,
   Policy,
   Decrypt,
-  OutputStatus
+  OutputStatus,
+  InitializeVideo,
+  DecodeVideo,
+  ResetVideo,
+  StopVideo
 };
 enum Event : uint32_t {
   Ready,
@@ -131,6 +136,69 @@ class Output final : public cdm::DecryptedBlock {
   int64_t Timestamp() const override { return pts; }
 };
 
+// CDM 12 exchanges a color space in addition to the frame layout.
+class Picture final : public cdm::VideoFrame, public cdm::VideoFrame_2 {
+  cdm::Buffer* data = nullptr;
+  cdm::Size size{};
+  int64_t pts = 0;
+  cdm::VideoFormat format{};
+  uint32_t offsets[3]{}, strides[3]{};
+  cdm::ColorSpace color{2, 2, 2, cdm::ColorRange::kInvalid};
+
+ public:
+  ~Picture() override {
+    if (data) data->Destroy();
+  }
+  void SetFormat(cdm::VideoFormat f) override { format = f; }
+  cdm::VideoFormat Format() const override { return format; }
+  void SetSize(cdm::Size s) override { size = s; }
+  cdm::Size Size() const override { return size; }
+  void SetFrameBuffer(cdm::Buffer* b) override {
+    check(!data);
+    data = b;
+  }
+  cdm::Buffer* FrameBuffer() override { return data; }
+  void SetPlaneOffset(uint32_t i, uint32_t n) override {
+    check(i < 3);
+    offsets[i] = n;
+  }
+  uint32_t PlaneOffset(uint32_t i) override {
+    check(i < 3);
+    return offsets[i];
+  }
+  void SetStride(uint32_t i, uint32_t n) override {
+    check(i < 3);
+    strides[i] = n;
+  }
+  uint32_t Stride(uint32_t i) override {
+    check(i < 3);
+    return strides[i];
+  }
+  void SetTimestamp(int64_t t) override { pts = t; }
+  int64_t Timestamp() const override { return pts; }
+  void SetColorSpace(cdm::ColorSpace c) override { color = c; }
+
+  // Send only the visible Y, U and V rows. Do not forward decoder padding.
+  void pack(Reply& reply) {
+    check(data && (format == cdm::kI420 || format == cdm::kYv12));
+    check(size.width > 0 && size.width <= 8192 && size.height > 0 &&
+          size.height <= 8192);
+    reply.word(size.width);
+    reply.word(size.height);
+    reply.append(&pts, sizeof(pts));
+    reply.append(&color, sizeof(color));
+    reply.data.reserve(std::min(max_frame, size_t(data->Capacity()) + 28));
+    for (unsigned i = 0; i < 3; ++i) {
+      const size_t w = i ? (size.width + 1) / 2 : size.width;
+      const size_t h = i ? (size.height + 1) / 2 : size.height;
+      check(strides[i] >= w &&
+            offsets[i] + (h - 1) * strides[i] + w <= data->Capacity());
+      for (size_t y = 0; y < h; ++y)
+        reply.append(data->Data() + offsets[i] + y * strides[i], w);
+    }
+  }
+};
+
 template <class Cdm>
 class Host final : public Cdm::Host {
   using Status =
@@ -230,23 +298,53 @@ class Host final : public Cdm::Host {
   // Added in Host_11.
   void ReportMetrics(cdm::MetricName, uint64_t) {}
 
-  void decrypt(Request& r) {
-    cdm::InputBuffer_2 in{};
-    in.encryption_scheme =
+  void initialize_video(Request& r) {
+    std::conditional_t<Cdm::kVersion == 12, cdm::VideoDecoderConfig_3,
+                       cdm::VideoDecoderConfig_2> config{};
+    if constexpr (Cdm::kVersion == 12)
+      config.color_space = {2, 2, 2, cdm::ColorRange::kInvalid};
+    config.codec = static_cast<cdm::VideoCodec>(r.read<uint32_t>());
+    config.profile = static_cast<cdm::VideoCodecProfile>(r.read<uint32_t>());
+    config.format = cdm::kI420;
+    config.coded_size = {r.read<int32_t>(), r.read<int32_t>()};
+    config.encryption_scheme =
         static_cast<cdm::EncryptionScheme>(r.read<uint32_t>());
-    in.timestamp = r.read<int64_t>();
-    in.key_id_size = r.read<uint32_t>();
-    in.key_id = r.take(in.key_id_size);
-    in.iv_size = r.read<uint32_t>();
-    in.iv = r.take(in.iv_size);
-    in.pattern = {r.read<uint32_t>(), r.read<uint32_t>()};
-    in.num_subsamples = r.read<uint32_t>();
-    check(in.num_subsamples <= 65536);
-    std::vector<cdm::SubsampleEntry> subs(in.num_subsamples);
-    for (auto& sub : subs) sub = r.read<cdm::SubsampleEntry>();
-    in.subsamples = subs.empty() ? nullptr : subs.data();
-    in.data_size = r.remaining();
-    in.data = r.take(in.data_size);
+    config.extra_data_size = r.remaining();
+    if (config.extra_data_size)
+      config.extra_data = r.bytes.data() + r.pos;
+    Reply(Block, cdm_->InitializeVideoDecoder(config)).emit();
+  }
+  void sample(Request& r, bool video) {
+    cdm::InputBuffer_2 in{};
+    std::vector<cdm::SubsampleEntry> subs;
+    // Empty input drains reordered pictures at end of stream.
+    if (r.remaining()) {
+      in.encryption_scheme =
+          static_cast<cdm::EncryptionScheme>(r.read<uint32_t>());
+      in.timestamp = r.read<int64_t>();
+      if (in.encryption_scheme != cdm::EncryptionScheme::kUnencrypted) {
+        in.key_id_size = r.read<uint32_t>();
+        in.key_id = r.take(in.key_id_size);
+        in.iv_size = r.read<uint32_t>();
+        in.iv = r.take(in.iv_size);
+        in.pattern = {r.read<uint32_t>(), r.read<uint32_t>()};
+        in.num_subsamples = r.read<uint32_t>();
+        check(in.num_subsamples <= 65536);
+        subs.resize(in.num_subsamples);
+        for (auto& sub : subs) sub = r.read<cdm::SubsampleEntry>();
+        in.subsamples = subs.empty() ? nullptr : subs.data();
+      }
+      in.data_size = r.remaining();
+      in.data = r.take(in.data_size);
+    }
+    if (video) {
+      Picture frame;
+      auto status = cdm_->DecryptAndDecodeFrame(in, &frame);
+      Reply result(Block, status);
+      if (status == cdm::kSuccess) frame.pack(result);
+      result.emit();
+      return;
+    }
     Output out;
     auto status = cdm_->Decrypt(in, &out);
     Reply result(Block, status);
@@ -288,7 +386,19 @@ class Host final : public Cdm::Host {
             id, {static_cast<cdm::HdcpVersion>(r.read<uint32_t>())});
         break;
       case Decrypt:
-        decrypt(r);
+        sample(r, false);
+        break;
+      case InitializeVideo:
+        initialize_video(r);
+        break;
+      case DecodeVideo:
+        sample(r, true);
+        break;
+      case ResetVideo:
+        cdm_->ResetDecoder(cdm::kStreamTypeVideo);
+        break;
+      case StopVideo:
+        cdm_->DeinitializeDecoder(cdm::kStreamTypeVideo);
         break;
       case OutputStatus:
         // No protected display path. The browser reports its actual links.

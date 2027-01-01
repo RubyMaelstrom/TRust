@@ -79,6 +79,47 @@ impl AnnexB {
     /// One sample in Annex B, the parameter sets first at a random access
     /// point; `None` when its NAL unit lengths overrun it.
     pub fn convert(&self, sample: &[u8], keyframe: bool) -> Option<Vec<u8>> {
+        self.convert_checked(sample, keyframe, |_| Some(()))
+    }
+
+    /// Keep CENC subsample boundaries aligned when replacing clear AVC
+    /// length fields with start codes and prepending parameter sets.
+    #[cfg(linux_cdm_host)]
+    pub(crate) fn convert_subsamples(
+        &self,
+        sample: &[u8],
+        keyframe: bool,
+        subs: &mut [crate::media::track::Subsample],
+    ) -> Option<Vec<u8>> {
+        let mut index = 0;
+        let mut start = 0;
+        let mut end = subs.first()?.clear as usize;
+        if keyframe {
+            subs[0].clear = subs[0]
+                .clear
+                .checked_add(self.parameter_sets.len() as u32)?;
+        }
+        self.convert_checked(sample, keyframe, |at| {
+            while at >= end {
+                start = end + subs[index].protected as usize;
+                index += 1;
+                end = start + subs.get(index)?.clear as usize;
+            }
+            if at < start || at + self.length_size > end {
+                return None;
+            }
+            let extra = (START_CODE.len() - self.length_size) as u32;
+            subs[index].clear = subs[index].clear.checked_add(extra)?;
+            Some(())
+        })
+    }
+
+    fn convert_checked(
+        &self,
+        sample: &[u8],
+        keyframe: bool,
+        mut header_at: impl FnMut(usize) -> Option<()>,
+    ) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(
             sample.len()
                 + 16
@@ -93,6 +134,7 @@ impl AnnexB {
         }
         let mut at = 0;
         while at < sample.len() {
+            header_at(at)?;
             let header = sample.get(at..at + self.length_size)?;
             let len = header
                 .iter()
@@ -133,6 +175,32 @@ mod tests {
         );
         assert!(annexb.convert(&[0, 0, 0, 9, 1], false).is_none());
         assert!(AnnexB::from_avcc(&avcc[..10]).is_none());
+    }
+
+    #[test]
+    #[cfg(linux_cdm_host)]
+    fn protected_avc_accounts_for_parameter_sets_and_wider_prefixes() {
+        use crate::media::track::Subsample;
+        let annex = AnnexB::from_avcc(&[1, 66, 0, 30, 0xfd, 0xe1, 0, 1, 0x67, 0]).unwrap();
+        let sample = [0, 2, 0x65, 9, 0, 2, 0x41, 8];
+        let mut subs = [Subsample {
+            clear: 3,
+            protected: 1,
+        }; 2];
+        let converted = annex.convert_subsamples(&sample, true, &mut subs).unwrap();
+        assert_eq!(converted, annex.convert(&sample, true).unwrap());
+        assert_eq!((subs[0].clear, subs[1].clear), (10, 5));
+        assert_eq!((subs[0].protected, subs[1].protected), (1, 1));
+        // A length prefix overlapping protected bytes cannot be parsed.
+        let mut invalid = [Subsample {
+            clear: 1,
+            protected: 7,
+        }];
+        assert!(
+            annex
+                .convert_subsamples(&sample, false, &mut invalid)
+                .is_none()
+        );
     }
 
     #[test]
