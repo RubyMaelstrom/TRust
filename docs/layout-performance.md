@@ -109,6 +109,17 @@ deferred requests. Resumption prompts a fresh check against the current
 viewport. A visible image with an existing paint command can redraw as
 soon as decoding finishes, independently of the intrinsic size batch.
 
+First loads use the look-ahead area. After decoded pixels are evicted,
+the document's retained image dimensions distinguish a retry from a first
+load. Retries use the clipped, transformed viewport so a large offscreen
+gallery cannot continually refill the decoded cache. Restoring pixels at
+the same dimensions only needs a repaint.
+
+For an SVG data URL, layout can read intrinsic dimensions directly from
+the markup. Caching this same answer leaves the layout revision intact.
+External SVG metadata can change on arrival or revalidation, so updates
+and eviction of those entries still advance the revision.
+
 ## Container-size dependencies
 
 Size queries record the subject, candidate container and dimensions read,

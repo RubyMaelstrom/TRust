@@ -1527,6 +1527,21 @@ impl ImageLoadScheduler {
         self.completed.insert(handle)
     }
 
+    /// A miss in the decoded store can be a first load or a retry. The
+    /// dimensions outlive the pixels, even when eviction removed the
+    /// handle from this tab's set of resident images.
+    fn begin_decode(&mut self, handle: ImageHandle, known_size: bool, visible: bool) -> bool {
+        if self.failed.contains(&handle) || self.pending.contains(&handle) {
+            return false;
+        }
+        if !visible && (self.completed.contains(&handle) || known_size) {
+            return false;
+        }
+        // A different tab can evict a shared image without notifying us.
+        self.completed.remove(&handle);
+        true
+    }
+
     /// SVG 2 #RenderingTree and HTML #update-the-rendering: an inline SVG's
     /// current geometry is part of this rendering update. Its serialized data
     /// URL is a presentation detail, not a new external image load per frame.
@@ -1698,7 +1713,14 @@ fn scheduled_page_images(
             });
         }
     }
-    (requests, visible)
+    // The look-ahead admits first loads. Only pixels in the clipped,
+    // composed viewport justify decoding an evicted image again. Several
+    // screens of large images can easily exceed the entire decoded LRU.
+    let retries = match scene {
+        Some(scene) => scene.visible_image_revisions().into_keys().collect(),
+        None => visible,
+    };
+    (requests, retries)
 }
 
 fn collect_visible_image_handles(
@@ -2720,7 +2742,12 @@ impl DesktopWindow {
                 }
                 continue;
             }
-            if self.tab.image_loads.failed.contains(&request.handle) {
+            let known_size = self.tab.image_sizes.get(&request.source).copied();
+            if !self.tab.image_loads.begin_decode(
+                request.handle,
+                known_size.is_some(),
+                visible_retries.contains(&request.handle),
+            ) {
                 continue;
             }
             if let Some(result) = self.tab.image_loads.prepare_svg_data(
@@ -2729,21 +2756,19 @@ impl DesktopWindow {
                 &mut self.tab.image_sizes,
             ) {
                 match result {
-                    Ok(evicted) => self.handle_decoded_image_evictions(evicted),
+                    Ok(evicted) => {
+                        self.handle_decoded_image_evictions(evicted);
+                        self.tab.decoded_images_pending_layout |=
+                            known_size != self.tab.image_sizes.get(&request.source).copied();
+                    }
                     Err(error) => {
+                        self.tab.decoded_images_pending_layout = true;
                         if std::env::var_os("TRUST_DESKTOP_TRACE").is_some() {
                             eprintln!("desktop: inline SVG failed: {error}");
                         }
                     }
                 }
-                self.tab.decoded_images_pending_layout = true;
                 continue;
-            }
-            if self.tab.image_loads.completed.contains(&request.handle) {
-                if !visible_retries.contains(&request.handle) {
-                    continue;
-                }
-                self.tab.image_loads.retry_evicted(request.handle);
             }
             self.tab.image_loads.enqueue(request.clone());
         }
@@ -10738,9 +10763,9 @@ impl DesktopWindow {
                         if let Some(hotspot) = cursor_hotspot {
                             self.cursor_hotspots.insert(handle, hotspot);
                         }
-                        self.tab
-                            .image_sizes
-                            .insert(source, (image.width, image.height));
+                        let size = (image.width, image.height);
+                        self.tab.decoded_images_pending_layout |=
+                            self.tab.image_sizes.insert(source, size) != Some(size);
                         let evicted = self.image_store.insert(handle, image);
                         self.handle_decoded_image_evictions(evicted);
                         let mut animation_registered = false;
@@ -10781,7 +10806,6 @@ impl DesktopWindow {
                             self.tab.image_schedule_key = None;
                             self.request_redraw();
                         }
-                        self.tab.decoded_images_pending_layout = true;
                     }
                     Err(error) => {
                         if std::env::var_os("TRUST_DESKTOP_TRACE").is_some() {
@@ -17522,6 +17546,27 @@ mod tests {
         assert!(scheduler.pending.is_empty());
         assert!(scheduler.failed.is_empty());
         assert!(scheduler.completed.is_empty());
+    }
+
+    #[test]
+    fn evicted_images_wait_for_visibility_even_after_the_resident_set_forgets_them() {
+        let mut scheduler = ImageLoadScheduler::default();
+        let request = image_request(1);
+        let handle = request.handle;
+        assert!(scheduler.begin_decode(handle, false, false), "first load");
+        scheduler.mark_cached(handle);
+        scheduler.retry_evicted(handle);
+        assert!(!scheduler.completed.contains(&handle));
+        assert!(!scheduler.begin_decode(handle, true, false));
+        assert!(scheduler.begin_decode(handle, true, true));
+        scheduler.enqueue(request.clone());
+        assert!(!scheduler.begin_decode(handle, true, true));
+        assert!(scheduler.finish(handle, true));
+        // Another tab can evict the pixels without changing this scheduler.
+        assert!(!scheduler.begin_decode(handle, true, false));
+        assert!(scheduler.begin_decode(handle, true, true));
+        scheduler.enqueue(request);
+        assert_eq!(scheduler.pending.len(), 1);
     }
 
     #[test]
