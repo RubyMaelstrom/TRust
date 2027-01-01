@@ -23,6 +23,7 @@ struct Source {
     samples: Mutex<Samples>,
     // The same flag used by the player for later range responses.
     opaque: Arc<AtomicBool>,
+    protected: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -33,6 +34,7 @@ impl Feed {
         Self(Arc::new(Source {
             samples: Mutex::default(),
             opaque,
+            protected: AtomicBool::new(false),
         }))
     }
 
@@ -60,7 +62,7 @@ impl Feed {
         let n_kept = n.min(capacity);
         let discard = (ring.data.len() + n_kept).saturating_sub(capacity);
         ring.data.drain(..discard);
-        if self.0.opaque.load(Ordering::Acquire) {
+        if self.0.opaque.load(Ordering::Acquire) || self.0.protected.load(Ordering::Acquire) {
             let len = ring.data.len() + n_kept;
             ring.data.resize(len, 0.);
         } else {
@@ -72,6 +74,11 @@ impl Feed {
         let mut ring = self.0.samples.lock().unwrap_or_else(|e| e.into_inner());
         ring.data.clear();
         ring.generation = ring.generation.wrapping_add(1);
+    }
+
+    #[cfg(linux_cdm_host)]
+    pub(crate) fn protect(&self) {
+        self.0.protected.store(true, Ordering::Release);
     }
 }
 

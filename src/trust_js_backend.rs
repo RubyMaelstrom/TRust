@@ -532,6 +532,12 @@ enum TrustJsHostTask {
         id: u64,
         task: media_host::MediaTask,
     },
+    #[cfg(linux_cdm_host)]
+    Cdm {
+        context: u64,
+        id: u64,
+        event: crate::media::eme::native::Event,
+    },
     /// A Web Audio rendering thread reported (`webaudio_host`).
     WebAudio(webaudio_host::WebAudioTask),
     /// HTML #offscreencanvas-placeholder: an OffscreenCanvas committed a
@@ -2088,6 +2094,8 @@ impl HostState {
     }
 
     fn release_document_settings(&mut self, context: u64, reuse_window: bool) {
+        #[cfg(linux_cdm_host)]
+        self.media.release_cdms(context);
         script_order::retire(self, context);
         desktop::retire_child_writer(self, context);
         self.parser.child_paints.remove(&context);
@@ -37114,6 +37122,8 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
         TrustJsHostTask::Media { id, .. } => {
             return state.traversable_of_node(state.media.player_node(*id)?);
         }
+        #[cfg(linux_cdm_host)]
+        TrustJsHostTask::Cdm { context, .. } => *context,
         TrustJsHostTask::FrameInput { context, .. }
         | TrustJsHostTask::ServiceNotice { context, .. }
         | TrustJsHostTask::ServiceResult { context, .. }
@@ -37216,6 +37226,10 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
         }
         TrustJsHostTask::PortReady => {}
         TrustJsHostTask::Media { id, task } => media_host::dispatch(engine, id, task)?,
+        #[cfg(linux_cdm_host)]
+        TrustJsHostTask::Cdm { context, id, event } => {
+            media_host::cdm_event(engine, context, id, event)?
+        }
         TrustJsHostTask::WebAudio(task) => webaudio_host::dispatch(engine, task)?,
         TrustJsHostTask::CanvasFrame { node } => {
             let dom = engine

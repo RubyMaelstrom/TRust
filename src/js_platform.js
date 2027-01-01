@@ -36797,8 +36797,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // #create-media-capabilities-decoding-info (MediaCapabilitiesInfo's
         // members, then MediaCapabilitiesDecodingInfo's).
-        function info(config, decoding) {
-            let supported = !decoding || config.keySystemConfiguration === undefined, smooth = true, efficient = true;
+        function info(config, decoding, access = null) {
+            let supported = !decoding || config.keySystemConfiguration === undefined || access !== null, smooth = true, efficient = true;
             for (const [track, media] of [[config.video, "video"], [config.audio, "audio"]]) {
                 if (track === undefined || !supported) continue;
                 const answer = decoding ? flags(track, media, config.type) : 0;
@@ -36810,7 +36810,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 : {powerEfficient: false, smooth: false, supported: false};
             if (decoding) {
                 result.configuration = config;
-                result.keySystemAccess = null;
+                result.keySystemAccess = supported ? access : null;
             }
             return result;
         }
@@ -36823,6 +36823,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     throw new TypeErrorCtor("The configuration is not a valid " + (decoding ? "MediaDecodingConfiguration" : "MediaConfiguration"));
                 if (config.keySystemConfiguration !== undefined && !g.isSecureContext)
                     throw new g.DOMException("Encrypted media needs a secure context", "SecurityError");
+                const keys = config.keySystemConfiguration;
+                if (keys && keys.keySystem === "com.widevine.alpha" && trust.emeAccess) {
+                    const candidate = {initDataTypes: keys.initDataType ? [keys.initDataType] : [],
+                        distinctiveIdentifier: keys.distinctiveIdentifier, persistentState: keys.persistentState,
+                        sessionTypes: keys.sessionTypes};
+                    for (const kind of ["audio", "video"]) {
+                        if (config[kind]) candidate[kind + "Capabilities"] =
+                            [{contentType: config[kind].contentType, ...keys[kind]}];
+                    }
+                    return trust.emeAccess(keys.keySystem, [candidate]).then(
+                        access => info(config, decoding, access), () => info(config, decoding));
+                }
                 return new PromiseCtor(resolve => __queue_dom_task(() => resolve(info(config, decoding))));
             } catch (error) {
                 return apply(promiseReject, PromiseCtor, [error]);
@@ -36851,8 +36863,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // (`__eme`, `media::eme`): generateRequest() extracts the key IDs of
         // "cenc", "keyids" or "webm" initialization data, update() takes a JWK
         // Set, and a MediaKeys object's keys decrypt the media of the elements
-        // it is attached to (cenc and cbcs). No other key system exists, and
-        // sessions are "temporary" only. Window only, where media plays inline.
+        // it is attached to (cenc and cbcs). A local Widevine CDM handles
+        // its own opaque messages and keys. Only temporary sessions.
         if (!inlineMedia) return;
         const secure = !!g.isSecureContext;
         const define = Object.defineProperty, apply = Reflect.apply;
@@ -36871,7 +36883,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const dataViewBuffer = getOwn(DataView.prototype, "buffer").get;
         const dataViewOffset = getOwn(DataView.prototype, "byteOffset").get;
         const dataViewLength = getOwn(DataView.prototype, "byteLength").get;
-        const KEY_SYSTEM = "org.w3.clearkey";
+        const CLEAR_KEY = "org.w3.clearkey", WIDEVINE = "com.widevine.alpha";
+        const parseJSON = JSON.parse;
         const emeRecords = internalsFor(internalSlots).emeRecords ||= privateSlots();
         function emeRecord(object, type) {
             const record = (typeof object === "object" || typeof object === "function") && object !== null
@@ -36956,7 +36969,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // #get-supported-capabilities-for-audio-video-type for Clear Key: a
         // type the media pipeline plays, with codecs (unless its container
         // implies them), the cenc or cbcs scheme and no robustness.
-        function supportedCapabilities(kind, requested) {
+        function supportedCapabilities(kind, requested, native) {
             const supported = [];
             for (const capability of requested) {
                 const type = capability.contentType;
@@ -36968,7 +36981,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (__media_can_play(type) === "") continue;
                 const scheme = capability.encryptionScheme;
                 if (scheme !== null && scheme !== "cenc" && scheme !== "cbcs" && scheme !== "cbcs-1-9") continue;
-                if (capability.robustness !== "") continue;
+                if (capability.robustness !== "" && !(native && capability.robustness === "SW_SECURE_CRYPTO")) continue;
+                if (native) {
+                    if (scheme && !native.schemes.includes(scheme === "cbcs-1-9" ? "cbcs" : scheme)) continue;
+                    if (kind === "video") {
+                        const match = /;\s*codecs\s*=\s*"?([^";]+)/i.exec(type);
+                        if (!match || !match[1].split(",").every(codec => {
+                            const name = codec.trim().split(".")[0].toLowerCase();
+                            return native.codecs.includes(name === "vp9" ? "vp09" : name === "avc3" ? "avc1" : name);
+                        })) continue;
+                    }
+                }
                 supported.push({contentType: capability.contentType, encryptionScheme: capability.encryptionScheme,
                     robustness: capability.robustness});
             }
@@ -36976,10 +36999,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // #get-supported-configuration: Clear Key uses no distinctive
         // identifier, persists nothing and needs no consent.
-        function supportedConfiguration(candidate) {
+        function supportedConfiguration(candidate, native) {
             const accumulated = {label: candidate.label, initDataTypes: []};
             if (candidate.initDataTypes.length) {
-                const types = candidate.initDataTypes.filter(type => type === "cenc" || type === "keyids" || type === "webm");
+                const types = candidate.initDataTypes.filter(type => type === "cenc" || (!native && type === "keyids") || type === "webm");
                 if (!types.length) return null;
                 accumulated.initDataTypes = types;
             }
@@ -36989,13 +37012,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!candidate.videoCapabilities.length && !candidate.audioCapabilities.length) return null;
             accumulated.videoCapabilities = [];
             if (candidate.videoCapabilities.length) {
-                const video = supportedCapabilities("video", candidate.videoCapabilities);
+                const video = supportedCapabilities("video", candidate.videoCapabilities, native);
                 if (video === null) return null;
                 accumulated.videoCapabilities = video;
             }
             accumulated.audioCapabilities = [];
             if (candidate.audioCapabilities.length) {
-                const audio = supportedCapabilities("audio", candidate.audioCapabilities);
+                const audio = supportedCapabilities("audio", candidate.audioCapabilities, native);
                 if (audio === null) return null;
                 accumulated.audioCapabilities = audio;
             }
@@ -37022,14 +37045,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     const access = emeRecord(this, "MediaKeySystemAccess");
                     return new PromiseCtor(function (resolve, reject) {
                         __queue_dom_task(function () {
-                            const cdm = __eme("create", 0);
+                            const native = access.keySystem === WIDEVINE;
+                            const record = {type: "MediaKeys", native, sessionTypes: access.configuration.sessionTypes.slice(),
+                                elements: new Set()};
+                            const cdm = __eme(native ? "createWidevine" : "create", 0, record);
                             if (typeof cdm !== "number" || cdm < 0) {
-                                reject(new DOMException("The Clear Key CDM is unavailable", "InvalidStateError"));
+                                reject(new DOMException("The CDM is unavailable", "InvalidStateError"));
                                 return;
                             }
                             const keys = Object.create(MediaKeys.prototype);
-                            emeRecords.set(keys, {type: "MediaKeys", cdm, sessionTypes: access.configuration.sessionTypes.slice(),
-                                elements: new Set()});
+                            record.cdm = cdm;
+                            if (native) registerCDM(record);
+                            emeRecords.set(keys, record);
                             resolve(keys);
                         });
                     });
@@ -37058,11 +37085,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // #dom-mediakeys-getstatusforpolicy: Clear Key always answers "usable".
             getStatusForPolicy(policy = {}) {
                 return promised(() => {
-                    emeRecord(this, "MediaKeys");
+                    const keys = emeRecord(this, "MediaKeys");
                     if (policy !== null && typeof policy !== "object" && typeof policy !== "function")
                         throw new TypeErrorCtor("MediaKeysPolicy must be a dictionary");
                     const version = policy === null ? undefined : policy.minHdcpVersion;
                     if (version === undefined) throw new TypeErrorCtor("The policy names no requirement");
+                    if (keys.native) return nativeOperation(keys, "policy", `${version}`);
                     `${version}`;
                     return new PromiseCtor(resolve => __queue_dom_task(() => resolve("usable")));
                 });
@@ -37070,17 +37098,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // Clear Key does not use server certificates.
             setServerCertificate(serverCertificate) {
                 return promised(() => {
-                    emeRecord(this, "MediaKeys");
+                    const keys = emeRecord(this, "MediaKeys");
                     if (arguments.length < 1) throw new TypeErrorCtor("setServerCertificate requires a certificate");
-                    bufferBytes(serverCertificate, "serverCertificate");
+                    const bytes = bufferBytes(serverCertificate, "serverCertificate");
+                    if (keys.native) {
+                        if (!byteCount(bytes)) throw new TypeErrorCtor("The certificate is empty");
+                        return nativeOperation(keys, "certificate", "", bytes);
+                    }
                     return apply(promiseResolve, PromiseCtor, [false]);
                 });
             }
         }
         // #update-key-statuses, then #resume-playback for the elements that
         // use the MediaKeys (their players retry as keys arrive).
-        function updateKeyStatuses(session, record, kids) {
-            const entries = kids.map(kid => [new Uint8ArrayCtor(kid), "usable"]);
+        function updateKeyStatuses(session, record, kids, native = false) {
+            const entries = kids.map(kid => native ? [new Uint8ArrayCtor(kid[0]), kid[1]] : [new Uint8ArrayCtor(kid), "usable"]);
             entries.sort((a, b) => {
                 const n = Math.min(byteCount(a[0]), byteCount(b[0]));
                 for (let i = 0; i < n; i++) if (a[0][i] !== b[0][i]) return a[0][i] - b[0][i];
@@ -37098,6 +37130,89 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             record.expiration = NaN;
             record.resolveClosed(reason);
         }
+        // Each native CDM belongs to one MediaKeys in this Window. Keep it
+        // live through pending operations without rooting abandoned players.
+        const nativeKeys = new Map(), Weak = g.WeakRef;
+        function registerCDM(keys) {
+            for (const [id, ref] of nativeKeys) if (!ref.deref()) nativeKeys.delete(id);
+            keys.sessions = new Map();
+            keys.pending = new Map();
+            keys.next = 0;
+            nativeKeys.set(keys.cdm, new Weak(keys));
+        }
+        function nativeOperation(keys, op, arg, bytes, session) {
+            return new PromiseCtor((resolve, reject) => {
+                if (keys.dead) throw new DOMException("CDM closed", "InvalidStateError");
+                if (keys.pending.size >= 32 || (op === "generate" && keys.sessions.size + keys.pending.size >= 128)
+                    || (bytes && byteCount(bytes) > 131072))
+                    throw new DOMException("CDM capacity exceeded", "QuotaExceededError");
+                const id = ++keys.next;
+                const timer = addTimer(() => {
+                    if (keys.pending.delete(id)) reject(new DOMException("CDM did not respond", "InvalidStateError"));
+                }, 10000, [], false, undefined, 0);
+                keys.pending.set(id, {op, session, resolve, reject, timer});
+                if (!__eme("submit", keys.cdm, id, op + ":" + arg, bytes)) {
+                    keys.pending.delete(id);
+                    clearTimer(timer);
+                    reject(new DOMException("Unsupported CDM operation", "NotSupportedError"));
+                }
+            });
+        }
+        // Callbacks run as independent host tasks. A license exchange can
+        // include multiple messages, e.g. a certificate request and renewal.
+        trust.emeEvent = function(id, payload) {
+            const keys = nativeKeys.get(id)?.deref();
+            if (!keys) return;
+            const event = parseJSON(payload);
+            if (event.terminated) {
+                nativeKeys.delete(id);
+                keys.dead = true;
+                for (const p of keys.pending.values()) {
+                    clearTimer(p.timer);
+                    p.reject(new DOMException("CDM stopped", "InvalidStateError"));
+                }
+                keys.pending.clear();
+                for (const session of keys.sessions.values())
+                    sessionClosed(session, emeRecords.get(session), "internal-error");
+                keys.sessions.clear();
+                return;
+            }
+            if (event.id) {
+                const p = keys.pending.get(event.id);
+                if (!p) return;
+                keys.pending.delete(event.id);
+                clearTimer(p.timer);
+                if (event.error) {
+                    if (p.op === "certificate" && event.error === "NotSupportedError") return p.resolve(false);
+                    if (p.op === "close") emeRecords.get(p.session).closing = false;
+                    return p.reject(hostError(event.error + ":CDM rejected " + p.op));
+                }
+                if (p.op === "generate") {
+                    if (!event.session || keys.sessions.has(event.session))
+                        return p.reject(new DOMException("Invalid session ID", "InvalidStateError"));
+                    const record = emeRecords.get(p.session);
+                    record.sessionId = event.session;
+                    record.callable = true;
+                    keys.sessions.set(event.session, p.session);
+                }
+                p.resolve(p.op === "certificate" ? true : event.status);
+                return;
+            }
+            const session = keys.sessions.get(event.session);
+            if (!session) return;
+            const record = emeRecords.get(session);
+            if (event.message) {
+                dispatch(session, createTrustedEvent(MediaKeyMessageEvent, "message",
+                    {messageType: event.kind, message: arrayBuffer(event.message)}), false);
+            } else if (event.keys) {
+                updateKeyStatuses(session, record, event.keys, true);
+            } else if (event.closed) {
+                keys.sessions.delete(event.session);
+                sessionClosed(session, record, record.closing ? "closed-by-application" : "internal-error");
+            } else if (event.expiration !== undefined) {
+                record.expiration = event.expiration === null ? NaN : event.expiration;
+            }
+        };
         class MediaKeySession extends EventTarget {
             constructor() { throw new TypeErrorCtor("Illegal constructor"); }
             get sessionId() { return emeRecord(this, "MediaKeySession").sessionId; }
@@ -37116,6 +37231,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     record.uninitialized = false;
                     if (initDataType === "") throw new TypeErrorCtor("initDataType is empty");
                     if (byteCount(bytes) === 0) throw new TypeErrorCtor("initData is empty");
+                    if (record.keys.native) {
+                        if (initDataType !== "cenc" && initDataType !== "webm")
+                            throw new DOMException("Unsupported initialization data", "NotSupportedError");
+                        return nativeOperation(record.keys, "generate", initDataType, bytes, this);
+                    }
                     if (initDataType !== "cenc" && initDataType !== "keyids" && initDataType !== "webm")
                         throw new DOMException(`Clear Key does not support "${initDataType}" initialization data`, "NotSupportedError");
                     const result = __eme("generate", record.keys.cdm, initDataType, new Uint8ArrayCtor(bytes));
@@ -37158,6 +37278,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     if (record.closing) throw new DOMException("The session is closed", "InvalidStateError");
                     if (!record.callable) throw new DOMException("The session has no request", "InvalidStateError");
                     if (byteCount(bytes) === 0) throw new TypeErrorCtor("response is empty");
+                    if (record.keys.native) return nativeOperation(record.keys, "update", record.sessionId, bytes, this);
                     const result = __eme("update", record.keys.cdm, record.id, new Uint8ArrayCtor(bytes));
                     const session = this;
                     return new PromiseCtor(function (resolve, reject) {
@@ -37176,6 +37297,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     if (record.closing) return apply(promiseResolve, PromiseCtor, [undefined]);
                     if (!record.callable) throw new DOMException("The session has no request", "InvalidStateError");
                     record.closing = true;
+                    if (record.keys.native) return nativeOperation(record.keys, "close", record.sessionId, undefined, this);
                     __eme("close", record.keys.cdm, record.id);
                     const session = this;
                     return new PromiseCtor(function (resolve) {
@@ -37192,6 +37314,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     const record = emeRecord(this, "MediaKeySession");
                     if (record.closing) throw new DOMException("The session is closed", "InvalidStateError");
                     if (!record.callable) throw new DOMException("The session has no request", "InvalidStateError");
+                    if (record.keys.native) return this.close();
                     __eme("remove", record.keys.cdm, record.id);
                     const session = this;
                     return new PromiseCtor(function (resolve) {
@@ -37320,12 +37443,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (!configurations.length) throw new TypeErrorCtor("supportedConfigurations is empty");
                 return new PromiseCtor(function (resolve, reject) {
                     __queue_dom_task(function () {
-                        if (keySystem !== KEY_SYSTEM) {
+                        const caps = keySystem === WIDEVINE && __eme("widevine", 0);
+                        if (keySystem !== CLEAR_KEY && !caps) {
                             reject(new DOMException(`The key system "${keySystem}" is not supported`, "NotSupportedError"));
                             return;
                         }
+                        const native = caps && parseJSON(caps);
                         for (const candidate of configurations) {
-                            const configuration = supportedConfiguration(candidate);
+                            const configuration = supportedConfiguration(candidate, native);
                             if (configuration === null) continue;
                             const access = Object.create(MediaKeySystemAccess.prototype);
                             emeRecords.set(access, {type: "MediaKeySystemAccess", keySystem, configuration});
@@ -37337,6 +37462,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 });
             });
         }
+        if (secure) trust.emeAccess = (key, configs) => apply(requestMediaKeySystemAccess, g.navigator, [key, configs]);
         installHandlerProps(MediaKeySession.prototype, ["keystatuseschange", "message"], object => emeRecord(object, "MediaKeySession"));
         installHandlerProps(HTMLMediaElement.prototype, ["encrypted", "waitingforkey"], value => isElementOf(value, HTML_NS, "audio") || isElementOf(value, HTML_NS, "video"));
         const exposed = secure

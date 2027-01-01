@@ -266,6 +266,8 @@ pub(super) fn control<'s>(
                     let taint = match &entry.taint {
                         Taint::Http(flag) => flag.clone(),
                         Taint::Clean => Arc::default(),
+                        #[cfg(linux_cdm_host)]
+                        Taint::Protected => Arc::new(AtomicBool::new(true)),
                     };
                     entry.player.capture_audio(taint)
                 }),

@@ -68,6 +68,10 @@ pub(super) enum Taint {
     /// Updated by the resource before publishing bytes from each
     /// accepted range. Starts opaque until the first response arrives.
     Http(Arc<std::sync::atomic::AtomicBool>),
+    /// Keep a protected player opaque even when MediaKeys is detached.
+    /// It can still have buffered frames.
+    #[cfg(linux_cdm_host)]
+    Protected,
 }
 
 impl Taint {
@@ -75,12 +79,16 @@ impl Taint {
         match self {
             Self::Clean => false,
             Self::Http(flag) => flag.load(std::sync::atomic::Ordering::Acquire),
+            #[cfg(linux_cdm_host)]
+            Self::Protected => true,
         }
     }
     fn audio_tap(&self, tap: &crate::media::audio::Tap) -> crate::media::audio::Tap {
         tap.for_resource(match self {
             Self::Clean => Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Self::Http(flag) => flag.clone(),
+            #[cfg(linux_cdm_host)]
+            Self::Protected => Arc::new(std::sync::atomic::AtomicBool::new(true)),
         })
     }
 }
@@ -91,6 +99,13 @@ struct SourceEntry {
     player: Option<u64>,
 }
 
+#[cfg(linux_cdm_host)]
+struct NativeKeys {
+    context: u64,
+    owner: trust_js::embed::WeakHandle,
+    ring: crate::media::eme::KeyRing,
+}
+
 #[derive(Default)]
 pub(super) struct MediaHost {
     capture: capture::Capture,
@@ -98,6 +113,8 @@ pub(super) struct MediaHost {
     sources: HashMap<u64, SourceEntry>,
     /// Clear Key CDM instances, by MediaKeys id (Encrypted Media Extensions).
     cdms: HashMap<u64, crate::media::eme::ClearKey>,
+    #[cfg(linux_cdm_host)]
+    native_cdms: HashMap<u64, NativeKeys>,
     /// The bytes of the appendBuffer() call in progress (converted from
     /// its BufferSource before the prepare append steps).
     staged: Option<Vec<u8>>,
@@ -120,6 +137,13 @@ impl MediaHost {
     }
     pub(super) fn sweep_capture(&mut self) {
         self.capture.sweep();
+        #[cfg(linux_cdm_host)]
+        self.native_cdms.retain(|_, cdm| !cdm.owner.is_cleared());
+    }
+
+    #[cfg(linux_cdm_host)]
+    pub(super) fn release_cdms(&mut self, context: u64) {
+        self.native_cdms.retain(|_, cdm| cdm.context != context);
     }
 
     /// Only a surface owned by this agent and this element can supply a
@@ -132,6 +156,10 @@ impl MediaHost {
         let Some(entry) = self.players.values().find(|entry| entry.node == node) else {
             return self.capture.bitmap(node, raw).map(|bitmap| (bitmap, true));
         };
+        #[cfg(linux_cdm_host)]
+        if matches!(entry.taint, Taint::Protected) {
+            return None;
+        }
         let (frame, _) = entry.player.surface().current()?;
         let clean = !entry.taint.opaque();
         Some((super::image_bitmap_host::video(&frame, raw)?, clean))
@@ -574,8 +602,33 @@ fn bytes_json(bytes: &[u8]) -> String {
     format!("[{}]", numbers.join(","))
 }
 
-/// `__eme(op, cdm, a, b, c)`: the Clear Key CDM of MediaKeys `cdm` (local
-/// w3c/encrypted-media@fb9130a #clear-key). Failures come back as
+#[cfg(linux_cdm_host)]
+pub(super) fn cdm_event(
+    engine: &mut trust_js::Engine,
+    context: u64,
+    id: u64,
+    event: crate::media::eme::native::Event,
+) -> Result<(), String> {
+    if !engine.host_mut::<HostState>().is_some_and(|state| {
+        state
+            .media
+            .native_cdms
+            .get(&id)
+            .is_some_and(|cdm| cdm.context == context && !cdm.owner.is_cleared())
+    }) {
+        return Ok(());
+    }
+    super::run_in_context_realm(engine, context, "CDM event", move |cx| {
+        let args = [Value::Num(id as f64), cx.string(event.payload)];
+        match super::host_call_trust_interruptible(cx, "emeEvent", &args) {
+            Ok(_) => Ok(()),
+            Err(error) => super::host_task_failure(cx, error, "CDM event"),
+        }
+    })
+}
+
+/// `__eme(op, cdm, a, b, c)`: the CDM of MediaKeys `cdm`. Native CDM
+/// callbacks are delivered to the creating Window. Clear Key failures come back as
 /// "ExceptionName:message".
 pub(super) fn eme<'s>(
     ctx: &mut Ctx<'s>,
@@ -593,6 +646,63 @@ pub(super) fn eme<'s>(
         Error::InvalidState => String::from("InvalidStateError:the session is closed"),
     };
     match op.as_str() {
+        #[cfg(linux_cdm_host)]
+        "widevine" if inline_media(ctx) => {
+            return Ok(crate::media::eme::native::capabilities()
+                .map_or(Value::Undefined, |caps| string(ctx, caps)));
+        }
+        #[cfg(linux_cdm_host)]
+        "createWidevine" if inline_media(ctx) => {
+            let Some(sender) = task_sender(ctx) else {
+                return Ok(Value::Num(-1.));
+            };
+            let context = ctx.host_job_context();
+            let Some(keys) = args.get(2) else {
+                return Ok(Value::Num(-1.));
+            };
+            let owner = super::hold_weakly(ctx, keys);
+            let Some(state) = ctx.host_mut::<HostState>() else {
+                return Ok(Value::Num(-1.));
+            };
+            state.media.next_id += 1;
+            let id = state.media.next_id;
+            let Some(ring) = crate::media::eme::KeyRing::widevine(move |event| {
+                sender
+                    .send(TrustJsHostTask::Cdm { context, id, event })
+                    .is_ok()
+            }) else {
+                return Ok(Value::Num(-1.));
+            };
+            state.media.native_cdms.insert(
+                id,
+                NativeKeys {
+                    context,
+                    owner,
+                    ring,
+                },
+            );
+            return Ok(Value::Num(id as f64));
+        }
+        #[cfg(linux_cdm_host)]
+        "submit" => {
+            let context = ctx.host_job_context();
+            let ticket = number(2) as u32;
+            let spec = host_arg_string(ctx, args, 3);
+            let Some((action, arg)) = spec.split_once(':') else {
+                return Ok(Value::Bool(false));
+            };
+            let data = args
+                .get(4)
+                .and_then(|value| ctx.buffer_source_bytes(value, false))
+                .unwrap_or_default();
+            let ok = ctx
+                .host_mut::<HostState>()
+                .and_then(|state| state.media.native_cdms.get(&id))
+                .is_some_and(|cdm| {
+                    cdm.context == context && cdm.ring.submit(action, ticket, arg, &data)
+                });
+            return Ok(Value::Bool(ok));
+        }
         "create" => {
             if !inline_media(ctx) {
                 return Ok(Value::Num(-1.0));
@@ -672,6 +782,23 @@ pub(super) fn eme<'s>(
             let Some(state) = ctx.host_mut::<HostState>() else {
                 return Ok(Value::Undefined);
             };
+            #[cfg(linux_cdm_host)]
+            if let Some(cdm) = state.media.native_cdms.get(&id) {
+                if let Some(entry) = state.media.players.get_mut(&player) {
+                    if entry.context != cdm.context {
+                        media_log!("player {player}: cross-window CDM attachment rejected");
+                        return Ok(Value::Bool(false));
+                    }
+                    media_log!("player {player}: attaching local CDM");
+                    entry.taint = Taint::Protected;
+                    entry.player.protect_capture();
+                    if let Some(tap) = state.media.taps.get(&entry.node) {
+                        entry.player.route(entry.taint.audio_tap(tap));
+                    }
+                    entry.player.set_keys(Some(cdm.ring.clone()));
+                }
+                return Ok(Value::Bool(true));
+            }
             let keys = state.media.cdms.get(&id).map(ClearKey::ring);
             if let Some(entry) = state.media.players.get(&player) {
                 entry.player.set_keys(keys);

@@ -2167,6 +2167,59 @@ fn media_capabilities_report_the_decoders() {
     );
 }
 
+/// Exercise the installed CDM without contacting a license server or
+/// requiring a media account. The PSSH names a synthetic test key ID.
+#[test]
+fn optional_widevine_session_and_capabilities() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page.html"));
+    eval(&mut engine, r#"
+        (async () => {
+            const name = 'com.widevine.alpha';
+            const contentType = 'video/mp4; codecs="av01.0.00M.08"';
+            const video = {contentType, width:320, height:180, bitrate:100000, framerate:24};
+            const query = {type:'media-source', video, keySystemConfiguration:{keySystem:name, video:{}}};
+            const info = await navigator.mediaCapabilities.decodingInfo(query);
+            log.push('supported ' + info.supported);
+            const config = {initDataTypes:['cenc'],videoCapabilities:[{contentType}]};
+            for (const unsupported of [
+                {...config, sessionTypes:['persistent-license']},
+                {...config, distinctiveIdentifier:'required'},
+                {...config, videoCapabilities:[{contentType, robustness:'HW_SECURE_ALL'}]}
+            ]) {
+                try { await navigator.requestMediaKeySystemAccess(name, [unsupported]); log.push('unexpected access'); }
+                catch (e) { if (e.name !== 'NotSupportedError') throw e; }
+            }
+            const access = await navigator.requestMediaKeySystemAccess(name, [config]);
+            log.push(info.keySystemAccess.keySystem);
+            const keys = await access.createMediaKeys();
+            const element = document.body.appendChild(document.createElement("video"));
+            await element.setMediaKeys(keys);
+            const session = keys.createSession();
+            const message = new Promise(resolve=>session.addEventListener("message",resolve,{once:true}));
+            const pssh='000000327073736800000000edef8ba979d64acea3c827dcd51d21ed00000012121000112233445566778899aabbccddeeff';
+            await session.generateRequest('cenc', Uint8Array.from(pssh.match(/../g), pair=>parseInt(pair,16)));
+            const event=await message;
+            log.push(event.messageType, event.message.byteLength > 0, session.sessionId.length > 0);
+            await session.close();
+            log.push(await session.closed);
+            await element.setMediaKeys(null);
+        })().catch(e=>log.push(e.name)).finally(()=>log.push("done"));
+    "#,"optional CDM").unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.includes('done')");
+    let result = string_value(&mut engine, "log.join('|')");
+    #[cfg(linux_cdm_host)]
+    if crate::media::eme::native::capabilities().is_some_and(|caps| caps.contains("\"av01\"")) {
+        assert_eq!(
+            result,
+            "supported true|com.widevine.alpha|license-request|true|true|closed-by-application|done"
+        );
+        return;
+    }
+    assert_eq!(result, "supported false|NotSupportedError|done");
+}
+
 /// Encrypted Media Extensions with Clear Key end to end (local
 /// w3c/encrypted-media@fb9130a): MSE appends CENC-encrypted media, the
 /// element fires `encrypted` with the pssh, a session's license request
@@ -2183,7 +2236,7 @@ fn clear_key_unlocks_encrypted_media() {
             const config = [{{initDataTypes: ['cenc'], videoCapabilities: [{{contentType: 'video/mp4; codecs="av01.0.00M.08"'}}]}}];
             const b64url = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
             (async () => {{
-                try {{ await navigator.requestMediaKeySystemAccess('com.widevine.alpha', config); }} catch (e) {{ log.push('widevine ' + e.name); }}
+                try {{ await navigator.requestMediaKeySystemAccess('org.example.unknown', config); }} catch (e) {{ log.push('unknown ' + e.name); }}
                 try {{ await navigator.requestMediaKeySystemAccess('org.w3.clearkey', [{{videoCapabilities: [{{contentType: 'video/x-nope'}}]}}]); }}
                 catch (e) {{ log.push('unsupported ' + e.name); }}
                 const access = await navigator.requestMediaKeySystemAccess('org.w3.clearkey', config);
@@ -2233,7 +2286,7 @@ fn clear_key_unlocks_encrypted_media() {
         "log.some(t => t.startsWith('ended') || t.startsWith('failed'))",
     );
     let log = string_value(&mut engine, "log.join('|')");
-    assert!(log.starts_with("widevine NotSupportedError|unsupported NotSupportedError|access org.w3.clearkey cenc temporary not-allowed null|certificate false|attached true|encrypted cenc 52|message license-request ASNFZ4mrze8BI0VniavN7w|"), "{log}");
+    assert!(log.starts_with("unknown NotSupportedError|unsupported NotSupportedError|access org.w3.clearkey cenc temporary not-allowed null|certificate false|attached true|encrypted cenc 52|message license-request ASNFZ4mrze8BI0VniavN7w|"), "{log}");
     assert!(
         log.contains("status ASNFZ4mrze8BI0VniavN7w usable"),
         "{log}"

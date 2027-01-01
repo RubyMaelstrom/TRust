@@ -393,6 +393,13 @@ impl Player {
             .clone()
     }
 
+    #[cfg(linux_cdm_host)]
+    pub(crate) fn protect_capture(&self) {
+        if let Some(feed) = self.shared.capture_audio.get() {
+            feed.protect();
+        }
+    }
+
     pub fn surface(&self) -> Arc<VideoSurface> {
         self.shared.surface.clone()
     }
